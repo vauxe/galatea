@@ -4,19 +4,73 @@ This page records what the code implements and where it differs from the design.
 [Architecture](../ARCHITECTURE.md) and the subsystem documents define the contracts.
 Git history records changes. This page does not.
 
+## Design transition
+
+The execution refactor uses two production projects: Runtime and App.
+Core rules compile inside Runtime; protocol, terminal primitives, and Tui compile inside App.
+The following table records implemented boundaries.
+Validation evidence and remaining limits appear below.
+
+### Review follow-up
+
+| area | implemented behavior |
+|---|---|
+| Invocation identity | One CallId associates request, start, result, usage, history, and stream. There is no Attempt identity or retry lifecycle. |
+| Session loop | Model requests start directly. Tools share bounded capacity and preserve native result pairing across parallel completion. |
+| Child communication | `start`, `send`, `followup`, `status`, `wait`, and `cancel` use Session IDs. Local messages enter inboxes directly. |
+| Child reuse | Completion leaves the child open. Each accepted task reserves its final notification; later tasks use a new admission boundary. |
+| Child Goals | Follow-up messages and revision-checked Goal changes commit atomically. Waiting rejects unread messages and resumes on eligible notifications. |
+| Pending input | `withdraw_input` retires user input only before dispatch reserves it. Original content and withdrawal controls remain visible. |
+| Retained sources | `open` accepts bounded current-Session entry reads as well as paths and saved-content digests. |
+| Checks | Named checks alias ordinary tools, shell commands, or snapshot reviews. No universal verdict receipt is required. |
+| MCP | Optional setup failures remain visible as unavailable capabilities. Only explicit `required` mounts block startup. |
+| Backup | Available shell evidence and unknown outcomes can be archived after excluding local writers. Restore creates no live shell authority. |
+| History interface | Typed conversation pages, record text, and content slices carry an explicit view and retain request correlation. |
+
+### Decisions and gaps
+
+The refactor removes generic replay, automatic checker orchestration, mutable assignment revisions, and the child outbox.
+Session controls, Goal revisions, and invocation observations retain concrete cancellation and recovery responsibilities.
+No WebUI implementation belongs to this refactor.
+Full Workspace browsing and capture remain optional client features.
+
+### Compatibility and rollout
+
+This unreleased baseline starts both compatibility numbers at 1.
+These numbers identify formats, not development iterations.
+Published incompatible formats require distinct numbers.
+
+The store uses schema format 1 and validates its exact structure.
+No automatic migration or importer is provided.
+An incompatible store is rejected without rewriting or deleting it.
+Retain the matching build for old history; select a fresh data directory for the new format.
+A backup preserves saved evidence, not a workspace snapshot or external process state.
+
+The host protocol version is 1.
+Clients reject missing or incompatible host versions.
+`operation_timeout_ms` replaces `attempt_timeout_ms`.
+Obsolete retry, completion-requirement, detachment, and idle-exit settings are rejected explicitly.
+
+### Validation boundary
+
+Tests use scripted models, local servers, and process fixtures.
+They exercise execution contracts, persistence, concurrency, recovery, and client synchronization.
+They do not establish real-provider reliability, task-quality gains, or Docker process termination.
+The verification section records test scope; outstanding acceptance remains explicit.
+
 ## Implemented scope
 
 | area | current implementation | contract |
 |---|---|---|
-| execution | Session, Input, Call, and Attempt records; concurrent tools; cancellation, recovery, committed root replies, and durable child delivery | [Architecture](../ARCHITECTURE.md) |
-| persistence | SQLite admission and result transactions, retained requests and content, bounded history, and paused backup restore | [Storage and backup](layout-and-config.md#store-and-backup) |
-| scheduling | One owner coordinates recovery, dispatch, result commits, and shutdown; independent Sessions prepare instruction and notes files asynchronously | [Calls](../ARCHITECTURE.md#calls) |
-| resource control | Root budgets shared with children, unknown-usage reservations, model and tool capacity, deadlines, retry limits, and bounded goal continuation allowances | [Budgets and limits](../ARCHITECTURE.md#budgets-and-limits) |
-| context | Native history, recorded goal and notes presentations, compaction, recall, retention, and conservative token estimates | [Context and memory](memory.md) |
+| execution | Session history and one invocation identity; parallel tools, cancellation, recovery, and transactional child notifications | [Architecture](../ARCHITECTURE.md) |
+| persistence | SQLite admission and result transactions, request metadata and referenced content, bounded history, and paused backup restore | [Storage and backup](layout-and-config.md#store-and-backup) |
+| scheduling | Round-robin Session admission into shared operation capacity; one owner coordinates recovery and commits; request files prepare asynchronously | [Session loop](../ARCHITECTURE.md#from-input-to-result) |
+| resource control | Root budgets shared with children, unknown-usage reservations, model and tool capacity, operation timeouts, and bounded goal continuation allowances | [Budgets and limits](../ARCHITECTURE.md#budgets-and-limits) |
+| context | Native history, recorded Goal and brief presentations, compaction, history reads, retention, and conservative token estimates | [Context and memory](memory.md) |
 | providers | Responses, Messages, Chat Completions, and Codex HTTP/WebSocket adapters; native replay, visible reasoning, streaming, usage, images, and context-limit recovery | [Provider boundary](providers.md) |
-| tools | Scoped files, version-checked patches, Docker Sandbox shell, installed Skills and supported plugin components, reconnecting MCP mounts, discovery, recall, timers, and configured checks | [Tool interface](tool-interface.md) |
-| delegation and goals | One Work lifecycle for ordinary assignments and continued goals; transactional candidate invalidation, deferred reports, bounded continuation, and snapshot reviews | [Delegation](subagents.md) |
-| clients | One shared backend per store, automatic startup and idle exit, local HTTP requests and NDJSON events, script relay, and the Protocol/Terminal-based TUI | [Protocol](client.md), [terminal interactions](terminal-client.md) |
+| tools | Scoped files, version-checked patches, Docker Sandbox shell, installed Skills and supported plugin components, reconnecting MCP mounts, discovery, and configured checks | [Tool interface](tool-interface.md) |
+| delegation and goals | Ordinary assignments with optional Goals; guarded decisions, local messages, capacity-limited final reports, bounded continuation, and model-selected snapshot reviews | [Delegation](subagents.md) |
+| clients | Foreground standalone ownership, explicit shared hosting, direct or HTTP client operations, script EOF policies, and the Protocol/Terminal-based TUI | [Protocol](client.md), [terminal interactions](terminal-client.md) |
 | configuration | User configuration and data in the selected application directory; workspace model and reasoning defaults for new local Sessions | [Layout and configuration](layout-and-config.md) |
 
 ## Known gaps
@@ -25,11 +79,9 @@ Git history records changes. This page does not.
 
 - Stores have no migration. A store from a build with a different schema does not open.
   Stored payloads still use domain record codecs, so internal record changes can require a new store.
-- Continuation and control records still share the Input storage and request-composition path with conversation material.
-- Goal verification does not lock workspace writes or bind all checks to one artifact version.
-  Other Sessions or processes can change shared files while required checks run.
-- An operation can outlive its Attempt deadline. Runtime tracks its capacity and reports a late failure, but cannot stop it.
-  Request preparation reads instruction and notes files without cancellation, so shutdown waits for those bounded reads.
+- A completed Goal records model judgment. Checks and reviews do not lock shared files or certify their future state.
+- An operation can outlive its configured deadline. Runtime tracks its capacity and reports a late failure, but cannot stop it.
+  Runtime bounds shutdown task waits, including instruction reads; it reports unfinished work rather than claiming cancellation stopped it.
 - Real Docker termination of durable shell commands is unqualified.
   An ended Session cannot collect remaining shell output through model tools.
 
@@ -41,13 +93,12 @@ Git history records changes. This page does not.
 
 ## Client architecture
 
-- Workspace, general settings, and recall replies travel as untyped JSON objects.
-  The client reads them with lenient defaults, so a missing field becomes an empty value instead of an error.
-  Capability pages use shared typed records and strict decoding before client state accepts them.
-- Panel state stores these replies as JSON and selects panels by name strings.
-- The terminal client commits frame view state, such as focus, scroll position, and reader geometry, directly under its lock.
-  Reader geometry still derives from the drawn frame instead of entering the update as an input.
-- User `!` commands support Linux glibc. The Windows detached-process path compiles but has no acceptance. macOS is unsupported.
+- History, settings, workspace results, Session lists, and capability pages use shared typed records.
+  Protocol decoding validates replies before client state changes; rename receipts match their requested Session.
+- Panel names remain local routing keys.
+- Frame preparation commits focus, scroll position, and reader geometry under the terminal lock.
+  This view-state commit runs no transition or effect; policy-changing focus events follow the frame, as the design requires.
+- User `!` commands require the documented Linux [process-owner capabilities](sandbox.md#host-side-adapters). The Windows detached-process path compiles but has no acceptance. macOS is unsupported.
 - Discovery permission tests run on Linux. Windows and macOS discovery paths need execution on those platforms.
 
 The [terminal scope](terminal-client.md#scope) defines required workflows and optional extensions.
@@ -55,13 +106,13 @@ This table records current limits within that scope.
 
 | area | current boundary or remaining work |
 |---|---|
-| recovery feedback | Conditions retain operation and source identity, survive dismissal, and reject stale resolutions. Ownership of local and global errors is not yet consistent across surfaces. Recovery journeys need real-terminal acceptance. |
-| selection and copying | Transcript bodies, summaries, and diagnostic values have source-aware selection. Browser labels can remain controls. Selection preservation is not yet consistent across readers. |
+| recovery feedback | Conditions retain operation and source identity, survive dismissal, and reject stale resolutions. Uncorrelated diagnostics retain Session or global scope. Copy and input-validation retries clear their own failures. Recovery journeys need real-terminal acceptance. |
+| selection and copying | Transcript bodies, summaries, and diagnostic values have source-aware selection. Browser labels can remain controls. Workspace versions, ranges, and content parts have distinct source identities. Reconciled replacement and copy state prevents stale selection revival. |
 | input hints | Composer and major actions use effective key bindings. Panel-local hints are optional. Discoverability and pending feedback need acceptance. |
 | paste | Bracketed paste remains literal and size-bounded. Ordinary key events carry no reliable paste identity. Timing-based detection and folded-paste editing are outside the required scope. |
 | user shell sharing | Capture retains up to 128 KiB per stream. Sharing uses one text message with a 64 KiB limit, including its descriptive prefix. An oversized result stays local with a refusal notice. |
 | content inspection | Text reads retain exact source and completeness. Binary or undecoded attachments show the latest loaded byte slice. Completeness feedback across readers is unqualified. |
-| search | Backend recall matches decoded strings in retained history and surviving metadata. External content bodies and precise UI match locations are outside verified coverage. |
+| search | History search matches serialized retained record text. Decoded-value search, external content bodies, and precise UI match locations remain unqualified. |
 | symbols and colors | Unicode/Simple symbols and color fallback are implemented. Some generated labels still contain Unicode punctuation. Contrast, glyph widths, and font fallback need acceptance in the selected terminal. |
 | clipboard | Native clipboard helpers are implemented. Interoperability needs a real copy-and-paste check. |
 | accessibility | Keyboard operation has automated coverage. Real-terminal focus and readability need acceptance. Screen-reader support requires qualification for each claimed combination. |
@@ -77,6 +128,15 @@ This table records current limits within that scope.
 
 ## Verification
 
+On 2026-10-24, the final `check` run passed: 1,073 tests passed, one was ignored, and none failed or errored.
+The run included locked restore, dependency audit, formatting, analyzers, build, unit, integration, and e2e checks.
+
+Fresh reviews without conversation history compared Runtime and App paths with local Codex and Pi sources.
+Reported defects received fixes and regression coverage, including MCP startup cancellation, diagnostic ownership, clipboard completion, and reader selection.
+
+The code refactor is complete within the implemented scope above. External-environment and human acceptance remain separate.
+These reviews and tests remain bounded by the acceptance limits below.
+
 [AGENTS.md](../AGENTS.md) defines the build and test targets.
 `check` runs lint, the solution build, and the unit, integration, and e2e lists.
 Tests use local fixtures, scripted models, and fake servers.
@@ -84,16 +144,16 @@ They do not establish real-provider or Docker acceptance, or an improvement in t
 
 | boundary | evidence |
 |---|---|
-| Runtime and storage | [Runtime tests](../tests/Galatea.Runtime.Tests) cover admission, redelivery, concurrency, cancellation, budgets, recovery, compaction, retention, goals, verification binding failures, reviews, and backup. |
+| Runtime and storage | [Runtime tests](../tests/Galatea.Runtime.Tests) cover admission, redelivery, concurrency, cancellation, budgets, recovery, compaction, retention, goals, invalid observation references, reviews, and backup. |
 | Model protocols | [Provider tests](../tests/Galatea.App.Tests/ProviderTests.fs) and [Codex transport tests](../tests/Galatea.App.Tests/CodexTransportTests.fs) cover native pairing, replay, malformed output, usage, transport failures, and bounded credential refresh. |
 | Tools | [MCP tests](../tests/Galatea.App.Tests/McpTests.fs), [MCP HTTP tests](../tests/Galatea.App.Tests/McpHttpTests.fs), [file tests](../tests/Galatea.App.Tests/FileAdapterTests.fs), [shell tests](../tests/Galatea.App.Tests/ShellTests.fs), and [check tests](../tests/Galatea.App.Tests/CheckTests.fs) cover tool authority and recovery. Coverage includes protected directory names, deadlines, reconnection, concurrent HTTP session replacement, and cancellation ordering and isolation. |
-| Backend lifecycle | [Host tests](../tests/Galatea.App.Tests/HostProcessTests.fs), [native tests](../tests/Galatea.App.Tests/NativeTests.fs), and [transport tests](../tests/Galatea.App.Tests/ClientTransportTests.fs) cover startup, multiple clients, disconnection, idle exit, failure, and shutdown. |
+| Backend lifecycle | [Host tests](../tests/Galatea.App.Tests/HostProcessTests.fs), [native tests](../tests/Galatea.App.Tests/NativeTests.fs), and [transport tests](../tests/Galatea.App.Tests/ClientTransportTests.fs) cover standalone EOF, interruption, explicit hosting, multiple clients, disconnection, failure, and shutdown. |
 | Local HTTP | [Discovery tests](../tests/Galatea.App.Tests/BackendDiscoveryTests.fs), [HTTP tests](../tests/Galatea.App.Tests/HttpInputTests.fs), and [connection tests](../tests/Galatea.App.Tests/ConnectionTests.fs) cover private discovery, authentication, bounds, subscription, and response matching. |
 | Client state and effects | [State tests](../tests/Galatea.App.Tests/ClientArchitectureStateTests.fs), [admission tests](../tests/Galatea.App.Tests/ClientAdmissionTests.fs), and [effect tests](../tests/Galatea.App.Tests/ClientEffectsTests.fs) cover ownership, interleavings, draft recovery, limits, and late results. |
 | Terminal behavior | [Interaction tests](../tests/Galatea.App.Tests/TerminalInteractionTests.fs), [multiple-client tests](../tests/Galatea.App.Tests/MultiClientInteractionTests.fs), and [Terminal tests](../tests/Galatea.Terminal.Tests) exercise text, selection, layout, protocol events, and incremental frames. |
 | Real client process | [Linux PTY tests](../tests/Galatea.App.Tests/TerminalPtyTests.fs) drive the actual TUI with fixtures. They establish exercised process behavior, not human visual acceptance. |
 
-The [integrated Runtime test](../tests/Galatea.Runtime.Tests/IntegratedTests.fs) combines a large result, concurrent children, interrupted compaction, reopening, deferred reports, and a verified final goal.
+The [integrated Runtime test](../tests/Galatea.Runtime.Tests/IntegratedTests.fs) combines a large result, concurrent children, interrupted compaction, reopening, child reports, and a model-decided final Goal.
 It does not prove that a real model can rediscover all work from its request after recovery.
 
 Earlier authorized live-provider runs predate the current code.
@@ -108,7 +168,7 @@ The [required journeys](client-acceptance.md#real-terminal-acceptance) define lo
   Paid runs need separate authorization and a concrete budget.
 - Goal continuation and verification strategies have no comparative task evaluation.
 - Docker deployment is unqualified. Shell fixtures use real local processes with a test Docker CLI.
-- Backend detachment and the full suites run on Linux and macOS. Windows has unit coverage only.
+- Current process and full-suite evidence applies to Linux fixtures. Other platforms need their own acceptance.
 - Startup, selection, scrolling, resize during streaming, IME, clipboard, colors, focus, and readability need human acceptance in the selected terminal.
   Screen-reader acceptance applies to each claimed combination.
 

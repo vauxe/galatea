@@ -124,9 +124,9 @@ module ProviderHttp =
             | ProviderHttpRefused detail -> return CallOutcome.Refused(problem detail)
             | ProviderHttpRetryAfter(delay, detail) ->
                 return
-                    CallOutcome.RetryAt(
-                        Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + int64 delay.TotalMilliseconds),
-                        problem detail
+                    CallOutcome.Refused(
+                        problem
+                            $"Provider temporarily rejected the request. Suggested retry delay: %g{delay.TotalSeconds} seconds. %s{detail}"
                     )
             | ProviderJson.InvalidRequest detail -> return CallOutcome.Refused(problem detail)
             | JsonValue.InvalidJson detail -> return CallOutcome.Failed(problem detail)
@@ -155,7 +155,7 @@ module ProviderHttp =
     // HTTP and WebSocket share one recovery allowance, including transport fallback.
     // Only an explicit rejection can resend a request here; streaming/network failures belong to Runtime.
     let withAuthorizationRecovery (authorize: RequestAuthorizer) send (cancellation: Threading.CancellationToken) =
-        let rec attempt canRecover =
+        let rec observation canRecover =
             task {
                 cancellation.ThrowIfCancellationRequested()
                 let! authorization = authorize cancellation
@@ -172,13 +172,13 @@ module ProviderHttp =
                         cancellation.ThrowIfCancellationRequested()
 
                         if canRecover && recovered then
-                            return! attempt false
+                            return! observation false
                         else
                             return raise failure
                     | None -> return raise failure
             }
 
-        attempt true
+        observation true
 
     let private compressZstd value =
         use compressor = new ZstdSharp.Compressor 3

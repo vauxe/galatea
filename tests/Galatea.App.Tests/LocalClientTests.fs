@@ -128,7 +128,11 @@ let tests =
           <| fun () ->
               for notification in
                   [ Notification.Accepted("query", "s", "i", 1L)
-                    Notification.Query("sessions", "other", SessionsQuery.toJson "unused" SessionsQuery.empty) ] do
+                    QueryResponseFixtures.notification (
+                        "sessions",
+                        "other",
+                        SessionsQuery.toJson "unused" SessionsQuery.empty
+                    ) ] do
                   use peer = new ClientConnectionFixture()
                   use source = input "{\"kind\":\"sessions\",\"id\":\"query\"}\n"
                   use output = new StringWriter()
@@ -210,6 +214,57 @@ let tests =
                       Expect.equal peer.PendingRequests 0 "output failure does not resend the request"
                   finally
                       stop.Cancel()
+          testCase "standalone output failure cancels work draining after EOF"
+          <| fun () ->
+              use peer = new ClientConnectionFixture()
+              use source = input ""
+              use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+              let entered =
+                  TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              let cancelled =
+                  TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+              use output =
+                  { new StringWriter() with
+                      override _.WriteLineAsync(_: ReadOnlyMemory<char>, _: CancellationToken) =
+                          Task.FromException(IOException "Output closed during drain.") }
+
+              let finish (token: CancellationToken) =
+                  task {
+                      entered.TrySetResult() |> ignore
+
+                      try
+                          do! Task.Delay(Timeout.Infinite, token)
+                          return Ok()
+                      finally
+                          cancelled.TrySetResult token.IsCancellationRequested |> ignore
+                  }
+
+              let running =
+                  LocalClient.relayAndDrain finish "/selected" peer.Connection source output stop.Token
+
+              entered.Task |> waitUnit
+
+              peer.Notify(
+                  Notification.Problem
+                      { id = None
+                        session = None
+                        text = "late event" },
+                  stop.Token
+              )
+              |> waitUnit
+
+              let failure =
+                  try
+                      running |> waitUnit
+                      None
+                  with error ->
+                      Some error.Message
+
+              Expect.equal failure (Some "Output closed during drain.") "output failure reaches the owner"
+              Expect.isTrue (cancelled.Task |> wait) "draining stops before the client returns"
           testCase "relay reports unknown admission after disconnect without resending"
           <| fun () ->
               use peer = new ClientConnectionFixture()

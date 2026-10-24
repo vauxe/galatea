@@ -202,7 +202,7 @@ module internal MessagesCodec =
           fragments: Collections.Generic.Dictionary<string, StringBuilder>
           mutable closed: bool }
 
-    type Stream(limits, configuration, request, context: AttemptContext) =
+    type Stream(limits, configuration, request, context: OperationContext) =
         let blocks = Collections.Generic.SortedDictionary<int, Block>()
         let mutable message: JsonObject option = None
         let mutable terminal = false
@@ -270,7 +270,7 @@ module internal MessagesCodec =
                     context.stream
                         { session = context.session
                           turn = context.callId
-                          attempt = context.attemptId
+
                           reasoning = false
                           text = value }
                 | "thinking_delta" ->
@@ -280,7 +280,7 @@ module internal MessagesCodec =
                     context.stream
                         { session = context.session
                           turn = context.callId
-                          attempt = context.attemptId
+
                           reasoning = true
                           text = value }
                 | "signature_delta" -> append "signature" (stringField delta "signature")

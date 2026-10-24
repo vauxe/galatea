@@ -18,7 +18,7 @@ let private item id kind sequence state text =
       state = state
       call = Some "call-1"
       turn = None
-      attempt = None
+
       record = Some("record:" + id)
       arguments = None
       parts = []
@@ -199,7 +199,7 @@ let tests =
                                text = "separate content" |}
 
                     let value =
-                        { item "read" "attempt" 1L "returned" raw with
+                        { item "read" "observation" 1L "returned" raw with
                             parts =
                                 [ metadata; reference; extra ]
                                 |> List.map (fun part -> part.Deserialize<HistoryPart>() |> nonNull) }
@@ -234,7 +234,7 @@ let tests =
                     let shown raw referencePart =
                         let metadata = JsonSerializer.SerializeToElement {| kind = "text"; text = raw |}
 
-                        { item "read" "attempt" 1L "returned" raw with
+                        { item "read" "observation" 1L "returned" raw with
                             parts =
                                 [ metadata; referencePart ]
                                 |> List.map (fun part -> part.Deserialize<HistoryPart>() |> nonNull) }
@@ -365,9 +365,9 @@ let tests =
                         { item "call:call-1" "tool" 1L "failed" "" with
                             arguments = Some "{\"command\":\"git status\"}" }
 
-                    let latest = item "attempt:2" "attempt" 3L "failed" "latest failure"
+                    let latest = item "observation:2" "observation" 3L "failed" "latest failure"
                     let diagnostic = item "diagnostic:1" "diagnostic" 2L "failed" "worker exited"
-                    let previous = item "attempt:1" "attempt" 1L "returned" "earlier result"
+                    let previous = item "observation:1" "observation" 1L "returned" "earlier result"
 
                     let projection =
                         ToolPresentation.detailProjection "shell" call [ latest; diagnostic; previous ]
@@ -377,10 +377,10 @@ let tests =
 
                     Expect.equal
                         (projection.records |> List.map _.id)
-                        [ "attempt:1"; "diagnostic:1"; "attempt:2" ]
+                        [ "observation:1"; "diagnostic:1"; "observation:2" ]
                         "records are projected in source sequence order"
 
-                    Expect.equal projection.records[0].text "earlier result" "raw attempt result remains accessible"
+                    Expect.equal projection.records[0].text "earlier result" "raw observation result remains accessible"
 
                     Expect.equal
                         projection.records[1].record
@@ -406,7 +406,7 @@ let tests =
                     contains "No execution records were retained" loaded "loaded empty records are distinct"
                     contains "Command `exited` (exit 0)" loaded "call result is readable"
 
-                    let waiting = item "attempt:1" "attempt" 2L "waiting" ""
+                    let waiting = item "observation:1" "observation" 2L "waiting" ""
                     let pending = ToolPresentation.detailProjection "shell" call [ waiting ]
                     let pendingText = ToolPresentation.detailText "shell" call pending true None None
                     contains "outcome remains unresolved" pendingText "new progress is visible"

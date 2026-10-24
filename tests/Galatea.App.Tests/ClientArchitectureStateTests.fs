@@ -43,12 +43,49 @@ let private session =
       balance = None
       instance = "fixture"
       revision = 0L
+      history_position = 0L
+      active_calls = []
       tokens_charged = 0L
       blocked_calls = []
       running_calls = 0
       context =
         { estimated_tokens = None
           window_tokens = 1000L } }
+
+let private historyRequest effects =
+    effects
+    |> List.pick (function
+        | ClientEffect.Send(Request.ReadHistory(id, { view = HistoryReadView.Conversation query })) -> Some(id, query)
+        | _ -> None)
+
+let private historyItem position : HistoryItem =
+    { id = "input:" + string position
+      record = string position
+      session = "s"
+      sequence = position
+      recorded_at_ms = position
+      kind = "user"
+      label = "Message"
+      text = Some("message " + string position)
+      state = None
+      call = None
+      turn = None
+
+      source = Some "user"
+      parts = []
+      part_count = 0
+      arguments = None
+      metadata = None
+      availability = "exact" }
+
+let private historyPage id boundary cursor positions state =
+    let data =
+        JsonSerializer.SerializeToElement
+            {| snapshot = boundary
+               entries = positions |> List.map historyItem
+               cursor = cursor |}
+
+    ClientState.update (ClientEvent.Received(HistoryResponseFixtures.notification (id, data))) state
 
 let tests =
     testList
@@ -80,7 +117,9 @@ let tests =
 
                     let late =
                         moved
-                        |> step (ClientEvent.Received(Notification.Query("workspace", id, ClientJson.empty)))
+                        |> step (
+                            ClientEvent.Received(WorkspaceResponseFixtures.forRequest (id) None (ClientJson.empty))
+                        )
 
                     let restored = late |> step (ClientEvent.Act ClientAction.ClosePanel)
 
@@ -221,7 +260,9 @@ let tests =
                     let answer = JsonSerializer.SerializeToElement {| entries = [| ended |] |}
 
                     let refreshed, _ =
-                        ClientState.update (ClientEvent.Received(Notification.Query("sessions", id, answer))) reconnect
+                        ClientState.update
+                            (ClientEvent.Received(QueryResponseFixtures.notification ("sessions", id, answer)))
+                            reconnect
 
                     let afterOldEvent = receive old refreshed
 
@@ -282,7 +323,9 @@ let tests =
                     let response = JsonSerializer.SerializeToElement {| entries = [| newest |] |}
 
                     let updated, _ =
-                        ClientState.update (ClientEvent.Received(Notification.Query("sessions", id, response))) withLive
+                        ClientState.update
+                            (ClientEvent.Received(QueryResponseFixtures.notification ("sessions", id, response)))
+                            withLive
 
                     Expect.equal updated.sessions["s"].state "ended" "a live event does not cancel a fresher query"
 
@@ -295,18 +338,18 @@ let tests =
 
                     let streamed, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Delta("s", "turn", "attempt", false, "before")))
+                            (ClientEvent.Received(Notification.Delta("s", "turn", false, "before")))
                             seeded
 
                     let offline, _ = ClientState.update (ClientEvent.Disconnected "lost") streamed
-                    let partial = offline.conversations["main"].items["stream:turn:attempt"]
+                    let partial = offline.conversations["main"].items["stream:turn"]
                     Expect.equal partial.availability (Some "partial") "loss is explicit"
                     Expect.stringContains partial.label "incomplete" "the visible label identifies the gap"
                     let online, _ = ClientState.update ClientEvent.Reconnected offline
 
                     let late, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Delta("s", "turn", "attempt", false, "after")))
+                            (ClientEvent.Received(Notification.Delta("s", "turn", false, "after")))
                             online
 
                     Expect.equal
@@ -317,14 +360,7 @@ let tests =
                     let complete, _ =
                         ClientState.update
                             (ClientEvent.Received(
-                                Notification.Reply(
-                                    "s",
-                                    "reply",
-                                    10L,
-                                    "before missing after",
-                                    Some "turn",
-                                    Some "attempt"
-                                )
+                                Notification.Reply("s", "reply", 10L, "before missing after", Some "turn")
                             ))
                             late
 
@@ -394,6 +430,245 @@ let tests =
                             (Protocol.decode 4096 ("{\"kind\":\"sessions\",\"id\":\"invalid\"," + fields + "}"))
                             "malformed stable fields fail at the protocol boundary"
 
+                testCase "shared history repair fills every page and coalesces newer snapshots without changing drafts"
+                <| fun () ->
+                    let initial =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor "main:message" (TextEditor("unsent draft"))
+
+                    let first, effects =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Session { session with history_position = 10L }))
+                            initial
+
+                    let id, query = historyRequest effects
+                    Expect.equal query.through (Some 10L) "first read uses its Session cutoff"
+                    let loaded, _ = historyPage id 10L (Some "older") [ 10L ] first
+                    Expect.equal (ClientState.conversation loaded).historyThrough (Some 10L) "initial window accepted"
+
+                    let repairing, effects =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Session
+                                    { session with
+                                        revision = 1L
+                                        history_position = 50L }
+                            ))
+                            loaded
+
+                    let id, query = historyRequest effects
+
+                    Expect.equal
+                        (query.after, query.through)
+                        (Some 10L, Some 50L)
+                        "repair reads only the missing interval"
+
+                    let newer, effects =
+                        ClientState.update
+                            (ClientEvent.Received(
+                                Notification.Session
+                                    { session with
+                                        revision = 2L
+                                        history_position = 55L }
+                            ))
+                            repairing
+
+                    Expect.isEmpty effects "newer snapshot does not create a concurrent history read"
+
+                    let live, _ =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Reply("s", "live", 1L, "live result", Some "turn")))
+                            newer
+
+                    let partial, effects =
+                        historyPage id 50L (Some "gap-page") (List.rev [ 19L .. 50L ]) live
+
+                    Expect.equal
+                        (ClientState.conversation partial).historyThrough
+                        (Some 10L)
+                        "partial repair cannot claim coverage"
+
+                    Expect.stringContains
+                        (ClientChrome.details partial)
+                        "History: syncing to the received Session snapshot."
+                        "partial history remains visibly incomplete"
+
+                    let id, query = historyRequest effects
+
+                    Expect.equal
+                        (query.after, query.through, query.cursor)
+                        (Some 10L, Some 50L, Some "gap-page")
+                        "continuation keeps its original interval"
+
+                    let repaired, effects = historyPage id 50L None (List.rev [ 11L .. 18L ]) partial
+
+                    Expect.equal
+                        (ClientState.conversation repaired).historyThrough
+                        (Some 50L)
+                        "all gap pages are accepted"
+
+                    for position in 10L .. 50L do
+                        Expect.isTrue
+                            ((ClientState.conversation repaired).items.ContainsKey("input:" + string position))
+                            "no missing history item"
+
+                    Expect.equal
+                        (ClientState.conversation repaired).cursor
+                        (Some "older")
+                        "repair does not replace the older-history cursor"
+
+                    Expect.equal
+                        (ClientState.conversation repaired).items["stream:turn"].text
+                        "live result"
+                        "live result survives backfill"
+
+                    Expect.equal
+                        repaired.interaction.editors["main:message"].Text
+                        "unsent draft"
+                        "shared history does not edit local input"
+
+                    let id, query = historyRequest effects
+
+                    Expect.equal
+                        (query.after, query.through)
+                        (Some 50L, Some 55L)
+                        "coalesced update begins after completed repair"
+
+                    let current, effects = historyPage id 55L None (List.rev [ 51L .. 55L ]) repaired
+                    Expect.equal (ClientState.conversation current).historyThrough (Some 55L) "latest snapshot reached"
+                    Expect.isEmpty effects "caught-up view stops querying"
+
+                    Expect.isFalse
+                        ((ClientChrome.details current).Contains("History:"))
+                        "caught-up view clears its sync indicator"
+                testCase "Session snapshots restore active tools and reject stale notifications after completion"
+                <| fun () ->
+                    let active: CallSnapshot =
+                        { session = "s"
+                          call = "tool"
+                          target = "read_file"
+                          state = "running"
+                          sequence = 5L
+
+                          arguments = Some "{}"
+                          result = None
+                          problem = None }
+
+                    let running =
+                        { session with
+                            history_position = 5L
+                            active_calls = [ active ]
+                            running_calls = 1 }
+
+                    let restored, effects =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Session running))
+                            (ClientState.create (absolutePath "/project") "main")
+
+                    Expect.equal restored.calls["tool"] active "reconnect restores current tool details"
+                    let firstId, _ = historyRequest effects
+
+                    let finished =
+                        { running with
+                            revision = 2L
+                            history_position = 9L
+                            active_calls = []
+                            running_calls = 0 }
+
+                    let ended, _ =
+                        ClientState.update (ClientEvent.Received(Notification.Session finished)) restored
+
+                    Expect.isFalse (ended.calls.ContainsKey "tool") "fresh snapshot removes stale running state"
+
+                    let late, effects =
+                        ClientState.update (ClientEvent.Received(Notification.Call active)) ended
+
+                    Expect.isFalse
+                        (late.calls.ContainsKey "tool")
+                        "late pre-snapshot notification cannot resurrect execution"
+
+                    Expect.isEmpty effects "stale event cannot trigger a query"
+                    let caughtUp, effects = historyPage firstId 5L None [] late
+                    let id, query = historyRequest effects
+
+                    Expect.equal
+                        (query.after, query.through)
+                        (Some 5L, Some 9L)
+                        "completion is recovered from retained history"
+
+                    let completed =
+                        { historyItem 9L with
+                            id = "call:tool"
+                            kind = "tool"
+                            call = Some "tool"
+                            state = Some "settled"
+                            text = Some "saved result" }
+
+                    let data =
+                        JsonSerializer.SerializeToElement
+                            {| snapshot = 9L
+                               cursor = (None: string option)
+                               entries = [ completed ] |}
+
+                    let settled, _ =
+                        ClientState.update
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (id, data)))
+                            caughtUp
+
+                    Expect.equal
+                        (ClientState.conversation settled).items["call:tool"].text
+                        "saved result"
+                        "retained result replaces stale tool display"
+
+                testCase "history repair rejects a response from the wrong snapshot"
+                <| fun () ->
+                    let initial, effects =
+                        ClientState.update
+                            (ClientEvent.Received(Notification.Session { session with history_position = 10L }))
+                            (ClientState.create (absolutePath "/project") "main")
+
+                    let id, _ = historyRequest effects
+                    let rejected, effects = historyPage id 11L None [ 11L ] initial
+
+                    Expect.isNone
+                        (ClientState.conversation rejected).historyThrough
+                        "mismatched reply cannot advance coverage"
+
+                    Expect.isEmpty (ClientState.conversation rejected).items "mismatched content is not accepted"
+                    Expect.isSome rejected.notice "failure is visible"
+
+                    Expect.stringContains
+                        (ClientChrome.details rejected)
+                        "History: incomplete; reload history to retry."
+                        "failure leaves a visible history gap"
+
+                    Expect.isEmpty effects "a bad response does not create a retry loop"
+                testCase "Session codec requires a valid history boundary"
+                <| fun () ->
+                    let encoded =
+                        Protocol.encode (Notification.Session { session with history_position = 42L })
+
+                    Expect.equal
+                        (ClientProtocol.decode 4096 encoded)
+                        (Ok(Notification.Session { session with history_position = 42L }))
+                        "boundary crosses the wire"
+
+                    for field in
+                        [ ""
+                          "\"history_position\":-1,"
+                          "\"history_position\":1.5,"
+                          "\"history_position\":null," ] do
+                        let node =
+                            System.Text.Json.Nodes.JsonNode.Parse encoded |> Option.ofObj |> Option.get
+
+                        node.AsObject().Remove "history_position" |> ignore
+                        let raw = node.ToJsonString()
+                        let malformed = "{" + field + raw.Substring 1
+
+                        Expect.isError
+                            (ClientProtocol.decode 4096 malformed)
+                            "missing or invalid cutoff cannot become zero"
+
                 testCase "retained History DTOs preserve options parts and independent metadata"
                 <| fun _ ->
                     use metadata = JsonDocument.Parse """{"future":{"value":42}}"""
@@ -410,7 +685,7 @@ let tests =
                           state = None
                           call = Some "call"
                           turn = None
-                          attempt = None
+
                           source = Some "user"
                           parts =
                             [ { kind = "text"
@@ -611,14 +886,14 @@ let tests =
                     let offline, _ =
                         ClientState.update (ClientEvent.Disconnected "cancel send lost") requested
 
-                    let offlineAttempt, noSend = apply ClientAction.Interrupt offline
+                    let offlineObservation, noSend = apply ClientAction.Interrupt offline
                     Expect.isEmpty noSend "disconnected interruption sends nothing"
 
                     Expect.isFalse
-                        (ClientState.hasPendingCancel "main" offlineAttempt)
+                        (ClientState.hasPendingCancel "main" offlineObservation)
                         "a refused local send cannot latch cancellation"
 
-                    let reconnected, _ = ClientState.update ClientEvent.Reconnected offlineAttempt
+                    let reconnected, _ = ClientState.update ClientEvent.Reconnected offlineObservation
 
                     let refreshed, _ =
                         ClientState.update (ClientEvent.Received(Notification.Session running)) reconnected
@@ -660,12 +935,11 @@ let tests =
 
                 testCase "session switch does not retarget a captured submission"
                 <| fun _ ->
-                    use source = JsonDocument.Parse "{\"path\":\"file.txt\"}"
 
                     let reference =
                         { token = "captured-file"
                           label = "file.txt"
-                          source = source.RootElement.Clone() }
+                          source = WorkspaceResponseFixtures.captured "captured-file" "file.txt" "" }
 
                     let editor = TextEditor("from main")
 
@@ -715,7 +989,7 @@ let tests =
                     let reference =
                         { token = "capture"
                           label = "file"
-                          source = ClientJson.empty }
+                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
 
                     let view = initial.conversations["main"]
 
@@ -766,7 +1040,7 @@ let tests =
                     let oldReference =
                         { token = "same-token"
                           label = "old"
-                          source = ClientJson.empty }
+                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
 
                     let freshReference = { oldReference with label = "new" }
                     let editor = TextEditor("message")
@@ -826,7 +1100,7 @@ let tests =
                     let oldReference =
                         { token = "old-token"
                           label = "old"
-                          source = ClientJson.empty }
+                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
 
                     let newReference =
                         { oldReference with
@@ -1048,7 +1322,9 @@ let tests =
 
                     let stale, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("settings", firstId, oldPage.RootElement)))
+                            (ClientEvent.Received(
+                                QueryResponseFixtures.notification ("settings", firstId, oldPage.RootElement)
+                            ))
                             newer
 
                     Expect.equal stale.capabilities["main"].query "file" "new query remains active"
@@ -1060,7 +1336,9 @@ let tests =
 
                     let loaded, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("settings", newerId, newPage.RootElement)))
+                            (ClientEvent.Received(
+                                QueryResponseFixtures.notification ("settings", newerId, newPage.RootElement)
+                            ))
                             stale
 
                     Expect.equal loaded.capabilities["main"].entries.Length 1 "new query is loaded"
@@ -1080,7 +1358,9 @@ let tests =
 
                     let rejected, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("settings", pageId, changed.RootElement)))
+                            (ClientEvent.Received(
+                                QueryResponseFixtures.notification ("settings", pageId, changed.RootElement)
+                            ))
                             pageRequest
 
                     Expect.equal rejected.capabilities["main"].status "failed" "changed snapshot cannot mix pages"
@@ -1136,7 +1416,9 @@ let tests =
 
                     let failed, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("settings", requestId, malformed.RootElement)))
+                            (ClientEvent.Received(
+                                QueryResponseFixtures.notification ("settings", requestId, malformed.RootElement)
+                            ))
                             pending
 
                     Expect.equal
@@ -1154,11 +1436,9 @@ let tests =
                         { revision = 2L
                           state = "active"
                           objective = "original"
-                          requirements = [ "build" ]
-                          deadline = Some "2026-10-01T10:00:00Z"
+
                           reason = ""
-                          evidence = []
-                          waiting_for = [] }
+                          evidence = [] }
 
                     let initial, _ =
                         ClientState.update
@@ -1168,15 +1448,7 @@ let tests =
                     let editing, _ = apply ClientAction.BeginGoalEdit initial
                     let model = ClientState.panelModel editing
 
-                    Expect.equal
-                        model.fieldDrafts[("main", "goal", "", "Requirements")]
-                        "build"
-                        "requirements prefilled"
-
-                    Expect.equal
-                        model.fieldDrafts[("main", "goal", "", "Deadline")]
-                        goal.deadline.Value
-                        "deadline prefilled"
+                    Expect.equal model.fieldDrafts[("main", "goal", "", "Objective")] "original" "objective prefilled"
 
                     let revised =
                         { goal with
@@ -1244,95 +1516,10 @@ let tests =
                         "original"
                         "server conflict preserves the draft"
 
-                    Expect.equal
-                        (ClientJson.array "requirements" payload |> List.map _.GetString())
-                        [ "build" ]
-                        "complete checks sent"
+                    Expect.isFalse (fst (payload.TryGetProperty "requirements")) "no automatic check configuration"
 
-                    Expect.equal (ClientJson.text "deadline" payload) goal.deadline.Value "deadline retained"
+                    Expect.isFalse (fst (payload.TryGetProperty "deadline")) "no Goal deadline"
                     Expect.isTrue (applied.pending.Count > 0) "control awaits admission"
-
-                testCase "goal deadline requires an explicit time zone"
-                <| fun _ ->
-                    let bound, _ =
-                        ClientState.update
-                            (ClientEvent.Received(Notification.Session session))
-                            (ClientState.create (absolutePath "/project") "main")
-
-                    let editing, _ = apply ClientAction.BeginGoalEdit bound
-                    let model = ClientState.panelModel editing
-
-                    let model =
-                        { model with
-                            fieldDrafts =
-                                model.fieldDrafts
-                                    .Add(("main", "goal", "", "Objective"), "task")
-                                    .Add(("main", "goal", "", "Deadline"), "2026-10-01T10:00:00") }
-
-                    let editing =
-                        { editing with
-                            panelModels = editing.panelModels.Add("main", model) }
-
-                    let rejected, effects = apply ClientAction.ApplyGoalEdit editing
-                    Expect.isEmpty effects "ambiguous local-time deadline is refused"
-                    Expect.stringContains rejected.notice.Value "time zone" "reason is actionable"
-
-                testCase "goal deadlines parse complete ISO instants independently of culture"
-                <| fun _ ->
-                    let originalCulture = Globalization.CultureInfo.CurrentCulture
-
-                    try
-                        Globalization.CultureInfo.CurrentCulture <- Globalization.CultureInfo "th-TH"
-
-                        let bound, _ =
-                            ClientState.update
-                                (ClientEvent.Received(Notification.Session session))
-                                (ClientState.create (absolutePath "/project") "main")
-
-                        let editing, _ = apply ClientAction.BeginGoalEdit bound
-
-                        let submit deadline =
-                            let model = ClientState.panelModel editing
-
-                            let changed =
-                                { model with
-                                    fieldDrafts =
-                                        model.fieldDrafts
-                                            .Add(("main", "goal", "", "Objective"), "task")
-                                            .Add(("main", "goal", "", "Deadline"), deadline) }
-
-                            apply
-                                ClientAction.ApplyGoalEdit
-                                { editing with
-                                    panelModels = editing.panelModels.Add("main", changed) }
-
-                        for deadline, expected in
-                            [ "2026-10-01T10:00:00Z", "2026-10-01T10:00:00Z"
-                              "2026-10-01T18:00:00.25+08:00", "2026-10-01T10:00:00.25Z"
-                              "2026-10-01T18:00+08:00", "2026-10-01T10:00:00Z" ] do
-                            let _, effects = submit deadline
-
-                            let payload =
-                                effects
-                                |> List.pick (function
-                                    | ClientEffect.Send(ControlRequest(_, payload)) -> Some payload
-                                    | _ -> None)
-
-                            Expect.equal
-                                (ClientJson.text "deadline" payload)
-                                expected
-                                "explicit date and zone normalize to UTC"
-
-                        for deadline in [ "10:00:00Z"; "10:00+08:00"; "2026-10-01"; "2026-10-01T10:00:00" ] do
-                            let rejected, effects = submit deadline
-
-                            Expect.isEmpty
-                                effects
-                                "missing dates or zones are refused without completing them from the environment"
-
-                            Expect.stringContains rejected.notice.Value "time zone" "reason is actionable"
-                    finally
-                        Globalization.CultureInfo.CurrentCulture <- originalCulture
 
                 testCase "attention opens a server-filtered Sessions view and restores prior filters"
                 <| fun _ ->
@@ -1402,7 +1589,7 @@ let tests =
 
                     let hydrated, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("sessions", requestId, response)))
+                            (ClientEvent.Received(QueryResponseFixtures.notification ("sessions", requestId, response)))
                             refused
 
                     Expect.equal
@@ -1425,6 +1612,41 @@ let tests =
                              | _ -> false))
                         "local command uses the archived Session directory"
 
+                testCase "metadata queries reject snapshots without synchronization boundaries"
+                <| fun () ->
+                    let selected, effects =
+                        ClientState.create (absolutePath "/project") "draft"
+                        |> apply (ClientAction.SelectSession "s")
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Sessions(id, _)) -> Some id
+                            | _ -> None)
+
+                    for missing in [ "history_position"; "active_calls" ] do
+                        let entry =
+                            System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize session)
+                            |> Option.ofObj
+                            |> Option.get
+
+                        entry.AsObject().Remove missing |> ignore
+
+                        let response =
+                            ClientJson.objectValue [ "entries", JsonSerializer.SerializeToElement [| entry |] ]
+
+                        let rejected, effects =
+                            ClientState.update
+                                (ClientEvent.Received(QueryResponseFixtures.notification ("sessions", id, response)))
+                                selected
+
+                        Expect.isNone
+                            (ClientState.selectedSession rejected)
+                            "invalid metadata cannot establish a snapshot"
+
+                        Expect.isSome rejected.notice "metadata failure is visible"
+                        Expect.isEmpty effects "invalid metadata cannot start history repair"
+
                 testCase "empty or late archived metadata cannot invent or replace a live binding"
                 <| fun _ ->
                     let selected, effects =
@@ -1441,7 +1663,7 @@ let tests =
 
                     let unavailable, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("sessions", requestId, empty)))
+                            (ClientEvent.Received(QueryResponseFixtures.notification ("sessions", requestId, empty)))
                             selected
 
                     Expect.isNone (ClientState.selectedSession unavailable) "empty exact lookup stays unavailable"
@@ -1483,7 +1705,7 @@ let tests =
 
                     let afterLate, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("sessions", retryId, response)))
+                            (ClientEvent.Received(QueryResponseFixtures.notification ("sessions", retryId, response)))
                             updated
 
                     Expect.equal
@@ -1680,7 +1902,11 @@ let tests =
 
                     let response =
                         ClientEvent.Received(
-                            Notification.Query("sessions", browser.panel.Value.request.Value, page.RootElement)
+                            QueryResponseFixtures.notification (
+                                "sessions",
+                                browser.panel.Value.request.Value,
+                                page.RootElement
+                            )
                         )
 
                     let received, _ = ClientState.update response status
@@ -1801,10 +2027,10 @@ let tests =
                     let id = "capture-request"
 
                     let request =
-                        Request.Execute(
+                        Request.Workspace(
                             id,
-                            RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value (absolutePath "/project/file") ]
+                            { target = WorkspaceTarget.Directory(absolutePath "/project")
+                              action = WorkspaceAction.CaptureFile((absolutePath "/project/file"), 0L, None, None) }
                         )
 
                     let initial = ClientState.create (absolutePath "/project") "main"
@@ -1828,7 +2054,12 @@ let tests =
 
                     let received, effects =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("workspace", id, payload.RootElement)))
+                            (ClientEvent.Received(
+                                WorkspaceResponseFixtures.notification
+                                    WorkspaceOperation.Capture
+                                    (id)
+                                    (payload.RootElement)
+                            ))
                             waiting
 
                     Expect.isEmpty effects "capture completion needs no host follow-up"
@@ -1851,7 +2082,12 @@ let tests =
 
                     let received, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("workspace", id, payload.RootElement)))
+                            (ClientEvent.Received(
+                                WorkspaceResponseFixtures.notification
+                                    WorkspaceOperation.Capture
+                                    (id)
+                                    (payload.RootElement)
+                            ))
                             closed
 
                     Expect.equal
@@ -1879,10 +2115,10 @@ let tests =
                                     editors = Map.ofList [ "main:message", editor ] } }
 
                     let request =
-                        Request.Execute(
+                        Request.Workspace(
                             "stale-capture",
-                            RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value (absolutePath "/project/file") ]
+                            { target = WorkspaceTarget.Directory(absolutePath "/project")
+                              action = WorkspaceAction.CaptureFile((absolutePath "/project/file"), 0L, None, None) }
                         )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
@@ -1901,7 +2137,12 @@ let tests =
 
                     let received, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("workspace", "stale-capture", payload.RootElement)))
+                            (ClientEvent.Received(
+                                WorkspaceResponseFixtures.notification
+                                    WorkspaceOperation.Capture
+                                    ("stale-capture")
+                                    (payload.RootElement)
+                            ))
                             newer
 
                     Expect.equal
@@ -1918,7 +2159,7 @@ let tests =
                     let ready =
                         { token = "ready-token"
                           label = "ready.txt"
-                          source = ClientJson.empty }
+                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
 
                     let initial =
                         ClientState.create (absolutePath "/project") "main"
@@ -1933,10 +2174,10 @@ let tests =
                     let opened, _ = apply (ClientAction.OpenPanel "reference") initial
 
                     let request =
-                        Request.Execute(
+                        Request.Workspace(
                             "capture-1",
-                            RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value (absolutePath "/project/file") ]
+                            { target = WorkspaceTarget.Directory(absolutePath "/project")
+                              action = WorkspaceAction.CaptureFile((absolutePath "/project/file"), 0L, None, None) }
                         )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
@@ -1981,7 +2222,12 @@ let tests =
 
                     let captured, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("workspace", "capture-1", payload.RootElement)))
+                            (ClientEvent.Received(
+                                WorkspaceResponseFixtures.notification
+                                    WorkspaceOperation.Capture
+                                    ("capture-1")
+                                    (payload.RootElement)
+                            ))
                             blocked
 
                     Expect.equal
@@ -2012,10 +2258,10 @@ let tests =
                 testCase "pending capture in one conversation does not block another"
                 <| fun _ ->
                     let request =
-                        Request.Execute(
+                        Request.Workspace(
                             "capture-main",
-                            RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value (absolutePath "/project/file") ]
+                            { target = WorkspaceTarget.Directory(absolutePath "/project")
+                              action = WorkspaceAction.CaptureFile((absolutePath "/project/file"), 0L, None, None) }
                         )
 
                     let initial = ClientState.create (absolutePath "/project") "main"
@@ -2052,10 +2298,10 @@ let tests =
                     let opened, _ = apply (ClientAction.OpenPanel "reference") initial
 
                     let request =
-                        Request.Execute(
+                        Request.Workspace(
                             "capture-empty",
-                            RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value (absolutePath "/project/file") ]
+                            { target = WorkspaceTarget.Directory(absolutePath "/project")
+                              action = WorkspaceAction.CaptureFile((absolutePath "/project/file"), 0L, None, None) }
                         )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
@@ -2097,10 +2343,10 @@ let tests =
                     let opened, _ = apply (ClientAction.OpenPanel "reference") initial
 
                     let request =
-                        Request.Execute(
+                        Request.Workspace(
                             "capture-failed",
-                            RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value (absolutePath "/project/file") ]
+                            { target = WorkspaceTarget.Directory(absolutePath "/project")
+                              action = WorkspaceAction.CaptureFile((absolutePath "/project/file"), 0L, None, None) }
                         )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
@@ -2151,10 +2397,10 @@ let tests =
                     let opened, _ = apply (ClientAction.OpenPanel "reference") initial
 
                     let request =
-                        Request.Execute(
+                        Request.Workspace(
                             "old-capture",
-                            RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value (absolutePath "/project/file") ]
+                            { target = WorkspaceTarget.Directory(absolutePath "/project")
+                              action = WorkspaceAction.CaptureFile((absolutePath "/project/file"), 0L, None, None) }
                         )
 
                     let waiting, _ = apply (ClientAction.SendRequest("capture", request)) opened
@@ -2169,7 +2415,12 @@ let tests =
 
                     let received, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("workspace", "old-capture", payload.RootElement)))
+                            (ClientEvent.Received(
+                                WorkspaceResponseFixtures.notification
+                                    WorkspaceOperation.Capture
+                                    ("old-capture")
+                                    (payload.RootElement)
+                            ))
                             reopened
 
                     Expect.equal (received.panel |> Option.map _.name) (Some "reference") "new picker stays open"

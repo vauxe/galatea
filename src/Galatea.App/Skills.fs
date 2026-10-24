@@ -523,17 +523,8 @@ module Skills =
                         Some
                             { declaration = declaration
                               isAvailable = fun _ -> true
-                              bind =
-                                ToolAdapter.binding
-                                    (ToolContracts.fingerprint (
-                                        declaration.contractKey
-                                        :: (skills
-                                            |> List.collect (fun skill ->
-                                                [ skill.name; skill.directory; ContentDigest.toText skill.digest ]))
-                                    ))
-                                    ReplayPolicy.Repeatable
-                                    (fun _ _ -> Ok None)
-                              reconcile = None
+                              resourceKey = (fun _ _ -> Ok None)
+
                               execute =
                                 fun _ call cancellation ->
                                     task {

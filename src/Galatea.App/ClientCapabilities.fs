@@ -63,7 +63,12 @@ module ClientCapabilities =
           reason = reason
           shortened = false }
 
-    let catalog (skills: SkillActivation) (plugins: PluginActivation) (mounts: (McpMountOptions * MountedTools) list) =
+    let catalog
+        (skills: SkillActivation)
+        (plugins: PluginActivation)
+        (mounts: (McpMountOptions * MountedTools) list)
+        (unavailable: (McpMountOptions * string) list)
+        =
         let sources =
             [ for skill in skills.catalog do
                   yield source "skill" skill.name skill.name skill.description (Some skill.source) "activated" None
@@ -101,7 +106,17 @@ module ClientCapabilities =
                           "Activated MCP mount; current network health is not checked."
                           (Some origin)
                           "activated"
-                          None ]
+                          None
+              for options, reason in unavailable do
+                  yield
+                      source
+                          "mcp"
+                          options.prefix
+                          options.prefix
+                          "MCP mount is unavailable."
+                          None
+                          "unavailable"
+                          (Some reason) ]
 
         { sources = sources |> List.map bounded
           toolSources =
@@ -118,19 +133,10 @@ module ClientCapabilities =
                 |> List.map (fun plugin -> plugin.selection, plugin.name, ContentDigest.toText plugin.manifestDigest)
             ) }
 
-    let handle (store: Store) (tools: ToolAdapter list) (catalog: Catalog) (request: JsonElement) =
+    let handle (store: Store) (tools: ToolAdapter list) (catalog: Catalog) (request: CapabilityQuery) =
         try
-            let optional name =
-                match request.TryGetProperty(name: string) with
-                | true, value when value.ValueKind <> JsonValueKind.Null -> Some value
-                | _ -> None
-
-            let text name =
-                optional name |> Option.bind (fun value -> value.GetString() |> Option.ofObj)
-
             let target =
-                text "session_id"
-                |> Option.defaultWith (fun () -> invalidOp "Capability inspection requires session_id.")
+                request.session_id
                 |> SessionId.tryParse
                 |> Result.defaultWith (fun _ -> invalidOp "Session identity is invalid.")
 
@@ -139,13 +145,12 @@ module ClientCapabilities =
                 |> Result.defaultWith invalidOp
                 |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
-            let query = text "query" |> Option.defaultValue ""
+            let query = request.query
 
             if query.Length > 256 then
                 invalidOp "Capability search is too long."
 
-            let pageSize =
-                optional "page_size" |> Option.map _.GetInt32() |> Option.defaultValue 30
+            let pageSize = request.page_size
 
             if pageSize < 1 || pageSize > 100 then
                 invalidOp "Capability page size must be between 1 and 100."
@@ -204,7 +209,7 @@ module ClientCapabilities =
             let identity = hash (target |> SessionId.toText, version, query)
 
             let offset =
-                match text "cursor" with
+                match request.cursor with
                 | None -> 0
                 | Some cursor ->
                     if cursor.Length > 2048 then
@@ -248,15 +253,16 @@ module ClientCapabilities =
                         else
                             None }
 
-                JsonSerializer.SerializeToElement response
+                response
 
             let mutable result = output ()
 
-            while Utf8.byteCount (result.GetRawText()) > 524_288 && page.Length > 1 do
+            while int64 (JsonSerializer.SerializeToUtf8Bytes(result).Length) > 524_288
+                  && page.Length > 1 do
                 page <- page |> List.take (page.Length - 1)
                 result <- output ()
 
-            if Utf8.byteCount (result.GetRawText()) > 524_288 then
+            if int64 (JsonSerializer.SerializeToUtf8Bytes(result).Length) > 524_288 then
                 invalidOp "Capability binding or entry exceeds the inspection output limit."
 
             Ok result

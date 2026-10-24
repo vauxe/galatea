@@ -7,8 +7,9 @@ open StoreRecords
 [<RequireQualifiedAccess>]
 type ConversationPayload =
     | Input of Input
+    | Control of ControlRecord
     | Call of Call * string
-    | Attempt of Attempt
+    | CallObservation of CallObservation
     | Unavailable
 
 type ConversationRecord =
@@ -16,6 +17,8 @@ type ConversationRecord =
       id: string
       position: int64
       recordedAt: int64
+      inputState: string option
+      includedInputs: EntryId list
       call: Call option
       payload: ConversationPayload }
 
@@ -78,13 +81,24 @@ module HistoryStore =
 
                 match kind with
                 | "input" -> ConversationPayload.Input(Serialization.decode<Input> bytes)
+                | "control" -> ConversationPayload.Control(Serialization.decode<ControlRecord> bytes)
                 | "call" -> ConversationPayload.Call(Serialization.decode<Call> bytes, reader.GetString 5)
-                | _ -> ConversationPayload.Attempt(decodeAttempt transaction bytes)
+                | _ -> ConversationPayload.CallObservation(decodeObservation transaction bytes)
 
         { kind = kind
           id = reader.GetString 1
           position = reader.GetInt64 2
           recordedAt = reader.GetInt64 3
+          inputState = if kind = "input" then Some(reader.GetString 5) else None
+          includedInputs =
+            if kind = "call" then
+                query
+                    transaction
+                    "SELECT id FROM entries WHERE dispatched_by = @call ORDER BY position;"
+                    [ "@call", box (reader.GetString 1) ]
+                    (fun row -> EntryId.tryParse (row.GetString 0) |> Database.require)
+            else
+                []
           call =
             if reader.IsDBNull 6 then
                 None
@@ -98,20 +112,62 @@ module HistoryStore =
                 if String.IsNullOrWhiteSpace identity || identity.Length > 256 then
                     Dispatch.reject "Conversation record identity is invalid."
 
+                let kind, identity =
+                    match identity.Split(':', 2) with
+                    | [| kind; id |] when List.contains kind [ "input"; "control"; "call"; "observation" ] -> kind, id
+                    | _ -> "", identity
+
                 query
                     transaction
                     """
                     SELECT kind, id, position, recorded_at, payload, state, call_payload FROM (
-                        SELECT 'input' AS kind, i.id, i.position, i.recorded_at, i.payload, '' AS state, NULL AS call_payload FROM inputs i WHERE i.session_id = @session
+                        SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, i.recorded_at, i.payload, CASE WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END AS state, NULL AS call_payload FROM entries i WHERE i.session_id = @session
                         UNION ALL
                         SELECT 'call', c.id, c.position, c.recorded_at, c.payload, c.state, c.payload FROM calls c WHERE c.session_id = @session
                         UNION ALL
-                        SELECT 'attempt', a.id, a.position, a.recorded_at, a.payload, '', c.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND a.completed = 1
-                    ) WHERE id = @id LIMIT 1;
+                        SELECT 'observation', a.id, a.position, a.recorded_at, a.payload, '', c.payload FROM observations a JOIN calls c ON c.id = a.id WHERE c.session_id = @session AND a.completed = 1
+                    ) WHERE id = @id AND (@kind = '' OR kind = @kind) ORDER BY position DESC LIMIT 1;
                     """
-                    [ "@session", box (SessionId.toText session); "@id", box identity ]
+                    [ "@session", box (SessionId.toText session)
+                      "@id", box identity
+                      "@kind", box kind ]
                     (readRecord transaction)
                 |> List.tryHead)
+
+        /// Model-visible payload only; never returns provider envelopes or request configuration.
+        member this.RetainedEntryParts(session: SessionId, identity: string) =
+            this.ConversationRecord(session, identity)
+            |> Result.bind (function
+                | None -> Error "Entry is unavailable in this Session."
+                | Some record ->
+                    let contents =
+                        match record.payload with
+                        | ConversationPayload.Input input ->
+                            match input.kind with
+                            | InputKind.Message
+                            | InputKind.ToolResult _
+                            | InputKind.Observation
+                            | InputKind.ContextOnly _ -> Some [ input.content ]
+                            | _ -> None
+                        | ConversationPayload.CallObservation observation ->
+                            match observation.outcome with
+                            | Some(CallOutcome.Returned(InvocationOutput.Model response)) ->
+                                response.items
+                                |> List.choose (function
+                                    | ModelItem.Text body -> Some body
+                                    | _ -> None)
+                                |> Some
+                            | Some(CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content body))) ->
+                                Some(Option.toList body)
+                            | Some(CallOutcome.Failed problem)
+                            | Some(CallOutcome.Refused problem)
+                            | Some(CallOutcome.Indeterminate problem) -> Some [ problem.detail ]
+                            | None -> None
+                        | _ -> None
+
+                    match contents with
+                    | Some contents -> Ok(contents |> List.collect AgentContent.parts)
+                    | None -> Error "Entry has no available model-visible payload.")
 
         member this.ConversationPage
             (
@@ -120,7 +176,9 @@ module HistoryStore =
                 anchor: string option,
                 identity: string option,
                 cursorText: string option,
-                pageSize: int
+                pageSize: int,
+                ?after: int64,
+                ?through: int64
             ) =
             this.Transact(fun transaction ->
                 if pageSize < 1 || pageSize > 32 then
@@ -130,13 +188,22 @@ module HistoryStore =
                     Dispatch.reject "Conversation search is too long."
 
                 let filter =
-                    Serialization.encode (session, queryText, anchor, identity)
+                    Serialization.encode (session, queryText, anchor, identity, after)
                     |> ContentDigest.compute
                     |> ContentDigest.toText
 
                 let maximum =
                     scalar transaction "SELECT next_position - 1 FROM metadata WHERE id = 1;" []
                     |> unbox<int64>
+
+                if after |> Option.exists (fun position -> position < 0L || position > maximum) then
+                    Dispatch.reject "History lower boundary is outside retained history positions."
+
+                if
+                    through
+                    |> Option.exists (fun position -> position < defaultArg after 0L || position > maximum)
+                then
+                    Dispatch.reject "History upper boundary is outside the requested range."
 
                 let parsed =
                     cursorText
@@ -147,6 +214,8 @@ module HistoryStore =
                             cursor.filter <> filter
                             || cursor.snapshot < 0L
                             || cursor.snapshot > maximum
+                            || (through |> Option.exists ((<>) cursor.snapshot))
+                            || cursor.snapshot < defaultArg after 0L
                             || cursor.before < 0L
                             || cursor.before > cursor.snapshot + 1L
                         then
@@ -154,7 +223,10 @@ module HistoryStore =
 
                         cursor)
 
-                let snapshot = parsed |> Option.map _.snapshot |> Option.defaultValue maximum
+                let snapshot =
+                    parsed
+                    |> Option.map _.snapshot
+                    |> Option.defaultValue (defaultArg through maximum)
 
                 let before, anchorPosition =
                     match parsed, anchor with
@@ -164,7 +236,7 @@ module HistoryStore =
                         let found =
                             query
                                 transaction
-                                "SELECT position FROM inputs WHERE id = @id AND session_id = @session UNION ALL SELECT position FROM calls WHERE id = @id AND session_id = @session UNION ALL SELECT a.position FROM attempts a JOIN calls c ON c.id = a.call_id WHERE a.id = @id AND c.session_id = @session;"
+                                "SELECT position FROM entries WHERE id = @id AND session_id = @session UNION ALL SELECT position FROM calls WHERE id = @id AND session_id = @session UNION ALL SELECT a.position FROM observations a JOIN calls c ON c.id = a.id WHERE a.id = @id AND c.session_id = @session ORDER BY position DESC LIMIT 1;"
                                 [ "@id", box identity; "@session", box (SessionId.toText session) ]
                                 (fun reader -> reader.GetInt64 0)
                             |> List.tryHead
@@ -175,9 +247,9 @@ module HistoryStore =
                                 transaction
                                 """
                                 WITH records AS (
-                                    SELECT position FROM inputs WHERE session_id = @session
+                                    SELECT position FROM entries WHERE session_id = @session
                                     UNION ALL SELECT position FROM calls WHERE session_id = @session
-                                    UNION ALL SELECT a.position FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND a.completed = 1
+                                    UNION ALL SELECT a.position FROM observations a JOIN calls c ON c.id = a.id WHERE c.session_id = @session AND a.completed = 1
                                 )
                                 SELECT position FROM records WHERE position > @anchor AND position <= @snapshot ORDER BY position LIMIT @limit;
                                 """
@@ -195,14 +267,14 @@ module HistoryStore =
                 let sql =
                     """
                     WITH records AS (
-                        SELECT 'input' AS kind, i.id, i.position, i.recorded_at, i.payload, '' AS state, NULL AS owner, NULL AS call_payload FROM inputs i WHERE i.session_id = @session
+                        SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, i.recorded_at, i.payload, CASE WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END AS state, NULL AS owner, NULL AS call_payload FROM entries i WHERE i.session_id = @session
                         UNION ALL
-                        SELECT 'call', c.id, c.position, c.recorded_at, c.payload, c.state, c.parent_id, c.payload FROM calls c WHERE c.session_id = @session AND (c.kind <> 'reply' OR @id IS NOT NULL)
+                        SELECT 'call', c.id, c.position, c.recorded_at, c.payload, c.state, c.parent_id, c.payload FROM calls c WHERE c.session_id = @session
                         UNION ALL
-                        SELECT 'attempt', a.id, a.position, a.recorded_at, a.payload, '', a.call_id, c.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND a.completed = 1
+                        SELECT 'observation', a.id, a.position, a.recorded_at, a.payload, '', a.id, c.payload FROM observations a JOIN calls c ON c.id = a.id WHERE c.session_id = @session AND a.completed = 1
                     )
                     SELECT kind, id, position, recorded_at, payload, state, call_payload FROM records
-                    WHERE position < @before AND position <= @snapshot
+                    WHERE position < @before AND position <= @snapshot AND position > @after
                       AND (@id IS NULL OR id = @id OR owner = @id)
                     ORDER BY position DESC LIMIT @limit;
                     """
@@ -214,6 +286,7 @@ module HistoryStore =
                         [ "@session", box (SessionId.toText session)
                           "@before", box before
                           "@snapshot", box snapshot
+                          "@after", box (defaultArg after 0L)
                           "@id", Database.optionalText identity
                           "@limit", box (if queryText.IsSome then 128 else pageSize + 1) ]
                         (readRecord transaction)
@@ -233,8 +306,9 @@ module HistoryStore =
                                 let bytes =
                                     match entry.payload with
                                     | ConversationPayload.Input value -> Some(Serialization.encode value)
+                                    | ConversationPayload.Control value -> Some(Serialization.encode value)
                                     | ConversationPayload.Call(value, _) -> Some(Serialization.encode value)
-                                    | ConversationPayload.Attempt value -> Some(Serialization.encode value)
+                                    | ConversationPayload.CallObservation value -> Some(Serialization.encode value)
                                     | ConversationPayload.Unavailable -> None
 
                                 if
@@ -315,61 +389,16 @@ module HistoryStore =
         member this.Call(id) =
             this.Transact(fun transaction -> callIn transaction id |> fst)
 
-        member this.HasReturnedAttempt(call: CallId) =
+        member this.HasReturnedObservation(call: CallId) =
             this.Transact(fun transaction ->
                 scalar
                     transaction
-                    "SELECT COUNT(*) FROM attempts WHERE call_id = @call AND completed = 1 AND json_extract(metadata, '$.outcome') = 'returned';"
+                    "SELECT COUNT(*) FROM observations WHERE id = @call AND completed = 1 AND json_extract(metadata, '$.outcome') = 'returned';"
                     [ "@call", box (CallId.toText call) ]
                 |> unbox<int64> > 0L)
 
-        member this.Conversation(session, limits) =
-            this.Transact(fun transaction ->
-                let latest =
-                    query
-                        transaction
-                        "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.kind = 'model' AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
-                        [ "@session", box (SessionId.toText session) ]
-                        (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
-                    |> List.tryFind (fun attempt -> attempt.request.IsSome)
-
-                match latest with
-                | Some { request = Some { purpose = ModelPurpose.Compact cut }
-                         call = call } ->
-                    let summary =
-                        query
-                            transaction
-                            "SELECT payload FROM inputs WHERE consumed_by = @call ORDER BY position DESC LIMIT 1;"
-                            [ "@call", box (CallId.toText call) ]
-                            (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
-                        |> List.tryHead
-                        |> Option.defaultWith (fun () -> Dispatch.reject "Compaction summary is missing.")
-
-                    Transcript.input summary :: cut.retained, cut.retainedEnvelopes
-                | Some({ request = Some request
-                         outcome = Some(CallOutcome.Returned(AttemptOutput.Model response)) } as attempt) ->
-                    let controls = dispatchControlsIn transaction session
-                    let call, _ = callIn transaction attempt.call
-
-                    let response =
-                        if
-                            call.position < controls.cancelPosition
-                            && attempt.position > controls.cancelPosition
-                        then
-                            { response with
-                                items = []
-                                envelope = None }
-                        else
-                            response
-
-                    let history =
-                        request.conversation
-                        @ (Admission.items limits request.tools response |> Transcript.response)
-
-                    let envelopes = request.envelopes @ (response.envelope |> Option.toList)
-                    history, envelopes
-                | Some { request = Some request } -> request.conversation, request.envelopes
-                | _ -> [], [])
+        member this.Conversation(session, _limits) =
+            this.Transact(fun transaction -> SessionContext.read transaction session)
 
         member this.BudgetUsage(session) =
             this.Transact(fun transaction -> budgetUsageIn transaction session)
@@ -403,13 +432,22 @@ module HistoryStore =
                             "SELECT COUNT(*) FROM sessions WHERE root_id <> id AND ended = 0;"
                             transaction.limits.maxSubagents |} |})
 
-        member this.Attempts() =
+        member this.Observations() =
             this.Transact(fun transaction ->
                 query
                     transaction
-                    "SELECT payload FROM attempts WHERE payload IS NOT NULL ORDER BY position;"
+                    "SELECT payload FROM observations WHERE payload IS NOT NULL ORDER BY position;"
                     []
-                    (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0)))
+                    (fun reader -> decodeObservation transaction (reader.GetFieldValue<byte[]> 0)))
+
+        /// Retained identities also cover adapter handles whose invocation payload was pruned.
+        member this.CallIds(session) =
+            this.Transact(fun transaction ->
+                query
+                    transaction
+                    "SELECT id FROM calls WHERE session_id = @session ORDER BY position;"
+                    [ "@session", box (SessionId.toText session) ]
+                    (fun reader -> CallId.tryParse (reader.GetString 0) |> Database.require))
 
         member this.Calls() =
             this.Transact(fun transaction ->

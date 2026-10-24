@@ -25,6 +25,8 @@ let private item id parent selector activity priority lastActivity =
            last_activity = lastActivity
            binding = {| workdir = (absolutePath "/project") |} |}
 
+    |> QueryResponseFixtures.entry
+
 let private snapshot id state =
     { session = id
       selector = id
@@ -45,6 +47,8 @@ let private snapshot id state =
       balance = None
       instance = "fixture"
       revision = 0L
+      history_position = 0L
+      active_calls = []
       tokens_charged = 0L
       blocked_calls = []
       running_calls = 0
@@ -52,10 +56,7 @@ let private snapshot id state =
         { estimated_tokens = None
           window_tokens = 1000L } }
 
-let private panelResponse entries =
-    JsonSerializer.SerializeToElement
-        {| entries = entries |> List.toArray
-           cursor = "" |}
+let private panelResponse entries : SessionPage = { entries = entries; cursor = None }
 
 let private withSessionPanel entries check =
     let selected = ConcurrentQueue<string>()
@@ -66,7 +67,7 @@ let private withSessionPanel entries check =
         let panel =
             { name = "sessions"
               request = None
-              data = Some(ClientPanelData.Json(panelResponse entries))
+              data = Some(ClientPanelData.Sessions(panelResponse entries))
               notice = None }
 
         { initial with
@@ -79,7 +80,7 @@ let private withSessionPanel entries check =
                       |> TerminalPanelModel.applyResponse
                           (Some "sessions")
                           (Request.Sessions("fixture", SessionsQuery.empty))
-                          (panelResponse entries) ] }
+                          (ClientPanelData.Sessions(panelResponse entries)) ] }
 
     let mutable invalidate = ignore
 
@@ -126,7 +127,7 @@ let private withSessionPanel entries check =
                     |> Option.map (fun panel ->
                         { panel with
                             request = None
-                            data = Some(ClientPanelData.Json(panelResponse nextEntries)) }) }
+                            data = Some(ClientPanelData.Sessions(panelResponse nextEntries)) }) }
 
         let model = ClientState.panelModel state
 
@@ -134,7 +135,7 @@ let private withSessionPanel entries check =
             TerminalPanelModel.applyResponse
                 (Some "sessions")
                 (Request.Sessions("fixture", SessionsQuery.empty))
-                (panelResponse nextEntries)
+                (ClientPanelData.Sessions(panelResponse nextEntries))
                 model
 
         state <-
@@ -160,8 +161,7 @@ let private withSessionPanel entries check =
 
     try
         match entries with
-        | first :: _ ->
-            presentation.WaitFor(ClientJson.text "selector" first, cancellation.Token).GetAwaiter().GetResult()
+        | first :: _ -> presentation.WaitFor(first.snapshot.selector, cancellation.Token).GetAwaiter().GetResult()
         | [] -> presentation.WaitFor("No matching Sessions.", cancellation.Token).GetAwaiter().GetResult()
 
         check presentation selected updateRows updateStatus cancellation.Token
@@ -173,13 +173,13 @@ let private focusSessionList (presentation: TestPresentation) (cancellation: Can
         presentation.FocusedNode
         |> Option.exists (fun node -> node.MetricName = "sessions:list")
 
-    let mutable attempts = 0
+    let mutable observations = 0
 
-    while not (hasFocus ()) && attempts < 16 do
+    while not (hasFocus ()) && observations < 16 do
         cancellation.ThrowIfCancellationRequested()
         presentation.Push "\t"
         Task.Delay(40, cancellation).GetAwaiter().GetResult()
-        attempts <- attempts + 1
+        observations <- observations + 1
 
     Expect.isTrue (hasFocus ()) "keyboard navigation reaches the Session list"
 
@@ -189,12 +189,12 @@ let private waitForFocusedSession (presentation: TestPresentation) (shown: strin
         presentation.FocusedListItem
         |> Option.exists (fun row -> row.Contains(shown, StringComparison.Ordinal))
 
-    let mutable attempts = 0
+    let mutable observations = 0
 
-    while not (focusedRow ()) && attempts < 30 do
+    while not (focusedRow ()) && observations < 30 do
         cancellation.ThrowIfCancellationRequested()
         Task.Delay(20, cancellation).GetAwaiter().GetResult()
-        attempts <- attempts + 1
+        observations <- observations + 1
 
     Expect.isTrue
         (focusedRow ())
@@ -359,6 +359,7 @@ let tests =
                                  priority = 2
                                  last_activity = 1L
                                  binding = {| workdir = (absolutePath "/project") |} |} ]
+                        |> List.map QueryResponseFixtures.entry
 
                     let rows =
                         SessionListPresentation.rows
@@ -426,15 +427,18 @@ let tests =
                           target = "shell"
                           state = "blocked"
                           sequence = 40L
-                          attempt = None
+
                           arguments = None
                           result = None
-                          problem = None
-                          retry_at = None }
+                          problem = None }
 
                     let live =
                         { ClientState.create (absolutePath "/project") "draft" with
-                            sessions = Map.ofList [ "child-a", snapshot "child-a" "idle" ]
+                            sessions =
+                                Map.ofList
+                                    [ "child-a",
+                                      { snapshot "child-a" "idle" with
+                                          parent = Some "root-a" } ]
                             calls = Map.ofList [ blockedCall.call, blockedCall ] }
 
                     let updated = SessionListPresentation.rows live loaded (Set.singleton "root-a")
@@ -471,7 +475,7 @@ let tests =
                     let first = panelResponse [ item "one" None "One" "Idle" 2 1L ]
 
                     let loaded, _ =
-                        ClientState.update (ClientEvent.Received(Notification.Query("sessions", firstId, first))) opened
+                        ClientState.update (ClientEvent.Received(Notification.Sessions(firstId, first))) opened
 
                     Expect.equal (ClientState.panelModel loaded).sessionRows.Count 1 "first page is reconciled"
 
@@ -485,9 +489,7 @@ let tests =
                     let second = panelResponse [ item "two" None "Two" "Idle" 2 2L ]
 
                     let appended, _ =
-                        ClientState.update
-                            (ClientEvent.Received(Notification.Query("sessions", secondId, second)))
-                            pending
+                        ClientState.update (ClientEvent.Received(Notification.Sessions(secondId, second))) pending
 
                     Expect.equal
                         ((ClientState.panelModel appended).sessionRows |> Map.toList |> List.map fst)
@@ -495,9 +497,7 @@ let tests =
                         "second page joins first"
 
                     let duplicate, _ =
-                        ClientState.update
-                            (ClientEvent.Received(Notification.Query("sessions", secondId, second)))
-                            appended
+                        ClientState.update (ClientEvent.Received(Notification.Sessions(secondId, second))) appended
 
                     Expect.equal
                         (ClientState.panelModel duplicate)
@@ -527,9 +527,7 @@ let tests =
                     let response = panelResponse [ item "old" None "Old" "Idle" 2 1L ]
 
                     let received, _ =
-                        ClientState.update
-                            (ClientEvent.Received(Notification.Query("sessions", requestId, response)))
-                            switched
+                        ClientState.update (ClientEvent.Received(Notification.Sessions(requestId, response))) switched
 
                     Expect.equal received.selected "b" "late query does not change selection"
 
@@ -567,7 +565,7 @@ let tests =
 
                     let received, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("workspace", requestId, data)))
+                            (ClientEvent.Received(WorkspaceResponseFixtures.forRequest (requestId) None (data)))
                             covered
 
                     Expect.equal received.panel.Value.name "files" "picker remains open"
@@ -635,17 +633,17 @@ let tests =
                         let focused () =
                             presentation.FocusedNode |> Option.map _.MetricName
 
-                        let mutable attempts = 0
+                        let mutable observations = 0
 
                         // Wait for each Tab to move focus, so a slow frame cannot skip past the editor.
-                        while not (isEditor ()) && attempts < 8 do
+                        while not (isEditor ()) && observations < 8 do
                             let before = focused ()
                             presentation.Push "\t"
 
                             SpinWait.SpinUntil((fun () -> focused () <> before), TimeSpan.FromSeconds 2.)
                             |> ignore
 
-                            attempts <- attempts + 1
+                            observations <- observations + 1
 
                         Expect.isTrue (isEditor ()) "Title editor receives keyboard focus"
                         presentation.Push "新标题\r"
@@ -682,7 +680,7 @@ let tests =
                                 Some
                                     { name = "model"
                                       request = None
-                                      data = Some(ClientPanelData.Json data)
+                                      data = Some(ClientPanelData.Settings(SettingsFixtures.snapshot data))
                                       notice = None } }
 
                     let mutable invalidate = ignore
@@ -717,13 +715,13 @@ let tests =
                         Expect.stringContains presentation.Screen "Saved default: saved" "scope is visible"
 
                         let focus metric =
-                            let mutable attempts = 0
+                            let mutable observations = 0
 
                             while (presentation.FocusedNode |> Option.map _.MetricName) <> Some metric
-                                  && attempts < 16 do
+                                  && observations < 16 do
                                 presentation.Push "\t"
                                 Task.Delay(40, cancellation.Token).GetAwaiter().GetResult()
-                                attempts <- attempts + 1
+                                observations <- observations + 1
 
                             Expect.equal (presentation.FocusedNode |> Option.map _.MetricName) (Some metric) metric
 
@@ -769,6 +767,7 @@ let tests =
                                priority = 2
                                last_activity = if id = "first" then 20L else 10L
                                binding = {| workdir = (absolutePath "/project") |} |}
+                        |> QueryResponseFixtures.entry
 
                     let entries =
                         [ entry "first" "  investigate\nstartup   timing " "Idle"
@@ -875,15 +874,15 @@ let tests =
                     withSessionPanel entries (fun presentation selected _ _ cancellation ->
                         focusSessionList presentation cancellation
 
-                        let mutable attempts = 0
+                        let mutable observations = 0
 
                         while presentation.FocusedNode
                               |> Option.exists (fun node -> node.MetricName = "sessions:button:Show children")
                               |> not
-                              && attempts < 10 do
+                              && observations < 10 do
                             presentation.Push "\t"
                             Task.Delay(40, cancellation).GetAwaiter().GetResult()
-                            attempts <- attempts + 1
+                            observations <- observations + 1
 
                         Expect.equal
                             (presentation.FocusedNode |> Option.map _.MetricName)

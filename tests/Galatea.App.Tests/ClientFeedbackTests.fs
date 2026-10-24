@@ -31,28 +31,25 @@ let private query text state =
 
 let private capture id state =
     let request =
-        Request.create id (RequestOperation.Workspace WorkspaceOperation.Capture) [ "path", ClientJson.value "file" ]
+        Request.create
+            id
+            (RequestOperation.Workspace WorkspaceOperation.Capture)
+            [ "path", ClientJson.value "file"
+              "workdir", ClientJson.value (absolutePath "/project") ]
 
     act (ClientAction.SendRequest("capture", request)) state
 
 let private captured id token state =
     let payload =
         match state.pending[id].request with
-        | Request.Execute(_, _, request) ->
-            match ClientJson.field "text" request with
-            | Some _ ->
-                WorkspaceResponseFixtures.captureText
-                    token
-                    (ClientJson.text "text" request)
-                    (request.GetProperty "source")
-            | None ->
-                let path =
-                    System.IO.Path.GetFullPath(ClientJson.text "path" request, (absolutePath "/project"))
-
-                WorkspaceResponseFixtures.captureFile token path "content"
+        | Request.Workspace(_, { action = WorkspaceAction.CaptureText(text, source) }) ->
+            WorkspaceResponseFixtures.captureText token text (CaptureSource.toJson source)
+        | Request.Workspace(_, { action = WorkspaceAction.CaptureFile(path, _, _, _) }) ->
+            let path = System.IO.Path.GetFullPath(path, (absolutePath "/project"))
+            WorkspaceResponseFixtures.captureFile token path "content"
         | _ -> failtest "Expected capture request."
 
-    event (Notification.Query("workspace", id, payload)) state
+    event (WorkspaceResponseFixtures.notification WorkspaceOperation.Capture (id) (payload)) state
 
 let tests =
     testList
@@ -70,6 +67,15 @@ let tests =
                                 initial.conversations
                                     .Add("draft-a", { view with session = Some "a" })
                                     .Add("B", { view with session = Some "b" }) }
+
+                    let ready =
+                        { ready with
+                            panel =
+                                Some
+                                    { name = "status"
+                                      request = None
+                                      data = None
+                                      notice = Some "existing panel note" } }
 
                     let receive session text state =
                         let wire =
@@ -90,6 +96,8 @@ let tests =
                         |> receive (Some "b") "B exhausted its continuation allowance"
                         |> receive None "A backend-wide failure"
 
+                    Expect.equal warned.panel ready.panel "uncorrelated failures do not alter the current panel"
+                    Expect.equal warned.settings ready.settings "uncorrelated failures do not alter idle settings"
                     Expect.equal warned.selected "B" "diagnostics do not navigate"
                     Expect.equal warned.feedback.conditions.Count 3 "independent failures do not overwrite each other"
 
@@ -109,6 +117,101 @@ let tests =
                         warned.feedback.conditions["server:a"].text
                         "A cannot prepare its context"
                         "later failures preserve the first diagnostic"
+
+                testCase "clipboard completion retains its owner and retry clears only its failure"
+                <| fun () ->
+                    let update change state = ClientState.update change state |> fst
+                    let initial = ClientState.create (absolutePath "/project") "A"
+                    let started = initial |> update (ClientEvent.ClipboardStarted("one", "A", None))
+
+                    let switched =
+                        { started with
+                            selected = "B"
+                            conversations = started.conversations.Add("B", started.conversations["A"])
+                            feedback = ClientFeedback.report "unrelated" "other" (Some "B") "keep this" started.feedback }
+
+                    let failed =
+                        switched
+                        |> update (ClientEvent.ClipboardFinished("one", "A", Error "clipboard failed"))
+
+                    Expect.equal failed.selected "B" "completion does not navigate"
+
+                    Expect.equal
+                        failed.feedback.conditions["local:A:copy"].target
+                        (Some "A")
+                        "failure belongs to initiating view"
+
+                    let retry = failed |> update (ClientEvent.ClipboardStarted("two", "A", None))
+
+                    let stale =
+                        retry |> update (ClientEvent.ClipboardFinished("one", "A", Error "stale"))
+
+                    Expect.equal
+                        stale.interaction.clipboardPending
+                        retry.interaction.clipboardPending
+                        "stale completion cannot retire retry"
+
+                    Expect.isFalse
+                        (stale.feedback.conditions.ContainsKey "local:A:copy")
+                        "retry clears prior copy failure"
+
+                    let succeeded = stale |> update (ClientEvent.ClipboardFinished("two", "A", Ok()))
+                    Expect.isNone succeeded.interaction.clipboardPending "matching completion retires operation"
+
+                    Expect.isFalse
+                        (succeeded.feedback.conditions.ContainsKey "local:A:copy")
+                        "successful retry has no stale failure"
+
+                    Expect.isTrue (succeeded.feedback.conditions.ContainsKey "unrelated") "unrelated feedback survives"
+
+                testCase "local validation retry preserves unrelated failures"
+                <| fun () ->
+                    let initial = ClientState.create (absolutePath "/project") "main"
+
+                    let failed =
+                        initial
+                        |> act (ClientAction.ValidationFailed("binding", "Choose a model"))
+                        |> act (ClientAction.ValidationFailed("budget", "Enter a number"))
+
+                    let retried = failed |> act (ClientAction.SetBinding(None, Some "fixture", None))
+
+                    Expect.isFalse
+                        (retried.feedback.conditions.ContainsKey "local:main:binding")
+                        "matching action retires its validation"
+
+                    Expect.isTrue
+                        (retried.feedback.conditions.ContainsKey "local:main:budget")
+                        "another action retains its failure"
+
+                testCase "parallel directory requests retain independent failures"
+                <| fun () ->
+                    let initial = ClientState.create (absolutePath "/project") "main"
+
+                    let request id path state =
+                        let request =
+                            Request.create
+                                id
+                                (RequestOperation.Workspace WorkspaceOperation.List)
+                                [ "path", ClientJson.value path
+                                  "workdir", ClientJson.value (absolutePath "/project") ]
+
+                        act (ClientAction.SendRequest("list", request)) state
+
+                    let pending = initial |> request "first" "a" |> request "second" "b"
+
+                    let failed =
+                        pending
+                        |> event (
+                            Notification.Problem
+                                { id = Some "first"
+                                  session = None
+                                  text = "directory a failed" }
+                        )
+
+                    Expect.isTrue
+                        (failed.feedback.conditions
+                         |> Map.exists (fun _ condition -> condition.text = "directory a failed"))
+                        "another directory cannot supersede this failure"
 
                 testCase "history budget condition updates while hidden and clears on recovery"
                 <| fun () ->
@@ -207,7 +310,8 @@ let tests =
                             Request.create
                                 id
                                 (RequestOperation.Workspace WorkspaceOperation.Capture)
-                                [ "path", ClientJson.value path
+                                [ "workdir", ClientJson.value (absolutePath "/project")
+                                  "path", ClientJson.value path
                                   "expected_version", ClientJson.value (WorkspaceResponseFixtures.digest "content") ]
 
                         act (ClientAction.SendRequest("capture", request)) state
@@ -247,7 +351,9 @@ let tests =
                             Request.create
                                 id
                                 (RequestOperation.Workspace WorkspaceOperation.Capture)
-                                [ "text", ClientJson.value version; "source", source ]
+                                [ "text", ClientJson.value version
+                                  "source", source
+                                  "workdir", ClientJson.value (absolutePath "/project") ]
 
                         act (ClientAction.SendRequest("capture", request)) state
 
@@ -297,8 +403,7 @@ let tests =
                             | ClientEffect.Send(Request.Rename(id, _)) -> Some id
                             | _ -> None)
 
-                    let renamed =
-                        requested |> event (Notification.Query("renamed", id, ClientJson.empty))
+                    let renamed = requested |> event (Notification.Renamed(id, "session-real"))
 
                     Expect.isFalse
                         ((ClientState.noticeDetails renamed).Contains "Enter a Session title")
@@ -351,24 +456,23 @@ let tests =
                     let third, thirdId = query "gamma" late
 
                     let stillFailed =
-                        event (Notification.Query("workspace", firstId, ClientJson.objectValue [])) third
+                        event (WorkspaceResponseFixtures.forRequest (firstId) None (ClientJson.objectValue [])) third
 
                     Expect.equal stillFailed.notice (Some "beta refused") "old success cannot resolve newer condition"
 
                     let resolved =
                         event
-                            (Notification.Query(
-                                "workspace",
-                                thirdId,
-                                System.Text.Json.JsonSerializer.SerializeToElement
+                            (WorkspaceResponseFixtures.forRequest
+                                (thirdId)
+                                None
+                                (System.Text.Json.JsonSerializer.SerializeToElement
                                     {| hits = [||]
                                        continuation = (None: string option)
                                        complete = true
                                        skipped_excluded = 0
                                        skipped_links = 0
                                        skipped_binary = 0
-                                       skipped_oversized = 0 |}
-                            ))
+                                       skipped_oversized = 0 |}))
                             stillFailed
 
                     Expect.isEmpty resolved.feedback.conditions "successful current retry resolves owned condition"

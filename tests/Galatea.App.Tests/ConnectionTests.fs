@@ -24,7 +24,11 @@ let private query id =
 
 let private queryReply kind id =
     use body = JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
-    Notification.Query(kind, id, body.RootElement.Clone())
+
+    (if kind = "history" then
+         HistoryResponseFixtures.notification (id, body.RootElement.Clone())
+     else
+         QueryResponseFixtures.notification (kind, id, body.RootElement.Clone()))
 
 type private Backend() =
     let directory =
@@ -120,7 +124,7 @@ type private Backend() =
         }
 
     member _.Connect cancellation =
-        Connection.Connect(directory, (fun () -> failtest "The published backend is already running."), cancellation)
+        Connection.Attach(directory, cancellation)
 
     member _.NextRequest cancellation =
         requests.Reader.ReadAsync(cancellation).AsTask()
@@ -187,9 +191,31 @@ let tests =
                   | result -> failtestf "Expected the matching response, got %A" result
 
                   Expect.isNone (connection.Read cancellation |> wait) "EOF follows the final response")
+          testCase "quit agent bypasses a pending HTTP request and both receipts precede EOF"
+          <| fun () ->
+              withConnection (fun backend connection cancellation ->
+                  let sending = connection.Send(query "held", cancellation)
+                  let held, heldId = backend.NextRequest cancellation |> wait
+                  let quitting = connection.Send(Request.QuitAgent "quit", cancellation)
+                  let quit, quitId = backend.NextRequest cancellation |> wait
+                  Expect.equal quitId "quit" "shutdown reaches the host before the held response"
+                  backend.CloseEvents()
+                  backend.Respond(quit, Notification.Quitting quitId)
+                  Expect.equal (quitting |> wait) (Ok()) "shutdown receipt arrives"
+
+                  Expect.equal
+                      (connection.Read cancellation |> wait)
+                      (Some(Ok(Notification.Quitting quitId)))
+                      "first receipt"
+
+                  let reading = connection.Read cancellation
+                  backend.Respond(held, queryReply "sessions" heldId)
+                  Expect.equal (sending |> wait) (Ok()) "ordinary response still completes"
+                  Expect.isSome (reading |> wait) "second receipt survives event EOF"
+                  Expect.isNone (connection.Read cancellation |> wait) "EOF follows both receipts")
           testCase "HTTP responses must match both request kind and ID"
           <| fun () ->
-              for kind, id in [ "recall", "query"; "sessions", "other" ] do
+              for kind, id in [ "history", "query"; "sessions", "other" ] do
                   withConnection (fun backend connection cancellation ->
                       let sending = connection.Send(query "query", cancellation)
                       let context, _ = backend.NextRequest cancellation |> wait

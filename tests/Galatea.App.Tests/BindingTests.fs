@@ -105,7 +105,7 @@ let tests =
 
                             let duplicate = control store validate "one" "\"model\":\"other\"" |> ok
                             Expect.isTrue duplicate.duplicate "redelivery uses its original request meaning"
-                            Expect.equal duplicate.input first.input "same accepted Input"
+                            Expect.equal duplicate.entry first.entry "same accepted Input"
 
                             Expect.equal
                                 (store.Session session |> ok |> Option.get).binding.model
@@ -231,9 +231,8 @@ let tests =
                         let writer: ToolAdapter =
                             { declaration = ToolContracts.declaration "mcp_write" "External writer" "{}"
                               isAvailable = fun session -> FileTools.workspaceWritable access session.binding
-                              bind = ToolAdapter.binding "writer" ReplayPolicy.AtMostOnce (fun _ _ -> Ok None)
-                              execute = (fun _ _ _ -> failtest "must not execute")
-                              reconcile = None }
+                              resourceKey = (fun _ _ -> Ok None)
+                              execute = (fun _ _ _ -> failtest "No dispatch in scope fixture") }
 
                         let snapshot binding =
                             { (store.Session session |> ok |> Option.get) with
@@ -328,7 +327,7 @@ let tests =
                               inputs = inputs |> List.map _.id
                               conversation = Transcript.appendInputs [] inputs }
 
-                        let _, attempt = store.ClaimTurn(request, "model", Instant 1L) |> ok
+                        let _, observation = store.BeginModelStep(request, Instant 1L) |> ok
 
                         Expect.isError
                             (control store validate "change" "\"model\":\"other\"")
@@ -336,7 +335,7 @@ let tests =
 
                         store.CommitTurn(
                             limits,
-                            attempt.id,
+                            observation.id,
                             { items = []
                               envelope = None
                               visibleReasoning = None

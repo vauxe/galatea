@@ -33,6 +33,7 @@ type McpAuth =
 
 type McpMountOptions =
     { prefix: string
+      required: bool
       writes: bool
       auth: McpAuth option
       discoveryTimeout: TimeSpan

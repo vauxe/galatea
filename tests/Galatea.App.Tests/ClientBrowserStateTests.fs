@@ -28,7 +28,11 @@ let private workspacePayload effects =
         | _ -> None)
 
 let private reply id data state =
-    transition (ClientEvent.Received(Notification.Query("workspace", id, data))) state
+    transition
+        (ClientEvent.Received(
+            WorkspaceResponseFixtures.forRequest id (state.pending.TryFind id |> Option.map _.request) data
+        ))
+        state
     |> fst
 
 let rec private findList key (element: Element) =
@@ -198,20 +202,12 @@ let tests =
                     let first =
                         { token = "first"
                           label = "same.txt"
-                          source =
-                            json
-                                {| media_type = "text/plain"
-                                   byte_length = 5
-                                   which = "first" |} }
+                          source = WorkspaceResponseFixtures.captured "first" "same.txt" "first" }
 
                     let second =
                         { token = "second"
                           label = "same.txt"
-                          source =
-                            json
-                                {| media_type = "text/plain"
-                                   byte_length = 5
-                                   which = "second" |} }
+                          source = WorkspaceResponseFixtures.captured "second" "same.txt" "other" }
 
                     let mutable state = ClientState.create (absolutePath "/project") "draft"
                     let conversation = ClientState.conversation state
@@ -274,9 +270,11 @@ let tests =
 
                     Expect.equal
                         ((ClientState.conversation state).reader.Value.data.Value
-                         |> ClientPanelData.json
-                         |> Option.get
-                         |> ClientJson.text "which")
+                         |> ClientPanelData.workspace
+                         |> Option.bind (function
+                             | WorkspaceReply.Capture captured -> Some captured.token
+                             | _ -> None)
+                         |> Option.get)
                         "second"
                         "activation still targets the selected reference"
                 testCase "Files reopen after reading with its query, selection, tree and scroll"
@@ -475,8 +473,10 @@ let tests =
 
                     Expect.isSome
                         (reopened.panel.Value.data
-                         |> Option.bind ClientPanelData.json
-                         |> Option.bind (ClientJson.field "hits"))
+                         |> Option.bind ClientPanelData.workspace
+                         |> Option.bind (function
+                             | WorkspaceReply.Search page -> Some page.hits
+                             | _ -> None))
                         "saved hits remain visible"
 
                     Expect.equal

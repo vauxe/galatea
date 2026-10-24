@@ -8,6 +8,18 @@
         "resolved": "0.25.0",
         "contentHash": "P+u0uXq1PRVD1Wto9j0JrZHJ8JmmSwJM6ogq6mqX849JRrqcsWmgFR3+oRSy4EmrYwtMfCSgp6D+LWe6yAtvSg=="
       },
+      "Markdig": {
+        "type": "Direct",
+        "requested": "[1.4.0, )",
+        "resolved": "1.4.0",
+        "contentHash": "lLhaiI/mNDTNzgLqnmknhf4LjgTqOAyjx5+GNz0X3AxYMxUhmFppF2WVMdER+SDqwhE5wUF1pzs/cuLwFxs7xA=="
+      },
+      "Wcwidth": {
+        "type": "Direct",
+        "requested": "[4.0.1, )",
+        "resolved": "4.0.1",
+        "contentHash": "PMU8u3pGf9nUkee39KMrB8qqId7u7kyGWaZpOh9E4Mal3xChq+relS/hHQOicGAswyzi7F5DjXjac0mTnRBX8Q=="
+      },
       "YamlDotNet": {
         "type": "Direct",
         "requested": "[18.1.0, )",
@@ -54,33 +66,12 @@
           "SQLitePCLRaw.core": "3.0.5"
         }
       },
-      "galatea.core": {
-        "type": "Project"
-      },
-      "galatea.protocol": {
-        "type": "Project"
-      },
       "galatea.runtime": {
         "type": "Project",
         "dependencies": {
           "FSharp.SystemTextJson": "[1.4.36, )",
-          "Galatea.Core": "[1.0.0, )",
           "Microsoft.Data.Sqlite": "[10.0.12, )",
           "SQLitePCLRaw.bundle_e_sqlite3": "[3.0.5, )"
-        }
-      },
-      "galatea.terminal": {
-        "type": "Project",
-        "dependencies": {
-          "Wcwidth": "[4.0.1, )"
-        }
-      },
-      "galatea.tui": {
-        "type": "Project",
-        "dependencies": {
-          "Galatea.Protocol": "[1.0.0, )",
-          "Galatea.Terminal": "[1.0.0, )",
-          "Markdig": "[1.4.0, )"
         }
       },
       "FSharp.Core": {
@@ -97,12 +88,6 @@
         "dependencies": {
           "FSharp.Core": "4.7.0"
         }
-      },
-      "Markdig": {
-        "type": "CentralTransitive",
-        "requested": "[1.4.0, )",
-        "resolved": "1.4.0",
-        "contentHash": "lLhaiI/mNDTNzgLqnmknhf4LjgTqOAyjx5+GNz0X3AxYMxUhmFppF2WVMdER+SDqwhE5wUF1pzs/cuLwFxs7xA=="
       },
       "Microsoft.Data.Sqlite": {
         "type": "CentralTransitive",
@@ -124,12 +109,6 @@
           "SQLite": "3.53.4",
           "SQLitePCLRaw.config.e_sqlite3": "3.0.5"
         }
-      },
-      "Wcwidth": {
-        "type": "CentralTransitive",
-        "requested": "[4.0.1, )",
-        "resolved": "4.0.1",
-        "contentHash": "PMU8u3pGf9nUkee39KMrB8qqId7u7kyGWaZpOh9E4Mal3xChq+relS/hHQOicGAswyzi7F5DjXjac0mTnRBX8Q=="
       }
     }
   }

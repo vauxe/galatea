@@ -47,7 +47,7 @@ let tests =
                                     readScope = None
                                     writeScope = Some [] } ]
 
-                        let delegateTool = DelegateTool.create limits store [] presets
+                        let delegateTool = DelegateTool.create limits store presets
 
                         let receipt =
                             store.AdmitMessage(
@@ -77,8 +77,7 @@ let tests =
                         let progress = Collections.Concurrent.ConcurrentBag<SessionId>()
 
                         let model =
-                            { adapter = "model"
-                              turn =
+                            { turn =
                                 fun context request cancellation ->
                                     task {
                                         let session = store.Session context.session |> ok |> Option.get
@@ -107,9 +106,7 @@ let tests =
 
                                                     return
                                                         [ yield artifact
-                                                          if
-                                                              (store.Work request.session |> ok |> Option.get).policy = WorkPolicy.ContinueUntilAccepted
-                                                          then
+                                                          if store.Goal request.session |> ok |> Option.isSome then
                                                               yield
                                                                   ModelItem.ToolCall
                                                                       { name = "goal_decide"
@@ -136,7 +133,16 @@ let tests =
                                                                                + "\",\"preset\":\"review\",\"inputs\":\"Selected evidence\",\"write_scope\":[],\"goal\":"
                                                                                + (if name = "A" then "true" else "false")
                                                                                + "}")
-                                                                          |> ok } ]
+                                                                          |> ok }
+                                                          yield
+                                                              ModelItem.ToolCall
+                                                                  { providerCallId = "obsolete-deadline"
+                                                                    name = "delegate"
+                                                                    arguments =
+                                                                      ExactText.tryCreate
+                                                                          4096L
+                                                                          """{"operation":"start","objective":"Invalid child","deadline":"2026-12-01T00:00:00Z"}"""
+                                                                      |> ok } ]
                                                 | None ->
                                                     for item in request.conversation do
                                                         match item with
@@ -144,7 +150,18 @@ let tests =
                                                             progress.Add child
                                                         | _ -> ()
 
-                                                    return [ ModelItem.Text(body "Integrated results.") ]
+                                                    if (progress |> Seq.distinct |> Seq.length) < 2 then
+                                                        return
+                                                            [ ModelItem.ToolCall
+                                                                  { name = "delegate"
+                                                                    providerCallId = "wait-children"
+                                                                    arguments =
+                                                                      ExactText.tryCreate
+                                                                          4096L
+                                                                          """{"operation":"wait","timeout_ms":1000}"""
+                                                                      |> ok } ]
+                                                    else
+                                                        return [ ModelItem.Text(body "Integrated results.") ]
                                             }
 
                                         return
@@ -176,7 +193,6 @@ let tests =
                                   model =
                                     fun binding ->
                                         { model with
-                                            adapter = binding.model
                                             turn =
                                                 fun context request cancellation ->
                                                     Expect.equal
@@ -185,16 +201,16 @@ let tests =
                                                         "dispatch follows the frozen binding"
 
                                                     model.turn context request cancellation }
-                                  compactionModel = None
+
                                   tools = [ delegateTool ]
                                   toolPublication = ToolContracts.publication
                                   prefix = fun _ -> body "instructions"
-                                  presentation = fun _ -> None
+
                                   notify = ignore
                                   clock = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
-                                  attemptTimeout = TimeSpan.FromSeconds 10.
+                                  operationTimeout = TimeSpan.FromSeconds 10.
                                   inlineResultBytes = 4096L
-                                  resultWindow = TimeSpan.Zero
+
                                   limits = ExecutionLimits.defaults }
                             )
 
@@ -206,10 +222,23 @@ let tests =
                             let deadline = DateTime.UtcNow.AddSeconds 5.
 
                             while DateTime.UtcNow < deadline
-                                  && ((store.DeferredResults receipt.session |> ok).Length > 0 || execution.IsBusy) do
+                                  && ((store.PendingChildren receipt.session |> ok).Length > 0 || execution.IsBusy) do
                                 Thread.Sleep 10
 
                             Expect.equal children.Count 2 "both child model requests overlapped"
+
+                            let refused =
+                                store.Observations()
+                                |> ok
+                                |> List.choose (fun observation ->
+                                    match observation.outcome with
+                                    | Some(CallOutcome.Refused problem) -> Some(Content.preview problem.detail)
+                                    | _ -> None)
+
+                            Expect.isTrue
+                                (refused |> List.exists (fun detail -> detail.Contains "deadline"))
+                                "obsolete deadline is rejected without another child"
+
 
                             for child in children do
                                 let binding = (store.Session child |> ok |> Option.get).binding
@@ -237,11 +266,11 @@ let tests =
                             for child in children do
                                 Expect.equal
                                     (store.SessionState child |> ok)
-                                    "ended"
-                                    "natural final response ends an ordinary child"
+                                    "idle"
+                                    "natural final response leaves a reusable child"
 
                             Expect.isEmpty
-                                (store.DeferredResults receipt.session |> ok)
+                                (store.PendingChildren receipt.session |> ok)
                                 "reports were durably delivered"
 
                             let goals =
@@ -251,7 +280,7 @@ let tests =
 
                             Expect.equal
                                 goals.Head.state
-                                WorkState.Completed
+                                GoalState.Completed
                                 "delegated goal completed through its native decision"
 
                             Expect.isFalse
@@ -265,7 +294,6 @@ let tests =
                             with :? OperationCanceledException ->
                                 ()
 
-                            execution.Drain().GetAwaiter().GetResult()
                     finally
                         if Directory.Exists root then
                             Directory.Delete(root, true) ] ]

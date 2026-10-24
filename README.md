@@ -1,9 +1,11 @@
 # Galatea
 
-Galatea is a single-user AI agent that runs on your machine and uses tools to complete tasks.
-It saves conversations and action history so it can recover work after a restart.
+Galatea is a local model harness for conversations, tools, and continued tasks.
+It saves conversation and action history for inspection and recovery.
 The execution loop records native model tool calls and their results.
-[Implementation status](docs/status.md) lists verified capabilities and deployment limits.
+[Architecture](ARCHITECTURE.md) defines the target design.
+[Implementation status](docs/status.md) lists current capabilities, deployment limits, and the design transition.
+The quick start and operational guides describe the running code.
 
 ## Quick start
 
@@ -31,6 +33,10 @@ Ctrl+C closes an open picker or Settings.
 In the conversation, Ctrl+C interrupts execution, clears idle input, or exits from an empty composer.
 Unsent references prevent keyboard exit. The `/quit` command leaves the client.
 
+Status shows Standalone or Shared. The Quit description states whether exit stops Runtime or only disconnects this client.
+Use `/quit-agent` to stop the connected host and all its Sessions.
+Unfinished Goals remain saved for explicit resume after restart.
+
 Use `/sessions` to open an existing conversation.
 Use `/clear` to start a new conversation.
 Enter `/` to find other actions.
@@ -41,16 +47,21 @@ In Shell mode, Ctrl+C cancels the command.
 To return to message mode, press Esc or press Backspace on an empty command.
 The displayed sharing choice controls whether the captured result enters the model context.
 
-The client connects to the shared backend or starts it automatically.
-Closing the client does not cancel work that the backend has accepted.
-For scripts, pipe plain text or JSONL requests into `open`.
-It emits responses and events as JSONL, then waits for pending request responses before exit.
+Default launch runs Runtime and its client in one foreground process.
+Closing this client stops its Runtime.
+For standalone scripts, pipe plain text or JSONL requests into the default command.
+After EOF, it emits JSONL until accepted work completes or requires further input, resources, or recovery.
+Incomplete work produces a nonzero exit status.
+
 JSONL requests that create a conversation must include an absolute `workdir`.
-The [client protocol](docs/client.md) defines these interfaces.
+The [operations guide](docs/operations.md) describes executable commands.
 
 Use `dotnet run --project src/Galatea.App -- serve` to run the backend in the foreground.
-With `serve --idle-exit`, the backend can stop when idle.
-The [client protocol](docs/client.md#startup-and-reconnect) defines the idle-exit conditions.
+Use `dotnet run --project src/Galatea.App -- open` to attach a terminal client or a script to that host.
+Closing an attached client leaves the shared host running.
+Attached scripts wait for pending request responses before exit.
+`open` requires a running host; it never starts one.
+The obsolete `--idle-exit` and `--detach` flags are rejected.
 
 A Session is a conversation with its own history and permissions.
 New local Sessions use the client's current directory for file tools by default.
@@ -74,9 +85,9 @@ Add preferences or a fictional role to the optional user-level `AGENTS.md`.
   [terminal interactions](docs/terminal-client.md),
   [client architecture](docs/client-architecture.md),
   [client testing and acceptance](docs/client-acceptance.md).
-- Source navigation: [Core](src/Galatea.Core/README.md),
+- Source navigation: [Core](src/Galatea.Runtime/Core/README.md),
   [Runtime](src/Galatea.Runtime/README.md), [App](src/Galatea.App/README.md),
-  [Protocol](src/Galatea.Protocol/README.md), [Terminal](src/Galatea.Terminal/README.md),
-  [Tui](src/Galatea.Tui/README.md).
+  [Protocol](src/Galatea.App/Protocol/README.md), [Terminal](src/Galatea.App/Terminal/README.md),
+  [Tui](src/Galatea.App/Tui/README.md).
 
 Contributing: [workflow and checks](AGENTS.md), [contribution guide](CONTRIBUTING.md).

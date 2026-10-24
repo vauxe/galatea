@@ -82,12 +82,6 @@ let ``activation verifies one exact shell sandbox and its policy`` () =
               "printf ok" ]
             "execution passes values as separate CLI arguments"
 
-        Expect.isFalse
-            (String.IsNullOrWhiteSpace(
-                binding |> DockerSandbox.fingerprint
-
-            ))
-            "the verified binding has one frozen fingerprint"
     finally
         Directory.Delete(root, true)
 
@@ -197,7 +191,9 @@ let ``policy object order does not change sandbox identity`` () =
     let root, agent, workspace, cli = environment ()
 
     try
-        let activate policy =
+        let mutable policy = """{"network":{"allow":true},"rules":[]}"""
+
+        let activate () =
             let runner _ arguments =
                 match arguments with
                 | [ "version" ] ->
@@ -227,12 +223,10 @@ let ``policy object order does not change sandbox identity`` () =
                   name = "galatea-work"
                   workspace = workspace }
             |> requireOk "sandbox activation"
-            |> DockerSandbox.fingerprint
 
-        Expect.equal
-            (activate "{\"network\":{\"allow\":true},\"rules\":[]}")
-            (activate "{\"rules\":[],\"network\":{\"allow\":true}}")
-            "JSON property order is not sandbox authority"
+        let binding = activate ()
+        policy <- """{"rules":[],"network":{"allow":true}}"""
+        Expect.isOk (DockerSandbox.validatePolicy binding) "JSON property order does not change effective authority"
     finally
         Directory.Delete(root, true)
 
@@ -290,7 +284,7 @@ let ``policy drift invalidates an activated sandbox`` () =
         Expect.equal
             (DockerSandbox.validatePolicy binding)
             (Error DockerSandboxFailure.BindingMismatch)
-            "a later command cannot use a different policy under the activated fingerprint"
+            "a later command cannot use a different policy under the activated policy"
 
         Expect.isError
             (ShellAuthority.plan workspace "printf denied" authority)

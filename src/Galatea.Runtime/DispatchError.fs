@@ -12,7 +12,7 @@ module internal DispatchError =
     let message =
         function
         | DispatchError.StaleRequest -> "Request context changed before dispatch."
-        | DispatchError.BudgetInsufficient -> "Token budget cannot cover the next Attempt."
+        | DispatchError.BudgetInsufficient -> "Token budget cannot cover the next CallObservation."
         | DispatchError.Rejected detail -> detail
 
 type internal DispatchException(error) =

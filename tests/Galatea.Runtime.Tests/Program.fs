@@ -19,11 +19,10 @@ let main argv =
                   NativeTests.tests
                   SchedulingTests.tests
                   ContentTests.tests
-                  RecallTests.tests
+                  HistoryTests.tests
                   CompactionTests.tests
                   RetentionTests.tests
                   BackupTests.tests
-                  DeferredTests.tests
                   DelegationTests.tests
                   GoalTests.tests
                   GoalLoopTests.tests

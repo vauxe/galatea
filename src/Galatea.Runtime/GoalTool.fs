@@ -11,13 +11,12 @@ module internal GoalTool =
     let declaration =
         ToolDeclaration.create
             toolName
-            "Wait, complete, or fail the authorized goal. Call this as the only tool in its response. Otherwise continue working with ordinary tools. For wait, reason explains the needed input or work and calls lists pending Call IDs; use an empty list when waiting for new input. Complete when the work is done: Runtime then runs every required check on the current state and completes the goal only if all pass. Never change the objective or required checks. Call check for feedback while working, or status to inspect checks and unfinished Calls."
+            "Record waiting, completion, or failure for the authorized goal. Use this as the response's only tool. Give a reason; optionally cite retained invocation IDs in observations. Waiting suspends automatic continuation until guidance, a child notification, or resume. Completion records your judgment; select tests and reviews with ordinary tools before deciding. This tool cannot change the objective."
             (ExactText.tryCreate
                 65_536L
-                """{"type":"object","properties":{"action":{"type":"string","enum":["wait","complete","fail"]},"reason":{"type":"string"},"calls":{"type":"array","items":{"type":"string"}}},"required":["action","reason"],"additionalProperties":false}"""
+                """{"type":"object","properties":{"action":{"type":"string","enum":["wait","complete","fail"]},"reason":{"type":"string"},"observations":{"type":"array","items":{"type":"string"}}},"required":["action","reason"],"additionalProperties":false}"""
              |> Result.defaultWith (fun error -> invalidOp (string error)))
 
-    let fingerprint = declaration.contractKey
 
     let private require =
         function
@@ -61,14 +60,7 @@ module internal GoalTool =
             distinctFields root
             let action = root.GetProperty "action" |> string
 
-            let extra =
-                match action with
-                | "wait" -> [ "calls" ]
-                | "complete" -> []
-                | "fail" -> []
-                | _ -> invalidOp "Unknown goal action."
-
-            let fields = set ([ "action"; "reason" ] @ extra)
+            let fields = set [ "action"; "reason"; "observations" ]
 
             for field in root.EnumerateObject() do
                 if not (Set.contains field.Name fields) then
@@ -87,12 +79,17 @@ module internal GoalTool =
 
             let selected =
                 match action with
-                | "wait" -> GoalAction.Wait(calls "calls")
+                | "wait" -> GoalAction.Wait
                 | "complete" -> GoalAction.Complete
-                | _ -> GoalAction.Fail
+                | "fail" -> GoalAction.Fail
+                | _ -> invalidOp "Unknown goal action."
 
             Ok
                 { action = selected
-                  reason = text "reason" }
+                  reason = text "reason"
+                  observations =
+                    match root.TryGetProperty "observations" with
+                    | true, _ -> calls "observations" |> List.distinct
+                    | _ -> [] }
         with failure ->
             Error failure.Message

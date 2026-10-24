@@ -24,30 +24,6 @@ module internal ClientWorkspace =
           conflicted: bool
           renamed_from: string option }
 
-    let private result value = JsonSerializer.SerializeToElement value
-
-    let private optional (name: string) (request: JsonElement) =
-        match request.TryGetProperty name with
-        | true, value when value.ValueKind <> JsonValueKind.Null -> Some value
-        | _ -> None
-
-    let private string name fallback request =
-        optional name request
-        |> Option.bind (fun value -> value.GetString() |> Option.ofObj)
-        |> Option.defaultValue fallback
-
-    let private integer name fallback request =
-        optional name request |> Option.map _.GetInt32() |> Option.defaultValue fallback
-
-    let private longInteger name fallback request =
-        optional name request |> Option.map _.GetInt64() |> Option.defaultValue fallback
-
-    let private boolean name fallback request =
-        optional name request
-        |> Option.map _.GetBoolean()
-        |> Option.defaultValue fallback
-
-
     let private resolve authority workdir scopes path =
         let full =
             LocalFilePath.resolve FileTools.limits authority workdir path
@@ -511,108 +487,32 @@ module internal ClientWorkspace =
             None, false, true
 
     let private captured limits (store: Store) authority workdir reads request =
-        match optional "path" request, optional "text" request with
-        | Some _, Some _ -> invalidOp "Capture must select a file range or supplied text."
-        | None, None -> invalidOp "Capture requires path or text."
-        | None, Some selected ->
-            if selected.ValueKind <> JsonValueKind.String then
-                invalidOp "Capture text must be a string."
-
-            let text =
-                selected.GetString()
-                |> Option.ofObj
-                |> Option.defaultWith (fun () -> invalidOp "Capture text is missing.")
-
+        match request with
+        | WorkspaceAction.CaptureText(text, source) ->
             let bytes = Utf8.encode text
 
             if bytes.Length = 0 || int64 bytes.Length > limits.maxReferencedBytes then
                 invalidOp "Selected text is empty or exceeds the content byte limit."
 
-            let source =
-                optional "source" request
-                |> Option.defaultWith (fun () -> invalidOp "Text capture requires source metadata.")
-
-            if
-                source.ValueKind <> JsonValueKind.Object
-                || Utf8.byteCount (source.GetRawText()) > 4096
-            then
-                invalidOp "Capture source must be a bounded object."
-
-            for field in source.EnumerateObject() do
-                if
-                    not (
-                        List.contains
-                            field.Name
-                            [ "kind"
-                              "id"
-                              "version"
-                              "base"
-                              "target"
-                              "path"
-                              "range_start"
-                              "range_end" ]
-                    )
-                then
-                    invalidOp "Unknown capture source field."
-
-                if List.contains field.Name [ "range_start"; "range_end" ] then
-                    if field.Value.ValueKind <> JsonValueKind.Number || field.Value.GetInt64() < 0L then
-                        invalidOp "Capture range must be nonnegative."
-                elif
-                    field.Value.ValueKind <> JsonValueKind.String
-                    || Utf8.byteCount (field.Value.GetString() |> Option.ofObj |> Option.defaultValue "") > 4096
-                then
-                    invalidOp "Capture source fields must be bounded text."
-
-            let requiredSource name =
-                match source.TryGetProperty(name: string) with
-                | true, value when value.ValueKind = JsonValueKind.String ->
-                    let text = value.GetString() |> Option.ofObj |> Option.defaultValue ""
-
-                    if String.IsNullOrWhiteSpace text || Utf8.byteCount text > 256 then
-                        invalidOp ("Invalid capture source " + name + ".")
-
-                    text
-                | _ -> invalidOp ("Missing capture source " + name + ".")
-
-            let kind = requiredSource "kind"
-
-            if not (List.contains kind [ "diff"; "message"; "log"; "text" ]) then
-                invalidOp "Unknown capture source kind."
-
-            requiredSource "id" |> ignore
-
-            let version =
-                match source.TryGetProperty "version" with
-                | true, _ -> Some(requiredSource "version")
-                | _ -> None
-
-            if kind = "diff" then
-                requiredSource "base" |> ignore
-                requiredSource "target" |> ignore
-
             let reference =
                 store.RetainContent(limits.maxReferencedBytes, "text/plain; charset=utf-8", None, bytes)
                 |> Failures.require
 
-            let preview, previewTruncated, previewUnavailable = capturePreview bytes
+            let preview, previewTruncated, _ = capturePreview bytes
 
-            result
-                {| digest = ContentDigest.toText (ExactContentRef.digest reference)
-                   media_type = ExactContentRef.mediaType reference
-                   byte_length = ExactContentRef.byteLength reference
-                   preview = preview
-                   preview_truncated = previewTruncated
-                   preview_unavailable = previewUnavailable
-                   source = source
-                   source_version = version
-                   source_verified = false |}
-        | Some _, None ->
-            let path = resolve authority workdir reads (string "path" "." request)
-            let offset = int64 (integer "offset" 0 request)
+            WorkspaceReply.Capture
+                { token = ""
+                  digest = ContentDigest.toText (ExactContentRef.digest reference)
+                  media_type = ExactContentRef.mediaType reference
+                  byte_length = ExactContentRef.byteLength reference
+                  preview = preview
+                  preview_truncated = previewTruncated
+                  origin = CaptureOrigin.Text source }
+        | WorkspaceAction.CaptureFile(path, offset, maximum, expected) ->
+            let path = resolve authority workdir reads path
 
             let maximum =
-                integer "maximum_bytes" (int (min limits.maxReferencedBytes 262_144L)) request
+                maximum |> Option.defaultValue (int (min limits.maxReferencedBytes 262_144L))
 
             if maximum < 1 || int64 maximum > limits.maxReferencedBytes then
                 invalidOp "Capture exceeds the content byte limit."
@@ -632,9 +532,8 @@ module internal ClientWorkspace =
 
             let bytes = LocalOpen.bytes opened
             let version = ContentDigest.toText (LocalOpen.digest opened)
-            let expected = string "expected_version" "" request
 
-            if expected <> "" && expected <> version then
+            if expected |> Option.exists ((<>) version) then
                 invalidOp "The selected file changed since preview; refresh before capture."
 
             let media = LocalOpen.mediaType opened
@@ -643,20 +542,18 @@ module internal ClientWorkspace =
                 store.RetainContent(limits.maxReferencedBytes, media, None, bytes)
                 |> Failures.require
 
-            let preview, previewTruncated, previewUnavailable = capturePreview bytes
+            let preview, previewTruncated, _ = capturePreview bytes
 
-            result
-                {| digest = ContentDigest.toText (ExactContentRef.digest reference)
-                   media_type = ExactContentRef.mediaType reference
-                   byte_length = ExactContentRef.byteLength reference
-                   preview = preview
-                   preview_truncated = previewTruncated
-                   preview_unavailable = previewUnavailable
-                   path = path
-                   range_start = LocalOpen.rangeStart opened
-                   range_end = LocalOpen.rangeEnd opened
-                   source_version = version
-                   source_verified = true |}
+            WorkspaceReply.Capture
+                { token = ""
+                  digest = ContentDigest.toText (ExactContentRef.digest reference)
+                  media_type = ExactContentRef.mediaType reference
+                  byte_length = ExactContentRef.byteLength reference
+                  preview = preview
+                  preview_truncated = previewTruncated
+                  origin = CaptureOrigin.File(path, LocalOpen.rangeStart opened, LocalOpen.rangeEnd opened) }
+
+        | _ -> invalidOp "Expected a capture operation."
 
     /// Digest strings here must have been redeemed from host-issued capture
     /// tokens. This only assembles already retained bytes into message content.
@@ -732,30 +629,20 @@ module internal ClientWorkspace =
         workdir
         readScope
         writeScope
-        (operation: WorkspaceOperation)
-        (request: JsonElement)
+        (request: WorkspaceAction)
         (cancellation: CancellationToken)
         =
         try
-            if request.ValueKind <> JsonValueKind.Object then
-                invalidOp "Workspace request must be an object."
-
-            let path = string "path" "." request
-
             let output =
-                match operation with
-                | WorkspaceOperation.List ->
+                match request with
+                | WorkspaceAction.List(path, cursor, pageSize, showIgnored) ->
+                    if pageSize < 1 || pageSize > 128 then
+                        invalidOp "Directory page size must be 1 to 128."
+
                     let directory = resolve authority workdir readScope path
 
                     if not (Directory.Exists directory) then
                         invalidOp "Directory does not exist."
-
-                    let pageSize = integer "page_size" 128 request
-
-                    if pageSize < 1 || pageSize > 128 then
-                        invalidOp "Directory page size must be 1 to 128."
-
-                    let showIgnored = boolean "show_ignored" false request
 
                     let discovered =
                         Directory.EnumerateFileSystemEntries directory
@@ -814,14 +701,9 @@ module internal ClientWorkspace =
                         hash.GetHashAndReset() |> Convert.ToHexString |> _.ToLowerInvariant()
 
                     let after =
-                        match optional "cursor" request with
-                        | Some cursor when cursor.ValueKind = JsonValueKind.String ->
-                            cursor.GetString()
-                            |> Option.ofObj
-                            |> Option.defaultWith (fun () -> invalidOp "Invalid directory cursor.")
-                            |> decodeCursor directory fingerprint showIgnored
-                        | Some _ -> invalidOp "Invalid directory cursor."
-                        | None -> 0
+                        cursor
+                        |> Option.map (decodeCursor directory fingerprint showIgnored)
+                        |> Option.defaultValue 0
 
                     if after > visible.Length then
                         invalidOp "Invalid directory cursor."
@@ -852,40 +734,34 @@ module internal ClientWorkspace =
                                     None
                                 else
                                     Some
-                                        {| staged =
+                                        { staged =
                                             related
                                             |> Array.exists (fun change -> change.index <> " " && not change.untracked)
-                                           unstaged =
+                                          unstaged =
                                             related
                                             |> Array.exists (fun change ->
                                                 change.worktree <> " " && not change.untracked)
-                                           untracked = related |> Array.exists _.untracked
-                                           conflicted = related |> Array.exists _.conflicted |}
+                                          untracked = related |> Array.exists _.untracked
+                                          conflicted = related |> Array.exists _.conflicted }
 
-                            {| name = Path.GetFileName entry
-                               path = entry
-                               directory = isDirectory
-                               link = attributes.HasFlag FileAttributes.ReparsePoint
-                               git = status |})
+                            { name = Path.GetFileName entry |> nonNull
+                              path = entry
+                              directory = isDirectory
+                              link = attributes.HasFlag FileAttributes.ReparsePoint
+                              git = status })
 
-                    result
-                        {| path = directory
-                           items = items
-                           cursor = cursor
-                           complete = cursor.IsNone
-                           repository = repository |}
-                | WorkspaceOperation.Search ->
+                    WorkspaceReply.List
+                        { path = directory
+                          items = Array.toList items
+                          cursor = cursor
+                          repository = repository }
+                | WorkspaceAction.Search(path, query, mode, continuation, pageSize) ->
                     let directory = resolve authority workdir readScope path
 
                     let mode =
-                        if string "mode" "paths" request = "text" then
-                            LocalSearchMode.Text
-                        else
-                            LocalSearchMode.Paths
-
-                    let continuation =
-                        optional "continuation" request
-                        |> Option.bind (fun value -> value.GetString() |> Option.ofObj)
+                        match mode with
+                        | WorkspaceSearchMode.Text -> LocalSearchMode.Text
+                        | WorkspaceSearchMode.Paths -> LocalSearchMode.Paths
 
                     let page =
                         LocalFileSearch.search
@@ -894,43 +770,43 @@ module internal ClientWorkspace =
                             workdir
                             { path = directory
                               mode = mode
-                              query = string "query" "" request
+                              query = query
                               continuation = continuation
-                              pageSize = integer "page_size" 50 request }
+                              pageSize = pageSize }
                             cancellation
                         |> Failures.require
 
                     let hits =
                         LocalSearchPage.hits page
                         |> List.map (fun hit ->
-                            {| path = LocalSearchHit.path hit
-                               kind = sprintf "%A" (LocalSearchHit.kind hit)
-                               line = LocalSearchHit.line hit
-                               column = LocalSearchHit.byteColumn hit
-                               preview = LocalSearchHit.preview hit
-                               preview_truncated = LocalSearchHit.previewTruncated hit |})
+                            { path = LocalSearchHit.path hit
+                              kind = sprintf "%A" (LocalSearchHit.kind hit)
+                              line = LocalSearchHit.line hit |> Option.map int64
+                              column = LocalSearchHit.byteColumn hit
+                              preview = LocalSearchHit.preview hit
+                              preview_truncated = LocalSearchHit.previewTruncated hit })
 
-                    result
-                        {| hits = hits
-                           continuation = LocalSearchPage.continuation page
-                           complete = LocalSearchPage.complete page
-                           skipped_excluded = LocalSearchPage.skippedExcluded page
-                           skipped_links = LocalSearchPage.skippedLinks page
-                           skipped_binary = LocalSearchPage.skippedBinary page
-                           skipped_oversized = LocalSearchPage.skippedOversized page |}
-                | WorkspaceOperation.Preview ->
+                    WorkspaceReply.Search
+                        { hits = hits
+                          continuation = LocalSearchPage.continuation page
+                          skipped_excluded = int64 (LocalSearchPage.skippedExcluded page)
+                          skipped_links = int64 (LocalSearchPage.skippedLinks page)
+                          skipped_binary = int64 (LocalSearchPage.skippedBinary page)
+                          skipped_oversized = int64 (LocalSearchPage.skippedOversized page) }
+                | WorkspaceAction.Preview(path, position, maximum) ->
                     let full = resolve authority workdir readScope path
-                    let requestedLine = optional "line" request |> Option.map _.GetInt32()
 
-                    if requestedLine.IsSome && (optional "offset" request).IsSome then
-                        invalidOp "Choose either a preview line or byte offset."
+                    let requestedLine =
+                        match position with
+                        | PreviewPosition.Line line -> Some line
+                        | PreviewPosition.Offset _ -> None
 
                     let before = requestedLine |> Option.map (fun _ -> File.GetLastWriteTimeUtc full)
 
                     let offset, scannedLength =
-                        match requestedLine with
-                        | Some line -> previewLineOffset full line
-                        | None -> int64 (integer "offset" 0 request), None
+                        match position with
+                        | PreviewPosition.Line line -> previewLineOffset full line
+                        | PreviewPosition.Offset offset -> offset, None
 
                     let opened =
                         LocalFileOpen.previewPath
@@ -939,7 +815,7 @@ module internal ClientWorkspace =
                             workdir
                             { path = full
                               offset = offset
-                              maximumBytes = Some(integer "maximum_bytes" 8192 request) }
+                              maximumBytes = Some maximum }
                         |> Failures.require
 
                     if
@@ -948,38 +824,37 @@ module internal ClientWorkspace =
                     then
                         invalidOp "File changed while locating the requested line; refresh preview."
 
-                    result
-                        {| path = full
-                           source_version = ContentDigest.toText (LocalOpen.digest opened)
-                           file_byte_length = LocalOpen.fileByteLength opened
-                           range_start = LocalOpen.rangeStart opened
-                           range_end = LocalOpen.rangeEnd opened
-                           line_start = requestedLine
-                           complete = LocalOpen.complete opened
-                           text = LocalOpen.text opened
-                           media_type = LocalOpen.mediaType opened |}
-                | WorkspaceOperation.GitStatus ->
+                    WorkspaceReply.Preview
+                        { path = full
+                          version = ContentDigest.toText (LocalOpen.digest opened)
+                          totalBytes = LocalOpen.fileByteLength opened
+                          rangeStart = LocalOpen.rangeStart opened
+                          rangeEnd = LocalOpen.rangeEnd opened
+                          lineStart = requestedLine |> Option.map int64
+                          text = LocalOpen.text opened
+                          mediaType = Some(LocalOpen.mediaType opened)
+                          comparison = None }
+                | WorkspaceAction.GitStatus(path, cursor, pageSize) ->
+                    if pageSize < 1 || pageSize > 128 then
+                        invalidOp "Git status page size must be 1 to 128."
+
                     let directory = resolve authority workdir readScope path
 
                     if not (Directory.Exists directory) then
                         invalidOp "Directory does not exist."
 
                     let root = gitRoot cancellation authority directory
-                    let pageSize = integer "page_size" 50 request
 
-                    if pageSize < 1 || pageSize > 128 then
-                        invalidOp "Git status page size must be 1 to 128."
-
-                    let entries =
+                    let entries: GitStatusEntry array =
                         statusEntries cancellation authority root directory readScope
                         |> Array.sortBy (fun change -> change.path, change.index, change.worktree)
                         |> Array.map (fun change ->
-                            {| path = change.path
-                               index = change.index
-                               worktree = change.worktree
-                               untracked = change.untracked
-                               conflicted = change.conflicted
-                               renamed_from = change.renamed_from |})
+                            { path = change.path
+                              index = change.index
+                              worktree = change.worktree
+                              untracked = change.untracked
+                              conflicted = change.conflicted
+                              renamed_from = change.renamed_from })
 
                     let version =
                         entries
@@ -988,14 +863,9 @@ module internal ClientWorkspace =
                         |> ContentDigest.toText
 
                     let after =
-                        match optional "cursor" request with
-                        | Some cursor when cursor.ValueKind = JsonValueKind.String ->
-                            cursor.GetString()
-                            |> Option.ofObj
-                            |> Option.defaultWith (fun () -> invalidOp "Invalid Git status cursor.")
-                            |> decodeStatusCursor directory root version
-                        | Some _ -> invalidOp "Invalid Git status cursor."
-                        | None -> 0
+                        cursor
+                        |> Option.map (decodeStatusCursor directory root version)
+                        |> Option.defaultValue 0
 
                     if after > entries.Length then
                         invalidOp "Invalid Git status cursor."
@@ -1025,14 +895,16 @@ module internal ClientWorkspace =
                         else
                             None
 
-                    result
-                        {| repository = root
-                           entries = page
-                           cursor = cursor
-                           complete = cursor.IsNone
-                           total_entries = entries.Length
-                           source_version = version |}
-                | WorkspaceOperation.GitDiff ->
+                    WorkspaceReply.GitStatus
+                        { repository = root
+                          entries = Array.toList page
+                          cursor = cursor
+                          total_entries = int64 entries.Length
+                          source_version = version }
+                | WorkspaceAction.GitDiff(path, staged, offset, maximum, expected) ->
+                    if offset > 0L && (expected |> Option.forall String.IsNullOrEmpty) then
+                        invalidOp "Diff continuation requires expected_version."
+
                     let full = resolve authority workdir readScope path
 
                     if Directory.Exists full then
@@ -1040,7 +912,6 @@ module internal ClientWorkspace =
 
                     let root = gitRoot cancellation authority workdir
                     let relative = Path.GetRelativePath(root, full)
-                    let staged = boolean "staged" false request
 
                     let tracked =
                         git cancellation root [ "ls-files"; "--cached"; "--"; literalPathspec relative ]
@@ -1079,28 +950,25 @@ module internal ClientWorkspace =
 
                     let bytes = Utf8.encode diff
                     let version = ContentDigest.compute bytes |> ContentDigest.toText
-                    let offset = longInteger "offset" 0L request
-                    let expected = string "expected_version" "" request
 
-                    if offset > 0L && expected = "" then
-                        invalidOp "Diff continuation requires expected_version."
-
-                    if expected <> "" && expected <> version then
+                    if expected |> Option.exists ((<>) version) then
                         invalidOp "Diff changed; refresh its first page."
 
-                    let page, ending = diffPage bytes offset (integer "maximum_bytes" 65_536 request)
+                    let page, ending = diffPage bytes offset maximum
 
-                    result
-                        {| repository = root
-                           path = full
-                           comparison = comparison
-                           diff = page
-                           range_start = offset
-                           range_end = ending
-                           total_bytes = bytes.LongLength
-                           source_version = version
-                           complete = ending = bytes.LongLength |}
-                | WorkspaceOperation.Mkdir ->
+                    WorkspaceReply.GitDiff(
+                        root,
+                        { path = full
+                          comparison = Some comparison
+                          text = Some page
+                          rangeStart = offset
+                          rangeEnd = ending
+                          totalBytes = bytes.LongLength
+                          version = version
+                          mediaType = None
+                          lineStart = None }
+                    )
+                | WorkspaceAction.Mkdir path ->
                     let full = resolve authority workdir writeScope path
 
                     let mutable parent = Path.GetDirectoryName full |> Option.ofObj
@@ -1115,8 +983,9 @@ module internal ClientWorkspace =
 
                     let existed = Directory.Exists full
                     Directory.CreateDirectory full |> ignore
-                    result {| path = full; created = not existed |}
-                | WorkspaceOperation.Capture -> captured limits store authority workdir readScope request
+                    WorkspaceReply.Mkdir(full, not existed)
+                | WorkspaceAction.CaptureFile _
+                | WorkspaceAction.CaptureText _ -> captured limits store authority workdir readScope request
 
             Ok output
         with

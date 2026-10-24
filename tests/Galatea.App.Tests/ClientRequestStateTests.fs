@@ -33,9 +33,9 @@ let tests =
                         ClientJson.objectValue [ "items", System.Text.Json.JsonSerializer.SerializeToElement [||] ]
 
                     for notification in
-                        [ Notification.Query("settings", id, data)
+                        [ Notification.Capabilities(id, QueryResponseFixtures.capabilities "s")
                           Notification.Accepted(id, "unexpected-session", "unexpected-input", 1L)
-                          Notification.Query("workspace", "another-id", data) ] do
+                          WorkspaceResponseFixtures.forRequest ("another-id") None (data) ] do
                         for update in [ ClientState.update; ClientTransition.update 100 30 ] do
                             let after, effects = update (ClientEvent.Received notification) waiting
                             Expect.isTrue (after.pending.ContainsKey id) "request remains pending"
@@ -44,7 +44,9 @@ let tests =
                             Expect.isEmpty effects "no effects follow a mismatched response"
 
                     let completed, _ =
-                        ClientState.update (ClientEvent.Received(Notification.Query("workspace", id, data))) waiting
+                        ClientState.update
+                            (ClientEvent.Received(WorkspaceResponseFixtures.forRequest (id) None (data)))
+                            waiting
 
                     Expect.isFalse (completed.pending.ContainsKey id) "matching response completes the request"
 

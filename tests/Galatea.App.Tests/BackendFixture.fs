@@ -19,17 +19,16 @@ module internal RequestFixtures =
 
     let (|WorkspaceRequest|_|) =
         function
-        | Request.Execute(id, RequestOperation.Workspace _, _) as request -> Some(id, wireBody request)
+        | Request.Workspace(id, _) as request -> Some(id, wireBody request)
         | _ -> None
 
     let (|SettingsRequest|_|) =
         function
-        | Request.Execute(id, RequestOperation.Settings _, _) as request -> Some(id, wireBody request)
+        | Request.Settings(id, _) as request -> Some(id, wireBody request)
         | _ -> None
 
-    let (|RecallRequest|_|) =
+    let (|HistoryRequest|_|) =
         function
-        | Request.Execute(id, RequestOperation.Recall, _)
         | Request.ReadHistory(id, _) as request -> Some(id, wireBody request)
         | _ -> None
 
@@ -43,12 +42,13 @@ module internal BackendFixture =
 
         { new ClientTransport with
             member _.Instance = instance
+            member _.Mode = HostMode.Standalone
             member _.PublicationGate = gate
 
             member _.Publish notification =
                 lock gate (fun () -> writer.Send(NotificationLine.encode notification))
 
-            member _.Run(handlers, _, cancellation) =
+            member _.Run(handlers, cancellation) =
                 task {
                     use reading =
                         CancellationTokenSource.CreateLinkedTokenSource(cancellation, writer.Cancellation)
@@ -95,8 +95,7 @@ module internal BackendFixture =
 
     let run directory input output cancellation =
         task {
-            let! result =
-                AgentHost.withTransport directory false (fun _ -> stdio input output cancellation) cancellation
+            let! result = AgentHost.withTransport directory (fun _ -> stdio input output cancellation) cancellation
 
             return
                 result

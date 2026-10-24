@@ -203,7 +203,7 @@ let private startClient repository agentDirectory (environmentOverrides: Map<str
                         |> List.map (fun (key, value) -> key + "=" + value)
 
                     use arguments =
-                        new CStringVector([ "dotnet"; typeof<HostConfiguration>.Assembly.Location ])
+                        new CStringVector([ "dotnet"; typeof<HostConfiguration>.Assembly.Location; "open" ])
 
                     use variables = new CStringVector(environment)
                     let mutable pid = 0
@@ -283,9 +283,17 @@ type private PtyBackend(directory: string) =
                 elif context.Request.HttpMethod = "GET" && path = "/events" then
                     context.Response.ContentType <- "application/x-ndjson"
                     context.Response.SendChunked <- true
-                    events.TrySetResult context.Response |> ignore
-                    context.Response.OutputStream.WriteByte 10uy
+
+                    let host =
+                        Protocol.encode (
+                            Notification.Host
+                                { instance = "00112233445566778899aabbccddeeff"
+                                  mode = HostMode.Shared }
+                        )
+
+                    context.Response.OutputStream.Write(Encoding.UTF8.GetBytes(host + "\n"))
                     context.Response.OutputStream.Flush()
+                    events.TrySetResult context.Response |> ignore
                 elif context.Request.HttpMethod = "POST" && path = "/request" then
                     use reader = new StreamReader(context.Request.InputStream)
                     let! packet = reader.ReadToEndAsync()
@@ -363,11 +371,12 @@ type private PtyBackend(directory: string) =
         while draining do
             match requests.TryDequeue() with
             | true, request ->
-                Expect.equal (requireText request "kind") "recall" "exit only leaves background history reads"
+                Expect.equal (requireText request "kind") "history" "exit only leaves background history reads"
 
                 this.Emit(
                     JsonSerializer.Serialize
-                        {| kind = "recall"
+                        {| kind = "history"
+                           view = "conversation"
                            id = requireText request "id"
                            items =
                             {| entries = Array.empty<obj>
@@ -501,15 +510,24 @@ let private run () =
             match requireText request "kind" with
             | "settings" ->
                 emit (
-                    "{\"kind\":\"settings\",\"id\":"
-                    + JsonSerializer.Serialize(requireText request "id")
-                    + ",\"items\":{\"effective\":{\"kind\":\"stub\",\"model\":\"fake\",\"reasoning_effort\":null},\"saved\":{\"kind\":\"stub\",\"model\":\"fake\"}}}"
+                    Protocol.encode (
+                        Notification.Settings(
+                            requireText request "id",
+                            { SettingsFixtures.defaults with
+                                saved =
+                                    { SettingsFixtures.defaults.saved with
+                                        model = "fake" }
+                                effective =
+                                    { SettingsFixtures.defaults.effective with
+                                        model = "fake" } }
+                        )
+                    )
                 )
 
                 nextWorkRequest ()
-            | "recall" ->
+            | "history" ->
                 emit (
-                    "{\"kind\":\"recall\",\"id\":"
+                    "{\"kind\":\"history\",\"view\":\"conversation\",\"id\":"
                     + JsonSerializer.Serialize(requireText request "id")
                     + ",\"items\":{\"entries\":[],\"cursor\":null}}"
                 )
@@ -520,7 +538,8 @@ let private run () =
         until
             (fun () ->
                 screen.Contains "Describe what you want to do."
-                && screen.Contains "Message Galatea")
+                && screen.Contains "Message Galatea"
+                && screen.Contains "Shared")
             "initial render"
 
         until
@@ -600,22 +619,36 @@ let private run () =
             + ",\"session\":\"s\",\"input\":\"i\",\"sequence\":1}"
         )
 
+        let snapshot = QueryResponseFixtures.snapshot "s"
+
         emit (
-            "{\"kind\":\"session\",\"instance\":\"00112233445566778899aabbccddeeff\",\"revision\":1,\"session\":\"s\",\"selector\":"
-            + JsonSerializer.Serialize(selected)
-            + ",\"title\":\"Fix login\",\"parent\":null,\"state\":\"working\",\"goal\":null,\"binding\":{\"model\":\"fake\",\"reasoning_effort\":null,\"workdir\":"
-            + JsonSerializer.Serialize(repository)
-            + ",\"tools\":[],\"read_scope\":[],\"write_scope\":[]},\"balance\":null,\"tokens_charged\":0,\"blocked_calls\":[],\"running_calls\":1,\"context\":{\"estimated_tokens\":10,\"window_tokens\":1000}}"
+            Protocol.encode (
+                Notification.Session
+                    { snapshot with
+                        instance = "00112233445566778899aabbccddeeff"
+                        revision = 1L
+                        selector = selected
+                        title = Some "Fix login"
+                        state = "working"
+                        binding =
+                            { snapshot.binding with
+                                model = "fake"
+                                workdir = repository }
+                        running_calls = 1
+                        context =
+                            { estimated_tokens = Some 10L
+                              window_tokens = 1000L } }
+            )
         )
 
         emit
-            "{\"kind\":\"call\",\"session\":\"s\",\"call\":\"turn\",\"target\":\"model\",\"state\":\"running\",\"sequence\":2,\"attempt\":\"a\",\"arguments\":null,\"result\":null,\"problem\":null,\"retry_at\":null}"
+            "{\"kind\":\"call\",\"session\":\"s\",\"call\":\"turn\",\"target\":\"model\",\"state\":\"running\",\"sequence\":2,\"observation\":\"a\",\"arguments\":null,\"result\":null,\"problem\":null}"
 
         let draft = "中文草稿\nsecond line"
         write ("\u001b[200~" + draft + "\u001b[201~")
 
         emit (
-            "{\"kind\":\"delta\",\"session\":\"s\",\"turn\":\"turn\",\"attempt\":\"a\",\"content_kind\":\"text\",\"text\":"
+            "{\"kind\":\"delta\",\"session\":\"s\",\"turn\":\"turn\",\"observation\":\"a\",\"content_kind\":\"text\",\"text\":"
             + JsonSerializer.Serialize(String.concat "\n" [ for n in 1..50 -> $"line-{n}" ] + "\nstream-visible")
             + "}"
         )
@@ -675,7 +708,7 @@ let private run () =
             "pasted newline did not submit a message"
 
         emit
-            "{\"kind\":\"reply\",\"session\":\"s\",\"call\":\"reply\",\"sequence\":3,\"text\":\"committed-answer\",\"turn\":\"turn\",\"attempt\":\"a\"}"
+            "{\"kind\":\"reply\",\"session\":\"s\",\"call\":\"reply\",\"sequence\":3,\"text\":\"committed-answer\",\"turn\":\"turn\",\"observation\":\"a\"}"
 
         // A short completion notification is only a preview. Answer the retained
         // source read before expecting the replacement text in the transcript.
@@ -683,15 +716,15 @@ let private run () =
             let request = nextRequest ()
 
             if
-                requireText request "kind" = "recall"
+                requireText request "kind" = "history"
                 && Galatea.Tui.ClientJson.text "view" request = "record_text"
             then
                 request
             else
-                Expect.equal (requireText request "kind") "recall" "only history reads precede confirmation"
+                Expect.equal (requireText request "kind") "history" "only history reads precede confirmation"
 
                 emit (
-                    "{\"kind\":\"recall\",\"id\":"
+                    "{\"kind\":\"history\",\"view\":\"conversation\",\"id\":"
                     + JsonSerializer.Serialize(requireText request "id")
                     + ",\"items\":{\"entries\":[],\"cursor\":null}}"
                 )
@@ -703,7 +736,8 @@ let private run () =
 
         let response =
             JsonSerializer.Serialize
-                {| kind = "recall"
+                {| kind = "history"
+                   view = "record_text"
                    id = requireText confirmation "id"
                    items =
                     {| entry = Galatea.Tui.ClientJson.text "entry" confirmation
@@ -769,7 +803,7 @@ let private run () =
             write (string character)
 
             emit (
-                $"{{\"kind\":\"delta\",\"session\":\"s\",\"turn\":\"turn2\",\"attempt\":\"b\",\"content_kind\":\"text\",\"text\":\"background-{index}\"}}"
+                $"{{\"kind\":\"delta\",\"session\":\"s\",\"turn\":\"turn2\",\"observation\":\"b\",\"content_kind\":\"text\",\"text\":\"background-{index}\"}}"
             )
 
             pump false
@@ -814,7 +848,7 @@ let private run () =
         Expect.equal (requireText browser "operation") "list" "Files requests a directory listing"
 
         emit (
-            "{\"kind\":\"workspace\",\"id\":"
+            "{\"kind\":\"workspace\",\"operation\":\"list\",\"id\":"
             + JsonSerializer.Serialize(requireText browser "id")
             + ",\"items\":"
             + (WorkspaceResponseFixtures.emptyDirectory repository).GetRawText()
@@ -894,7 +928,7 @@ let private run () =
 
         write "\r"
         shortWait ()
-        Expect.isTrue requests.IsEmpty "restored first draft waits behind the new creation attempt"
+        Expect.isTrue requests.IsEmpty "restored first draft waits behind the new creation observation"
         write "\u0004"
         shortWait ()
         Expect.isNone exitStatus "the client waits for both message admissions before exiting"
@@ -1117,10 +1151,21 @@ let private runKeyboardWorkflow () =
 
         let respond kind id json =
             use document = JsonDocument.Parse(json: string)
-            send (Notification.Query(kind, id, document.RootElement))
+
+            let notification =
+                if kind = "workspace" then
+                    WorkspaceResponseFixtures.forRequest id None document.RootElement
+                else
+                    (if kind = "history" then
+                         HistoryResponseFixtures.notification (id, document.RootElement)
+                     else
+                         QueryResponseFixtures.notification (kind, id, document.RootElement))
+
+            send notification
 
         let settings =
-            """{"version":"v1","effective":{"kind":"stub","model":"fake"},"saved":{"kind":"stub","model":"fake"},"model_choices":["fake","custom-model"],"reasoning_choices":[],"local":{"saved_enabled":true}}"""
+            SettingsFixtures.json
+                """{"version":"v1","effective":{"kind":"stub","model":"fake"},"saved":{"kind":"stub","model":"fake"},"model_choices":["fake","custom-model"],"reasoning_choices":[],"local":{"saved_enabled":true}}"""
 
         let mutable sessionsResponse = ""
 
@@ -1140,8 +1185,8 @@ let private runKeyboardWorkflow () =
                 | "settings" when text "operation" request = "get" ->
                     respond "settings" (text "id" request) settings
                     expectRequest description matches
-                | "recall" ->
-                    respond "recall" (text "id" request) """{"entries":[],"cursor":null}"""
+                | "history" ->
+                    respond "history" (text "id" request) """{"entries":[],"cursor":null}"""
                     expectRequest description matches
                 | "sessions" when sessionsResponse <> "" ->
                     respond "sessions" (text "id" request) sessionsResponse
@@ -1149,7 +1194,10 @@ let private runKeyboardWorkflow () =
                 | _ -> failtestf "Expected %s, got %s. PTY: %s" description (request.GetRawText()) (tail ())
 
         until
-            (fun () -> screen.Contains "Describe what you want to do." && screen.Contains "/ commands")
+            (fun () ->
+                screen.Contains "Describe what you want to do."
+                && screen.Contains "/ commands"
+                && screen.Contains "Shared")
             "initial render"
 
         let startupRows = screen.Rows
@@ -1324,6 +1372,8 @@ let private runKeyboardWorkflow () =
               balance = None
               instance = "00112233445566778899aabbccddeeff"
               revision = 0L
+              history_position = 0L
+              active_calls = []
               tokens_charged = 0L
               blocked_calls = []
               running_calls = 0
@@ -1332,7 +1382,7 @@ let private runKeyboardWorkflow () =
                   window_tokens = 10000L } }
 
         send (Notification.Session snapshot)
-        send (Notification.Reply("workflow-session", "reply-call", 2L, "reply selection marker", None, None))
+        send (Notification.Reply("workflow-session", "reply-call", 2L, "reply selection marker", None))
         until (fun () -> screen.Contains "reply selection marker") "visible reply"
 
         write "/search\r"
@@ -1341,12 +1391,12 @@ let private runKeyboardWorkflow () =
 
         let history =
             expectRequest "conversation search" (fun request ->
-                text "kind" request = "recall" && text "query" request = "selection")
+                text "kind" request = "history" && text "query" request = "selection")
 
         Expect.equal (text "session_id" history) "workflow-session" "search targets current conversation"
 
         respond
-            "recall"
+            "history"
             (text "id" history)
             """{"entries":[{"id":"call:reply-call","label":"Agent","text":"reply selection marker"}],"cursor":null}"""
 
@@ -1363,13 +1413,13 @@ let private runKeyboardWorkflow () =
 
         let copyRead =
             expectRequest "copy retained reply" (fun request ->
-                text "kind" request = "recall" && text "view" request = "record_text")
+                text "kind" request = "history" && text "view" request = "record_text")
 
         Expect.equal (text "session_id" copyRead) "workflow-session" "copy reads current reply"
         Expect.equal (text "field" copyRead) "text" "copy requests exact reply bytes"
 
         respond
-            "recall"
+            "history"
             (text "id" copyRead)
             """{"entry":"call:reply-call","field":"text","range_start":0,"range_end":22,"total_bytes":22,"complete":true,"text":"reply selection marker"}"""
 
@@ -1426,6 +1476,7 @@ let private runKeyboardWorkflow () =
         let diffBody =
             JsonSerializer.Serialize
                 {| path = referenceFile
+                   repository = workspace
                    comparison = "index to working tree"
                    diff = diffText
                    range_start = 0
@@ -1503,33 +1554,21 @@ let private runKeyboardWorkflow () =
             expectRequest "session list" (fun request -> text "kind" request = "sessions")
 
         let sessionsBody =
-            JsonSerializer.Serialize
-                {| entries =
-                    [| {| session = "workflow-session"
-                          instance = "00112233445566778899aabbccddeeff"
-                          revision = 1L
-                          selector = selector
-                          title = "Root analysis"
-                          preview = ""
-                          parent = ""
-                          state = "idle"
-                          activity = "Idle"
-                          priority = 2
-                          last_activity = 2
-                          binding = {| workdir = workspace |} |}
-                       {| session = "child-id"
-                          instance = "00112233445566778899aabbccddeeff"
-                          revision = 1L
-                          selector = "child"
-                          title = "Child analysis"
-                          preview = ""
-                          parent = "workflow-session"
-                          state = "idle"
-                          activity = "Idle"
-                          priority = 2
-                          last_activity = 3
-                          binding = {| workdir = workspace |} |} |]
-                   cursor = "" |}
+            SessionPage.encode
+                { entries =
+                    [ { snapshot =
+                          { snapshot with
+                              title = Some "Root analysis"
+                              revision = 1L }
+                        activity = "Idle"
+                        priority = 2L
+                        last_activity = 2L }
+                      { snapshot = { child with revision = 1L }
+                        activity = "Idle"
+                        priority = 2L
+                        last_activity = 3L } ]
+                  cursor = None }
+            |> fun page -> page.GetRawText()
 
         sessionsResponse <- sessionsBody
         respond "sessions" (text "id" sessionList) sessionsBody
@@ -1559,9 +1598,9 @@ let private runKeyboardWorkflow () =
 
         let childHistory =
             expectRequest "child history" (fun request ->
-                text "kind" request = "recall" && text "session_id" request = "child-id")
+                text "kind" request = "history" && text "session_id" request = "child-id")
 
-        respond "recall" (text "id" childHistory) """{"entries":[],"cursor":null}"""
+        respond "history" (text "id" childHistory) """{"entries":[],"cursor":null}"""
         settle ()
 
         let call =
@@ -1570,11 +1609,10 @@ let private runKeyboardWorkflow () =
               target = "demo.inspect"
               state = "running"
               sequence = 4L
-              attempt = Some "tool-attempt"
+
               arguments = Some "inspection argument marker"
               result = None
-              problem = None
-              retry_at = None }
+              problem = None }
 
         send (Notification.Call call)
         until (fun () -> screen.Contains "demo.inspect") "visible child tool"
@@ -1584,10 +1622,10 @@ let private runKeyboardWorkflow () =
 
         let toolDetail =
             expectRequest "tool detail" (fun request ->
-                text "kind" request = "recall" && text "record" request = "tool-call")
+                text "kind" request = "history" && text "record" request = "tool-call")
 
         respond
-            "recall"
+            "history"
             (text "id" toolDetail)
             """{"entries":[{"id":"call:tool-call","kind":"tool","label":"demo.inspect","text":"inspection argument marker","state":"running","call":"tool-call","sequence":4,"record":"call:tool-call","arguments":"inspection argument marker"}],"cursor":null}"""
 

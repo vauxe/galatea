@@ -21,10 +21,23 @@ let private send (writer: ClientConnectionFixture) notification cancellation =
 
 let private respond (writer: ClientConnectionFixture) kind id (value: string) cancellation =
     use document = JsonDocument.Parse value
-    send writer (Notification.Query(kind, id, document.RootElement)) cancellation
+
+    send
+        writer
+        ((if kind = "settings" && not (document.RootElement.TryGetProperty("entries") |> fst) then
+              Notification.Settings(id, SettingsFixtures.snapshot document.RootElement)
+          elif kind = "workspace" then
+              WorkspaceResponseFixtures.forRequest id None document.RootElement
+          else
+              (if kind = "history" then
+                   HistoryResponseFixtures.notification (id, document.RootElement)
+               else
+                   QueryResponseFixtures.notification (kind, id, document.RootElement))))
+        cancellation
 
 let private settings =
-    """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"},"model_choices":["echo"],"reasoning_choices":[],"local":{"saved_enabled":true}}"""
+    SettingsFixtures.json
+        """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"},"model_choices":["echo"],"reasoning_choices":[],"local":{"saved_enabled":true}}"""
 
 let private next
     (reader: ClientConnectionFixture)
@@ -40,8 +53,8 @@ let private next
         | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
             respond writer "settings" id settings cancellation
             loop ()
-        | RecallRequest(id, _) ->
-            respond writer "recall" id """{"entries":[],"cursor":null}""" cancellation
+        | HistoryRequest(id, _) ->
+            respond writer "history" id """{"entries":[],"cursor":null}""" cancellation
             loop ()
         | WorkspaceRequest(_, body) when ClientJson.text "operation" body = expected -> request
         | other -> failtestf "Expected workspace %s, got %A. Screen:\n%s" expected other presentation.Screen

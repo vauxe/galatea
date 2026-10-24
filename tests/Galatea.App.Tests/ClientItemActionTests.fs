@@ -19,7 +19,7 @@ let private item id kind text availability =
       state = "complete"
       call = None
       turn = None
-      attempt = None
+
       record = Some("record:" + id)
       arguments = None
       parts = []
@@ -41,12 +41,12 @@ let private focusActions (presentation: TestPresentation) cancellation =
         presentation.FocusedNode
         |> Option.exists (fun node -> node.MetricName = "item:list")
 
-    let mutable attempts = 0
+    let mutable observations = 0
 
-    while not (focused ()) && attempts < 12 do
+    while not (focused ()) && observations < 12 do
         presentation.Push "\t"
         Task.Delay(30, cancellation).GetAwaiter().GetResult()
-        attempts <- attempts + 1
+        observations <- observations + 1
 
     Expect.isTrue (focused ()) "the item action list is keyboard reachable"
 
@@ -213,7 +213,7 @@ let tests =
                             let sent =
                                 effects.ToArray()
                                 |> Array.tryPick (function
-                                    | ClientEffect.Send(RecallRequest(_, body)) -> Some body
+                                    | ClientEffect.Send(HistoryRequest(_, body)) -> Some body
                                     | _ -> None)
 
                             Expect.isSome sent "copy requests a retained read"

@@ -23,24 +23,8 @@ module internal Delegation =
     let meaning value =
         Serialization.encode value |> ContentDigest.compute |> ContentDigest.toText
 
-    let deadline transaction (session: Session) =
-        [ session.assignment
-          |> Option.bind (fun assignment -> assignment.grant.definition.deadline)
-          WorkRecords.read transaction session.id
-          |> Option.filter Work.isOpen
-          |> Option.bind (fun goal -> goal.definition.deadline) ]
-        |> List.choose id
-        |> List.sort
-        |> List.tryHead
-
-    let validateBrief transaction (brief: DelegationBrief) =
-        WorkDefinition.validate transaction.checks brief.definition |> Dispatch.require
-
-        if
-            not brief.definition.requiredChecks.IsEmpty
-            && not (Set.contains "check" brief.binding.tools)
-        then
-            Dispatch.reject "Required checks need the check tool in the child's scope."
+    let validateBrief (brief: DelegationBrief) =
+        TaskDefinition.validate brief.definition |> Dispatch.require
 
     let validateReferences transaction parent body =
         for reference in AgentContent.references body do
@@ -65,109 +49,114 @@ module internal Delegation =
         | CallTarget.Tool(tool, _) when Set.contains tool.name names -> call
         | _ -> Dispatch.reject "Delegation requires an admitted delegate Call."
 
-    let target transaction source handle =
+    let sessionTarget transaction source target allowParent =
         let caller = admittedSource transaction (set [ "delegate" ]) source
 
+        let recipient =
+            sessionIn transaction target
+            |> Option.defaultWith (fun () -> Dispatch.reject "Target Session is unavailable.")
+
         let child =
-            sessionIn transaction (childId handle)
-            |> Option.defaultWith (fun () -> Dispatch.reject "Child is unavailable.")
+            recipient.assignment
+            |> Option.exists (fun assignment -> assignment.parent = caller.session)
 
-        if
-            child.assignment
-            |> Option.exists (fun assignment -> assignment.parent = caller.session && assignment.call = handle)
-            |> not
-        then
-            Dispatch.reject "Only this child's parent can steer or cancel it."
+        let parent =
+            allowParent
+            && (sessionIn transaction caller.session
+                |> Option.bind _.assignment
+                |> Option.exists (fun assignment -> assignment.parent = target))
 
-        child
+        if not (child || parent) then
+            Dispatch.reject "The target must be a direct child or permitted parent."
 
-    let steerTarget transaction source handle =
-        let child = target transaction source handle
-
-        if child.assignment.Value.review.IsSome then
-            Dispatch.reject "Configured reviews do not accept producer guidance or assignment revisions."
-
-        child
+        caller, recipient
 
     type ReportState =
         { assignment: ChildAssignment
+          execution: CallId
+          executionPosition: int64
           own: ControlState
           controls: ControlState
           sourceCancelled: bool
           cancelled: bool
-          expired: bool
-          active: (string * string * string) list
+          activeSample: (string * string * string) list
           pending: int64
           owed: int64
-          latest: Attempt option
-          failure: (CallId * Problem) option
-          work: Work
-          final: bool
-          canCheck: bool }
+          latest: CallObservation option
+          goal: Goal option
+          final: bool }
 
-    let reportState transaction (child: Session) (Instant now) =
+    let reportState transaction (child: Session) =
         let assignment = child.assignment.Value
         let own = controlsIn transaction child.id
         let controls = dispatchControlsIn transaction child.id
 
+        let execution =
+            scalar
+                transaction
+                "SELECT execution_call FROM sessions WHERE id = @session;"
+                [ "@session", box (SessionId.toText child.id) ]
+            |> unbox<string>
+            |> CallId.tryParse
+            |> Database.require
+
+        let executionPosition =
+            scalar
+                transaction
+                "SELECT execution_position FROM sessions WHERE id = @session;"
+                [ "@session", box (SessionId.toText child.id) ]
+            |> unbox<int64>
+
         let sourceCancelled =
-            callIn transaction assignment.call |> fst |> callCancelled transaction
+            callIn transaction execution |> fst |> callAuthorityCancelled transaction
 
-        let cancelled = controls.ended || sourceCancelled
+        let cancelled = controls.ended || own.stopped || sourceCancelled
 
-        let expired =
-            assignment.grant.definition.deadline
-            |> Option.exists (fun (Instant due) -> now >= due)
-
-        let active =
+        let activeSample =
             query
                 transaction
-                "SELECT id, kind, state FROM calls WHERE session_id = @session AND state <> 'settled';"
+                "SELECT id, kind, state FROM calls WHERE session_id = @session AND state <> 'settled' ORDER BY CASE WHEN kind = 'tool' AND state IN ('running', 'blocked') THEN 0 ELSE 1 END, position LIMIT 33;"
                 [ "@session", box (SessionId.toText child.id) ]
                 (fun reader -> reader.GetString 0, reader.GetString 1, reader.GetString 2)
 
         let pending =
             scalar
                 transaction
-                "SELECT COUNT(*) FROM inputs WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1;"
+                "SELECT COUNT(*) FROM entries WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1;"
                 [ "@session", box (SessionId.toText child.id) ]
             |> unbox<int64>
 
         let owed =
             scalar
                 transaction
-                "SELECT COUNT(*) FROM deferred_results WHERE session_id = @session AND state = 'pending';"
+                "SELECT COUNT(*) FROM sessions s JOIN calls c ON c.id = s.execution_call WHERE c.session_id = @session AND c.cancelled <> 1 AND s.report_input IS NULL;"
                 [ "@session", box (SessionId.toText child.id) ]
             |> unbox<int64>
 
         let latest =
             query
                 transaction
-                "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND a.purpose = 'respond' AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
-                [ "@session", box (SessionId.toText child.id) ]
-                (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
+                "SELECT a.payload FROM observations a JOIN calls c ON c.id = a.id WHERE c.session_id = @session AND c.position > @execution_position AND a.purpose = 'respond' AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
+                [ "@session", box (SessionId.toText child.id)
+                  "@execution_position", box executionPosition ]
+                (fun reader -> decodeObservation transaction (reader.GetFieldValue<byte[]> 0))
             |> List.tryHead
 
-        let work = WorkRecords.read transaction child.id |> Option.get
-
-        let failure =
-            query
-                transaction
-                "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.kind = 'model' AND c.state = 'blocked' AND a.number = (SELECT MAX(number) FROM attempts WHERE call_id = c.id) ORDER BY a.position DESC LIMIT 1;"
-                [ "@session", box (SessionId.toText child.id) ]
-                (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
-            |> List.tryHead
-            |> Option.bind (fun attempt ->
-                match attempt.outcome with
-                | Some(CallOutcome.Failed problem) -> Some(attempt.call, problem)
-                | Some(CallOutcome.Refused problem) when problem.kind = ProblemKind.General ->
-                    Some(attempt.call, problem)
-                | _ -> None)
+        let goal =
+            GoalRecords.read transaction child.id
+            |> Option.filter (fun goal ->
+                Goal.isOpen goal
+                || (scalar
+                        transaction
+                        "SELECT position FROM entries WHERE id = @id;"
+                        [ "@id", box (EntryId.toText goal.source) ]
+                    |> unbox<int64>)
+                   >= executionPosition)
 
         let final =
             match latest with
             | Some { request = Some { purpose = ModelPurpose.Respond }
-                     outcome = Some(CallOutcome.Returned(AttemptOutput.Model response)) } ->
+                     outcome = Some(CallOutcome.Returned(InvocationOutput.Model response)) } ->
                 response.stopReason = StopReason.Natural
                 && (response.items
                     |> List.exists (function
@@ -176,197 +165,154 @@ module internal Delegation =
                     |> not)
             | _ -> false
 
-        let canCheck =
-            effectiveSessionIn transaction child.id
-            |> Option.exists (fun session -> Set.contains "check" session.binding.tools)
-
         { assignment = assignment
+          execution = execution
+          executionPosition = executionPosition
           own = own
           controls = controls
           sourceCancelled = sourceCancelled
           cancelled = cancelled
-          expired = expired
-          active = active
+          activeSample = activeSample
           pending = pending
           owed = owed
           latest = latest
-          failure = failure
-          work = work
-          final = final
-          canCheck = canCheck }
+          goal = goal
+          final = final }
 
     let ordinaryFinished state =
-        state.work.policy = WorkPolicy.ReturnWhenStopped
-        && state.work.phase = WorkPhase.Active
-        && state.failure.IsNone
-        && state.active.IsEmpty
+        state.goal.IsNone
+        && state.activeSample.IsEmpty
         && state.final
         && state.pending = 0L
         && state.owed = 0L
 
-    let checkIdentity state attempt =
-        [ "child-check"
-          CallId.toText state.assignment.call
-          string (state.assignment.revision: int64)
-          AttemptId.toText attempt.id ]
+    let reportOutcome includeSuspended state =
+        if state.cancelled then
+            Some("cancelled", None)
+        elif
+            state.goal.IsNone
+            && state.activeSample.IsEmpty
+            && state.pending = 0L
+            && state.latest.IsNone
+        then
+            Some("cancelled", Some "No pending task input remains before dispatch.")
+        elif
+            not includeSuspended
+            && (state.own.paused || state.own.stopped || state.own.budgetPaused)
+        then
+            None
+        else
+            match state.goal with
+            | Some goal when
+                not (Goal.isOpen goal)
+                && state.pending = 0L
+                && state.activeSample.IsEmpty
+                && state.owed = 0L
+                ->
+                let status =
+                    match goal.state with
+                    | GoalState.Completed -> "returned"
+                    | GoalState.Cancelled -> "cancelled"
+                    | _ -> "failed"
 
-    let reportOutcome state =
-        match state.work.phase with
-        | WorkPhase.Finished(outcome, _) ->
-            let status =
-                match outcome with
-                | WorkOutcome.Cancelled -> "cancelled"
-                | WorkOutcome.Failed -> "failed"
-                | WorkOutcome.Accepted
-                | WorkOutcome.Returned -> "returned"
-
-            Some(
-                status,
-                if outcome = WorkOutcome.Failed then
-                    Some(ExactText.value state.work.reason)
-                else
-                    None
-            )
-        | _ -> None
+                Some(status, Some(ExactText.value goal.reason))
+            | None when ordinaryFinished state -> Some("returned", None)
+            | _ -> None
 
 [<AutoOpen>]
 module DelegationStore =
     type Store with
-        member this.CanDeliverReply(sessionId) =
-            this.Transact(fun transaction -> canDeliverReplyIn transaction sessionId)
+        member this.HasPendingChildReport(?includeSuspended: bool) =
+            let includeSuspended = defaultArg includeSuspended true
 
-        member this.HasPendingChildReport(now) =
             this.Transact(fun transaction ->
                 query
                     transaction
-                    "SELECT s.payload, c.state, c.initial_result FROM sessions s JOIN deferred_results d ON d.call_id = s.assignment_call JOIN calls c ON c.id = d.call_id WHERE d.kind = 'child' AND d.completion_id IS NULL;"
+                    "SELECT s.payload, c.state, c.initial_result FROM sessions s JOIN calls c ON c.id = s.execution_call WHERE s.report_input IS NULL;"
                     []
                     (fun reader ->
                         Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0),
                         reader.GetString 1,
                         reader.GetInt64 2)
                 |> List.exists (fun (child, sourceState, initial) ->
-                    let state = Delegation.reportState transaction child now
+                    let state = Delegation.reportState transaction child
 
-                    let canPrepareChecks =
-                        state.work.definition.requiredChecks.IsEmpty
-                        || not state.canCheck
-                        || (not state.controls.paused && not state.controls.budgetPaused)
+                    let ready = Delegation.reportOutcome includeSuspended state |> Option.isSome
 
-                    let ready =
-                        (Delegation.reportOutcome state |> Option.isSome)
-                        || (Delegation.ordinaryFinished state && canPrepareChecks)
-                        || (state.work.policy = WorkPolicy.ReturnWhenStopped && state.failure.IsSome)
-                        || (state.work.state = WorkState.Verifying
-                            && WorkQueries.verificationSettled transaction child.id state.work)
+                    (state.cancelled
+                     || ((sourceState = "settled" || sourceState = "blocked") && initial = 1L && ready))))
 
-                    state.cancelled
-                    || (sourceState = "settled"
-                        && initial = 1L
-                        && (state.assignment.grant.definition.deadline.IsSome || ready))))
-
-        member this.CompleteChildReply(limits, attemptId, body: AgentContent, now) =
+        member internal this.ChildClosures() =
             this.Transact(fun transaction ->
-                let attempt = attemptIn transaction attemptId
-                let sourceCall = attempt.call
-                let call, _ = callIn transaction sourceCall
+                query
+                    transaction
+                    "SELECT s.payload FROM sessions s JOIN calls c ON c.id = s.execution_call WHERE s.report_input IS NULL AND c.state IN ('settled', 'blocked') AND c.initial_result = 1;"
+                    []
+                    (fun reader -> Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0))
+                |> List.choose (fun child ->
+                    let state = Delegation.reportState transaction child
 
-                if
-                    (match call.target with
-                     | CallTarget.Reply(content, _) -> content <> body
-                     | _ -> true)
-                then
-                    Dispatch.reject "Reply content must match its recorded Call."
+                    if not state.cancelled && (Delegation.reportOutcome false state).IsSome then
+                        Some(child.id, state.latest |> Option.map _.id)
+                    else
+                        None))
 
-                let child = sessionIn transaction call.session |> Option.get
+        member internal this.SuspendChildCleanup(limits, session, response, detail) =
+            this.Transact(fun transaction ->
+                match sessionIn transaction session with
+                | Some child when child.assignment.IsSome ->
+                    let state = Delegation.reportState transaction child
 
-                match child.assignment with
-                | None -> Dispatch.reject "This reply belongs to a root Session."
-                | Some assignment ->
-                    let _, completed =
-                        completeIn
+                    if
+                        state.cancelled
+                        || (state.latest |> Option.map _.id) <> response
+                        || (Delegation.reportOutcome true state).IsNone
+                    then
+                        None
+                    else
+                        saveControls
                             transaction
-                            attemptId
-                            (CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Content None)))
-                            "settled"
-                            now
+                            session
+                            { state.own with
+                                paused = true
+                                compactRequested = false }
 
-                    let id = InputId.derive [ CallId.toText sourceCall; "progress" ] |> Database.require
-
-                    let exists =
-                        scalar
-                            transaction
-                            "SELECT COUNT(*) FROM inputs WHERE id = @id;"
-                            [ "@id", box (InputId.toText id) ]
-                        |> unbox<int64>
-
-                    if exists = 0L then
-                        ContentPart.validateAll limits (AgentContent.parts body) |> Dispatch.require
-
-                        let pending =
-                            scalar
-                                transaction
-                                "SELECT COUNT(*) FROM inputs WHERE session_id = @parent AND kind = 'message' AND consumed_by IS NULL AND retired = 0;"
-                                [ "@parent", box (SessionId.toText assignment.parent) ]
-                            |> unbox<int64>
-
-                        if assignment.review.IsNone && pending >= int64 transaction.limits.maxPendingInputs then
-                            Dispatch.reject "Parent input capacity is full."
+                        let position = nextPosition transaction
 
                         let input =
-                            { id = id
-                              session = assignment.parent
-                              position = nextPosition transaction
-                              source = InputSource.Session child.id
-                              kind = InputKind.Message
-                              content = body }
+                            { id =
+                                EntryId.derive [ "child-cleanup"; SessionId.toText session; string position ]
+                                |> Database.require
+                              session = session
+                              position = position
+                              source = InputSource.Runtime "child-cleanup"
+                              kind = InputKind.Notice
+                              content =
+                                content
+                                    limits
+                                    (ContentPreview.text
+                                        limits.maxInlineUtf8Bytes
+                                        ("Child cleanup could not be confirmed: " + detail)) }
 
-                        appendInput transaction input "child-progress"
+                        appendInput transaction input "runtime"
+                        Some input
+                | _ -> None)
 
-                        if assignment.review.IsSome then
-                            execute
-                                transaction
-                                "UPDATE inputs SET useful = 0, retired = 1 WHERE id = @input;"
-                                [ "@input", box (InputId.toText input.id) ]
-                            |> ignore
+        member this.AdvanceChildren(limits, _instant, ?canClose: SessionId -> CallId option -> bool) =
+            let canClose = defaultArg canClose (fun _ _ -> true)
 
-                        let parent = dispatchControlsIn transaction assignment.parent
-                        let childControls = dispatchControlsIn transaction child.id
-
-                        let admitted =
-                            scalar
-                                transaction
-                                "SELECT position FROM calls WHERE id = @call;"
-                                [ "@call", box (CallId.toText assignment.call) ]
-                            |> unbox<int64>
-
-                        if
-                            childControls.ended
-                            || call.position < childControls.cancelPosition
-                            || parent.ended
-                            || admitted < parent.cancelPosition
-                        then
-                            execute
-                                transaction
-                                "UPDATE inputs SET retired = 1 WHERE id = @id;"
-                                [ "@id", box (InputId.toText id) ]
-                            |> ignore
-
-                    completed)
-
-        member this.AdvanceChildren(limits, instant, bind) =
             this.TransactWithContent(fun transaction ->
                 let upperPosition () =
                     scalar
                         transaction
-                        "SELECT COALESCE(MAX(c.position), 0) FROM calls c JOIN deferred_results d ON d.call_id = c.id WHERE d.kind = 'child' AND d.completion_id IS NULL;"
+                        "SELECT COALESCE(MAX(c.position), 0) FROM calls c JOIN sessions s ON s.execution_call = c.id WHERE s.report_input IS NULL;"
                         []
                     |> unbox<int64>
 
                 let batch after through =
                     query
                         transaction
-                        "SELECT s.payload, c.state, c.initial_result, c.position FROM sessions s JOIN deferred_results d ON d.call_id = s.assignment_call JOIN calls c ON c.id = d.call_id WHERE d.kind = 'child' AND d.completion_id IS NULL AND c.position > @after AND c.position <= @through ORDER BY c.position LIMIT 128;"
+                        "SELECT s.payload, c.state, c.initial_result, c.position FROM sessions s JOIN calls c ON c.id = s.execution_call WHERE s.report_input IS NULL AND c.position > @after AND c.position <= @through ORDER BY c.position LIMIT 128;"
                         [ "@after", box after; "@through", box through ]
                         (fun reader ->
                             Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0),
@@ -395,239 +341,149 @@ module DelegationStore =
                 let mutable count = 0
 
                 for child, sourceState, initial, _ in children do
-                    let state = Delegation.reportState transaction child instant
+                    let state = Delegation.reportState transaction child
                     let assignment = state.assignment
-                    let own = state.own
-                    let controls = state.controls
                     let sourceCancelled = state.sourceCancelled
                     let cancelled = state.cancelled
-                    let expired = state.expired
-                    let active = state.active
+                    let active = state.activeSample
                     let latest = state.latest
-                    let canCheck = state.canCheck
 
                     if cancelled then
-                        WorkRecords.cancel transaction limits child.id "Assignment was cancelled."
-                    elif expired then
-                        WorkTransitions.expire transaction limits child.id instant |> ignore
-                    elif state.work.policy = WorkPolicy.ReturnWhenStopped && state.failure.IsSome then
-                        let call, problem = state.failure.Value
+                        GoalRecords.cancel transaction limits child.id "Assignment was cancelled."
 
-                        let reason =
-                            ExactText.tryCreate
-                                limits.maxInlineUtf8Bytes
-                                ($"Model Call %s{CallId.toText call} failed.\n"
-                                 + (AgentContent.parts problem.detail
-                                    |> List.choose (function
-                                        | ContentPart.Text text -> Some(ExactText.value text)
-                                        | _ -> None)
-                                    |> String.concat "\n"
-                                    |> ContentPreview.text 4096L))
-                            |> Database.require
-
-                        Work.finish WorkOutcome.Failed reason state.work
-                        |> WorkRecords.save transaction child.id
-                    elif Delegation.ordinaryFinished state then
-                        let stopped = latest.Value
-                        let parent, _ = callIn transaction stopped.call
-
-                        let checks =
-                            CheckWork.admit
-                                transaction
-                                child.id
-                                parent
-                                (Delegation.checkIdentity state stopped)
-                                state.work.definition.requiredChecks
-                                (canCheck && not controls.paused && not controls.budgetPaused)
-                                bind
-
-                        if not canCheck then
-                            Work.finish WorkOutcome.Returned state.work.reason state.work
-                            |> WorkRecords.save transaction child.id
-                        elif checks.Length = state.work.definition.requiredChecks.Count then
-                            let candidate =
-                                { source = stopped.id
-                                  checkCalls =
-                                    List.zip
-                                        (Set.toList state.work.definition.requiredChecks)
-                                        (checks |> List.map (fst >> _.id))
-                                    |> Map.ofList }
-
-                            Work.propose candidate state.work
-                            |> Dispatch.require
-                            |> WorkRecords.save transaction child.id
-
-                    let work = WorkRecords.read transaction child.id |> Option.get
-
-                    match work.phase with
-                    | WorkPhase.Verifying candidate when WorkQueries.verificationSettled transaction child.id work ->
-                        WorkTransitions.settleVerification transaction limits child.id work candidate
-                    | _ -> ()
-
-                    let work = WorkRecords.read transaction child.id |> Option.get
-                    let outcome = Delegation.reportOutcome { state with work = work }
+                    let outcome = Delegation.reportOutcome true state
 
                     match outcome with
-                    | Some(status, reason) when cancelled || (sourceState = "settled" && initial = 1L) ->
-                        let goal = WorkRecords.goal transaction child.id
+                    | Some(status, reason) when
+                        (cancelled
+                         || ((sourceState = "settled" || sourceState = "blocked") && initial = 1L))
+                        && (cancelled || canClose child.id (latest |> Option.map _.id))
+                        ->
+                        let goal = GoalRecords.read transaction child.id
 
-                        let replies =
-                            match latest with
-                            | None -> []
-                            | Some attempt ->
-                                query
-                                    transaction
-                                    "SELECT id FROM calls WHERE parent_id = @call AND kind = 'reply' ORDER BY position;"
-                                    [ "@call", box (CallId.toText attempt.call) ]
-                                    (fun reader -> reader.GetString 0)
-
-                        let observed =
-                            WorkQueries.latestChecks transaction child.id
-                            |> List.filter (fun item ->
-                                Set.contains item.checkName assignment.grant.definition.requiredChecks)
-
-                        let checks =
-                            assignment.grant.definition.requiredChecks
-                            |> Set.toList
-                            |> List.map (fun name ->
-                                let latest = observed |> List.tryFind (fun item -> item.checkName = name)
-
-                                {| requirement = name
-                                   call = latest |> Option.map (fun item -> CallId.toText item.call)
-                                   verdict =
-                                    latest
-                                    |> Option.map (fun item -> CheckResults.verdict item.verdict)
-                                    |> Option.defaultValue "unknown" |})
-
-                        let reviewResult =
-                            assignment.review
-                            |> Option.map (fun _ ->
-                                if cancelled || expired || state.failure.IsSome then
-                                    CheckVerdict.Unknown, "The review did not complete."
+                        let unresolved =
+                            active
+                            |> List.choose (fun (id, kind, state) ->
+                                if kind = "tool" && (state = "running" || state = "blocked") then
+                                    Some id
                                 else
-                                    let response =
-                                        latest
-                                        |> Option.bind (fun attempt ->
-                                            match attempt.outcome with
-                                            | Some(CallOutcome.Returned(AttemptOutput.Model response)) ->
-                                                Some response
-                                            | _ -> None)
+                                    None)
 
-                                    CheckResults.reviewVerdict limits response)
+                        let finalSources =
+                            latest
+                            |> Option.map (fun observation ->
+                                match observation.outcome with
+                                | Some(CallOutcome.Returned(InvocationOutput.Model response)) ->
+                                    response.items
+                                    |> List.choose (function
+                                        | ModelItem.Text body -> Some body
+                                        | _ -> None)
+                                | _ -> [])
+                            |> Option.defaultValue []
+
+                        let finalOutput =
+                            if finalSources.IsEmpty then
+                                None
+                            else
+                                let exact =
+                                    finalSources
+                                    |> List.collect AgentContent.parts
+                                    |> Serialization.encode
+                                    |> Utf8.decode
+
+                                let body =
+                                    this.TextContentIn(
+                                        transaction,
+                                        { limits with maxInlineUtf8Bytes = 0L },
+                                        "application/json",
+                                        exact
+                                    )
+
+                                grantContent transaction assignment.parent (nextPosition transaction) body
+
+                                for source in finalSources do
+                                    grantContent transaction assignment.parent (nextPosition transaction) source
+
+                                Some body
 
                         let report =
                             System.Text.Json.JsonSerializer.Serialize
                                 {| status = status
-                                   handle = CallId.toText assignment.call
+                                   execution = string state.executionPosition
+                                   source_invocation = CallId.toText state.execution
+                                   source_response = latest |> Option.map (fun value -> CallId.toText value.id)
                                    child = SessionId.toText child.id
-                                   replies = replies
-                                   checks = checks
-                                   review_reason = reviewResult |> Option.map (snd >> ContentPreview.text 4096L)
+                                   output =
+                                    finalOutput
+                                    |> Option.map (fun body ->
+                                        AgentContent.references body
+                                        |> List.map (fun reference ->
+                                            ContentDigest.toText (ExactContentRef.digest reference)))
                                    goal =
                                     goal
                                     |> Option.map (fun goal ->
                                         {| revision = goal.revision
-                                           state = WorkRecords.state goal.state
+                                           state = GoalRecords.state goal.state
                                            reason = ExactText.value goal.reason
-                                           evidence = goal.verificationCalls |> List.map CallId.toText |})
+                                           evidence = goal.observations |> List.map CallId.toText |})
                                    reason = reason
-                                   unresolved =
-                                    active
-                                    |> List.choose (fun (id, kind, state) ->
-                                        if kind = "tool" && (state = "running" || state = "blocked") then
-                                            Some id
-                                        else
-                                            None) |}
+                                   unresolved = List.truncate 32 unresolved
+                                   unresolved_more = unresolved.Length > 32 |}
                             |> fun value -> this.TextContentIn(transaction, limits, "application/json", value)
 
-                        let report =
-                            match assignment.review, reviewResult with
-                            | Some subject, Some(verdict, _) ->
-                                CheckResults.content
-                                    (Some assignment.call)
-                                    { checkName = subject.checkName
-                                      verdict = verdict
-                                      details =
-                                        AgentContent.tryCreate
-                                            limits
-                                            (AgentContent.parts report
-                                             @ (AgentContent.references assignment.grant.inputs
-                                                |> List.map ContentPart.Reference))
-                                        |> Database.require }
-                            | _ -> report
-
-                        let position = nextPosition transaction
+                        let boundary = nextPosition transaction
 
                         saveControls
                             transaction
                             child.id
-                            { own with
-                                ended = true
-                                cancelPosition = position
+                            { state.own with
+                                cancelPosition = boundary
                                 compactRequested = false }
 
-                        cancelSessionWork transaction limits child.id instant
+                        if cancelled then
+                            cancelSessionWork transaction limits child.id _instant
 
                         let input =
-                            { id = InputId.derive [ CallId.toText assignment.call; "deferred" ] |> Database.require
+                            { id =
+                                EntryId.derive
+                                    [ SessionId.toText child.id; string state.executionPosition; "child-report" ]
+                                |> Database.require
                               session = assignment.parent
                               position = nextPosition transaction
                               source = InputSource.Session child.id
-                              kind = InputKind.DeferredResult
+                              kind = InputKind.Observation
                               content = report }
 
-                        appendInput transaction input "child-report"
+                        ChildMessages.insert
+                            transaction
+                            (latest |> Option.map _.id |> Option.defaultValue state.execution)
+                            "child-report"
+                            input
 
-                        let checkContent =
-                            observed
-                            |> List.collect (fun item -> WorkQueries.resultContent transaction item.position)
+                        rememberContent
+                            transaction
+                            "input"
+                            (EntryId.toText input.id)
+                            (report :: (Option.toList finalOutput @ finalSources))
 
-                        for body in checkContent do
-                            grantContent transaction assignment.parent input.position body
+                        ChildMessages.applyWake transaction input
 
-                        rememberContent transaction "input" (InputId.toText input.id) (report :: checkContent)
+
+                        if not sourceCancelled then
+                            GoalRecords.resume transaction assignment.parent
 
                         if sourceCancelled then
                             execute
                                 transaction
-                                "UPDATE inputs SET retired = 1 WHERE id = @id;"
-                                [ "@id", box (InputId.toText input.id) ]
+                                "UPDATE entries SET retired = 1 WHERE id = @id;"
+                                [ "@id", box (EntryId.toText input.id) ]
                             |> ignore
 
                         execute
                             transaction
-                            "UPDATE deferred_results SET state = CASE WHEN state = 'cancelled' THEN state ELSE 'delivered' END, completion_id = @input, payload = NULL WHERE call_id = @call;"
-                            [ "@input", box (InputId.toText input.id)
-                              "@call", box (CallId.toText assignment.call) ]
-                        |> ignore
-
-                        match assignment.review, reviewResult with
-                        | Some subject, Some(verdict, _) ->
-                            let source, _ = callIn transaction assignment.call
-
-                            execute
-                                transaction
-                                "INSERT INTO check_results(input_id, check_name, verdict, adapter) VALUES (@input, @check_name, @verdict, @adapter);"
-                                [ "@input", box (InputId.toText input.id)
-                                  "@check_name", box subject.checkName
-                                  "@verdict", box (CheckResults.verdict verdict)
-                                  "@adapter", box source.adapterFingerprint ]
-                            |> ignore
-
-                            match source.target with
-                            | CallTarget.Tool(_, None) ->
-                                execute
-                                    transaction
-                                    "UPDATE inputs SET useful = 0, retired = 1 WHERE id = @input;"
-                                    [ "@input", box (InputId.toText input.id) ]
-                                |> ignore
-                            | _ -> ()
-                        | _ -> ()
-
-                        execute
-                            transaction
-                            "DELETE FROM record_content WHERE record_kind = 'assignment' AND record_id = @session;"
-                            [ "@session", box (SessionId.toText child.id) ]
+                            "UPDATE sessions SET report_input = @input WHERE execution_call = @call AND report_input IS NULL;"
+                            [ "@input", box (EntryId.toText input.id)
+                              "@call", box (CallId.toText state.execution) ]
                         |> ignore
 
                         count <- count + 1
@@ -635,27 +491,12 @@ module DelegationStore =
 
                 count)
 
-        member this.StartChild(limits, sourceCall, brief: DelegationBrief, ?review: ReviewSubject) =
+        member this.StartChild(limits, sourceCall, brief: DelegationBrief) =
             this.Transact(fun transaction ->
+                requireAdmission transaction
+
                 let source =
-                    Delegation.admittedSource
-                        transaction
-                        (set [ if review.IsSome then "check" else "delegate" ])
-                        sourceCall
-
-                match review, source.target with
-                | Some subject, CallTarget.Tool(tool, _) ->
-                    use arguments = System.Text.Json.JsonDocument.Parse(ExactText.value tool.arguments)
-
-                    if
-                        arguments.RootElement.GetProperty("name").GetString() <> subject.checkName
-                        || not (Set.contains subject.checkName transaction.checks)
-                    then
-                        Dispatch.reject "The review subject must match its configured check."
-
-                    if brief.goal || not brief.definition.requiredChecks.IsEmpty then
-                        Dispatch.reject "A configured review cannot recursively require further checks."
-                | _ -> ()
+                    Delegation.admittedSource transaction (set [ "delegate"; "check" ]) sourceCall
 
                 let id = Delegation.childId sourceCall
 
@@ -664,10 +505,10 @@ module DelegationStore =
                     let saved =
                         scalar
                             transaction
-                            "SELECT meaning_digest FROM deferred_results WHERE call_id = @call;"
+                            "SELECT assignment_digest FROM sessions WHERE assignment_call = @call;"
                             [ "@call", box (CallId.toText sourceCall) ]
 
-                    if saved <> box (Delegation.meaning (brief, review)) then
+                    if saved <> box (Delegation.meaning brief) then
                         Dispatch.reject "This Call already created a different assignment."
 
                     id
@@ -676,32 +517,22 @@ module DelegationStore =
                     Authority.validateChild source.binding brief.binding
                     Authority.validateChild parent.binding brief.binding
 
-                    Delegation.validateBrief transaction brief
+                    Delegation.validateBrief brief
 
-                    WorkDefinition.validateDeadline (Delegation.deadline transaction parent) brief.definition.deadline
-                    |> Dispatch.require
+                    ChildMessages.requireExecutionCapacity transaction
 
-                    let count =
-                        scalar transaction "SELECT COUNT(*) FROM sessions WHERE root_id <> id AND ended = 0;" []
-                        |> unbox<int64>
-
-                    if count >= int64 transaction.limits.maxSubagents then
-                        Dispatch.reject "Child Session capacity is full."
-
-                    if review.IsSome then
-                        grantContent transaction parent.id source.position brief.inputs
+                    if not (ChildMessages.capacity transaction parent.id) then
+                        Dispatch.reject "Parent inbox cannot reserve a final notification."
 
                     Delegation.validateReferences transaction parent.id brief.inputs
 
                     let assignment =
                         { call = sourceCall
                           parent = parent.id
-                          revision = 1L
                           grant =
                             { definition = brief.definition
                               inputs = brief.inputs
-                              binding = brief.binding }
-                          review = review }
+                              binding = brief.binding } }
 
                     let presentation = Delegation.presentation limits assignment
 
@@ -715,17 +546,18 @@ module DelegationStore =
 
                     execute
                         transaction
-                        "INSERT INTO sessions(id, root_id, assignment_call, selector, controls, payload) VALUES (@id, @root, @call, @selector, @controls, @payload);"
+                        "INSERT INTO sessions(id, root_id, assignment_call, execution_call, assignment_digest, selector, controls, payload) VALUES (@id, @root, @call, @call, @meaning, @selector, @controls, @payload);"
                         [ "@id", box (SessionId.toText id)
                           "@root", box (SessionId.toText (rootSessionIn transaction parent.id))
                           "@call", box (CallId.toText sourceCall)
+                          "@meaning", box (Delegation.meaning brief)
                           "@selector", box child.selector
                           "@controls", Database.blob ControlState.initial
                           "@payload", Database.blob child ]
                     |> ignore
 
                     let input =
-                        { id = InputId.derive [ CallId.toText sourceCall; "assignment" ] |> Database.require
+                        { id = EntryId.derive [ CallId.toText sourceCall; "assignment" ] |> Database.require
                           session = id
                           position = nextPosition transaction
                           source = InputSource.Session parent.id
@@ -734,31 +566,16 @@ module DelegationStore =
 
                     appendInput transaction input "assignment"
 
-                    WorkRecords.start
-                        transaction
-                        limits
-                        input
-                        (if brief.goal then
-                             WorkPolicy.ContinueUntilAccepted
-                         else
-                             WorkPolicy.ReturnWhenStopped)
-                        brief.definition
-
-                    rememberContent transaction "assignment" (SessionId.toText id) [ presentation ]
-
-                    let meaning = Delegation.meaning (brief, review)
-
                     execute
                         transaction
-                        "INSERT INTO deferred_results(call_id, session_id, kind, meaning_digest, due_at, state) VALUES (@call, @parent, 'child', @meaning, @deadline, 'pending');"
-                        [ "@call", box (CallId.toText sourceCall)
-                          "@parent", box (SessionId.toText parent.id)
-                          "@meaning", box meaning
-                          "@deadline",
-                          (brief.definition.deadline
-                           |> Option.map (fun (Instant value) -> box value)
-                           |> Option.defaultValue (box DBNull.Value)) ]
+                        "UPDATE sessions SET execution_position = @position WHERE id = @session;"
+                        [ "@session", box (SessionId.toText id); "@position", box input.position ]
                     |> ignore
+
+                    if brief.goal then
+                        GoalRecords.start transaction limits input.session input.id brief.definition
+
+                    rememberContent transaction "assignment" (SessionId.toText id) [ presentation ]
 
                     id)
 
@@ -769,168 +586,278 @@ module DelegationStore =
 
                 sessionIn transaction (Delegation.childId sourceCall) |> Option.map _.id)
 
-        member this.HasSteeredChild(sourceCall, handle) =
+        member this.SendDelegateMessage
+            (limits, sourceCall, target, body: AgentContent, followup, goalChange: ChildGoalChange option)
+            =
             this.Transact(fun transaction ->
-                let child = Delegation.steerTarget transaction sourceCall handle
-                let id = InputId.derive [ CallId.toText sourceCall; "steer" ] |> Database.require
+                requireAdmission transaction
 
-                scalar
-                    transaction
-                    "SELECT COUNT(*) FROM inputs WHERE id = @id AND session_id = @session;"
-                    [ "@id", box (InputId.toText id); "@session", box (SessionId.toText child.id) ]
-                |> unbox<int64>
-                |> fun count -> count > 0L)
-
-        member this.ChildForCall(sourceCall, handle) =
-            this.Transact(fun transaction -> Delegation.target transaction sourceCall handle)
-
-        member this.SteerChild(limits, sourceCall, handle, body: AgentContent, revision: DelegationRevision option) =
-            this.Transact(fun transaction ->
-                let child = Delegation.steerTarget transaction sourceCall handle
+                let caller, _recipient =
+                    Delegation.sessionTarget transaction sourceCall target (not followup)
 
                 ContentPart.validateAll limits (AgentContent.parts body) |> Dispatch.require
-                let parent = child.assignment.Value.parent
-                let id = InputId.derive [ CallId.toText sourceCall; "steer" ] |> Database.require
+                Delegation.validateReferences transaction caller.session body
 
-                let meaning = Delegation.meaning (child.id, body, revision)
+                let id =
+                    EntryId.derive [ CallId.toText sourceCall; "delegate-message" ]
+                    |> Database.require
 
-                let existing =
-                    query
+                let meaning = Delegation.meaning (target, body, followup, goalChange)
+
+                match
+                    EntryReceipt.duplicateIn
                         transaction
-                        "SELECT meaning_digest FROM inputs WHERE id = @id;"
-                        [ "@id", box (InputId.toText id) ]
-                        (fun reader -> reader.GetString 0)
-                    |> List.tryHead
-
-                match existing with
-                | Some saved when saved <> meaning -> Dispatch.reject "This Call already sent different guidance."
-                | Some _ -> ()
+                        id
+                        meaning
+                        (Some target)
+                        "This invocation already sent a different message."
+                with
+                | Some receipt -> receipt
                 | None ->
-                    if (dispatchControlsIn transaction child.id).ended then
-                        Dispatch.reject "The child has ended."
+                    if (controlsIn transaction target).ended then
+                        Dispatch.reject "Target Session has closed."
 
-                    WorkRecords.requireOpenAssignment transaction child
+                    if not followup && goalChange.IsSome then
+                        Dispatch.reject "Only a follow-up can change the Goal."
 
-                    Delegation.validateReferences transaction parent body
+                    if not (ChildMessages.capacity transaction target) then
+                        Dispatch.reject "Recipient inbox capacity is full."
 
-                    let revisedPolicy =
-                        revision
-                        |> Option.map (fun revision ->
-                            let assignment = child.assignment.Value
-                            let granted = assignment.grant
+                    goalChange
+                    |> Option.iter (fun change ->
+                        let revision = GoalRecords.revision transaction target
 
-                            let previous: DelegationBrief =
-                                { definition = granted.definition
-                                  inputs = granted.inputs
-                                  binding = granted.binding
-                                  goal =
-                                    (WorkRecords.read transaction child.id |> Option.get).policy = WorkPolicy.ContinueUntilAccepted }
+                        if change.expectedRevision <> revision then
+                            Dispatch.reject (sprintf "Goal revision conflict. Current revision: %d." revision))
 
-                            let inherited = (effectiveSessionIn transaction child.id |> Option.get).binding
-
-                            let binding =
-                                { inherited with
-                                    tools = revision.tools |> Option.defaultValue inherited.tools
-                                    workingDirectory =
-                                        revision.workingDirectory |> Option.defaultValue inherited.workingDirectory
-                                    readScope = revision.readScope |> Option.defaultValue inherited.readScope
-                                    writeScope = revision.writeScope |> Option.defaultValue inherited.writeScope }
-
-                            let brief =
-                                { previous with
-                                    definition =
-                                        { objective =
-                                            revision.objective |> Option.defaultValue previous.definition.objective
-                                          requiredChecks =
-                                            revision.requiredChecks
-                                            |> Option.defaultValue previous.definition.requiredChecks
-                                          deadline = revision.deadline |> Option.orElse previous.definition.deadline }
-                                    inputs = revision.inputs |> Option.defaultValue previous.inputs
-                                    binding = binding
-                                    goal = revision.goal |> Option.defaultValue previous.goal }
-
-                            Delegation.validateBrief transaction brief
-
-                            WorkDefinition.validateRevision previous.definition brief.definition
-                            |> Dispatch.require
-
-                            let caller = Delegation.admittedSource transaction (set [ "delegate" ]) sourceCall
-                            Authority.validateChild previous.binding binding
-                            Authority.validateChild caller.binding binding
-
-                            Authority.validateChild
-                                (effectiveSessionIn transaction parent |> Option.get).binding
-                                binding
-
-                            Delegation.validateReferences transaction parent brief.inputs
-
-                            let assignment =
-                                { assignment with
-                                    grant =
-                                        { definition = brief.definition
-                                          inputs = brief.inputs
-                                          binding = brief.binding }
-                                    revision = assignment.revision + 1L }
-
-                            let presentation = Delegation.presentation limits assignment
-
-                            let updated =
-                                { child with
-                                    binding = binding
-                                    assignment = Some assignment }
-
-                            execute
-                                transaction
-                                "UPDATE sessions SET payload = @payload WHERE id = @session;"
-                                [ "@payload", Database.blob updated
-                                  "@session", box (SessionId.toText child.id) ]
-                            |> ignore
-
-                            execute
-                                transaction
-                                "UPDATE deferred_results SET due_at = @due WHERE call_id = @call;"
-                                [ "@call", box (CallId.toText handle)
-                                  "@due",
-                                  brief.definition.deadline
-                                  |> Option.map (fun (Instant due) -> box due)
-                                  |> Option.defaultValue (box DBNull.Value) ]
-                            |> ignore
-
-                            execute
-                                transaction
-                                "DELETE FROM record_content WHERE record_kind = 'assignment' AND record_id = @session;"
-                                [ "@session", box (SessionId.toText child.id) ]
-                            |> ignore
-
-                            rememberContent transaction "assignment" (SessionId.toText child.id) [ presentation ]
-
-                            if brief.goal then
-                                WorkPolicy.ContinueUntilAccepted
-                            else
-                                WorkPolicy.ReturnWhenStopped)
-
-                    let pending =
+                    let executionComplete =
                         scalar
                             transaction
-                            "SELECT COUNT(*) FROM inputs WHERE session_id = @session AND kind = 'message' AND consumed_by IS NULL AND retired = 0;"
-                            [ "@session", box (SessionId.toText child.id) ]
+                            "SELECT report_input IS NOT NULL FROM sessions WHERE id = @session;"
+                            [ "@session", box (SessionId.toText target) ]
                         |> unbox<int64>
+                        <> 0L
 
-                    if pending >= int64 transaction.limits.maxPendingInputs then
-                        Dispatch.reject "Child input capacity is full."
+                    if
+                        followup
+                        && not executionComplete
+                        && (Delegation.reportState transaction _recipient).cancelled
+                    then
+                        Dispatch.reject
+                            "The cancelled execution still owes its final notification. Wait before a new follow-up."
+
+                    if followup && executionComplete then
+                        ChildMessages.requireExecutionCapacity transaction
+
+                        if not (ChildMessages.capacity transaction caller.session) then
+                            Dispatch.reject "Parent inbox cannot reserve a final notification."
+
+                        execute
+                            transaction
+                            "UPDATE sessions SET execution_call = @call, report_input = NULL WHERE id = @session;"
+                            [ "@call", box (CallId.toText sourceCall)
+                              "@session", box (SessionId.toText target) ]
+                        |> ignore
 
                     let input =
                         { id = id
-                          session = child.id
+                          session = target
                           position = nextPosition transaction
-                          source = InputSource.Session parent
+                          source = InputSource.Session caller.session
                           kind = InputKind.Message
                           content = body }
 
                     appendInput transaction input meaning
-                    WorkRecords.resume transaction child.id
 
-                    revisedPolicy
-                    |> Option.iter (fun policy ->
-                        let grant = (sessionIn transaction child.id |> Option.get).assignment.Value.grant
-                        WorkRecords.start transaction limits input policy grant.definition))
+                    if followup && executionComplete then
+                        execute
+                            transaction
+                            "UPDATE sessions SET execution_position = @position WHERE id = @session;"
+                            [ "@session", box (SessionId.toText target); "@position", box input.position ]
+                        |> ignore
+
+                    if followup then
+                        let own = controlsIn transaction target
+
+                        saveControls
+                            transaction
+                            target
+                            { own with
+                                stopped = false
+                                outputRepairs = 0 }
+
+                        goalChange
+                        |> Option.iter (fun change ->
+                            match change.action with
+                            | ChildGoalAction.Set definition ->
+                                GoalRecords.start transaction limits target id definition
+                            | ChildGoalAction.Reactivate ->
+                                let goal =
+                                    GoalRecords.read transaction target
+                                    |> Option.defaultWith (fun () -> Dispatch.reject "No Goal exists to reactivate.")
+
+                                GoalRecords.start transaction limits target id goal.definition
+                            | ChildGoalAction.Clear ->
+                                GoalRecords.retireContinuation transaction target
+                                // Keep a revision tombstone so stale edits cannot recreate a cleared Goal.
+                                let previous = GoalRecords.read transaction target
+
+                                match previous with
+                                | Some goal ->
+                                    GoalRecords.save
+                                        transaction
+                                        target
+                                        { goal with
+                                            revision = change.expectedRevision + 1L
+                                            state = GoalState.Cancelled }
+                                | None ->
+                                    GoalRecords.start
+                                        transaction
+                                        limits
+                                        target
+                                        id
+                                        { objective =
+                                            ExactText.tryCreate limits.maxInlineUtf8Bytes "Cleared goal."
+                                            |> Database.require }
+
+                                    GoalRecords.retireContinuation transaction target
+
+                                execute
+                                    transaction
+                                    "UPDATE goals SET payload = NULL, state = 'cancelled' WHERE session_id = @session;"
+                                    [ "@session", box (SessionId.toText target) ]
+                                |> ignore)
+                    else
+                        ChildMessages.applyWake transaction input
+
+                    GoalRecords.resume transaction target
+
+                    { entry = id
+                      session = target
+                      position = input.position
+                      duplicate = false })
+
+        member this.DelegateStatus(sourceCall, target) =
+            this.Transact(fun transaction ->
+                let _, child = Delegation.sessionTarget transaction sourceCall target false
+                let controls = dispatchControlsIn transaction child.id
+
+                let source, execution, report =
+                    query
+                        transaction
+                        "SELECT execution_call, execution_position, report_input FROM sessions WHERE id = @session;"
+                        [ "@session", box (SessionId.toText target) ]
+                        (fun reader ->
+                            reader.GetString 0,
+                            string (reader.GetInt64 1),
+                            if reader.IsDBNull 2 then None else Some(reader.GetString 2))
+                    |> List.exactlyOne
+
+                let active =
+                    query
+                        transaction
+                        "SELECT id, state FROM calls WHERE session_id = @session AND state <> 'settled' ORDER BY position LIMIT 33;"
+                        [ "@session", box (SessionId.toText target) ]
+                        (fun reader ->
+                            {| invocation = reader.GetString 0
+                               state = reader.GetString 1 |})
+
+                {| session = SessionId.toText target
+                   execution = execution
+                   source_invocation = source
+                   report = report
+                   paused = controls.paused
+                   stopped = controls.stopped
+                   closed = controls.ended
+                   goal_revision = GoalRecords.revision transaction target
+                   goal =
+                    GoalRecords.read transaction target
+                    |> Option.map (fun goal -> GoalRecords.state goal.state)
+                   active = List.truncate 32 active
+                   active_more = active.Length > 32 |})
+
+        member this.WaitDelegate
+            (sourceCall, target: SessionId option, timeoutMs: int, cancellation: System.Threading.CancellationToken)
+            =
+            task {
+                if timeoutMs < 1 || timeoutMs > 60000 then
+                    return Error "Wait timeout must be between 1 and 60000 milliseconds."
+                else
+                    let snapshot () =
+                        this.Transact(fun transaction ->
+                            let caller = Delegation.admittedSource transaction (set [ "delegate" ]) sourceCall
+
+                            target
+                            |> Option.iter (fun child ->
+                                Delegation.sessionTarget transaction sourceCall child false |> ignore)
+
+                            let unread =
+                                scalar
+                                    transaction
+                                    "SELECT COUNT(*) FROM entries WHERE session_id = @session AND kind IN ('message', 'observation') AND consumed_by IS NULL AND retired = 0;"
+                                    [ "@session", box (SessionId.toText caller.session) ]
+                                |> unbox<int64>
+
+                            let children =
+                                query
+                                    transaction
+                                    "SELECT s.id, s.controls, s.execution_call, s.report_input, (SELECT COALESCE(MAX(position),0) FROM calls WHERE session_id=s.id), (SELECT COALESCE(MAX(position),0) FROM observations WHERE id IN (SELECT id FROM calls WHERE session_id=s.id)), (SELECT COUNT(*) FROM calls WHERE session_id=s.id AND state='running') FROM sessions s JOIN calls c ON c.id=s.assignment_call WHERE c.session_id=@session AND (@target IS NULL OR s.id=@target) ORDER BY s.id;"
+                                    [ "@session", box (SessionId.toText caller.session)
+                                      "@target", target |> Option.map SessionId.toText |> Database.optionalText ]
+                                    (fun reader ->
+                                        reader.GetString 0,
+                                        reader.GetFieldValue<byte[]> 1 |> Convert.ToBase64String,
+                                        reader.GetString 2,
+                                        (if reader.IsDBNull 3 then "" else reader.GetString 3),
+                                        reader.GetInt64 4,
+                                        reader.GetInt64 5,
+                                        reader.GetInt64 6)
+
+                            unread, children)
+
+                    match snapshot () with
+                    | Error error -> return Error error
+                    | Ok(initialUnread, baseline) ->
+                        let clock = System.Diagnostics.Stopwatch.StartNew()
+                        let mutable result = if initialUnread > 0L then Some(Ok "messages") else None
+
+                        while result.IsNone do
+                            let signal =
+                                System.Threading.Tasks.TaskCompletionSource<unit>(
+                                    System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously
+                                )
+
+                            use _subscription =
+                                this.Changed.Subscribe(fun () -> signal.TrySetResult() |> ignore)
+
+                            match snapshot () with
+                            | Error error -> result <- Some(Error error)
+                            | Ok(unread, _) when unread > 0L -> result <- Some(Ok "messages")
+                            | Ok(_, current) when current <> baseline -> result <- Some(Ok "changed")
+                            | _ ->
+                                let remaining = timeoutMs - int clock.ElapsedMilliseconds
+
+                                if remaining <= 0 then
+                                    result <- Some(Ok "timeout")
+                                else
+                                    try
+                                        do!
+                                            signal.Task.WaitAsync(
+                                                TimeSpan.FromMilliseconds(float remaining),
+                                                cancellation
+                                            )
+                                    with :? TimeoutException ->
+                                        result <- Some(Ok "timeout")
+
+                        return result.Value
+            }
+
+        member this.PendingChildren(session) =
+            this.Transact(fun transaction ->
+                query
+                    transaction
+                    "SELECT s.execution_call, s.id FROM sessions s JOIN calls c ON c.id = s.execution_call WHERE c.session_id = @session AND s.report_input IS NULL ORDER BY c.position LIMIT 128;"
+                    [ "@session", box (SessionId.toText session) ]
+                    (fun reader ->
+                        {| handle = reader.GetString 0
+                           child = reader.GetString 1 |}))

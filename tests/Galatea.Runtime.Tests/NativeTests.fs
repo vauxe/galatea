@@ -84,7 +84,7 @@ let private admittedTool (store: Store) directory name =
           envelopes = []
           inputs = inputs |> List.map _.id }
 
-    let _, model = store.ClaimTurn(request, "model-v1", Instant 1L) |> ok
+    let _, model = store.BeginModelStep(request, Instant 1L) |> ok
 
     let _, calls, _ =
         store.CommitTurn(
@@ -95,14 +95,14 @@ let private admittedTool (store: Store) directory name =
                       { providerCallId = "native-tool"
                         name = name
                         arguments = exact (if name = "check" then """{"name":"artifact"}""" else "{}") } ],
-            (fun _ _ -> Ok("tool-v1", ReplayPolicy.AtMostOnce, None)),
+            (fun _ _ -> Ok(None)),
             Instant 2L
         )
         |> ok
 
     let call = List.exactlyOne calls
-    let _, attempt = store.ClaimCall(limits, call.id, Instant 3L) |> ok
-    receipt.session, call, attempt
+    let _, observation = store.StartTool(call.id, Instant 3L) |> ok
+    receipt.session, call, observation
 
 let private deliveredResults (store: Store) session call =
     store.PendingInputs session
@@ -114,7 +114,153 @@ let tests =
         "native"
         [ testList
               "integration"
-              [ testCase "message receipts survive restart and reject changed identity meaning"
+              [ testCase "oversized model output settles without actions or consumed input"
+                <| fun () ->
+                    for cancel in [ false; true ] do
+                        temporary (fun directory ->
+                            let sessionId, observationId =
+                                use store = Store.openDirectory directory |> ok
+
+                                let receipt =
+                                    store.AdmitMessage(limits, admission directory "request" "do work") |> ok
+
+                                let inputs = store.PendingInputs receipt.session |> ok
+
+                                let request =
+                                    { session = receipt.session
+                                      binding = (store.Session receipt.session |> ok |> Option.get).binding
+                                      prefix = body "instructions"
+                                      prefixDigest = "prefix"
+                                      purpose = ModelPurpose.Respond
+                                      tools = [ declaration ]
+                                      conversation = Transcript.appendInputs [] inputs
+                                      envelopes = []
+                                      inputs = inputs |> List.map _.id }
+
+                                let _, observation = store.BeginModelStep(request, Instant 1L) |> ok
+
+                                if cancel then
+                                    store.ApplyControl(
+                                        limits,
+                                        receipt.session,
+                                        "cancel",
+                                        InputSource.User,
+                                        SessionControl.Cancel,
+                                        Instant 2L
+                                    )
+                                    |> ok
+                                    |> ignore
+
+                                    store.AdmitMessage(limits, admission directory "fresh" "new guidance")
+                                    |> ok
+                                    |> ignore
+
+                                let before = store.PendingInputs receipt.session |> ok
+
+                                let output =
+                                    { response
+                                          [ ModelItem.ToolCall
+                                                { name = "sum"
+                                                  providerCallId = "call"
+                                                  arguments = exact "{}" }
+                                            ModelItem.Text(body (String.replicate 3000 "a"))
+                                            ModelItem.Text(body (String.replicate 3000 "b")) ] with
+                                        usage =
+                                            { ModelUsage.unknown with
+                                                inputTokens = Some 50000L } }
+
+                                if not cancel then
+                                    let charged = store.BudgetUsage receipt.session |> ok
+
+                                    let trigger sql =
+                                        store.Transact(fun transaction ->
+                                            StoreRecords.execute transaction sql [] |> ignore)
+                                        |> ok
+
+                                    trigger
+                                        "CREATE TRIGGER refuse_rejection BEFORE UPDATE OF completed ON observations WHEN NEW.completed = 1 BEGIN SELECT RAISE(ABORT, 'injected settlement failure'); END;"
+
+                                    Expect.throwsT<StoreFailure>
+                                        (fun () ->
+                                            store.CommitTurn(
+                                                limits,
+                                                observation.id,
+                                                output,
+                                                (fun _ _ -> Ok None),
+                                                Instant 3L
+                                            )
+                                            |> ignore)
+                                        "failed rejection commits no partial state"
+
+                                    Expect.equal
+                                        (store.BudgetUsage receipt.session |> ok)
+                                        charged
+                                        "usage write rolls back with settlement"
+
+                                    Expect.equal
+                                        (store.Observations() |> ok |> List.exactlyOne).usage
+                                        ModelUsage.unknown
+                                        "response usage is atomic"
+
+                                    Expect.isFalse (store.Controls receipt.session |> ok).paused "pause rolls back"
+                                    trigger "DROP TRIGGER refuse_rejection;"
+
+                                let completed, tools, replies =
+                                    store.CommitTurn(limits, observation.id, output, (fun _ _ -> Ok None), Instant 3L)
+                                    |> ok
+
+                                Expect.isEmpty tools "no partial dispatch"
+                                Expect.isEmpty replies "no partial reply"
+                                Expect.equal (store.PendingInputs receipt.session |> ok) before "inputs are unchanged"
+
+                                Expect.isEmpty
+                                    (store.Conversation(receipt.session, limits) |> ok |> fst)
+                                    "no context is appended"
+
+                                Expect.equal (store.Calls() |> ok |> List.length) 1 "no tool invocation is saved"
+
+                                Expect.equal
+                                    (store.Controls receipt.session |> ok).paused
+                                    (not cancel)
+                                    "stale output cannot pause current work"
+
+                                Expect.isFalse
+                                    (store.Controls receipt.session |> ok).compactRequested
+                                    "output size does not request input compaction"
+
+                                Expect.equal completed.usage output.usage "usage survives payload rejection"
+
+                                Expect.isGreaterThanOrEqual
+                                    (store.BudgetUsage receipt.session |> ok)
+                                    50000L
+                                    "observed consumption remains charged"
+
+                                match completed.outcome with
+                                | Some(CallOutcome.Failed problem) ->
+                                    Expect.equal problem.kind ProblemKind.TooLarge "bounded output failure"
+                                | other -> failtestf "Expected an output failure: %A" other
+
+                                Expect.isLessThan
+                                    (Serialization.encode completed).Length
+                                    4096
+                                    "oversized output is not retained"
+
+                                receipt.session, observation.id
+
+                            use reopened = Store.openDirectory directory |> ok
+
+                            let saved =
+                                reopened.Observations()
+                                |> ok
+                                |> List.find (fun value -> value.id = observationId)
+
+                            Expect.isSome saved.completedAt "settlement survives restart"
+
+                            Expect.equal
+                                (reopened.Controls sessionId |> ok).paused
+                                (not cancel)
+                                "stored pause is preserved")
+                testCase "message receipts survive restart and reject changed identity meaning"
                 <| fun () ->
                     temporary (fun directory ->
                         let store = Store.openDirectory directory |> ok
@@ -243,7 +389,7 @@ let tests =
                               envelopes = []
                               inputs = inputs |> List.map _.id }
 
-                        let _, attempt = store.ClaimTurn(request, "model-v1", Instant 1L) |> ok
+                        let _, observation = store.BeginModelStep(request, Instant 1L) |> ok
 
                         let returned =
                             { response [ ModelItem.Text(body "one"); ModelItem.Text(body "two") ] with
@@ -251,7 +397,7 @@ let tests =
 
                         store.CommitTurn(
                             limits,
-                            attempt.id,
+                            observation.id,
                             returned,
                             (fun _ _ -> failtest "unexpected tool"),
                             Instant 2L
@@ -277,9 +423,9 @@ let tests =
                             (page.entries
                              |> List.exists (fun record ->
                                  match record.payload with
-                                 | ConversationPayload.Attempt stored ->
+                                 | ConversationPayload.CallObservation stored ->
                                      match stored.outcome with
-                                     | Some(CallOutcome.Returned(AttemptOutput.Model answer)) ->
+                                     | Some(CallOutcome.Returned(InvocationOutput.Model answer)) ->
                                          answer.visibleReasoning = Some "visible summary" && answer.items.Length = 2
                                      | _ -> false
                                  | _ -> false))
@@ -301,9 +447,9 @@ let tests =
                               tools = [ declaration ]
                               conversation = store.PendingInputs receipt.session |> ok |> Transcript.appendInputs []
                               envelopes = []
-                              inputs = [ receipt.input ] }
+                              inputs = [ receipt.entry ] }
 
-                        let call, attempt = store.ClaimTurn(request, "model-v1", Instant 1L) |> ok
+                        let call, observation = store.BeginModelStep(request, Instant 1L) |> ok
 
                         let returned =
                             response
@@ -317,7 +463,7 @@ let tests =
                             (fun () ->
                                 store.CommitTurn(
                                     limits,
-                                    attempt.id,
+                                    observation.id,
                                     returned,
                                     (fun _ _ -> invalidOp "injected failure"),
                                     Instant 2L
@@ -325,7 +471,7 @@ let tests =
                                 |> ignore)
                             "failure after a child insert rolls back"
 
-                        Expect.equal (store.Attempts() |> ok) [ attempt ] "attempt completion rolls back"
+                        Expect.equal (store.Observations() |> ok) [ observation ] "observation completion rolls back"
                         Expect.equal (store.Calls() |> ok) [ call, "running" ] "no child call survives"
 
                         Expect.equal
@@ -334,18 +480,12 @@ let tests =
                             "input consumption rolls back"
 
                         let completed, children, replies =
-                            store.CommitTurn(
-                                limits,
-                                attempt.id,
-                                returned,
-                                (fun _ _ -> Ok("sum-v1", ReplayPolicy.Repeatable, None)),
-                                Instant 2L
-                            )
+                            store.CommitTurn(limits, observation.id, returned, (fun _ _ -> Ok(None)), Instant 2L)
                             |> ok
 
                         Expect.isGreaterThan
                             completed.position
-                            attempt.position
+                            observation.position
                             "outcome receives a completion position"
 
                         Expect.isLessThan
@@ -356,232 +496,11 @@ let tests =
                         Expect.isEmpty (store.PendingInputs receipt.session |> ok) "input is consumed only on success"
                         Expect.equal replies [ body "progress" ] "committed text is returned for publication"
                         Expect.equal children.Length 1 "only the external tool requires a new Call"
-                        Expect.equal (store.Attempts() |> ok).Length 1 "root text creates no delivery Attempt")
-                testCase "resolved checks retain one native pairing and identify their actual Call"
-                <| fun () ->
-                    for acknowledged in [ false; true ] do
-                        temporary (fun directory ->
-                            use store = Store.openDirectory directory |> ok
-                            store.ConfigureChecks(set [ "artifact" ])
-                            let session, call, _ = admittedTool store directory "check"
-
-                            if acknowledged then
-                                store.PendingResults(limits, session, Instant Int64.MaxValue, TimeSpan.Zero)
-                                |> ok
-
-                            store.AbandonRunning(limits, Instant 4L) |> ok
-
-                            let report =
-                                { checkName = "artifact"
-                                  verdict = CheckVerdict.Pass
-                                  details = body "Verified by the operator." }
-
-                            let source = InputSource.User
-
-                            Expect.isError
-                                (store.Resolve(
-                                    limits,
-                                    call.id,
-                                    "malformed",
-                                    source,
-                                    BlockedCallResolution.Returned(
-                                        ToolOutput.Content(Some(body "not a check receipt"))
-                                    ),
-                                    Instant 5L
-                                ))
-                                "invalid operator evidence is a contract refusal, not a store failure"
-
-                            let resolve () =
-                                store.Resolve(
-                                    limits,
-                                    call.id,
-                                    "resolve",
-                                    source,
-                                    BlockedCallResolution.Returned(ToolOutput.Check report),
-                                    Instant 5L
-                                )
-                                |> ok
-
-                            let first = resolve ()
-                            let results = deliveredResults store session call.id
-
-                            Expect.equal
-                                results.Length
-                                (if acknowledged then 2 else 1)
-                                "one initial pairing and, when needed, one later completion"
-
-                            let result = List.last results
-
-                            Expect.equal
-                                result.kind
-                                (if acknowledged then
-                                     InputKind.DeferredResult
-                                 else
-                                     InputKind.ToolResult "native-tool")
-                                "resolution respects whether the native result was already paired"
-
-                            match AgentContent.parts result.content with
-                            | ContentPart.Text header :: _ ->
-                                use json = System.Text.Json.JsonDocument.Parse(ExactText.value header)
-
-                                Expect.equal
-                                    (json.RootElement.GetProperty("call").GetString())
-                                    (CallId.toText call.id)
-                                    "the delivered check receipt names the actual Runtime Call"
-                            | _ -> failtest "Check receipt is missing"
-
-                            let evidence = store.LatestChecks session |> ok |> List.exactlyOne
-
-                            Expect.equal
-                                evidence.call
-                                call.id
-                                "the receipt and durable check evidence identify the same Call"
-
-
-                            let repeated = resolve ()
-                            Expect.isTrue repeated.duplicate "resolution redelivery is deduplicated"
-                            Expect.equal repeated.input first.input "redelivery returns the original admission receipt"
-
-                            Expect.equal
-                                (deliveredResults store session call.id)
-                                results
-                                "redelivery adds no result or completion"
-
-                            let history, _ = store.Conversation(session, limits) |> ok
-
-                            Expect.isTrue
-                                (Context.closed (Transcript.appendInputs history (store.PendingInputs session |> ok)))
-                                "the resolved native call has exactly one paired result")
-                testCase "resolved deferred execution acknowledges once and leaves its final notification pending"
-                <| fun () ->
-                    for acknowledged in [ false; true ] do
-                        temporary (fun directory ->
-                            use store = Store.openDirectory directory |> ok
-                            let session, call, _ = admittedTool store directory "timer"
-                            store.ScheduleTimer(limits, call.id, Instant 100L, body "Wake up later.") |> ok
-
-                            if acknowledged then
-                                store.PendingResults(limits, session, Instant Int64.MaxValue, TimeSpan.Zero)
-                                |> ok
-
-                            store.AbandonRunning(limits, Instant 4L) |> ok
-                            let source = InputSource.User
-
-                            let resolve () =
-                                store.Resolve(
-                                    limits,
-                                    call.id,
-                                    "resolve",
-                                    source,
-                                    BlockedCallResolution.Returned(
-                                        ToolOutput.Content(Some(body "Timer was scheduled."))
-                                    ),
-                                    Instant 5L
-                                )
-                                |> ok
-
-                            resolve () |> ignore
-                            let results = deliveredResults store session call.id
-                            Expect.equal results.Length 1 "resolution does not invent a deferred completion"
-
-                            Expect.equal
-                                results.Head.kind
-                                (InputKind.PendingResult "native-tool")
-                                "only the native acknowledgement is delivered"
-
-                            Expect.equal
-                                (store.DeferredResults session |> ok).Length
-                                1
-                                "the final notification is still owed"
-
-                            resolve () |> ignore
-
-                            Expect.equal
-                                (deliveredResults store session call.id)
-                                results
-                                "repeated resolution preserves the same acknowledgement"
-
-                            Expect.equal
-                                (store.DeliverDueTimers(session, Instant 99L) |> ok)
-                                0
-                                "resolution does not change the timer deadline"
-
-                            Expect.equal
-                                (store.DeliverDueTimers(session, Instant 100L) |> ok)
-                                1
-                                "the timer delivers its own final notification"
-
-                            Expect.equal
-                                (store.DeliverDueTimers(session, Instant 101L) |> ok)
-                                0
-                                "the final notification is delivered once"
-
-                            Expect.equal
-                                (deliveredResults store session call.id |> List.map _.kind)
-                                [ InputKind.PendingResult "native-tool"; InputKind.DeferredResult ]
-                                "execution acknowledgement and deferred completion stay distinct")
-                testCase "resolution after cancellation preserves native pairing without waking the cancelled tool"
-                <| fun () ->
-                    temporary (fun directory ->
-                        use store = Store.openDirectory directory |> ok
-                        let session, call, _ = admittedTool store directory "sum"
-                        let source = InputSource.User
-
-                        store.ApplyControl(limits, session, "cancel", source, SessionControl.Cancel, Instant 4L)
-                        |> ok
-                        |> ignore
-
-                        store.AbandonRunning(limits, Instant 5L) |> ok
-
-                        store.Resolve(
-                            limits,
-                            call.id,
-                            "resolve",
-                            source,
-                            BlockedCallResolution.Returned(
-                                ToolOutput.Content(Some(body "The original effect is confirmed."))
-                            ),
-                            Instant 6L
-                        )
-                        |> ok
-                        |> ignore
-
-                        let results = deliveredResults store session call.id
 
                         Expect.equal
-                            results.Length
+                            (store.Observations() |> ok).Length
                             1
-                            "the cancellation acknowledgement remains available for native pairing"
-
-                        Expect.equal
-                            results.Head.kind
-                            (InputKind.PendingResult "native-tool")
-                            "late completion does not add a second native result"
-
-                        let history, _ = store.Conversation(session, limits) |> ok
-
-                        Expect.isTrue
-                            (Context.closed (Transcript.appendInputs history (store.PendingInputs session |> ok)))
-                            "cancelled native tool retains its paired acknowledgement"
-
-                        let resultState =
-                            store.Transact(fun transaction ->
-                                StoreRecords.query
-                                    transaction
-                                    "SELECT kind, useful, retired FROM inputs WHERE json_extract(metadata, '$.parent') = @call ORDER BY position;"
-                                    [ "@call", box (CallId.toText call.id) ]
-                                    (fun reader -> reader.GetString 0, reader.GetInt64 1, reader.GetInt64 2))
-                            |> ok
-
-                        Expect.contains
-                            resultState
-                            ("completion", 1L, 1L)
-                            "late completion is retained as retired evidence"
-
-                        Expect.contains
-                            resultState
-                            ("pending", 0L, 0L)
-                            "the native acknowledgement cannot wake ordinary work")
+                            "root text creates no delivery CallObservation")
                 testCase "occupied and incompatible stores are not reset"
                 <| fun () ->
                     temporary (fun directory ->
@@ -613,13 +532,13 @@ let tests =
                                 "matching structure opens regardless of unused version metadata"
 
                         updateDatabase
-                            "ALTER TABLE check_results RENAME COLUMN check_name TO requirement; PRAGMA wal_checkpoint(TRUNCATE);"
+                            "ALTER TABLE metadata DROP COLUMN format_version; PRAGMA wal_checkpoint(TRUNCATE);"
 
                         let before = File.ReadAllBytes database
 
                         Expect.isError
                             (Store.openDirectory directory)
-                            "the previous check format is refused before stored records are read"
+                            "the previous compaction format is refused before stored records are read"
 
                         Expect.equal
                             (File.ReadAllBytes database)
@@ -640,8 +559,7 @@ let tests =
                         let mutable executions = 0
 
                         let model =
-                            { adapter = "model-v1"
-                              turn =
+                            { turn =
                                 fun _ request _ ->
                                     requests.Add request
 
@@ -666,8 +584,8 @@ let tests =
                         let tool =
                             { declaration = declaration
                               isAvailable = fun _ -> true
-                              bind = ToolAdapter.binding ("sum-v1") ReplayPolicy.Repeatable (fun _ _ -> Ok None)
-                              reconcile = None
+                              resourceKey = (fun _ _ -> Ok None)
+
                               execute =
                                 fun context _ _ ->
                                     let recorded =
@@ -676,10 +594,10 @@ let tests =
                                     Expect.equal (snd recorded) "running" "intent is committed before IO"
 
                                     Expect.isTrue
-                                        ((store.Attempts() |> ok)
-                                         |> List.exists (fun attempt ->
-                                             attempt.id = context.attemptId && attempt.completedAt.IsNone))
-                                        "running attempt is durable"
+                                        ((store.Observations() |> ok)
+                                         |> List.exists (fun observation ->
+                                             observation.id = context.callId && observation.completedAt.IsNone))
+                                        "running observation is durable"
 
                                     executions <- executions + 1
                                     Task.FromResult(CallOutcome.Returned(ToolOutput.Content(Some(body "42")))) }
@@ -690,16 +608,16 @@ let tests =
                                 { context = ContextPolicy.defaults
                                   contentLimits = limits
                                   model = fun _ -> model
-                                  compactionModel = None
+
                                   tools = [ tool ]
                                   toolPublication = ToolPublicationPolicy.empty
                                   prefix = fun _ -> body "instruction"
-                                  presentation = fun _ -> None
+
                                   notify =
                                     function
-                                    | RuntimeEvent.Reply(_, attempt, bodies) ->
+                                    | RuntimeEvent.Reply(_, observation, bodies) ->
                                         Expect.isTrue
-                                            ((store.Attempts() |> ok) |> List.contains attempt)
+                                            ((store.Observations() |> ok) |> List.contains observation)
                                             "publication follows durable commit"
 
                                         replies.Add(bodies |> List.map Content.preview |> String.concat "")
@@ -709,9 +627,9 @@ let tests =
                                         |> ignore
                                     | _ -> ()
                                   clock = (fun () -> Instant 10L)
-                                  attemptTimeout = TimeSpan.FromSeconds 10.0
+                                  operationTimeout = TimeSpan.FromSeconds 10.0
                                   inlineResultBytes = 2048L
-                                  resultWindow = TimeSpan.FromSeconds 1.0
+
                                   limits = ExecutionLimits.defaults }
                             )
 

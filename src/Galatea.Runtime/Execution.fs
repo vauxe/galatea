@@ -2,6 +2,7 @@ namespace Galatea.Runtime
 
 open System
 open System.Text
+open System.Diagnostics
 open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
@@ -10,21 +11,13 @@ open System.Collections.Generic
 open Galatea.Core
 
 type ModelAdapter =
-    { adapter: string
-      turn: AttemptContext -> TurnRequest -> CancellationToken -> Task<CallOutcome<TurnResponse>> }
-
-type CompactionModel =
-    { reasoningEffort: string option
-      model: string
-      windowTokens: int64
-      adapter: ModelAdapter }
+    { turn: OperationContext -> TurnRequest -> CancellationToken -> Task<CallOutcome<TurnResponse>> }
 
 type ToolAdapter =
     { declaration: ToolDeclaration
       isAvailable: Session -> bool
-      bind: CallId -> ToolRequest -> Result<string * ReplayPolicy * string option, string>
-      reconcile: (AttemptContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<ToolOutput>>) option
-      execute: AttemptContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<ToolOutput>> }
+      resourceKey: CallId -> ToolRequest -> Result<string option, string>
+      execute: OperationContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<ToolOutput>> }
 
 type ToolPublicationPolicy =
     { alwaysOffered: Set<string>
@@ -87,25 +80,19 @@ module ToolAdapter =
                 invalidOp "This tool catalog requires a discovery adapter."
         | None -> declarations
 
-    let binding fingerprint replayPolicy exclusionKey id call =
-        exclusionKey id call |> Result.map (fun key -> fingerprint, replayPolicy, key)
-
-    let bind id call adapter =
+    let resourceKey id call adapter =
         try
-            adapter.bind id call
+            adapter.resourceKey id call
         with
         | :? StoreFailure -> reraise ()
-        | failure -> Error("Tool binding could not be established: " + failure.Message)
-
-    let matches (call: Call) tool adapter =
-        bind call.id tool adapter = Ok(call.adapterFingerprint, call.replayPolicy, call.exclusionKey)
+        | failure -> Error("Tool resource could not be determined: " + failure.Message)
 
 [<RequireQualifiedAccess>]
 type RuntimeEvent =
     | SessionChanged of SessionId
-    | CallChanged of Call * Attempt option * CallState
-    | Reply of Call * Attempt * AgentContent list
-    | Control of Input
+    | CallChanged of Call * CallObservation option * CallState
+    | Reply of Call * CallObservation * AgentContent list
+    | Notice of Input
     | Delta of TextDelta
     | Problem of SessionId * string
     | HistoryLimit of RetentionReport option
@@ -114,16 +101,13 @@ type ExecutionSettings =
     { context: ContextPolicy
       contentLimits: ContentLimits
       model: SessionBinding -> ModelAdapter
-      compactionModel: CompactionModel option
       tools: ToolAdapter list
       toolPublication: ToolPublicationPolicy
       prefix: Session -> AgentContent
-      presentation: Session -> AgentContent option
       notify: RuntimeEvent -> unit
       clock: unit -> Instant
-      attemptTimeout: TimeSpan
+      operationTimeout: TimeSpan
       inlineResultBytes: int64
-      resultWindow: TimeSpan
       limits: ExecutionLimits }
 
 module Content =
@@ -187,62 +171,105 @@ type private PreparationKey =
       epoch: string option
       cancelPosition: int64 }
 
-type private RequestSources =
-    { prefix: AgentContent
-      presentation: AgentContent option }
-
 type private RequestPreparation =
     { key: PreparationKey
-      work: Task<Result<RequestSources, DispatchError>> }
+      work: Task<Result<AgentContent, DispatchError>> }
 
 type private PreparedEstimate = { key: PreparationKey; tokens: int64 }
 
-type private AttemptResult =
+type private OperationResult =
     | ModelResult of CallOutcome<TurnResponse> * Task option
     | ToolResult of CallOutcome<ToolOutput> * Task option
-    | ChildReplyResult of AgentContent
 
 /// The outcome of preparing a new model request for a Session.
 type private TurnStep =
     | Idle of progressed: bool
-    | Ready of TurnRequest * cancelPosition: int64 * retiredInputs: bool
+    | Ready of TurnRequest * cancelPosition: int64
     | Failed of DispatchError
 
-/// How an admitted Call can be claimed again.
-type private Retry =
-    | Skip of progressed: bool
-    | Claim of (TurnRequest * SessionBinding * int64 option) option
-
 type private CommittedResult =
-    { attempt: Attempt
+    { observation: CallObservation
       admitted: Call list
       replies: AgentContent list }
 
-type private RunningAttempt =
+/// Cancellation callbacks must not block the scheduler or the host signal handler.
+type private OperationCancellation(parent: CancellationToken) =
+    let source = new CancellationTokenSource()
+    let cancellation = lazy (source.CancelAsync())
+    let registration = parent.Register(fun () -> cancellation.Value |> ignore)
+
+    member _.Token = source.Token
+    member _.IsCancellationRequested = source.IsCancellationRequested
+    member _.Cancel() = cancellation.Value
+
+    member _.Pending =
+        if cancellation.IsValueCreated then
+            Some cancellation.Value
+        else
+            None
+
+    member this.Release() =
+        registration.Dispose()
+
+        match this.Pending with
+        | Some pending when not pending.IsCompleted ->
+            pending.ContinueWith(
+                (fun (completed: Task) ->
+                    completed.Exception |> ignore
+                    source.Dispose()),
+                TaskScheduler.Default
+            )
+            |> ignore
+        | _ -> source.Dispose()
+
+type private RunningOperation =
     { call: Call
-      attempt: Attempt
-      cancellation: CancellationTokenSource
-      work: Task<AttemptResult>
+      observation: CallObservation
+      cancellation: OperationCancellation
+      work: Task<OperationResult>
       mutable committed: CommittedResult option }
 
-type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) =
+type private ChildCleanup =
+    { response: CallId option
+      cancellation: OperationCancellation
+      work: Task<Result<unit, string>> }
+
+type Execution
+    (
+        store: Store,
+        settings: ExecutionSettings,
+        ?historyBytes: int64,
+        ?shutdownTimeout: TimeSpan,
+        ?closeChild: SessionId -> CancellationToken -> Task<Result<unit, string>>
+    ) =
     let require =
         function
         | Ok value -> value
         | Error error -> invalidOp error
 
+    let shutdownTimeout = defaultArg shutdownTimeout (TimeSpan.FromSeconds 5.)
+    let callbacks = obj ()
+    let mutable callbacksOpen = true
+    let mutable closed = false
     let mutable schedulerOwner = 0
     let mutable completionNeedsScan = false
+    let mutable lastAdmission: SessionId option = None
+    let mutable admittedInRound = false
     let preparations = ConcurrentDictionary<SessionId, RequestPreparation>()
     let estimates = ConcurrentDictionary<SessionId, PreparedEstimate>()
-    let running = ConcurrentDictionary<CallId, RunningAttempt>()
+    let running = ConcurrentDictionary<CallId, RunningOperation>()
     let physical = ConcurrentDictionary<CallId, Call * Task>()
+    let childCleanups = ConcurrentDictionary<SessionId, ChildCleanup>()
+    let closedChildResources = ConcurrentDictionary<SessionId, CallId option>()
     let dispatchProblems = Dictionary<SessionId, string>()
     let pulse = new SemaphoreSlim(0, 1)
     let mutable retentionAt = settings.clock ()
     let mutable historyLimit: RetentionReport option = None
 
     let ownScheduler () =
+        if Volatile.Read(&closed) then
+            invalidOp "Execution has shut down. Create a new host and resume explicitly."
+
         if Interlocked.CompareExchange(&schedulerOwner, 1, 0) <> 0 then
             invalidOp "Execution already has an active scheduler owner."
 
@@ -258,8 +285,8 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
     let goalTool =
         { declaration = GoalTool.declaration
           isAvailable = fun _ -> true
-          bind = fun _ _ -> Ok(GoalTool.fingerprint, ReplayPolicy.Repeatable, None)
-          reconcile = None
+          resourceKey = fun _ _ -> Ok(None)
+
           execute =
             fun _ _ _ ->
                 Task.FromResult(
@@ -275,13 +302,7 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
     let tools =
         adapters |> List.map (fun tool -> tool.declaration.name, tool) |> Map.ofList
 
-    let modelFor (request: TurnRequest) =
-        let selected =
-            match request.purpose, settings.compactionModel with
-            | ModelPurpose.Compact _, Some selected -> selected.adapter
-            | _ -> settings.model request.binding
-
-        selected
+    let modelFor (request: TurnRequest) = settings.model request.binding
 
     do
         store.Configure settings.limits
@@ -295,22 +316,16 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
         if
             settings.context.windowTokens <= settings.limits.maxOutputTokens
             || settings.context.thresholdTokens <= 0L
-            || settings.context.thresholdTokens >= settings.context.windowTokens
-            || settings.context.keepRecentTurns < 0
+            || settings.context.thresholdTokens > settings.context.windowTokens - settings.limits.maxOutputTokens
             || settings.context.summaryBytes <= 0L
         then
             invalidArg "settings" "Context limits are invalid."
 
-        if settings.attemptTimeout <= TimeSpan.Zero then
-            invalidArg "settings" "Attempt timeout must be positive."
+        if shutdownTimeout <= TimeSpan.Zero || shutdownTimeout > TimeSpan.FromMinutes 1. then
+            invalidArg "shutdownTimeout" "Shutdown cleanup must be positive and at most one minute."
 
-        if
-            settings.compactionModel
-            |> Option.exists (fun selected ->
-                String.IsNullOrWhiteSpace selected.model
-                || selected.windowTokens <= settings.limits.maxOutputTokens)
-        then
-            invalidArg "settings" "The compaction model requires a name and room for input."
+        if settings.operationTimeout <= TimeSpan.Zero then
+            invalidArg "settings" "CallObservation timeout must be positive."
 
     let problem value =
         let body =
@@ -327,43 +342,90 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
         | :? StoreFailure -> reraise ()
         | _ -> ()
 
-    let toolBinding id (call: ToolRequest) =
+    let canCloseChild session response =
+        closeChild.IsNone
+        || match closedChildResources.TryGetValue session with
+           | true, approved -> approved = response
+           | _ -> false
+
+    let finishChildCleanup session (pending: ChildCleanup) outcome =
+        match outcome with
+        | Ok() -> closedChildResources[session] <- pending.response
+        | Error reason ->
+            store.SuspendChildCleanup(settings.contentLimits, session, pending.response, reason)
+            |> require
+            |> Option.iter (RuntimeEvent.Notice >> notify)
+
+        // Keep script drain busy until this cleanup result has been scanned for child report delivery.
+        Volatile.Write(&completionNeedsScan, true)
+        childCleanups.TryRemove session |> ignore
+        pending.cancellation.Release()
+        notify (RuntimeEvent.SessionChanged session)
+
+    let maintainChildCleanup cancellation =
+        match closeChild with
+        | None -> ()
+        | Some cleanup ->
+            for pair in childCleanups.ToArray() do
+                if pair.Value.work.IsCompleted then
+                    finishChildCleanup pair.Key pair.Value (pair.Value.work.GetAwaiter().GetResult())
+
+            for session, response in store.ChildClosures() |> require do
+                if not (canCloseChild session response) && not (childCleanups.ContainsKey session) then
+                    closedChildResources.TryRemove session |> ignore
+                    let stop = OperationCancellation(cancellation)
+
+                    let work: Task<Result<unit, string>> =
+                        Task.Run<Result<unit, string>>(fun () ->
+                            task {
+                                try
+                                    return! cleanup session stop.Token
+                                with
+                                | :? StoreFailure as failure -> return raise failure
+                                | failure -> return Error failure.Message
+                            })
+
+                    childCleanups[session] <-
+                        { response = response
+                          cancellation = stop
+                          work = work }
+
+                    work.ContinueWith((fun (_: Task<_>) -> wake ()), TaskScheduler.Default)
+                    |> ignore
+
+            for session in closedChildResources.Keys do
+                if (store.Controls session |> require).ended then
+                    closedChildResources.TryRemove session |> ignore
+
+    let toolResourceKey id (call: ToolRequest) =
         match Map.tryFind call.name tools with
         | None -> Error "Tool adapter is unavailable."
-        | Some adapter -> ToolAdapter.bind id call adapter
+        | Some adapter -> ToolAdapter.resourceKey id call adapter
 
-    let context (call: Call) (attempt: Attempt) emit =
+    let context (call: Call) (observation: CallObservation) emit =
         let (Instant now) = settings.clock ()
 
-        let deadline =
-            let ordinary = now + int64 settings.attemptTimeout.TotalMilliseconds
-
-            if attempt.kind = AttemptKind.Reconcile || StoreRecords.isGoalNotice call then
-                ordinary
-            else
-                store.CallDeadline call.id
-                |> require
-                |> Option.map (fun (Instant limit) -> min ordinary limit)
-                |> Option.defaultValue ordinary
-
         { session = call.session
-          binding = attempt.request |> Option.map _.binding |> Option.defaultValue call.binding
+          binding = observation.request |> Option.map _.binding |> Option.defaultValue call.binding
           callId = call.id
-          attemptId = attempt.id
-          kind = attempt.kind
-          deadline = Instant deadline
-          observeUsage = fun usage -> store.ObserveUsage(attempt.id, usage) |> require
+
+          deadline = Instant(now + int64 settings.operationTimeout.TotalMilliseconds)
+          observeUsage =
+            fun usage ->
+                lock callbacks (fun () ->
+                    if callbacksOpen then
+                        store.ObserveUsage(observation.id, usage) |> require)
           stream =
             fun delta ->
                 if
-                    delta.session = call.session
+                    Volatile.Read(&callbacksOpen)
+                    && delta.session = call.session
                     && delta.turn = call.id
-                    && delta.attempt = attempt.id
                 then
                     emit delta }
 
     let executeWithDeadline
-        (context: AttemptContext)
+        (context: OperationContext)
         cancellation
         (invoke: CancellationToken -> Task<CallOutcome<'a>>)
         =
@@ -380,13 +442,7 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                 let reason =
                     problem "Execution was cancelled or its deadline expired before dispatch."
 
-                let outcome =
-                    if context.kind = AttemptKind.Reconcile then
-                        CallOutcome.Indeterminate(Problem.interrupted reason.detail)
-                    else
-                        CallOutcome.Refused reason
-
-                return outcome, None
+                return CallOutcome.Refused reason, None
             else
                 timeout.CancelAfter(TimeSpan.FromMilliseconds(float (due - now)))
 
@@ -400,46 +456,39 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                 | failure -> return CallOutcome.Indeterminate(problem failure.Message), physicalWork
         }
 
-    let executeTool (call: Call) (attempt: Attempt) cancellation =
-        let context = context call attempt ignore
+    let executeTool (call: Call) (observation: CallObservation) cancellation =
+        let context = context call observation ignore
 
         executeWithDeadline context cancellation (fun token ->
             match call.target with
             | CallTarget.Tool(tool, _) ->
                 match Map.tryFind tool.name tools with
-                | Some adapter when ToolAdapter.matches call tool adapter ->
+                | Some adapter ->
                     let current =
                         store.Session call.session
                         |> require
                         |> Option.defaultWith (fun () -> invalidOp "Session not found.")
 
                     if
-                        attempt.kind = AttemptKind.Execute
-                        && (not (
+                        not (
                             ToolAdapter.available current adapter
                             && ToolAdapter.available { current with binding = call.binding } adapter
-                        ))
+                        )
                     then
                         Task.FromResult(CallOutcome.Refused(problem "Session no longer grants this tool."))
-                    elif attempt.kind = AttemptKind.Reconcile then
-                        match adapter.reconcile with
-                        | Some reconcile -> reconcile context tool token
-                        | None ->
-                            Task.FromResult(CallOutcome.Indeterminate(problem "Adapter has no reconciliation method."))
                     else
                         adapter.execute context tool token
-                | _ ->
-                    Task.FromResult(CallOutcome.Refused(problem "Tool binding no longer matches the admitted Call."))
+                | _ -> Task.FromResult(CallOutcome.Refused(problem "The requested tool is no longer available."))
             | _ -> invalidOp "Only tool Calls use external tool execution.")
 
-    let executeModel (call: Call) (attempt: Attempt) request cancellation =
+    let executeModel (call: Call) (observation: CallObservation) (request: TurnRequest) cancellation =
         task {
             let streamGate = obj ()
             let mutable streaming = true
             let visibleReasoning = VisibleReasoningCapture(65_536)
 
             let context =
-                context call attempt (fun delta ->
+                context call observation (fun delta ->
                     lock streamGate (fun () ->
                         if streaming && request.purpose = ModelPurpose.Respond then
                             if delta.reasoning then
@@ -476,7 +525,7 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
         let history, envelopes =
             store.Conversation(session.id, settings.contentLimits) |> require
 
-        let goal = store.Goal session.id |> require |> Option.filter Work.isOpen
+        let goal = store.Goal session.id |> require |> Option.filter Goal.isOpen
 
         let declarations =
             ToolAdapter.offered
@@ -527,14 +576,13 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                     settings.contentLimits,
                     session.id,
                     epoch,
-                    sources.presentation,
                     expectedBinding = session.binding,
                     expectedCancelPosition = key.cancelPosition
                 )
                 |> Database.requireDispatch
             | None -> ()
 
-            let request = composeRequest session sources.prefix
+            let request = composeRequest session sources
 
             let estimateKey = preparationKey session
             let estimated = Context.estimate request
@@ -548,13 +596,7 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
             let work =
                 Task.Run(fun () ->
                     try
-                        Ok
-                            { prefix = settings.prefix session
-                              presentation =
-                                if key.epoch.IsSome then
-                                    settings.presentation session
-                                else
-                                    None }
+                        Ok(settings.prefix session)
                     with
                     | :? DispatchException as failure -> Error failure.Error
                     | :? StoreFailure -> reraise ()
@@ -581,7 +623,7 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
             | "running" -> CallState.Running
             | _ -> CallState.Admitted
 
-    let presentOutcome (call: Call) outcome =
+    let presentOutcome outcome =
         let present body =
             store.PresentContent(settings.contentLimits, settings.inlineResultBytes, body)
             |> require
@@ -593,76 +635,33 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
         match outcome with
         | CallOutcome.Returned(ToolOutput.Content body) ->
             CallOutcome.Returned(ToolOutput.Content(Option.map present body))
-        | CallOutcome.Returned(ToolOutput.Check report) ->
-            let headerBytes =
-                CheckResults.header (Some call.id) report |> ExactText.utf8ByteLength
-
-            let limits =
-                { settings.contentLimits with
-                    maxParts = max 1 (settings.contentLimits.maxParts - 1)
-                    maxInlineUtf8Bytes = max 0L (settings.contentLimits.maxInlineUtf8Bytes - headerBytes) }
-
-            let details =
-                store.PresentContent(limits, max 0L (settings.inlineResultBytes - headerBytes), report.details)
-                |> require
-
-            CallOutcome.Returned(ToolOutput.Check { report with details = details })
         | CallOutcome.Refused value -> CallOutcome.Refused(presentProblem value)
         | CallOutcome.Failed value -> CallOutcome.Failed(presentProblem value)
         | CallOutcome.Indeterminate value -> CallOutcome.Indeterminate(presentProblem value)
-        | CallOutcome.RetryAt(at, value) -> CallOutcome.RetryAt(at, presentProblem value)
 
-    let runAttempt (call: Call) (attempt: Attempt) cancellation =
-        task {
-            match call.target with
-            | CallTarget.Model ->
-                let request =
-                    attempt.request
-                    |> Option.defaultWith (fun () -> invalidOp "Model request is missing.")
-
-                let! outcome, physicalWork = executeModel call attempt request cancellation
-                return ModelResult(outcome, physicalWork)
-            | CallTarget.Reply(body, _) -> return ChildReplyResult body
-            | _ ->
-                let! outcome, physicalWork = executeTool call attempt cancellation
-                return ToolResult(outcome, physicalWork)
-        }
-
-    let expireGoal session at =
-        // Read inherited deadlines before expiry retires the open goal.
-        for pending in running.Values do
-            if
-                pending.attempt.kind = AttemptKind.Execute
-                && not pending.work.IsCompleted
-                && not pending.cancellation.IsCancellationRequested
-                && (store.CallDeadline pending.call.id
-                    |> require
-                    |> Option.exists (fun deadline -> at >= deadline))
-            then
-                pending.cancellation.Cancel()
-
-        if store.ExpireWork(session, settings.contentLimits, at) |> require then
+    let retireEndedGoal session at =
+        if store.RetireEndedGoal(session, settings.contentLimits, at) |> require then
             notify (RuntimeEvent.SessionChanged session)
 
-    let commitResult (pending: RunningAttempt) result =
-        let call, attempt = pending.call, pending.attempt
+    let commitResult (pending: RunningOperation) result =
+        let call, observation = pending.call, pending.observation
         let at = settings.clock ()
 
         match result with
         | ModelResult(outcome, _) ->
-            expireGoal call.session at
+            retireEndedGoal call.session at
 
             let request =
-                attempt.request
+                observation.request
                 |> Option.defaultWith (fun () -> invalidOp "Model request is missing.")
 
             match request.purpose, outcome with
             | ModelPurpose.Compact _, _ ->
-                { attempt =
+                { observation =
                     store.CompleteCompaction(
                         settings.contentLimits,
                         min settings.context.summaryBytes (max 1L (settings.contentLimits.maxInlineUtf8Bytes - 512L)),
-                        attempt.id,
+                        observation.id,
                         outcome,
                         at
                     )
@@ -671,10 +670,10 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                   replies = [] }
             | ModelPurpose.Respond, CallOutcome.Returned response ->
                 let completed, admitted, replies =
-                    store.CommitTurn(settings.contentLimits, attempt.id, response, toolBinding, at)
+                    store.CommitTurn(settings.contentLimits, observation.id, response, toolResourceKey, at)
                     |> require
 
-                { attempt = completed
+                { observation = completed
                   admitted = admitted
                   replies = replies }
             | _ ->
@@ -682,74 +681,39 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                     match outcome with
                     | CallOutcome.Refused detail -> CallOutcome.Refused detail
                     | CallOutcome.Failed detail -> CallOutcome.Failed detail
-                    | CallOutcome.RetryAt(at, detail) -> CallOutcome.RetryAt(at, detail)
                     | CallOutcome.Indeterminate detail -> CallOutcome.Indeterminate detail
                     | CallOutcome.Returned _ -> invalidOp "Unexpected model outcome."
 
-                { attempt = store.FailTurn(attempt.id, recorded, at) |> require
+                { observation = store.FailTurn(observation.id, recorded, at) |> require
                   admitted = []
                   replies = [] }
-        | ChildReplyResult body ->
-            let completed =
-                match store.CompleteChildReply(settings.contentLimits, attempt.id, body, at) with
-                | Ok completed -> completed
-                | Error detail ->
-                    let (Instant now) = at
-
-                    store.CompleteCall(
-                        settings.contentLimits,
-                        attempt.id,
-                        CallOutcome.RetryAt(Instant(now + 1000L), problem detail),
-                        at
-                    )
-                    |> require
-                    |> fst
-
-            { attempt = completed
-              admitted = []
-              replies = [] }
         | ToolResult(outcome, _) ->
             let completed, _ =
                 store.WithContentLock(fun () ->
-                    store.CompleteCall(
-                        settings.contentLimits,
-                        attempt.id,
-                        presentOutcome call outcome,
-                        at,
-                        goalBinding = toolBinding
-                    )
+                    store.CompleteTool(settings.contentLimits, observation.id, presentOutcome outcome, at)
                     |> require)
 
-            { attempt = completed
+            { observation = completed
               admitted = []
               replies = [] }
 
-    let finishResult (pending: RunningAttempt) (committed: CommittedResult) =
+    let finishResult (pending: RunningOperation) (committed: CommittedResult) =
         let call = pending.call
         // Build the notifications before publishing any of them. A failed read can
         // retry this finish without replaying the already committed transaction.
         let currentState = state call
 
         let events =
-            [ yield RuntimeEvent.CallChanged(call, Some committed.attempt, currentState)
+            [ yield RuntimeEvent.CallChanged(call, Some committed.observation, currentState)
               for admitted in committed.admitted do
                   yield RuntimeEvent.CallChanged(admitted, None, CallState.Admitted)
               if not committed.replies.IsEmpty then
-                  yield RuntimeEvent.Reply(call, committed.attempt, committed.replies)
-
-              match pending.attempt.request with
-              | Some { purpose = ModelPurpose.Compact _ } when currentState = CallState.Blocked ->
-                  yield
-                      RuntimeEvent.Problem(
-                          call.session,
-                          "Compaction could not reduce the context. Change the input or context settings before resuming."
-                      )
-              | _ -> ()
+                  yield RuntimeEvent.Reply(call, committed.observation, committed.replies)
 
               match call.target with
               | CallTarget.Tool(tool, _) when tool.name = GoalTool.toolName ->
                   match store.Goal call.session |> require with
-                  | Some goal when Work.isOpen goal && goal.continuations >= settings.limits.maxGoalContinuations ->
+                  | Some goal when Goal.isOpen goal && goal.continuations >= settings.limits.maxGoalContinuations ->
                       yield
                           RuntimeEvent.Problem(
                               call.session,
@@ -761,39 +725,27 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
         for event in events do
             notify event
 
-    // An operation can fail after its Attempt deadline closed the wait. Its outcome is already
+    // An operation can fail after its configured deadline closed the wait. Its outcome is already
     // recorded as unknown; report the late failure as evidence, but keep ledger failures fatal.
     let observeLateFailure (call: Call) (work: Task) =
         match work.Exception with
         | null -> ()
         | failure ->
-            match failure.InnerExceptions |> Seq.tryFind (fun inner -> inner :? StoreFailure) with
+            match
+                failure.Flatten().InnerExceptions
+                |> Seq.tryFind (fun inner -> inner :? StoreFailure)
+            with
             | Some ledger -> ExceptionDispatchInfo.Capture(ledger).Throw()
             | None ->
                 notify (
                     RuntimeEvent.Problem(
                         call.session,
-                        "An operation that outlived its Attempt later failed: "
+                        "An operation that outlived its CallObservation later failed: "
                         + failure.GetBaseException().Message
                     )
                 )
 
-    let collectResult (pending: RunningAttempt) =
-        let result = pending.work.GetAwaiter().GetResult()
-
-        let physicalWork =
-            match result with
-            | ModelResult(_, work)
-            | ToolResult(_, work) -> work
-            | ChildReplyResult _ -> None
-
-        physicalWork
-        |> Option.iter (fun work ->
-            if not work.IsCompleted then
-                physical[pending.call.id] <- pending.call, work
-                work.ContinueWith((fun (_: Task) -> wake ()), TaskScheduler.Default) |> ignore
-            elif work.IsFaulted then
-                observeLateFailure pending.call work)
+    let collectOutcome (pending: RunningOperation) result =
 
         let committed =
             match pending.committed with
@@ -808,20 +760,46 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
         // the child reports made ready by its commit.
         Volatile.Write(&completionNeedsScan, true)
         running.TryRemove pending.call.id |> ignore
-        pending.cancellation.Dispose()
+        pending.cancellation.Release()
 
-    let start call attempt cancellation =
-        notify (RuntimeEvent.CallChanged(call, Some attempt, CallState.Running))
+        let physicalWork =
+            match result with
+            | ModelResult(_, work)
+            | ToolResult(_, work) -> work
 
-        let cancel =
-            CancellationTokenSource.CreateLinkedTokenSource(cancellation: CancellationToken)
+        let physicalWork =
+            [ yield! Option.toList physicalWork
+              yield! Option.toList pending.cancellation.Pending ]
+            |> function
+                | [] -> None
+                | [ work ] -> Some work
+                | tasks -> Some(Task.WhenAll tasks)
+
+        physicalWork
+        |> Option.iter (fun work ->
+            if not work.IsCompleted then
+                physical[pending.call.id] <- pending.call, work
+                work.ContinueWith((fun (_: Task) -> wake ()), TaskScheduler.Default) |> ignore
+            elif work.IsFaulted then
+                observeLateFailure pending.call work)
+
+
+    let collectResult (pending: RunningOperation) =
+        collectOutcome pending (pending.work.GetAwaiter().GetResult())
+
+    let registerOperation (call: Call) observation (invoke: CancellationToken -> Task<OperationResult>) cancellation =
+        lastAdmission <- Some call.session
+        admittedInRound <- true
+        notify (RuntimeEvent.CallChanged(call, Some observation, CallState.Running))
+
+        let cancel = OperationCancellation cancellation
 
         let work =
-            Task.Run<AttemptResult>((fun () -> runAttempt call attempt cancel.Token), CancellationToken.None)
+            Task.Run<OperationResult>((fun () -> invoke cancel.Token), CancellationToken.None)
 
         running[call.id] <-
             { call = call
-              attempt = attempt
+              observation = observation
               cancellation = cancel
               work = work
               committed = None }
@@ -834,18 +812,27 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
         )
         |> ignore
 
-    let bindingMatches (call: Call) =
-        match call.target with
-        | CallTarget.Model ->
-            store.LatestRequest call.id
-            |> require
-            // The Call records admission settings; a retry may select another model.
-            |> Option.exists (fun request ->
-                call.adapterFingerprint = (modelFor { request with binding = call.binding }).adapter)
-        | CallTarget.Reply _ ->
-            call.adapterFingerprint = "reply"
-            && (store.Session call.session |> require |> Option.bind _.assignment).IsSome
-        | CallTarget.Tool(tool, _) -> tools |> Map.tryFind tool.name |> Option.exists (ToolAdapter.matches call tool)
+    let startModel call observation request cancellation =
+        registerOperation
+            call
+            observation
+            (fun token ->
+                task {
+                    let! outcome, physical = executeModel call observation request token
+                    return ModelResult(outcome, physical)
+                })
+            cancellation
+
+    let startTool call observation cancellation =
+        registerOperation
+            call
+            observation
+            (fun token ->
+                task {
+                    let! outcome, physical = executeTool call observation token
+                    return ToolResult(outcome, physical)
+                })
+            cancellation
 
     let physicallyEligible (call: Call) =
         physical.Values
@@ -863,25 +850,16 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                     physical.Values
                     |> Seq.choose (fun (call, work) -> if work.IsCompleted then None else Some call)
             }
+            |> Seq.filter (fun call -> InvocationCapacity.consumesSlot call.target)
             |> Seq.distinctBy _.id
             |> Seq.toArray
 
-        occupied.Length < settings.limits.maxRunningCalls
+        (not (InvocationCapacity.consumesSlot target)
+         || occupied.Length < settings.limits.maxRunningCalls)
         && (target <> CallTarget.Model
             || (occupied
                 |> Array.filter (fun call -> call.target = CallTarget.Model)
                 |> Array.length) < settings.limits.maxProviderTurns)
-
-    let reconciliationCalls session =
-        store.ReconciliationCalls(?session = session)
-        |> require
-        |> List.filter (fun call ->
-            match call.target with
-            | CallTarget.Tool(tool, _) ->
-                tools
-                |> Map.tryFind tool.name
-                |> Option.exists (fun adapter -> adapter.reconcile.IsSome && ToolAdapter.matches call tool adapter)
-            | _ -> false)
 
     let reportDispatch session error =
         if error = DispatchError.BudgetInsufficient then
@@ -896,30 +874,26 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
             notify (RuntimeEvent.Problem(session, error))
 
     let prepareSession sessionId =
-        expireGoal sessionId (settings.clock ())
+        retireEndedGoal sessionId (settings.clock ())
 
-        store.DeliverDueTimers(sessionId, settings.clock ()) |> require |> ignore
-
-    let hasWork includeDeferred =
+    let hasWork includePhysical =
         let hasWorkers () =
             Volatile.Read(&completionNeedsScan)
             || not preparations.IsEmpty
             || not running.IsEmpty
-            || (includeDeferred
+            || not childCleanups.IsEmpty
+            || (includePhysical
                 && physical.Values |> Seq.exists (fun (_, work) -> not work.IsCompleted))
 
         hasWorkers ()
         || store.WithConnection(fun _ ->
-            // Read committed work under one store lock, including claims awaiting worker registration.
+            // Read committed operations under one store lock, including starts awaiting worker registration.
             (store.ActiveCalls()
              |> require
-             |> List.exists (fun (call, _) ->
-                 match store.CallReadiness(call, settings.clock ()) |> require with
-                 | CallReadiness.Ready
-                 | CallReadiness.Running -> true
-                 | CallReadiness.Scheduled _ -> includeDeferred
-                 | CallReadiness.Blocked _
-                 | CallReadiness.Settled -> false))
+             |> List.exists (fun (call, state) ->
+                 state = "running"
+                 || (state = "admitted"
+                     && (store.ToolReadiness(call) |> require) = ToolReadiness.Ready)))
             || (store.SchedulingSessions()
                 |> require
                 |> List.exists (fun session ->
@@ -929,32 +903,18 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                     state = "runnable"
                     || state = "running"
                     || (not controls.ended
-                        && ((not controls.paused
-                             && not controls.budgetPaused
-                             && (store.HasContinuation session |> require))
-                            || (includeDeferred
-                                && (store.Goal session
-                                    |> require
-                                    |> Option.exists (fun goal -> Work.isOpen goal && goal.definition.deadline.IsSome)))))))
-            || (includeDeferred
-                && ((store.HasPendingTimer() |> require)
-                    || not (reconciliationCalls None).IsEmpty
-                    || (store.HasPendingChildReport(settings.clock ()) |> require))))
+                        && not controls.paused
+                        && not controls.stopped
+                        && not controls.budgetPaused
+                        && (store.HasContinuation session |> require))))
+            || (store.HasPendingChildReport(includeSuspended = closeChild.IsNone) |> require))
         || hasWorkers ()
 
-    let withCompactionModel (binding: SessionBinding) =
-        match settings.compactionModel with
-        | Some selected ->
-            { binding with
-                model = selected.model
-                reasoningEffort = selected.reasoningEffort }
-        | None -> binding
-
-    /// Starts a claimed Attempt. A stale claim still counts as progress because composition reruns.
-    let launch sessionId claimed cancellation =
-        match claimed with
-        | Ok(call, attempt) ->
-            start call attempt cancellation
+    /// A stale preparation counts as progress because composition reruns.
+    let launch sessionId start prepared cancellation =
+        match prepared with
+        | Ok(call, observation) ->
+            start call observation cancellation
             true
         | Error DispatchError.StaleRequest -> true
         | Error reason ->
@@ -962,112 +922,29 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
             false
 
     let pauseForContext sessionId detail =
-        store.PauseContext(settings.contentLimits, sessionId, detail)
+        store.RecordContextNotice(settings.contentLimits, sessionId, detail, true)
         |> require
-        |> RuntimeEvent.Control
+        |> RuntimeEvent.Notice
         |> notify
 
-    let cancelStaleModelAttempts sessionId =
+    let cancelStoppedOperations sessionId =
         for pending in running.Values do
             if
                 pending.call.session = sessionId
-                && pending.call.target = CallTarget.Model
+                && not pending.cancellation.IsCancellationRequested
                 && (store.CallCancelled pending.call.id |> require)
             then
-                pending.cancellation.Cancel()
+                pending.cancellation.Cancel() |> ignore
 
-    let startReconciliations sessionId cancellation =
-        reconciliationCalls (Some sessionId)
-        |> List.fold
-            (fun progressed call ->
-                let started =
-                    hasCapacity call.target
-                    && physicallyEligible call
-                    && store.ClaimReconciliation(call.id, call.adapterFingerprint, settings.clock ())
-                       |> Result.mapError DispatchError.Rejected
-                       |> fun claimed -> launch sessionId claimed cancellation
-
-                started || progressed)
-            false
-
-    // Child waiting notices deliver even while the Session is paused.
-    let startGoalNotices sessionId now cancellation =
-        store.EligibleCalls(sessionId, now)
+    let dispatchReadyTools sessionId cancellation =
+        store.ReadyTools(sessionId)
         |> require
-        |> List.fold
-            (fun progressed call ->
-                let started =
-                    StoreRecords.isGoalNotice call
-                    && hasCapacity call.target
-                    && physicallyEligible call
-                    && launch
-                        sessionId
-                        (store.ClaimCallForDispatch(settings.contentLimits, call.id, settings.clock ()))
-                        cancellation
-
-                started || progressed)
-            false
-
-    let prepareRetry (call: Call) =
-        if call.target <> CallTarget.Model then
-            Claim None
-        else
-            try
-                let session = store.Session call.session |> require |> Option.get
-
-                match store.LatestRequest call.id |> require with
-                | Some({ purpose = ModelPurpose.Compact _ } as original) ->
-                    Claim(
-                        Some(
-                            { original with
-                                binding = withCompactionModel session.binding },
-                            session.binding,
-                            None
-                        )
-                    )
-                | _ ->
-                    match tryMakeRequest session with
-                    | None -> Skip true
-                    | Some(_, estimated, _) when
-                        estimated + settings.limits.maxOutputTokens > settings.context.windowTokens
-                        ->
-                        store.WaitForContext call.id |> require
-                        Skip false
-                    | Some(request, _, cancelPosition) -> Claim(Some(request, session.binding, Some cancelPosition))
-            with
-            | :? DispatchException as failure when failure.Error = DispatchError.StaleRequest -> Skip true
-            | :? StoreFailure -> reraise ()
-            | failure ->
-                pauseForContext call.session failure.Message
-                Skip false
-
-    let retryCall sessionId (call: Call) cancellation =
-        if not (bindingMatches call) then
-            store.BlockBinding call.id |> require
-
-            notify (RuntimeEvent.Problem(sessionId, "Recorded adapter fingerprint does not match the loaded adapter."))
-
-            false
-        elif not (hasCapacity call.target && physicallyEligible call) then
-            false
-        else
-            match prepareRetry call with
-            | Skip progressed -> progressed
-            | Claim retry ->
-                store.ClaimCallForDispatch(
-                    settings.contentLimits,
-                    call.id,
-                    settings.clock (),
-                    ?retryRequest = (retry |> Option.map (fun (request, _, _) -> request)),
-                    ?expectedBinding = (retry |> Option.map (fun (_, binding, _) -> binding)),
-                    ?expectedCancelPosition = (retry |> Option.bind (fun (_, _, position) -> position))
-                )
-                |> fun claimed -> launch sessionId claimed cancellation
-
-    let retryAdmittedCalls sessionId now cancellation =
-        store.EligibleCalls(sessionId, now)
-        |> require
-        |> List.fold (fun progressed call -> retryCall sessionId call cancellation || progressed) false
+        |> List.exists (fun call ->
+            if hasCapacity call.target && physicallyEligible call then
+                store.StartToolForDispatch(call.id, settings.clock ())
+                |> fun claimed -> launch sessionId startTool claimed cancellation
+            else
+                false)
 
     let fitPending (session: Session) (request: TurnRequest) cancelPosition =
         let included = Set.ofList request.inputs
@@ -1079,17 +956,11 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
 
         match Context.fitPending settings.context.windowTokens settings.limits.maxOutputTokens request pending with
         | Error reason -> Failed(DispatchError.Rejected reason)
-        | Ok(fitted, refused) ->
-            for input in refused do
-                store.RefuseContextInput(settings.contentLimits, input.id)
-                |> require
-                |> Option.iter (RuntimeEvent.Control >> notify)
-
-            // Retiring refused inputs also advances the pending queue.
+        | Ok fitted ->
             if fitted.inputs.IsEmpty then
-                Idle(not refused.IsEmpty)
+                Idle false
             else
-                Ready(fitted, cancelPosition, not refused.IsEmpty)
+                Ready(fitted, cancelPosition)
 
     let planTurn (session: Session) (controls: ControlState) rejected =
         try
@@ -1105,10 +976,8 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                         store.CompactionRequest(
                             request,
                             request.conversation.Length - request.inputs.Length,
-                            (settings.compactionModel
-                             |> Option.map _.windowTokens
-                             |> Option.defaultValue settings.context.windowTokens),
-                            settings.context.keepRecentTurns,
+                            settings.context.windowTokens,
+                            settings.context.summaryBytes,
                             settings.contentLimits
                         )
                         |> require
@@ -1124,17 +993,24 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                         estimated
                         compaction.IsSome
                 with
-                | TurnPlan.Send -> Ready(request, cancelPosition, false)
+                | TurnPlan.Send -> Ready(request, cancelPosition)
                 | TurnPlan.Compact ->
                     let compact = compaction.Value
 
-                    Ready(
-                        { compact with
-                            binding = withCompactionModel compact.binding },
-                        cancelPosition,
+                    Ready(compact, cancelPosition)
+                | TurnPlan.FitPending -> fitPending session request cancelPosition
+                | TurnPlan.Unchanged ->
+                    store.RecordContextNotice(
+                        settings.contentLimits,
+                        session.id,
+                        "Context unchanged: no complete history prefix is eligible for compaction.",
                         false
                     )
-                | TurnPlan.FitPending -> fitPending session request cancelPosition
+                    |> require
+                    |> RuntimeEvent.Notice
+                    |> notify
+
+                    Idle true
                 | TurnPlan.Refuse ->
                     Failed(
                         DispatchError.Rejected
@@ -1152,22 +1028,15 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
         | Failed reason ->
             pauseForContext session.id (DispatchError.message reason)
             false
-        | Ready(request, cancelPosition, retired) ->
-            let fingerprint = (modelFor request).adapter
+        | Ready(request, cancelPosition) ->
 
             let claimed =
                 match request.purpose with
                 | ModelPurpose.Respond ->
-                    store.ClaimTurnForDispatch(
-                        request,
-                        fingerprint,
-                        settings.clock (),
-                        expectedCancelPosition = cancelPosition
-                    )
+                    store.BeginModelStepForDispatch(request, settings.clock (), expectedCancelPosition = cancelPosition)
                 | ModelPurpose.Compact _ ->
-                    store.ClaimCompactionForDispatch(
+                    store.BeginCompactionForDispatch(
                         request,
-                        fingerprint,
                         settings.clock (),
                         expectedBinding = session.binding,
                         expectedCancelPosition = cancelPosition
@@ -1176,7 +1045,11 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
             if Result.isOk claimed then
                 dispatchProblems.Remove session.id |> ignore
 
-            launch session.id claimed cancellation || retired
+            launch
+                session.id
+                (fun call observation token -> startModel call observation request token)
+                claimed
+                cancellation
 
     let prepareGoalWork sessionId =
         match store.PrepareContinuation(sessionId, settings.contentLimits) with
@@ -1200,13 +1073,10 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
             true
 
     /// With no model request in flight, starts the next turn or compaction, or advances the goal.
-    let advanceSession sessionId (controls: ControlState) now cancellation =
+    let advanceSession sessionId (controls: ControlState) cancellation =
         let waitingForContext = store.WaitingForContext sessionId |> require
 
-        let activeModel =
-            store.ActiveCalls(session = sessionId)
-            |> require
-            |> List.exists (fun (call, _) -> call.target = CallTarget.Model && Some call.id <> waitingForContext)
+        let activeModel = store.ModelInFlight sessionId |> require
 
         let modelStillRunning =
             physical.Values
@@ -1215,37 +1085,35 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                 && call.target = CallTarget.Model
                 && not work.IsCompleted)
 
-        if activeModel || modelStillRunning || not (hasCapacity CallTarget.Model) then
+        if
+            activeModel
+            || modelStillRunning
+            || not (hasCapacity CallTarget.Model)
+            || (store.HasUnobservedToolResults sessionId |> require)
+        then
             false
+        else if store.HasUsefulInput sessionId |> require || controls.compactRequested then
+            let session =
+                store.Session sessionId
+                |> require
+                |> Option.defaultWith (fun () -> invalidOp "Session not found.")
+
+            startTurn session controls waitingForContext.IsSome cancellation
         else
-            store.PendingResults(settings.contentLimits, sessionId, now, settings.resultWindow)
-            |> require
-
-            if store.HasUsefulInput sessionId |> require || controls.compactRequested then
-                let session =
-                    store.Session sessionId
-                    |> require
-                    |> Option.defaultWith (fun () -> invalidOp "Session not found.")
-
-                startTurn session controls waitingForContext.IsSome cancellation
-            else
-                prepareGoalWork sessionId
+            prepareGoalWork sessionId
 
     member _.Wake() = wake ()
 
     member private _.RecoverCore() =
         if
             not running.IsEmpty
+            || not childCleanups.IsEmpty
             || not preparations.IsEmpty
             || (physical.Values |> Seq.exists (fun (_, work) -> not work.IsCompleted))
         then
             invalidOp "Recovery requires an Execution with no active work."
 
         store.AbandonRunning(settings.contentLimits, settings.clock ()) |> require
-
-        for call, state in store.ActiveCalls() |> require do
-            if state = "blocked" && bindingMatches call then
-                store.ReopenRepeatable(call.id, call.adapterFingerprint) |> require
 
     member internal this.Recover() =
         use _owner = ownScheduler ()
@@ -1258,14 +1126,12 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
             if pair.Value.work.IsCompleted then
                 collectResult pair.Value
 
-        store.AdvanceChildren(settings.contentLimits, settings.clock (), toolBinding)
+
+        maintainChildCleanup cancellation
+
+        store.AdvanceChildren(settings.contentLimits, settings.clock (), canClose = canCloseChild)
         |> require
         |> ignore
-
-        for session in
-            store.SettleWorkVerifications(settings.contentLimits, settings.clock ())
-            |> require do
-            notify (RuntimeEvent.SessionChanged session)
 
         Volatile.Write(&completionNeedsScan, false)
 
@@ -1283,14 +1149,11 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                     if
                         controls.ended
                         || controls.paused
+                        || controls.stopped
                         || controls.budgetPaused
                         || preparationKey session <> pair.Value.key
                         || (not controls.compactRequested
-                            && not (store.HasUsefulInput session.id |> require)
-                            && (store.ActiveCalls(session = session.id)
-                                |> require
-                                |> List.forall (fun (call, state) ->
-                                    call.target <> CallTarget.Model || state <> "admitted")))
+                            && not (store.HasUsefulInput session.id |> require))
                     then
                         preparations.TryRemove pair.Key |> ignore
                 | None -> preparations.TryRemove pair.Key |> ignore
@@ -1328,21 +1191,25 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
     member private _.StepSession(sessionId, cancellation: CancellationToken) =
         cancellation.ThrowIfCancellationRequested()
         let controls = store.Controls sessionId |> require
-        cancelStaleModelAttempts sessionId
-        let reconciled = startReconciliations sessionId cancellation
-        let now = settings.clock ()
-        let notices = startGoalNotices sessionId now cancellation
+        cancelStoppedOperations sessionId
 
-        let dispatched =
-            if controls.ended || controls.paused || controls.budgetPaused then
+        // One admission per visit. A blocked operation does not consume a slot.
+        let progressed =
+            if
+                controls.ended
+                || controls.paused
+                || controls.stopped
+                || controls.budgetPaused
+                || childCleanups.ContainsKey sessionId
+            then
                 false
+            elif dispatchReadyTools sessionId cancellation then
+                true
             else
-                let retried = retryAdmittedCalls sessionId now cancellation
-                let advanced = advanceSession sessionId controls now cancellation
-                retried || advanced
+                advanceSession sessionId controls cancellation
 
         notify (RuntimeEvent.SessionChanged sessionId)
-        reconciled || notices || dispatched
+        progressed
 
     member private this.StepCore(sessionId, cancellation: CancellationToken) =
         cancellation.ThrowIfCancellationRequested()
@@ -1367,6 +1234,7 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                 active <-
                     started
                     || preparations.ContainsKey session
+                    || childCleanups.ContainsKey session
                     || (running.Values |> Seq.exists (fun pending -> pending.call.session = session))
 
                 if active then
@@ -1383,7 +1251,6 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
             let mutable schedulerFailure: exn option = None
 
             try
-                let mutable scanStarted = settings.clock ()
 
                 while not cancellation.IsCancellationRequested do
 
@@ -1393,6 +1260,15 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
                           yield! running.Values |> Seq.map (fun pending -> pending.call.session)
                           yield! physical.Values |> Seq.map (fun (call, _) -> call.session) ]
                         |> List.distinct
+                        |> List.sort
+                        |> fun sessions ->
+                            match lastAdmission with
+                            | None -> sessions
+                            | Some previous ->
+                                let after, before = sessions |> List.partition (fun session -> session > previous)
+                                after @ before
+
+                    admittedInRound <- false
 
                     for session in sessions do
                         prepareSession session
@@ -1404,18 +1280,15 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
 
                     let after, through = store.ChildReportCursor
                     // Keep wake signals until the whole maintenance scan finishes.
-                    // Its start also catches deadlines crossed by an earlier batch.
-                    if after >= through then
+                    // Local delivery can require several bounded batches.
+                    if admittedInRound then
+                        // Revisit Sessions to fill remaining capacity without favoring the first Session.
+                        do! Task.Yield()
+                    elif after >= through then
                         let (Instant now) = settings.clock ()
 
                         let delay =
-                            store.NextWake(scanStarted, settings.resultWindow)
-                            |> require
-                            |> fun scheduled ->
-                                match historyBytes, scheduled with
-                                | None, _ -> scheduled
-                                | Some _, None -> Some retentionAt
-                                | Some _, Some due -> Some(min due retentionAt)
+                            (if historyBytes.IsSome then Some retentionAt else None)
                             |> Option.map (fun (Instant due) -> int (min (int64 Int32.MaxValue) (max 0L (due - now))))
                             |> Option.defaultValue Timeout.Infinite
 
@@ -1424,7 +1297,6 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
 
                         let! _ = pulse.WaitAsync(delay, cancellation)
                         ()
-                        scanStarted <- settings.clock ()
             with
             | :? OperationCanceledException as failure when
                 cancellation.IsCancellationRequested && failure.CancellationToken = cancellation
@@ -1435,7 +1307,7 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
             let mutable drainFailure: exn option = None
 
             try
-                do! this.DrainCore()
+                do! this.DrainCore(true)
             with failure ->
                 drainFailure <- Some failure
 
@@ -1447,7 +1319,7 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
         }
 
     member _.EstimateContext(sessionId) =
-        // This query never takes scheduler ownership or reads instruction/notes files.
+        // This query never takes scheduler ownership or reads instruction files.
         // Keep the last prepared estimate only while its authority generation matches.
         match estimates.TryGetValue sessionId with
         | true, estimate ->
@@ -1468,46 +1340,117 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
 
     member _.IsBusy = hasWork false
 
-    /// Includes future timers, deadlines, deferred completions, and unfinished operations.
+    /// Includes child reports and unfinished operations.
     member _.HasPendingWork = hasWork true
 
-    member private _.DrainCore() =
+    member private _.DrainCore(shutdown) =
         task {
-            let active = running.Values |> Seq.toArray
-            let preparing = preparations.Values |> Seq.map _.work |> Seq.toArray
+            let elapsed = Stopwatch.StartNew()
             let failures = ResizeArray<exn>()
+            let active = running.Values |> Seq.toArray
+            let closing = childCleanups.ToArray()
 
-            let cancellationFailures =
-                active
-                |> Array.choose (fun pending ->
+            let preparing =
+                preparations.Values
+                |> Seq.map (fun source -> source.work :> Task)
+                |> Seq.toArray
+
+            let mutable expired = false
+
+            let observe (work: Task) =
+                work.ContinueWith((fun (completed: Task) -> completed.Exception |> ignore), TaskScheduler.Default)
+                |> ignore
+
+            let wait (tasks: Task array) =
+                task {
+                    let joined = Task.WhenAll tasks
+                    let remaining = shutdownTimeout - elapsed.Elapsed
+
                     try
-                        pending.cancellation.Cancel()
-                        None
-                    with failure ->
-                        Some(Task.FromException failure))
+                        if joined.IsCompleted then
+                            do! joined
+                        elif remaining > TimeSpan.Zero then
+                            do! joined.WaitAsync remaining
+                        else
+                            expired <- true
+                    with
+                    | :? TimeoutException when not joined.IsCompleted -> expired <- true
+                    | _ -> () // Inspect every completed task below, including concurrent failures.
 
-            let joined =
-                Array.concat
-                    [ active |> Array.map (fun pending -> pending.work :> Task)
-                      preparing |> Array.map (fun work -> work :> Task)
-                      cancellationFailures ]
-                |> Task.WhenAll
+                    for work in tasks do
+                        match work.Exception with
+                        | null ->
+                            if not work.IsCompleted then
+                                observe work
+                        | failure -> failures.AddRange(failure.Flatten().InnerExceptions)
 
-            try
-                do! joined
-            with failure ->
-                match joined.Exception |> Option.ofObj with
-                | None -> failures.Add failure
-                | Some aggregate -> failures.AddRange aggregate.InnerExceptions
+                    observe joined
+                }
 
-            for pending in active do
+            if shutdown then
+                Volatile.Write(&closed, true)
+
                 try
-                    collectResult pending
+                    store.SuspendExecution(settings.contentLimits, settings.clock ()) |> require
                 with failure ->
                     failures.Add failure
 
+            let cancellations =
+                Array.append
+                    (active |> Array.map (fun pending -> pending.cancellation.Cancel()))
+                    (closing |> Array.map (fun pair -> pair.Value.cancellation.Cancel()))
+
+            do!
+                wait (
+                    Array.concat
+                        [ active |> Array.map (fun pending -> pending.work :> Task)
+                          preparing
+                          closing |> Array.map (fun pair -> pair.Value.work :> Task)
+                          cancellations ]
+                )
+
+            for pending in active do
+                try
+                    if pending.work.IsCompletedSuccessfully then
+                        collectResult pending
+                    elif not pending.work.IsCompleted then
+                        let unknown =
+                            problem
+                                "Shutdown cleanup did not obtain an operation result. External effects are unknown; this operation will not be replayed."
+
+                        let result =
+                            match pending.call.target with
+                            | CallTarget.Model -> ModelResult(CallOutcome.Indeterminate unknown, None)
+                            | CallTarget.Tool _ -> ToolResult(CallOutcome.Indeterminate unknown, None)
+
+                        collectOutcome pending result
+                with failure ->
+                    failures.Add failure
+
+            for pair in closing do
+                try
+                    if pair.Value.work.IsFaulted then
+                        childCleanups.TryRemove pair.Key |> ignore
+                        pair.Value.cancellation.Release()
+                    else
+                        let outcome =
+                            if pair.Value.work.IsCompletedSuccessfully then
+                                pair.Value.work.Result
+                            else
+                                Error "Shutdown did not obtain a child cleanup result; owned resource state is unknown."
+
+                        finishChildCleanup pair.Key pair.Value outcome
+                with failure ->
+                    failures.Add failure
+
+            // Completed wrapper tasks can still own adapter work after a cancellation or deadline.
+            if shutdown then
+                do! wait (physical.Values |> Seq.map snd |> Seq.toArray)
+                lock callbacks (fun () -> callbacksOpen <- false)
+                physical.Clear()
+
             try
-                store.AdvanceChildren(settings.contentLimits, settings.clock (), toolBinding)
+                store.AdvanceChildren(settings.contentLimits, settings.clock (), canClose = canCloseChild)
                 |> require
                 |> ignore
 
@@ -1517,6 +1460,12 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
 
             preparations.Clear()
 
+            if expired then
+                failures.Add(
+                    TimeoutException
+                        "Shutdown cleanup exceeded its wait limit. Unfinished operation outcomes remain unknown."
+                )
+
             if failures.Count > 0 then
                 raise (AggregateException(failures))
         }
@@ -1524,5 +1473,5 @@ type Execution(store: Store, settings: ExecutionSettings, ?historyBytes: int64) 
     member internal this.Drain() =
         task {
             use _owner = ownScheduler ()
-            do! this.DrainCore()
+            do! this.DrainCore(false)
         }

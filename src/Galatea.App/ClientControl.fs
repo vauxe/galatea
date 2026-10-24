@@ -21,72 +21,42 @@ module internal ClientControl =
         try
             let now = Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
 
-            let body value =
-                Content.text limits value |> Failures.require
+            let selected, control =
+                match request with
+                | ControlRequest.Pause session -> session, SessionControl.Pause
+                | ControlRequest.Resume session -> session, SessionControl.Resume
+                | ControlRequest.Cancel session -> session, SessionControl.Cancel
+                | ControlRequest.Close session -> session, SessionControl.Close
+                | ControlRequest.Compact session -> session, SessionControl.Compact
+                | ControlRequest.WithdrawInput(session, input) ->
+                    session, SessionControl.WithdrawInput(EntryId.tryParse input |> Failures.require)
+                | ControlRequest.Budget(session, tokens) -> session, SessionControl.Budget tokens
+                | ControlRequest.Bind(session, binding) ->
+                    let change =
+                        { model = binding.model
+                          reasoningEffort = binding.reasoning_effort
+                          workingDirectory = binding.workdir
+                          tools = binding.tools |> Option.map Set.ofList
+                          readScope = binding.read_scope
+                          writeScope = binding.write_scope }
 
-            match request with
-            | ControlRequest.Resolve(call, result) ->
-                let output =
-                    match result with
-                    | Resolution.Retry text -> BlockedCallResolution.Retry(Problem.create (body text))
-                    | Resolution.Failed text -> BlockedCallResolution.Failed(Problem.create (body text))
-                    | Resolution.Returned text -> BlockedCallResolution.Returned(ToolOutput.Content(Some(body text)))
-                    | Resolution.Check check ->
-                        BlockedCallResolution.Returned(
-                            ToolOutput.Check
-                                { checkName = check.requirement
-                                  verdict = CheckResults.parseVerdict check.verdict
-                                  details = body check.details }
-                        )
+                    if change = BindingChange.empty then
+                        invalidOp "bind requires an execution setting to change."
 
-                store.Resolve(limits, CallId.tryParse call |> Failures.require, id, InputSource.User, output, now)
-            | _ ->
-                let selected, control =
-                    match request with
-                    | ControlRequest.Pause session -> session, SessionControl.Pause
-                    | ControlRequest.Resume session -> session, SessionControl.Resume
-                    | ControlRequest.Cancel session -> session, SessionControl.Cancel
-                    | ControlRequest.Close session -> session, SessionControl.Close
-                    | ControlRequest.Compact session -> session, SessionControl.Compact
-                    | ControlRequest.Budget(session, tokens) -> session, SessionControl.Budget tokens
-                    | ControlRequest.Bind(session, binding) ->
-                        let change =
-                            { model = binding.model
-                              reasoningEffort = binding.reasoning_effort
-                              workingDirectory = binding.workdir
-                              tools = binding.tools |> Option.map Set.ofList
-                              readScope = binding.read_scope
-                              writeScope = binding.write_scope }
+                    session, SessionControl.Bind change
+                | ControlRequest.Goal goal ->
+                    let definition: TaskDefinition option =
+                        goal.definition
+                        |> Option.map (fun definition ->
+                            { objective =
+                                ExactText.tryCreate limits.maxInlineUtf8Bytes definition.objective
+                                |> Failures.require })
 
-                        if change = BindingChange.empty then
-                            invalidOp "bind requires an execution setting to change."
+                    goal.session, SessionControl.Goal(goal.expected_revision, definition)
 
-                        session, SessionControl.Bind change
-                    | ControlRequest.Goal goal ->
-                        let definition =
-                            goal.definition
-                            |> Option.map (fun definition ->
-                                { objective =
-                                    ExactText.tryCreate limits.maxInlineUtf8Bytes definition.objective
-                                    |> Failures.require
-                                  requiredChecks = Set.ofList definition.requirements
-                                  deadline =
-                                    definition.deadline |> Option.map (Instant.tryParseUtc >> Failures.require) })
+            let session = (resolveSession store selected).id
 
-                        goal.session, SessionControl.Goal(goal.expected_revision, definition)
-                    | ControlRequest.Resolve _ -> invalidOp "Expected a Session control."
-
-                let session = (resolveSession store selected).id
-
-                store.ApplyControl(
-                    limits,
-                    session,
-                    id,
-                    InputSource.User,
-                    control,
-                    now,
-                    validateBinding = validateBinding
-                )
+            store.ApplyControl(limits, session, id, InputSource.User, control, now, validateBinding = validateBinding)
         with
         | :? StoreFailure -> reraise ()
         | failure -> Error failure.Message

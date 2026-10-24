@@ -283,7 +283,7 @@ module internal ResponsesCodec =
         else
             withEnvelope limits configuration request (continuity.ToJsonString()) response
 
-    type Stream(limits, configuration, request, context: AttemptContext) =
+    type Stream(limits, configuration, request, context: OperationContext) =
         let mutable terminal = None
         let completed = Collections.Generic.SortedDictionary<int, JsonElement>()
         let summary = StringBuilder()
@@ -303,7 +303,7 @@ module internal ResponsesCodec =
                 context.stream
                     { session = context.session
                       turn = context.callId
-                      attempt = context.attemptId
+
                       reasoning = kind = "response.reasoning_summary_text.delta"
                       text = delta }
             | "response.output_item.done" ->

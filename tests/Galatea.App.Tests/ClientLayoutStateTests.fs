@@ -19,8 +19,18 @@ let private workspace operation path state =
     ClientState.query operation (Request.operationName operation) [ "path", ClientJson.value path ] state
 
 let private reply kind id data state =
-    ClientState.update (ClientEvent.Received(Notification.Query(kind, id, data))) state
-    |> fst
+    let notification =
+        if kind = "settings" then
+            Notification.Settings(id, SettingsFixtures.snapshot data)
+        elif kind = "workspace" then
+            WorkspaceResponseFixtures.forRequest id (state.pending.TryFind id |> Option.map _.request) data
+        else
+            (if kind = "history" then
+                 HistoryResponseFixtures.notification (id, data)
+             else
+                 QueryResponseFixtures.notification (kind, id, data))
+
+    ClientState.update (ClientEvent.Received notification) state |> fst
 
 let private json value = JsonSerializer.SerializeToElement value
 
@@ -60,6 +70,8 @@ let private withSession sessionState runningCalls blockedCalls =
           balance = None
           instance = "fixture"
           revision = 0L
+          history_position = 0L
+          active_calls = []
           tokens_charged = 0L
           blocked_calls = blockedCalls
           running_calls = runningCalls
@@ -242,8 +254,8 @@ let tests =
 
                     Expect.equal
                         (received.settings.data
-                         |> Option.bind ClientPanelData.json
-                         |> Option.map (ClientJson.text "version"))
+                         |> Option.bind ClientPanelData.settings
+                         |> Option.map _.version)
                         (Some "1")
                         "settings retained"
                 testCase "settings apply keeps its receipt and failure on the settings view"
@@ -258,7 +270,8 @@ let tests =
                         ClientState.query
                             (RequestOperation.Settings SettingsOperation.SetDefaults)
                             "set_defaults"
-                            [ "values", ClientJson.objectValue [ "model", ClientJson.value "new" ] ]
+                            [ "expected_version", ClientJson.value "old"
+                              "values", ClientJson.objectValue [ "model", ClientJson.value "new" ] ]
                             loaded
 
                     let applying, applyEffects = act apply loaded
@@ -269,8 +282,8 @@ let tests =
 
                     Expect.equal
                         (saved.settings.data
-                         |> Option.bind ClientPanelData.json
-                         |> Option.map (ClientJson.text "version"))
+                         |> Option.bind ClientPanelData.settings
+                         |> Option.map _.version)
                         (Some "new")
                         "version advances"
 
@@ -293,8 +306,8 @@ let tests =
 
                     Expect.equal
                         (failed.settings.data
-                         |> Option.bind ClientPanelData.json
-                         |> Option.map (ClientJson.text "version"))
+                         |> Option.bind ClientPanelData.settings
+                         |> Option.map _.version)
                         (Some "new")
                         "saved data survives failure"
                 testCase "capture completion updates its originating Session without changing selection"
@@ -337,8 +350,10 @@ let tests =
 
                     Expect.equal
                         ((ClientState.conversation inspected).reader.Value.data
-                         |> Option.bind ClientPanelData.json
-                         |> Option.map (ClientJson.text "preview"))
+                         |> Option.bind ClientPanelData.workspace
+                         |> Option.bind (function
+                             | WorkspaceReply.Capture capture -> capture.preview
+                             | _ -> None))
                         (Some "source excerpt")
                         "captured preview is retained"
                 testCase "reader changes arrangement at both cell thresholds"

@@ -27,7 +27,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\Galatea.Terminal\Galatea.Terminal.fsproj" />
+    <ProjectReference Include="..\..\src\Galatea.App\Galatea.App.fsproj" />
   </ItemGroup>
 
 </Project>

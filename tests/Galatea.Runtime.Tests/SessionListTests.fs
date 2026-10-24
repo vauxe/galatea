@@ -177,7 +177,7 @@ let tests =
                         store.Transact(fun transaction ->
                             StoreRecords.execute
                                 transaction
-                                "UPDATE inputs SET payload = NULL WHERE session_id = @session AND kind = 'message';"
+                                "UPDATE entries SET payload = NULL WHERE session_id = @session AND kind = 'message';"
                                 [ "@session", box (SessionId.toText first.session) ]
                             |> ignore)
                         |> ok
@@ -300,7 +300,7 @@ let tests =
                         let input =
                             store.PendingInputs running.session
                             |> ok
-                            |> List.find (fun value -> value.id = running.input)
+                            |> List.find (fun value -> value.id = running.entry)
 
                         let request =
                             { session = running.session
@@ -311,9 +311,9 @@ let tests =
                               tools = []
                               conversation = Transcript.appendInputs [] [ input ]
                               envelopes = []
-                              inputs = [ running.input ] }
+                              inputs = [ running.entry ] }
 
-                        store.ClaimTurn(request, "model-v1", Instant 1L) |> ok |> ignore
+                        store.BeginModelStep(request, Instant 1L) |> ok |> ignore
 
                         let entries = (list store None 10).sessions
                         Expect.equal entries.Head.session.id running.session "running work comes before idle"
@@ -344,7 +344,7 @@ let tests =
                             store.ApplyControl(
                                 limits,
                                 receipt.session,
-                                "pause-" + receipt.input.ToString(),
+                                "pause-" + receipt.entry.ToString(),
                                 source,
                                 SessionControl.Pause,
                                 Instant 1L

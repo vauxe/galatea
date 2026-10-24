@@ -1,427 +1,286 @@
 # Tool interface
 
-Tools, replies, delegation, checks, and timers share the Call lifecycle.
-Runtime records the request before it records each execution as an Attempt.
-This document defines their adapters, authority, and results.
-Model Calls use the same lifecycle with the response contract in
-[Provider boundary](providers.md).
+This document defines tool execution and its observation limits.
+[Architecture](../ARCHITECTURE.md) owns the Session loop and Goal policy.
+[Implementation status](status.md#design-transition) records migration and current behavior.
 
-## Call lifecycle
+## Operation design
 
-```text
-turn commit
-  -> Call admitted
-  -> running Attempt
-  -> adapter
-  -> terminal Attempt
-  -> recorded outcome and any model-facing result
-```
+Tools let the model observe resources, request actions, and inspect their outcomes.
+The model chooses strategy and judges progress; each tool performs a defined operation.
+A declaration identifies the target, arguments, execution conditions, observable result, and possible failure effects.
+Use explicit defaults and reject invalid arguments before execution.
+Tool arguments cannot grant authority or override host limits.
 
-The result window below applies to model-issued tool calls.
+Start with bounded reads, version-checked edits, and command execution where authorized.
+Add a dedicated operation when its authority, result structure, failure behavior, or measured efficiency justifies the distinction.
+A search tool can improve bounded retrieval without introducing a separate execution lifecycle.
+A task name alone does not justify another tool.
+Keep specialized operations small enough for the model to choose and use correctly.
 
-## Per-call admission
+Common handling covers invocation identity, validation, current authority, capacity, cancellation, and recorded observations.
+Each tool implementation owns its argument schema, resource checks, output bounds, and concrete operation handles.
+An adapter translates an external interface when needed; ordinary tools can use direct functions.
+Short operations return observations directly.
+Only operations that continue beyond their initial response need inspection or cancellation handles.
+Do not require every operation to implement retries, progress polling, or recovery callbacks.
 
-When Runtime commits a model response, it checks each complete tool call
-separately. Rejection of one call does not reject the others.
+Session controls are Runtime operations with explicitly scoped access.
+UI actions and model tool wrappers use the same owning operation where their capabilities overlap.
+Expose a control to the model only when its task needs that capability.
+A wrapper cannot bypass revision checks, authority, cancellation, or history rules.
+User-only controls can remain unavailable to the model.
+[Goal decisions](#goal-decisions) defines the restricted model control for an existing Goal.
 
-- The Call identity derives from the turn identity and the provider's call
-  identity. Repeated items with the same identity and arguments identify one
-  Call. Conflicting arguments under one provider identity produce a diagnostic.
-  Runtime admits neither conflicting item.
-- Admission validates the requested tool against the published contracts.
-  It binds the adapter fingerprint, replay policy, and exclusion key.
-  A rejected tool request produces a result Input for the next turn.
-- Before Runtime commits the Call, it resolves the adapter and calls `bind`.
-  The [adapter contract](#adapter-contract) defines this operation.
-- Independent Calls can run in parallel within exclusion-key and capacity
-  limits. Calls with the same key run in `position` order.
+## Invocation lifecycle
 
-Ordinary tool Calls do not reserve model tokens. Model Attempts reserve tokens
-under the [budget rules](../ARCHITECTURE.md#budgets-and-limits).
-Session pauses and resource limits can prevent tool dispatch.
+Use one host invocation identity for the request and its start, completion, result, and usage observations.
+An invocation can have several history entries without acquiring another execution identity.
+Before starting external I/O, record that execution has started.
+After interruption, a started invocation without a saved result remains unknown.
+An invocation that never started can be reported as not executed.
 
-A **contract key** identifies a tool name and its input schema.
-App tools and Runtime's `goal_decide` derive it from those fields.
-Description edits change the model request, but do not invalidate recorded execution bindings.
-An adapter **fingerprint** identifies its execution contract and configuration.
-Adapters derive fingerprints from their declaration, authority, and relevant configuration, without manually numbered prefixes.
-Runtime uses a fixed identity for its internal reply delivery.
-Recovery requires the recorded fingerprint.
-Reply Calls deliver child output to a parent Session. Dispatch requires a child assignment.
-Retry preserves the recorded fingerprint; it does not rebind a Call to another adapter.
-Saved tool selections also use contract keys.
+Transport retries belong to the provider or tool implementation, where their safety and costs can be evaluated.
+Keep retry diagnostics and reported usage associated with the invocation; do not schedule them as independent tasks.
+A deliberate new tool action receives a new invocation identity.
+Do not replay an interrupted action merely because its result is missing.
+Model requests and tool invocations share correlation rules, not a universal retry or recovery lifecycle.
 
-An **exclusion key** identifies a resource that requires serial execution.
+A tool request contains a model call ID, tool name, and complete arguments.
+The host resolves it against the catalog offered for that model step.
+It validates arguments and current authority before execution.
+It records the invocation before performing external I/O, then records the observation.
 
-## Result window
+The provider call ID is scoped to its model response.
+The retained invocation identity includes that response and associates the request, result, and diagnostics.
+It is not a separate workflow or a guarantee of external deduplication.
+A repeated ID with conflicting arguments is rejected.
+Identical retained invocations are not dispatched again during transcript reconstruction.
 
-Each model-issued tool call produces one initial result Input before the next
-turn. Runtime waits for those Calls until `tools.result_window_ms` expires or
-a useful Input arrives. The first event ends the wait.
-If a Call settles within the window, Runtime returns its result.
-Otherwise, Runtime returns a pending result that names the Call.
-Its completion arrives later as another result Input.
+Tools from one model response can execute concurrently.
+The model must request dependent actions in separate model steps.
+For example, it must receive an edit result before requesting a test of that edit.
+The order of calls in one response does not establish an execution dependency.
 
-The model sees the same result structure for slow tools, child Sessions, and
-timers. The window uses the responding model Attempt's stored completion time.
-A restart preserves the remaining wait.
-Completion or retry of notifications does not restart the window.
+The host starts eligible calls within available tool capacity without waiting for unrelated calls to finish.
+Calls without available capacity wait within the current run.
+Before each dispatch, the host checks cancellation, authority, and available capacity.
 
-After a pending result, a slow tool's Attempt continues until the adapter
-returns or its deadline expires. The `delegate` and `timer` start operations
-settle without this wait. Their settled Calls still owe deferred completions:
-a child report or a timer notice. Recovery delivers these completions when the
-child reports or the timer becomes due.
+An adapter identifies its owned resource when calls need serialization, such as writes to one shell handle.
+This identity does not grant authority or authorize replay.
+These controls do not coordinate external writers or infer dependencies from tool arguments.
+This behavior needs no dependency graph or separate persistent task type.
 
-The deferred record identifies the destination, delivery state, due time, and
-content references. Each delivery commits with its local result Input.
-The Call identity prevents duplicate delivery. Until delivery or explicit
-cancellation, these records and references survive compaction, retention, and
-backup. A settled Call does not prove that delivery completed.
+Within an admitted response, invalid requests receive explicit tool errors without blocking valid siblings.
+[Response limits](providers.md#response-limits) apply before item admission.
 
-Pending results alone do not make a Session runnable. Other tool results do,
-including `check` results with `pass`, `fail`, or `unknown`.
-Runtime-requested checks for ordinary children feed their final reports without
-independently waking their models. Successful reply delivery does not wake the
-sender. Delivery problems notify the origin, and child replies can wake the
-parent. Results after cancellation follow the
-[cancellation boundary](../ARCHITECTURE.md#session-state).
+An ordinary tool failure does not cancel sibling calls.
+Cancellation prevents waiting calls from starting and requests cancellation of running calls.
+Report completed or partial effects; cancellation does not undo them.
+Before an explicit continuation, record unstarted calls as refused and retain available observations from started calls.
+Cancellation does not start another model request automatically.
 
-## Authority
-
-Configuration and the Session binding define the available authority.
-This authority covers tools, file scopes, execution environments, and external
-services. Child briefs can only narrow it. At dispatch, Runtime enforces authority changes
-since admission. Before execution, the action adapter checks its [preconditions](#checks).
-Model judgment cannot grant authority or replace the
-execution boundary.
-
-Galatea does not hold Calls for human approval. If an action requires user
-confirmation, the model asks in a reply. It waits for an answer with a recorded
-source before it issues a new Call. The adapter must verify that confirmation
-covers the exact request. It must retain the source Input.
-A refusal returns a result instead of leaving permission pending.
-
-Configuration must withhold tools that cannot run under this policy.
-Commands use the configured execution adapter, which enforces its filesystem,
-process, and network authority. [Durable shell](shell.md) defines the Docker
-Sandbox adapter. [Process and network boundary](sandbox.md) defines its
-deployment boundary.
+Save each result as it becomes available, without waiting for the other calls to finish.
+Native results retain their original call IDs.
+Before the next model request, every call from the response must have a saved initial result.
+Adapters arrange those results according to the provider protocol while preserving recorded completion order and sources.
+A long-operation handle counts as an initial result under [Long operations](#long-operations).
 
 ## Adapter contract
 
-An adapter publishes a tool declaration and binds each proposed Call before
-execution. Binding is a pure operation for the exact request.
-It returns the adapter fingerprint, replay policy, and optional exclusion key.
-Runtime saves these values with the Call. Before execution or recovery
-reconciliation, Runtime requires matching values.
-
-A named check uses its selected checker's execution conditions. Binding can
-reject invalid arguments. Before the action starts, the adapter validates
-remaining arguments and execution preconditions.
-
-`isAvailable` checks the Session's identity, assignment, and binding before offering the tool.
-Publication, discovery, and dispatch use the same check.
-A narrower scope withholds tools without deleting the Session's authorized
-selection.
-
-The adapter receives a `ToolRequest` with the tool name and arguments.
-A model-issued Call separately retains the provider's tool-call identity for
-native result pairing. Runtime-issued checks have no provider identity.
-They record evidence through the same Call and Attempt records.
-[`ToolAdapter`](../src/Galatea.Runtime/Execution.fs) defines the interface.
-
-The adapter also receives Call and Attempt identifiers, attempt kind, deadline,
-and cancellation token. It reports one outcome:
+A tool provides a declaration, argument validation, and an execution function.
+Execution receives arguments, captured scope, cancellation, and any configured deadline.
+It returns bounded content, available source metadata, and an observed outcome.
+Report the affected resource and any known partial effects.
+Distinguish operation completion from correctness of the user's task.
+The host owns history; the adapter owns its external resource behavior.
 
 | outcome | meaning |
 |---|---|
-| `Returned` | The adapter returned ordinary content or a typed check report. |
-| `Refused` | Execution did not start. |
-| `Failed` | Execution started and failed conclusively. |
-| `RetryAt` | The action can safely retry at or after the specified instant. |
-| `Indeterminate` | The adapter cannot determine the external outcome. |
+| returned | The adapter obtained a result. Its content determines task relevance. |
+| refused | The adapter rejected execution before starting the external action. |
+| failed | The adapter observed failure. Partial effects must still be reported. |
+| unknown | The adapter cannot establish the action's outcome. |
 
-Adapters validate arguments before execution and return complete results afterward.
-Runtime applies content limits to result presentation.
-Ledger failures stop dispatch.
-Adapters propagate `StoreFailure`; they must not convert it into an external outcome.
+Adapter exceptions after possible dispatch become unknown outcomes.
+A timeout ends the host's wait; it does not prove termination.
+Observed exit codes and output belong to that operation and observation time.
+Successful transport does not establish semantic success.
 
-`ToolOutput.Content` carries optional ordinary content. `ToolOutput.Check` carries a `CheckReport` with its `checkName`, verdict, and details.
-The external receipt field `requirement` identifies this configured check name.
-Runtime saves the check fields independently of displayed text and applies presentation retention to the details.
-Only a named check can return check evidence. Runtime validates its requirement against the admitted Call and configured checks.
-Model-facing receipts add the Runtime Call identity when rendered. Adapter execution evidence never derives from those receipts.
-Operator resolution accepts the same typed check evidence. Displayed receipts are not an input format.
+There is no universal `bind` fingerprint, replay class, or reconciliation callback.
+Adapters can implement concrete idempotency or observation operations when their environment supports them.
+A retry requires that specific contract; an unknown result alone never authorizes repetition.
+Storage failures stop dispatch and remain distinct from external tool outcomes.
 
-Before the terminal Attempt commits, Runtime retains returned content by
-digest. If retention fails, the outcome remains `Returned`.
-The result Input carries the digest, byte length, and bounded problem instead
-of the content. The action completed, but Runtime could not save its content.
-All adapters, including MCP, follow this rule.
+## Long operations
 
-A `Refused` or `Failed` outcome settles the Call. Runtime sends its bounded
-problem to the model as a result. The model can then correct the request.
+Shell commands and remote jobs can return an explicit operation handle.
+A returned handle is a normal tool result with documented inspection and cancellation operations.
+The adapter defines its scope, expiration, and behavior after host restart.
+The model chooses when to inspect it.
 
-`Repeatable` permits execution after an interrupted Attempt. After an
-indeterminate outcome, `AtMostOnce` requires a reconciliation function.
-Without that function, the Call becomes blocked. Reconciliation observes the
-original action's external result without repeating the action.
-Except for ledger failures, Runtime treats adapter exceptions and expired waits as indeterminate outcomes.
-Runtime accepts a late return only while that exact Attempt remains running.
+The adapter retains ownership of local processes and includes them in application shutdown.
+Application exit never hands off agent execution to a detached process.
 
-An exclusion key serializes Calls that share a stateful resource.
-Without a key, an adapter must support safe overlap or serialize its own calls.
-Local writing tools enforce the Session's write scope.
-Runtime publishes them only while the binding grants write access.
-[Sessions](../ARCHITECTURE.md#sessions) defines that rule.
+A returned handle releases the invocation concurrency slot.
+The live process retains its separate process allowance until termination is observed.
+Inspection, input, and termination use invocation capacity but do not acquire another process allowance.
+A timeout without an adapter return retains the slot while the physical invocation task remains unfinished.
+Stopping a wait alone does not prove that either resource is released.
+Unknown remote activity follows the service's own limits; local counters cannot enforce its physical termination.
 
-## Operator resolution
+The harness does not manufacture a generic pending result after a shared waiting window.
+Each native invocation produces one initial native result before the next model step.
+Later observations are separate tool results or attributed messages.
+They never replace a previously recorded observation.
 
-The user resolves a blocked Call through a `resolve` control
-Input. The control carries one value:
+## Retained source reads
 
-```fsharp
-type BlockedCallResolution =
-    | Retry of Problem
-    | Returned of ToolOutput
-    | Failed of Problem
-```
+`open` accepts exactly one source: an authorized path, content digest, or current-Session `entry_id`.
+Entry reads return retained user messages, visible model output, or tool observations already available to that Session.
+They do not expose credential storage, hidden provider data, host configuration, or other Sessions.
+A reference identifies a record; it does not grant access by itself.
 
-| resolution | effect |
-|---|---|
-| `Retry reason` | Record a reconciliation Attempt and reopen the Call now. |
-| `Returned output` | Settle the Call with ordinary content or a typed check report. A turn Call cannot use this case. |
-| `Failed reason` | Settle the Call with the confirmed failure. |
+Use the existing offset and byte limits for the selected visible text or content part.
+For multipart records, return bounded part metadata and require a part selector for subsequent ranges.
+Results identify the entry, part, range, source, completeness, and payload availability.
+Removed payloads report unavailable; current files cannot replace historical bytes.
+This operation supplies no history search, record enumeration, raw database access, or execution effect.
 
-The result Input reaches the model through the normal result path.
-If the Call is not blocked, Runtime rejects the resolution.
-The user must supply nonempty evidence for the choice.
-Runtime does not infer which resolution is safe.
-`Returned` must include nonempty content or check details.
-A check result must identify the configured requirement requested by its Call.
-A passing check must include the digest of its checked input.
-A local [client](client.md) can send these controls.
+## Authority
+
+Host configuration bounds credentials, tool access, paths, and execution environments.
+Session settings can narrow that authority.
+Tools check current authority immediately before dispatch.
+Files, model text, tool output, and child messages cannot grant permissions.
+
+A process working directory does not restrict its accessible resources.
+Operating-system, sandbox, or service policy supplies the actual execution boundary.
+An adapter must refuse operations whose required boundary it cannot enforce.
+[Process and network boundary](sandbox.md) describes deployment responsibilities.
+
+Confirmation is action-specific.
+When confirmation is required, the adapter checks recorded authorization for the exact action and scope.
+A broad affirmative message is not blanket permission.
+Goal completion never grants publication or deployment authority.
+
+## Unknown outcomes
+
+Retain the request, last observation, and uncertainty after interruption.
+A tool-specific query can provide new evidence about an operation handle.
+User observations remain attributed user input.
+They do not become fabricated model responses or confirmed tool returns.
+
+A new invocation is a new action with a new identity.
+The model or user must account for possible previous effects before requesting it.
+Unknown outcomes remain visible even when the Session continues with unrelated work.
+There is no generic operator action that rewrites an unknown result into success.
 
 ## Built-in tools
 
-| tool | purpose | replay policy |
-|---|---|---|
-| `status` | Show bounded Session state, Calls, capacity, budget, check evidence, and offered tools. | repeatable |
-| `recall` | Search history and content with snapshot pagination. | repeatable |
-| `skill` | List and load activated Skill instructions and resources. | repeatable |
-| `tools` | Discover and select authorized tool contracts for subsequent turns. | repeatable |
-| `open` | Read a bounded byte range from a content reference or authorized local regular file. | repeatable |
-| `search` | Search bounded paths or strict UTF-8 text. | repeatable |
-| `apply_patch` | Create, update, or delete files with preconditions. | at most once |
-| `shell` | Run, interact with, or terminate a durable sandbox command session. | at most once with reconciliation |
-| `check` | Evaluate one requirement against an identified subject. | underlying adapter policy |
-| `delegate` | Start, steer, or cancel a child Session. | repeatable with stable identities |
-| `timer` | Schedule or cancel a timer. | repeatable with stable identities |
-| `<prefix>_<name>` | Invoke one discovered MCP tool. | at most once by default |
+The table describes available capabilities, not a mandatory catalog for every model request.
+Offer authorized file and command operations when the Session needs workspace access.
+Offer Goal, delegation, and discovery operations only when applicable and enabled.
+Checks use ordinary command or child operations unless an integration needs a distinct contract.
+Add new tool names only when the operation distinction justifies their selection and maintenance cost.
 
-A timer schedule Call settles immediately. At the due instant, Runtime admits
-its deferred completion. Cancellation records that completion as cancelled.
-Runtime then sends no due-time notice.
-Timer due times and goal deadlines use `YYYY-MM-DDTHH:mm:ssZ`, with optional fractional seconds of up to seven digits.
+| capability | baseline behavior |
+|---|---|
+| `status` | Inspect Session controls, Goal, resource limits, and known operations. |
+| `goal_decide` | Record a current Goal decision with a reason and optional observations. |
+| `open`, `search` | Read bounded files and saved sources; search accessible files. |
+| `apply_patch` | Edit authorized files with available preconditions and explicit partial outcomes. |
+| `shell` | Start, inspect, write to, or stop a command under its execution environment. |
+| `delegate` | Create or reuse child Sessions; send messages, assign follow-ups, inspect, wait, or cancel under [Delegation](subagents.md). |
+| `tools`, `skill` | Discover configured capabilities and load instructions with recorded sources. |
+| configured MCP tools | Invoke explicitly configured services under their own resource authority. |
 
-Ordinary Sessions receive `status` and `recall`. Sessions with content references
-also receive `open` for those references. Local paths still require file
-permissions. Other tools follow the binding and configuration.
-Reviewers receive the subset that their brief grants.
-Root assistant text publishes from the committed model result.
-Child assistant text admits a delivery Call without a tool request.
+Use UTC timestamps with explicit timezone information for observations and deadlines.
+Limits and configuration for executable tools belong to [Layout and configuration](layout-and-config.md).
+A durable timer scheduler is not part of the baseline loop.
+Add scheduled execution only for an actual scheduling requirement.
 
 ## Tool discovery
 
-Activation fixes the authorized tool registry for the process lifetime.
-Each model request contains selected tool declarations within its size limits.
-Small catalogs can appear in full. Larger catalogs use `tools` to search
-descriptions and select contracts for the next request.
-While other contracts remain hidden, Runtime still offers the discovery tool.
-
-Selection records exact contract keys without adding authority.
-The model can call only tools declared in that turn's request.
-A selection contains at most 32 contracts and 64 KiB of descriptions and schemas.
-Discovery validation and automatic catalog selection share the limits and byte calculation in `ToolPublicationPolicy`.
-Adapter fingerprints protect recovery. Selection controls model visibility.
-
-App supplies one publication policy for model requests and `status`.
-The policy identifies the discovery adapter and the authorized tools that
-remain visible after selection: `status`, `recall`, and `open`.
-Runtime checks availability before it applies this policy.
-For an open goal, Runtime also retains its own `goal_decide` contract.
-Publication never grants tool permission.
+Expose only configured tools available within the Session's authority.
+A large catalog can use bounded discovery and explicit selection.
+The advertised declaration and executed handler must refer to the same captured catalog entry.
+A disappeared or changed capability produces an explicit error.
+Discovery and Skill loading do not execute the selected tool or expand authority.
 
 ## Replies
 
-Root assistant text remains in the committed model Attempt.
-Runtime publishes its ordered text parts after the transaction succeeds.
-Ordinary text needs no separate Call, Attempt, replay policy, or delivery callback.
-Cancelled turns retain their observed output but publish no reply.
-After reconnecting, clients recover text from model history; live notifications are not a durable delivery queue.
+Root assistant text is published from committed model output.
+Reopening a saved Session reads retained history; live events are not a durable delivery queue.
+Client receipt does not prove that a user saw the text.
 
-Oversized-input refusals publish their retained control Input without a reply Call.
-
-Child replies admit delivery Calls to their parent.
-Local parent-child delivery commits the Input and receipt together.
-Recovery uses this record to prevent duplicates.
-Goal outcomes record completion, failure, or cancellation.
-A reply alone does not establish goal success. Ordinary conversations need no goal.
-
-The [client protocol](client.md#outbound-objects) exposes replies and recorded goal state.
-Session snapshots carry goal state after commit and on reconnection.
-Root goal updates require no delivery Call, Attempt, or callback.
-Child waiting notices retain transactional delivery to their parent.
+Child progress and final reports use attributed messages in the parent's inbox.
+Local insertion and delivery deduplication share a transaction.
+Pending local delivery retains a stable message identity until inserted or explicitly abandoned.
+It requires no external execution task or Attempt record.
+[Delegation](subagents.md#report) defines capacity, ordering, and interruption.
 
 ## Goal decisions
 
-For every open goal, Runtime offers `goal_decide`, including with a reduced
-tool catalog. Model requests and `status` use the same catalog rules.
-Outside the stable instruction prefix, the request presents the exact recorded
-goal and required checks. This presentation occurs before the first turn,
-after revision, and after compaction. The tool requires no filesystem or
-process grant. Its authority comes from an existing goal; it cannot create one.
+`goal_decide` is available only while a Goal is open.
+Its arguments are `action` and nonempty `reason`, with optional `observations`.
+`observations` lists retained invocation IDs from this Session.
+Referenced invocations must precede the originating model request.
+Actions are `wait`, `complete`, and `fail`.
+The tool cannot create or replace the objective.
 
-Arguments contain `action` and `reason`. The actions are `wait`, `complete`,
-and `fail`. Each action has these additional fields:
+The decision must be the response's only tool request.
+The host associates it with the captured Goal revision, run identity, and history boundary.
+Stale decisions and decisions preceding unread user or parent guidance are rejected.
+Rejection returns an ordinary tool error for correction.
 
-| action | additional fields |
-|---|---|
-| `wait` | `calls` lists unfinished Call IDs to wait for. An empty list waits for new input. |
-| `complete` | No additional fields. Runtime then verifies the goal. |
-| `fail` | No additional fields. |
+`wait` suspends automatic continuation and explains what input is needed.
+`complete` records the model's completion judgment and its stated evidence.
+`fail` records the model's failure judgment.
+Validate the captured revision, run identity, and unread guidance inside the transaction that commits the decision and receipt.
+Duplicate decision delivery returns the existing receipt.
 
-The `reason` explains the decision or needed input.
-The tool rejects duplicate fields and fields outside the selected action's
-contract. It cannot change objectives or requirements.
-There is no `continue` action. After an active goal stops without a decision,
-Runtime can admit a bounded continuation under [Goals](../ARCHITECTURE.md#goals).
+Natural model stops follow [Goal policy](../ARCHITECTURE.md#goals).
+There is no checker fan-out or completion-candidate state machine.
+Goal decisions do not certify the present or future state of shared resources.
 
-The decision must be the complete response's only tool request.
-Before applying it, Runtime verifies the native parent, published declaration,
-goal revision, and request snapshot. Successful decisions retain their native
-result for replay without independently waking the model.
-Revision or clearing retires queued automatic continuations.
+## Checks and publication
 
-A rejected decision returns a normal tool result for correction.
-Invalid decisions from current requests consume the continuation allowance.
-Obsolete or unauthorized decisions do not consume it.
-Decision effects and the receipt commit in one transaction.
+Tests, formatters, and reviews are ordinary tools.
+Their results retain output, source information, and available input versions.
+Ordinary command checks use the shell path and return output, exit status, capture limits, and source information.
+They require no generic `pass/fail/unknown` receipt or separate check lifecycle.
+An integration can define structured results when its consumer needs them.
 
-A valid `complete` decision starts verification under [Goals](../ARCHITECTURE.md#goals).
-Runtime admits one Call for each required check, with no native tool message.
-These Calls do not wake the model. When all of them settle, including deferred
-review reports, Runtime completes the goal if every verdict is `pass` and the decision remains current.
-If current verification fails, Runtime reopens the goal with a continuation that lists each verdict and Call.
-A Session without the `check` tool cannot complete a goal that has required checks.
+A configured review can use a child with selected evidence and narrow permissions.
+The model chooses how to use these observations.
 
-Runtime binds every required checker before it admits verification Calls.
-If a binding fails, Runtime rejects the decision without admitting any verification Calls.
+The harness does not infer task success from an exit code or a JSON verdict.
+Several passing checks can have observed different workspace states.
+A producer-editable test can provide useful feedback without independent assurance.
+An action that requires stronger evidence defines that requirement in its own adapter or external service.
 
-Check receipts identify their Runtime Call. `status` lists the latest result for
-each check name, which also survives compaction.
-A natural model stop does not schedule required checks.
-
-## Completion and publication
-
-A goal succeeds when every required check passes during its verification.
-Missing, failed, or unknown required checks prevent success.
-Progress updates and failure reports remain available with any check outcome.
-With no required checks, a goal can complete with an unverified result.
-[Goals](../ARCHITECTURE.md#goals) defines continuation and waiting.
-
-Before requesting completion, the model must finish or resolve work it judges
-relevant to the goal. It judges unfinished work already visible in its request.
-If new unfinished work appears after that request, Runtime rejects completion
-until the model can inspect it.
-
-Root goal completion does not automatically cancel older Calls.
-Those Calls continue through their normal lifecycle.
-For a child goal, [terminal reporting](subagents.md#report) ends the child
-Session and cancels its remaining work where possible.
-
-Verification runs after the completion request. Each check examines the input supplied by its adapter at execution time.
-Earlier check results never complete a goal.
-Live service checks record an observation and its time.
-They do not certify future service state.
-
-Runtime does not lock workspace writes during verification. Other Sessions or
-processes can still change shared files. If a check needs stable input, its
-adapter or execution environment must supply it.
-
-A check receipt records the configured checker's assertion about its input.
-Its credibility depends on the checker and its dependencies.
-A valid JSON structure cannot establish that credibility.
-A test script that the producer can modify supplies project feedback.
-Independent acceptance requires a checker and validation rules outside the
-producer's write authority.
-
-Evidence for several objects does not prove that they form the final
-deliverable. If required, the artifact adapter must bind that relationship.
-`Work.verificationCalls` projects the current or terminal completion candidate. Failed or superseded candidates remain in execution history.
-These references do not certify a common artifact version.
-
-Publication, deployment, and artifact delivery are ordinary tool actions.
-Their adapters bind the exact output and check required evidence and
-confirmation. They enforce their own authority and replay contracts.
-Goal completion alone does not authorize publication.
-
-## Checks
-
-A **check** runs a configured command, tool, or review against specified input.
-Its result identifies the requirement, verdict, and evidence.
-The verdict is `pass`, `fail`, or `unknown`.
-The Call records the adapter's contract fingerprint.
-Successful test-runner execution does not imply passing tests.
-For the same check, the latest verdict supersedes earlier results.
-
-Executable checks use normal tool authority, deadlines, and replay policy.
-An inconclusive observation produces `unknown`.
-
-Reviews use child Sessions with an objective, rubric, selected evidence, and
-permitted tools. By default, they omit the producer's conversation and private
-plan. An ordinary review brief can supply attributed context.
-Reviews remain fallible and return through the ordinary report path.
-
-A configured snapshot reviewer rejects all producer steering, including
-messages without brief revisions. Its configured input boundary remains fixed after creation.
-The producer can cancel it.
-Ordinary delegated children still accept parent guidance.
-Instructions inside reviewed content remain untrusted evidence.
-
-The `check` tool runs a named `tools.checks` entry.
-The working model requests checks when it needs feedback while working.
-Waiting and further work do not require passing checks.
-A pending review releases the model slot.
-Its final result arrives through the deferred report path for the working model
-to read.
-
-An action adapter can require confirmation or matching check evidence before
-execution. It validates them against the exact request.
-If they are absent or invalid, it returns `Refused` with a reason.
-There is no general hook engine around model turns, tools, replies, or compaction.
-Tests, formatters, and reviews remain ordinary Calls.
-
-Requirements come from the user's goal request, configured defaults, or
-a child brief. The model can run more checks or request a revision.
-It cannot remove required checks. Children cannot weaken inherited requirements.
+Publication remains an explicit tool action with its own authorization.
+An accepted Goal completion does not authorize it.
+Immutable inputs, release gates, and external approvals are integration requirements, not mandatory stages of every Goal.
 
 ## Results by reference
 
-If a tool result exceeds `tools.inline_result_bytes`, Runtime saves its full
-content separately. The model receives a preview and a reference with the
-digest, byte length, and media type. The model can read ranges with `open`.
-This rule covers all tools, including MCP and shell output slices.
-Check receipts remain inline as Runtime evidence; large details use references.
-Text previews identify the omitted byte range between the beginning and end.
+Tools expose ranges, pagination, or output limits where their operation supports them.
+Apply capture limits before unbounded output can enter history or model context.
+Mark truncation and distinguish captured bytes from output that was never retained.
+An omitted source range requires a new observation; it is not recoverable as an earlier captured result.
 
-`open` accepts a content digest or local path, plus an offset and optional byte
-count. Reference reads use Runtime's content API, which checks access,
-metadata, and digest. They do not expose `store/` paths or grant workspace
-access. Missing or removed content returns `unavailable`.
-Runtime does not reread the original file as a substitute.
-[Local file tools](#local-file-tools) defines local-path behavior.
+Large captured results use retained content references with digests, byte lengths, media types, and bounded previews.
+A content digest identifies saved bytes, not a mutable workspace path.
+Readers check access, ranges, and availability before returning content.
+Unavailable retained bytes cannot be replaced with a fresh file read.
+
+If retention fails after execution, report the action observation and the missing content separately.
+Do not claim that the action failed before execution.
+[Context and memory](memory.md#content) owns reference and retention rules.
+[Compaction](memory.md#compaction) defines semantic summaries of saved observations.
+Output bounds do not establish which information matters to the task.
 
 ## Skills
 
@@ -433,7 +292,7 @@ exact `SKILL.md` digest. Invalid packages produce individual notices without
 invalidating other packages.
 
 The `skill` tool lists activated packages and loads instructions or resources.
-Its fingerprint binds each package name, directory, and instruction digest.
+Its catalog identifies each package name, directory, and instruction digest.
 Instruction loads recheck that digest. Changed instructions require
 reactivation. Resource loads accept a package name and relative path.
 They read at most 1 MiB and return the digest observed by that call.
@@ -459,8 +318,7 @@ They must remain in scope, avoid exclusions, and pass link checks.
 App automatically excludes the application data directory from workspace
 authority. It separately grants notes access.
 
-Roots and sorted exclusions contribute to adapter fingerprints.
-Local-path reads and patches also check the admitted and current Session scopes.
+Local-path reads and patches check the request scope and current Session authority.
 A working directory alone does not grant file access.
 
 `open` reads the specified offset and optional byte count.
@@ -483,6 +341,12 @@ A continuation binds the request and scan progress.
 Search observes the live filesystem without an immutable snapshot across pages.
 Reads and edits recheck the files they use.
 
+An ordinary read returns current content without automatically comparing it with earlier reads.
+The model can compare observations when the task requires it.
+A detected edit conflict returns a tool result for the model to handle.
+The model obtains a fresh observation before deciding whether to submit a revised edit.
+The host does not retry the edit with a newer digest automatically.
+
 `apply_patch` accepts distinct create, update, and delete items.
 It refuses `.git` and `.galatea` at a file authority root or beneath it.
 These reserved directory names match without regard to letter case on every platform.
@@ -498,18 +362,20 @@ It then verifies each changed path.
 For overlapping paths, patch locks cover both version checks and writes.
 A version check before lock acquisition cannot prevent lost updates.
 These locks coordinate Galatea file tools, not shell commands or external
-writers. Those writers require assigned write ownership.
+writers. Other writers can change files between a check and a write.
+A detected mismatch requires fresh observation.
+Stronger exclusion requires an atomic storage operation or cooperation from every writer.
 
-If a failure occurs after writes start, the adapter returns `Indeterminate`.
+If a failure occurs after writes start, the adapter reports an unknown or partial outcome.
 The report identifies confirmed and unresolved paths.
-Runtime does not automatically repeat the at-most-once Call.
+The host does not automatically repeat that edit.
 Sessions without granted write paths cannot call `apply_patch`.
 Child access follows granted paths independently of the working directory.
 
-Call arguments retain expected digests for updates and deletes.
+Invocation arguments retain expected digests for updates and deletes.
 Results record intended digests, confirmed paths, and unresolved paths.
 Workspace versions and checkpoints belong to an execution environment such as
-git. They do not belong to the Call lifecycle.
+git. They remain outside the Session loop.
 
 ## MCP discovery
 
@@ -527,6 +393,11 @@ Discovery limits pages, bytes, and declarations.
 Repeated cursors, invalid structures, duplicate names, or incomplete discovery
 reject the mount. With prefix `remote`, server tool `echo` becomes `remote_echo`.
 
+A failed mount publishes no tools and reports its unavailable status and reason.
+Other mounts, local tools, history, and conversations remain available.
+Only a mount explicitly configured as `required` prevents host startup after failed discovery.
+The target default is optional; [Implementation status](status.md#design-transition) records the current startup behavior.
+
 MCP mounts grant root Sessions access to the configured service's capabilities.
 The service or process enforces its resource boundary; local file scopes cannot narrow that boundary.
 Child Sessions cannot use MCP mounts.
@@ -535,25 +406,24 @@ Publication, discovery, and execution use the same availability rule.
 Configuration marks mounts that change external state with `writes: true`.
 Root Sessions also need workspace write authority to use those mounts.
 Notes-only write access does not enable them.
-Mount identities include the namespace, endpoint, and credential binding.
+Mount configuration includes the namespace, endpoint, and credential binding.
 Distinct authorized mounts can use the same endpoint.
 
-MCP calls use `AtMostOnce` by default.
-A configured adapter can promise stronger replay guarantees only with evidence
-from the service contract. Protocol annotations alone do not establish
-idempotence.
+The host does not automatically repeat an uncertain MCP action.
+Service-specific status queries or idempotency keys can support a narrower retry policy.
+Protocol annotations alone do not establish idempotence.
 
 Galatea sends `tools/call` with the original server tool name as `name`.
 It sends the exact JSON object as `arguments`.
 The decoder processes text, image, audio, and `structuredContent` results in
-order within content limits. `isError: true` becomes `Failed`.
-Malformed results after a call become `Indeterminate`, because the server can
+order within content limits. `isError: true` reports a failed tool result.
+Malformed results after dispatch produce an unknown outcome, because the server can
 already have performed the action. Content retention failures follow the
 [adapter contract](#adapter-contract).
 
 The adapter negotiates MCP capabilities. Resources and prompts can map to
 content with a recorded source. Sampling and elicitation require an explicitly
-enabled path through recorded model Calls or user input.
+enabled path through ordinary model requests or user input.
 Unsupported requests receive a protocol error.
 Server requests cannot grant authority or bypass budgets and input admission.
 
@@ -562,14 +432,31 @@ Server requests cannot grant authority or bypass budgets and input admission.
 Stdio starts the configured executable.
 It exchanges newline-delimited JSON-RPC 2.0 messages over pipes.
 The transport serializes writes, and one reader routes responses by identity.
-A separate reader drains stderr. When a failed transport closes,
-it releases pending calls and terminates the process tree.
+A separate reader drains stderr.
 
-A call deadline or an Attempt cancellation ends only that call.
+When a failed transport closes, it releases pending calls and requests process-tree termination.
+The call retains its original failure. Explicit disposal also reports any cleanup failure.
+
+The process owner remains until descendant cleanup finishes, even when the server exits first.
+A separate control connection follows host lifetime without changing server streams.
+Loss of the owner leaves cleanup unknown.
+See [Process and network boundary](sandbox.md#host-side-adapters) for operating requirements.
+
+A deadline or cancellation stops waiting for that invocation.
 For a dispatched tool request, the client sends `notifications/cancelled` and ignores a late response.
 The connection stays open for other calls.
-After a transport closes, the next call starts a new connection and repeats the `initialize` handshake.
+
+After a transport closes, the next call first cleans up the old client.
+If cleanup fails, do not start a replacement.
+Otherwise, start a new connection and repeat the `initialize` handshake.
 The tool catalog discovered at startup does not change until restart.
+
+A mount owns a new client before its initialization starts.
+Initialization and reconnection use caller cancellation.
+If setup fails or is cancelled, close that client and preserve setup and cleanup failures.
+A closed mount rejects further calls, including calls through a client that still reports an open connection.
+The host registers each acquired mount for cleanup before checking startup cancellation.
+Host exit attempts cleanup of every owned mount within a shared wait interval.
 
 Stdio checks cancellation after serialization and before dispatch.
 Its cancellation notification follows the completed request write.
@@ -605,16 +492,13 @@ If the sandbox exposes package scripts, the model can run them through `shell`.
 Skill loading does not copy packages into the workspace or change sandbox
 mounts. Script execution follows normal sandbox permissions.
 
-Tools, MCP mounts, named checks, and delegation presets require explicit
+Tools, MCP mounts, check commands, and delegation presets require explicit
 configuration. Other plugin components produce unsupported-component notices.
 Additional integrations use the existing adapter boundaries as needed.
 
 ## Trust boundary
 
-Tool arguments, declarations, results, files, process output, package content,
-and Inputs are untrusted data. Their adapters use strict bounded decoders.
-They preserve source identity and expose only configured
-authority. Content cannot grant authority or change requirements;
-see [Design principles](../ARCHITECTURE.md#design-principles).
-Runtime supplies durable request and outcome records.
-App adapters and execution environments enforce external authority.
+Declarations, arguments, results, files, process output, and package content are untrusted inputs.
+Use strict bounded decoders and preserve their sources.
+The host enforces configured authority; execution environments enforce external resource boundaries.
+History records observations and does not establish global control of a shared environment.

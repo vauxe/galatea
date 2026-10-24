@@ -233,7 +233,7 @@ module internal ChatCodec =
           name: StringBuilder
           arguments: StringBuilder }
 
-    type Stream(limits, configuration, request, context: AttemptContext) =
+    type Stream(limits, configuration, request, context: OperationContext) =
         let visible = StringBuilder()
         let reasoning = StringBuilder()
         let summary = StringBuilder()
@@ -268,7 +268,7 @@ module internal ChatCodec =
                                 context.stream
                                     { session = context.session
                                       turn = context.callId
-                                      attempt = context.attemptId
+
                                       reasoning = isReasoning
                                       text = value }
 

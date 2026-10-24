@@ -81,8 +81,8 @@ let private context stream observe =
     { session = session
       binding = (request "test").binding
       callId = CallId.derive [ "fixture" ] |> ok
-      attemptId = AttemptId.derive [ "fixture" ] |> ok
-      kind = AttemptKind.Execute
+
+
       deadline = Instant Int64.MaxValue
       stream = stream
       observeUsage = observe }
@@ -782,12 +782,12 @@ let tests =
                           """{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"Rate limited"}}}"""
                           """{"type":"error","status":503,"error":{"message":"Unavailable"}}""" ] do
                         match outcome raw with
-                        | CallOutcome.RetryAt(Instant due, _) ->
-                            Expect.isGreaterThan
-                                due
-                                (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
-                                "temporary native failure is delayed"
-                        | other -> failtestf "Expected retry, got %A" other
+                        | CallOutcome.Refused problem ->
+                            Expect.stringContains
+                                (Content.preview problem.detail)
+                                "Suggested retry delay: 1 seconds."
+                                "temporary rejection preserves the provider suggestion as a diagnostic"
+                        | other -> failtestf "Expected refusal, got %A" other
 
                     match
                         outcome """{"type":"error","error":{"type":"invalid_request_error","message":"invalid"}}"""
@@ -1113,24 +1113,6 @@ let tests =
                                     (fst (rendered.TryGetProperty "parallel_tool_calls"))
                                     enabled
                                     "Chat only sends an optional capability when declared supported"
-                testCase "local context capacity changes do not invalidate the provider binding"
-                <| fun () ->
-                    let config = configuration "openai-responses"
-
-                    let fingerprint value =
-                        (ProviderFactory.create limits noMedia value).adapter
-
-                    Expect.equal
-                        (fingerprint
-                            { config with
-                                contextWindow = config.contextWindow * 2L })
-                        (fingerprint config)
-                        "context fit is Runtime policy"
-
-                    Expect.notEqual
-                        (fingerprint { config with model = "another-model" })
-                        (fingerprint config)
-                        "changing the actual model changes the binding"
                 testCase "a changed model binding is refused before credential lookup or network access"
                 <| fun () ->
                     let config = configuration "openai-responses"
@@ -1512,7 +1494,7 @@ let tests =
                     | _ -> failtestf "Unexpected items %A" response.items
 
                     Expect.equal response.usage.outputTokens (Some 8L) "trailing usage survives"
-                    Expect.equal usage.Count 1 "usage reaches the Attempt sink"
+                    Expect.equal usage.Count 1 "usage reaches the CallObservation sink"
                     Expect.equal deltas.Count 2 "text and reasoning have separate deltas"
 
                     let rendered =
@@ -1704,7 +1686,7 @@ let tests =
                             Expect.equal response.usage.inputTokens (Some 20L) (kind + " total input usage")
                             Expect.equal response.usage.outputTokens (Some 8L) (kind + " output usage")
                             Expect.equal response.usage.cacheReadTokens (Some 10L) (kind + " cache read usage")
-                            Expect.equal observed [ response.usage ] (kind + " usage reaches Attempt observer")
+                            Expect.equal observed [ response.usage ] (kind + " usage reaches CallObservation observer")
                             Expect.isSome response.envelope (kind + " retains native continuity")
 
                             let following = pairedTurn first response
@@ -1822,7 +1804,7 @@ let tests =
                             Expect.equal observed [ ModelUsage.unknown ] (kind + " observes unknown usage honestly")
                     finally
                         Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "shared HTTP conformance maps retryable statuses for every dialect"
+                testCase "shared HTTP conformance preserves temporary rejection hints for every dialect"
                 <| fun () ->
                     let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
                     Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
@@ -1840,12 +1822,12 @@ let tests =
                                         ignore
 
                                 match outcome with
-                                | CallOutcome.RetryAt(Instant due, _) ->
-                                    Expect.isGreaterThan
-                                        due
-                                        (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
-                                        (kind + " retry respects Retry-After on HTTP " + string status)
-                                | other -> failtestf "%s HTTP %d should retry, got %A" kind status other
+                                | CallOutcome.Refused problem ->
+                                    Expect.stringContains
+                                        (Content.preview problem.detail)
+                                        "Suggested retry delay: 2 seconds."
+                                        (kind + " preserves Retry-After on HTTP " + string status)
+                                | other -> failtestf "%s HTTP %d should be refused, got %A" kind status other
                     finally
                         Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
                 testCase "native adapters send real HTTP requests and decode SSE or JSON"
@@ -1933,11 +1915,6 @@ let tests =
                                         reasoningEffort = Some "high" }
 
                                 let selected = family binding
-
-                                Expect.notEqual
-                                    selected.adapter
-                                    (family original.binding).adapter
-                                    "model changes the durable fingerprint"
 
                                 selected.turn (context ignore ignore) { original with binding = binding } token
                                 |> fun work -> work.GetAwaiter().GetResult())
@@ -2059,11 +2036,11 @@ let tests =
                                     |> fun task -> task.GetAwaiter().GetResult())
 
                             match status, outcome with
-                            | 429, CallOutcome.RetryAt(Instant due, _) ->
-                                Expect.isGreaterThan
-                                    due
-                                    (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
-                                    "retry follows server delay"
+                            | 429, CallOutcome.Refused problem ->
+                                Expect.stringContains
+                                    (Content.preview problem.detail)
+                                    "Suggested retry delay: 2 seconds."
+                                    "refusal preserves the suggested delay without scheduling work"
                             | 413, CallOutcome.Refused problem ->
                                 Expect.equal (problem.kind) ProblemKind.TooLarge "context pressure is typed"
                             | 401, CallOutcome.Refused _ -> ()

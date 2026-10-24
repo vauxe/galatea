@@ -39,7 +39,10 @@ let private exchange (connection: IClientConnection) maximumBytes json (cancella
                             let id =
                                 match notification with
                                 | Notification.Accepted(id, _, _, _)
-                                | Notification.Query(_, id, _) -> Some id
+                                | Notification.Sessions(id, _)
+                                | Notification.Capabilities(id, _)
+                                | Notification.Renamed(id, _)
+                                | Notification.History(id, _) -> Some id
                                 | Notification.Problem problem -> problem.id
                                 | _ -> None
 
@@ -79,6 +82,8 @@ let private session =
       balance = Some 100L
       instance = "fixture"
       revision = 0L
+      history_position = 0L
+      active_calls = []
       tokens_charged = 3L
       blocked_calls = []
       running_calls = 1
@@ -86,17 +91,16 @@ let private session =
         { estimated_tokens = Some 20L
           window_tokens = 1000L } }
 
-let private call state attempt sequence =
+let private call state _observation sequence =
     { session = "s"
       call = "turn"
       target = "model"
       state = state
       sequence = sequence
-      attempt = Some attempt
+
       arguments = None
       result = None
-      problem = None
-      retry_at = None }
+      problem = None }
 
 let private act action state =
     ClientState.update (ClientEvent.Act action) state
@@ -107,10 +111,10 @@ let private sentMessage effects =
         | ClientEffect.Send(Request.Message message) -> Some message
         | _ -> None)
 
-let private sentRecall effects =
+let private sentHistoryRead effects =
     effects
     |> List.pick (function
-        | ClientEffect.Send(RecallRequest(_, body)) -> Some body
+        | ClientEffect.Send(HistoryRequest(_, body)) -> Some body
         | _ -> None)
 
 let private sentSettings effects =
@@ -178,12 +182,8 @@ let tests =
                         Expect.equal decodedBody.title "中文标题 🌟" "wire keeps Unicode"
                     | other -> failtestf "Unexpected decoded request: %A" other
 
-                    use receipt = JsonDocument.Parse "{\"session_id\":\"s\",\"title\":\"中文标题 🌟\"}"
-
                     let confirmed, receiptEffects =
-                        ClientState.update
-                            (ClientEvent.Received(Notification.Query("renamed", id, receipt.RootElement)))
-                            pending
+                        ClientState.update (ClientEvent.Received(Notification.Renamed(id, "s"))) pending
 
                     Expect.isFalse (confirmed.pending.ContainsKey id) "receipt clears pending request"
                     Expect.equal confirmed.notice (Some "Session renamed.") "receipt is visible"
@@ -277,7 +277,10 @@ let tests =
                                preview = "Other"
                                selector = "random" |}
 
-                    Expect.equal (SessionDisplay.listed listed) "日程" "list uses same display rule"
+                    Expect.equal
+                        (SessionDisplay.listed (QueryResponseFixtures.entry listed))
+                        "日程"
+                        "list uses same display rule"
 
                 testCase "new Session queues later messages until the first admission"
                 <| fun _ ->
@@ -323,7 +326,7 @@ let tests =
                     let reference =
                         { token = "capture"
                           label = "attached.txt"
-                          source = ClientJson.empty }
+                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
 
                     let view = ClientState.conversation initial
 
@@ -448,7 +451,7 @@ let tests =
                     let reference =
                         { token = "capture"
                           label = "file"
-                          source = ClientJson.empty }
+                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
 
                     let view = ClientState.conversation initial
 
@@ -545,7 +548,7 @@ let tests =
                         ClientState.update (ClientEvent.Received(Notification.Session session)) initial
 
                     let request, effects = act (ClientAction.LoadHistory(None, None)) bound
-                    let payload = sentRecall effects
+                    let payload = sentHistoryRead effects
                     Expect.equal (ClientJson.text "session_id" payload) "s" "recall targets explicit Session"
                     Expect.isNone (ClientJson.field "session" payload) "recall does not send selector field"
                     use page = JsonDocument.Parse "{\"entries\":[],\"cursor\":\"older\"}"
@@ -553,12 +556,12 @@ let tests =
                     let firstId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
+                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
                             | _ -> None)
 
                     let loaded, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", firstId, page.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (firstId, page.RootElement)))
                             request
 
                     let refresh, effects = act (ClientAction.LoadHistory(None, None)) loaded
@@ -566,14 +569,14 @@ let tests =
                     let refreshId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
+                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use newest = JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
 
                     let refreshed, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", refreshId, newest.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (refreshId, newest.RootElement)))
                             refresh
 
                     Expect.equal
@@ -586,12 +589,12 @@ let tests =
                     let pageId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
+                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
                             | _ -> None)
 
                     let exhausted, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", pageId, newest.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (pageId, newest.RootElement)))
                             paging
 
                     Expect.isNone (ClientState.conversation exhausted).cursor "explicit page load may exhaust cursor"
@@ -649,10 +652,14 @@ let tests =
                     Expect.isNone (ClientJson.field "session_id" payload) "settings query has no Session target"
 
                     let detail =
-                        ClientState.query RequestOperation.Recall "detail" [ "record", ClientJson.value "c" ] bound
+                        ClientState.query
+                            RequestOperation.History
+                            "detail"
+                            [ "view", ClientJson.value "conversation"; "record", ClientJson.value "c" ]
+                            bound
 
                     let _, effects = act detail bound
-                    Expect.equal (ClientJson.text "session_id" (sentRecall effects)) "s" "detail uses ID"
+                    Expect.equal (ClientJson.text "session_id" (sentHistoryRead effects)) "s" "detail uses ID"
                 testCase "reply parts merge by sequence and deduplicate by Call"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"
@@ -663,20 +670,21 @@ let tests =
                     let receive packet state =
                         ClientState.update (ClientEvent.Received packet) state |> fst
 
-                    let first =
-                        bound |> receive (Notification.Reply("s", "r2", 2L, "B", Some "turn", Some "a"))
+                    let first = bound |> receive (Notification.Reply("s", "r2", 2L, "B", Some "turn"))
 
-                    let merged =
-                        first |> receive (Notification.Reply("s", "r1", 1L, "A", Some "turn", Some "a"))
+                    let merged = first |> receive (Notification.Reply("s", "r1", 1L, "A", Some "turn"))
 
                     let duplicate =
-                        merged
-                        |> receive (Notification.Reply("s", "r1", 1L, "A", Some "turn", Some "a"))
+                        merged |> receive (Notification.Reply("s", "r1", 1L, "A", Some "turn"))
 
-                    Expect.equal duplicate.conversations["main"].items["stream:turn:a"].text "AB" "ordered once"
+                    Expect.equal duplicate.conversations["main"].items["stream:turn"].text "AB" "ordered once"
                     let _, copyEffects = act ClientAction.CopyLatest duplicate
-                    let copyBody = sentRecall copyEffects
-                    Expect.equal (ClientJson.text "record" copyBody) "a" "live reply copying resolves the model Attempt"
+                    let copyBody = sentHistoryRead copyEffects
+
+                    Expect.equal
+                        (ClientJson.text "record" copyBody)
+                        "observation:turn"
+                        "live reply copying resolves the model CallObservation"
 
                     Expect.equal
                         (ClientJson.text "view" copyBody)
@@ -688,22 +696,21 @@ let tests =
                     let id =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
+                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use page =
                         JsonDocument.Parse
-                            "{\"entries\":[{\"id\":\"stream:turn:a\",\"kind\":\"assistant\",\"label\":\"Agent\",\"text\":\"confirmed\",\"sequence\":3,\"state\":\"complete\"}],\"cursor\":null}"
+                            "{\"entries\":[{\"id\":\"stream:turn\",\"kind\":\"assistant\",\"label\":\"Agent\",\"text\":\"confirmed\",\"sequence\":3,\"state\":\"complete\"}],\"cursor\":null}"
 
                     let confirmed =
-                        loading |> receive (Notification.Query("recall", id, page.RootElement))
+                        loading |> receive (HistoryResponseFixtures.notification (id, page.RootElement))
 
                     let late =
-                        confirmed
-                        |> receive (Notification.Reply("s", "r3", 4L, "C", Some "turn", Some "a"))
+                        confirmed |> receive (Notification.Reply("s", "r3", 4L, "C", Some "turn"))
 
                     Expect.equal
-                        late.conversations["main"].items["stream:turn:a"].text
+                        late.conversations["main"].items["stream:turn"].text
                         "confirmed"
                         "retained history wins"
                 testCase "completion previews preserve live text until exact source confirms it"
@@ -715,17 +722,15 @@ let tests =
 
                     let live, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Delta("s", "turn", "a", false, "A long streamed answer")))
+                            (ClientEvent.Received(Notification.Delta("s", "turn", false, "A long streamed answer")))
                             bound
 
                     let confirming, effects =
                         ClientState.update
-                            (ClientEvent.Received(
-                                Notification.Reply("s", "reply", 3L, "A long…", Some "turn", Some "a")
-                            ))
+                            (ClientEvent.Received(Notification.Reply("s", "reply", 3L, "A long…", Some "turn")))
                             live
 
-                    let entry = confirming.conversations["main"].items["stream:turn:a"]
+                    let entry = confirming.conversations["main"].items["stream:turn"]
                     Expect.equal entry.text "A long streamed answer" "preview does not replace received body"
 
                     Expect.equal
@@ -736,7 +741,7 @@ let tests =
                     let requestId, _ =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, body)) -> Some(id, body)
+                            | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
                             | _ -> None)
 
                     let copying, duplicate = act (ClientAction.CopyItem(entry.id, "text")) confirming
@@ -756,7 +761,7 @@ let tests =
 
                     let confirmed, copied =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", requestId, response)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (requestId, response)))
                             copying
 
                     Expect.equal confirmed.conversations["main"].items.Count 1 "same display item"
@@ -778,9 +783,7 @@ let tests =
 
                     let preview, _ =
                         ClientState.update
-                            (ClientEvent.Received(
-                                Notification.Reply("s", "reply", 3L, "preview", Some "turn", Some "a")
-                            ))
+                            (ClientEvent.Received(Notification.Reply("s", "reply", 3L, "preview", Some "turn")))
                             bound
 
                     let loading, effects = act (ClientAction.LoadHistory(None, None)) preview
@@ -788,20 +791,20 @@ let tests =
                     let request =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
+                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use page =
                         JsonDocument.Parse
-                            """{"entries":[{"id":"stream:turn:a","kind":"assistant","text":"exact retained answer","sequence":3,"state":"complete","availability":"exact"}],"cursor":null}"""
+                            """{"entries":[{"id":"stream:turn","kind":"assistant","text":"exact retained answer","sequence":3,"state":"complete","availability":"exact"}],"cursor":null}"""
 
                     let exact, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", request, page.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (request, page.RootElement)))
                             loading
 
                     Expect.equal
-                        exact.conversations["main"].items["stream:turn:a"].text
+                        exact.conversations["main"].items["stream:turn"].text
                         "exact retained answer"
                         "confirmation improves completeness without a new sequence or identity"
 
@@ -911,7 +914,6 @@ let tests =
                                     "background-call",
                                     1L,
                                     "background reply",
-                                    None,
                                     None
                                 )
                             ))
@@ -929,7 +931,9 @@ let tests =
 
                     let afterLateResponse, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("workspace", requestId, data.RootElement)))
+                            (ClientEvent.Received(
+                                WorkspaceResponseFixtures.forRequest (requestId) None (data.RootElement)
+                            ))
                             withReply
 
                     Expect.equal afterLateResponse.selected "main" "late response preserves the user's selection"
@@ -957,7 +961,9 @@ let tests =
 
                     let learned, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("settings", id, response.RootElement)))
+                            (ClientEvent.Received(
+                                Notification.Settings(id, SettingsFixtures.snapshot response.RootElement)
+                            ))
                             awaiting
 
                     Expect.equal (ClientState.conversation learned).model (Some "personal") "user choice remains"
@@ -980,7 +986,10 @@ let tests =
                     let loaded, _ =
                         ClientState.update
                             (ClientEvent.Received(
-                                Notification.Query("settings", id, projectDefaults "/project" "project-model" "high")
+                                Notification.Settings(
+                                    id,
+                                    SettingsFixtures.snapshot (projectDefaults "/project" "project-model" "high")
+                                )
                             ))
                             loading
 
@@ -988,7 +997,7 @@ let tests =
                     Expect.equal (ClientState.conversation loaded).effort (Some "high") "project effort is shown"
 
                     Expect.equal
-                        (ClientJson.text "model" (ClientJson.field "effective" loaded.configuration.Value |> Option.get))
+                        loaded.configuration.Value.effective.model
                         "global"
                         "effective remains the backend configuration"
 
@@ -1008,7 +1017,10 @@ let tests =
                     let loaded, _ =
                         ClientState.update
                             (ClientEvent.Received(
-                                Notification.Query("settings", id, projectDefaults "/first" "first-model" "medium")
+                                Notification.Settings(
+                                    id,
+                                    SettingsFixtures.snapshot (projectDefaults "/first" "first-model" "medium")
+                                )
                             ))
                             loading
 
@@ -1033,7 +1045,10 @@ let tests =
                     let refreshed, _ =
                         ClientState.update
                             (ClientEvent.Received(
-                                Notification.Query("settings", id, projectDefaults "/second" "second-model" "high")
+                                Notification.Settings(
+                                    id,
+                                    SettingsFixtures.snapshot (projectDefaults "/second" "second-model" "high")
+                                )
                             ))
                             moved
 
@@ -1059,7 +1074,10 @@ let tests =
                     let reset, _ =
                         ClientState.update
                             (ClientEvent.Received(
-                                Notification.Query("settings", id, projectDefaults "/second" "second-model" "high")
+                                Notification.Settings(
+                                    id,
+                                    SettingsFixtures.snapshot (projectDefaults "/second" "second-model" "high")
+                                )
                             ))
                             cleared
 
@@ -1085,14 +1103,20 @@ let tests =
                     let latest, _ =
                         ClientState.update
                             (ClientEvent.Received(
-                                Notification.Query("settings", latestId, projectDefaults "/first" "latest-model" "high")
+                                Notification.Settings(
+                                    latestId,
+                                    SettingsFixtures.snapshot (projectDefaults "/first" "latest-model" "high")
+                                )
                             ))
                             back
 
                     let stale, _ =
                         ClientState.update
                             (ClientEvent.Received(
-                                Notification.Query("settings", firstId, projectDefaults "/first" "old-model" "low")
+                                Notification.Settings(
+                                    firstId,
+                                    SettingsFixtures.snapshot (projectDefaults "/first" "old-model" "low")
+                                )
                             ))
                             latest
 
@@ -1109,7 +1133,10 @@ let tests =
                     let received, _ =
                         ClientState.update
                             (ClientEvent.Received(
-                                Notification.Query("settings", id, projectDefaults "/first" "main-model" "medium")
+                                Notification.Settings(
+                                    id,
+                                    SettingsFixtures.snapshot (projectDefaults "/first" "main-model" "medium")
+                                )
                             ))
                             other
 
@@ -1133,7 +1160,10 @@ let tests =
                     let after, _ =
                         ClientState.update
                             (ClientEvent.Received(
-                                Notification.Query("settings", id, projectDefaults "/tmp" "project-model" "low")
+                                Notification.Settings(
+                                    id,
+                                    SettingsFixtures.snapshot (projectDefaults "/tmp" "project-model" "low")
+                                )
                             ))
                             bound
 
@@ -1155,7 +1185,10 @@ let tests =
                     let loaded, _ =
                         ClientState.update
                             (ClientEvent.Received(
-                                Notification.Query("settings", id, projectDefaults "/project" "project-model" "high")
+                                Notification.Settings(
+                                    id,
+                                    SettingsFixtures.snapshot (projectDefaults "/project" "project-model" "high")
+                                )
                             ))
                             loading
 
@@ -1199,16 +1232,15 @@ let tests =
 
                     let loaded, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("settings", id, response.RootElement)))
+                            (ClientEvent.Received(
+                                Notification.Settings(id, SettingsFixtures.snapshot response.RootElement)
+                            ))
                             loading
 
                     Expect.isSome loaded.configuration "global response is retained"
                     let configuration = loaded.configuration.Value
 
-                    Expect.equal
-                        (ClientJson.text "model" (ClientJson.field "effective" configuration |> Option.get))
-                        "global"
-                        "global model is available"
+                    Expect.equal configuration.effective.model "global" "global model is available"
 
                     Expect.equal
                         (ClientState.conversation loaded).model
@@ -1235,14 +1267,14 @@ let tests =
 
                     let streamed, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Delta("s", "turn", "a", false, "partial")))
+                            (ClientEvent.Received(Notification.Delta("s", "turn", false, "partial")))
                             bound
 
                     let settled, _ =
                         ClientState.update (ClientEvent.Received(Notification.Call(call "settled" "a" 2L))) streamed
 
                     Expect.equal
-                        settled.conversations["main"].items["stream:turn:a"].state
+                        settled.conversations["main"].items["stream:turn"].state
                         "streaming"
                         "successful completion is not an interruption"
                 testCase "tool expansion shows latest outcome and diagnostic records remain loadable"
@@ -1265,16 +1297,16 @@ let tests =
                     let id =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
+                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use page =
                         JsonDocument.Parse
-                            "{\"entries\":[{\"id\":\"call:turn\",\"kind\":\"tool\",\"label\":\"shell\",\"call\":\"turn\",\"arguments\":\"{\\\"command\\\":\\\"pwd\\\"}\",\"sequence\":1},{\"id\":\"attempt:2\",\"kind\":\"attempt\",\"call\":\"turn\",\"text\":\"second\",\"state\":\"returned\",\"sequence\":3},{\"id\":\"attempt:1\",\"kind\":\"attempt\",\"call\":\"turn\",\"text\":\"first\",\"state\":\"failed\",\"sequence\":2}]}"
+                            "{\"entries\":[{\"id\":\"call:turn\",\"kind\":\"tool\",\"label\":\"shell\",\"call\":\"turn\",\"arguments\":\"{\\\"command\\\":\\\"pwd\\\"}\",\"sequence\":1},{\"id\":\"observation:2\",\"kind\":\"observation\",\"call\":\"turn\",\"text\":\"second\",\"state\":\"returned\",\"sequence\":3},{\"id\":\"observation:1\",\"kind\":\"observation\",\"call\":\"turn\",\"text\":\"first\",\"state\":\"failed\",\"sequence\":2}]}"
 
                     let detailed, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", id, page.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (id, page.RootElement)))
                             requested
 
                     let view = detailed.conversations["main"]
@@ -1286,10 +1318,13 @@ let tests =
 
                     Expect.equal
                         (view.toolDetails["turn"] |> List.map _.id)
-                        [ "call:turn"; "attempt:2"; "attempt:1" ]
+                        [ "call:turn"; "observation:2"; "observation:1" ]
                         "raw detail records retain response order"
 
-                    Expect.equal (view.toolDetails["turn"] |> List.item 1 |> _.text) "second" "Attempt text remains raw"
+                    Expect.equal
+                        (view.toolDetails["turn"] |> List.item 1 |> _.text)
+                        "second"
+                        "CallObservation text remains raw"
 
                     let projected =
                         ClientPresentation.reconcileInteraction ClientPreferences.defaults 100 40 detailed
@@ -1300,7 +1335,7 @@ let tests =
                         |> _.text
 
                     Expect.isFalse (text.Contains "pwd") "arguments require explicit inspection"
-                    Expect.isFalse (text.Contains "first") "older attempts require explicit inspection"
+                    Expect.isFalse (text.Contains "first") "older observations require explicit inspection"
                     Expect.isTrue (text.Contains "second") "latest outcome is readable immediately"
 
                     let diagnostics =
@@ -1312,35 +1347,35 @@ let tests =
 
                     Expect.equal
                         (diagnostics.records |> List.map _.id)
-                        [ "call:turn"; "attempt:1"; "attempt:2" ]
+                        [ "call:turn"; "observation:1"; "observation:2" ]
                         "diagnostics preserve ordered source identities"
 
-                    Expect.isFalse (view.items.ContainsKey "attempt:1") "Attempt remains inside tool detail"
+                    Expect.isFalse (view.items.ContainsKey "observation:1") "CallObservation remains inside tool detail"
 
                     let loading, effects =
-                        act (ClientAction.LoadRecordText("attempt:1", "text")) detailed
+                        act (ClientAction.LoadRecordText("observation:1", "text")) detailed
 
                     let request =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
+                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use full =
                         JsonDocument.Parse
-                            "{\"entry\":\"attempt:1\",\"field\":\"text\",\"range_start\":0,\"range_end\":14,\"total_bytes\":14,\"complete\":true,\"text\":\"first retained\"}"
+                            "{\"entry\":\"observation:1\",\"field\":\"text\",\"range_start\":0,\"range_end\":14,\"total_bytes\":14,\"complete\":true,\"text\":\"first retained\"}"
 
                     let loaded, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", request, full.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (request, full.RootElement)))
                             loading
 
                     Expect.equal
-                        ((ClientConversations.tryItem "attempt:1" (ClientState.conversation loaded)).Value.fullText["text"])
+                        ((ClientConversations.tryItem "observation:1" (ClientState.conversation loaded)).Value.fullText["text"])
                         "first retained"
                         "full diagnostic text is stored with its source record"
 
-                    let _, effects = act (ClientAction.CopyItem("attempt:1", "text")) loaded
+                    let _, effects = act (ClientAction.CopyItem("observation:1", "text")) loaded
 
                     Expect.isTrue
                         (effects
@@ -1369,7 +1404,7 @@ let tests =
                     let id =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
+                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
                             | _ -> None)
 
                     let metadata =
@@ -1392,8 +1427,8 @@ let tests =
                     let page =
                         JsonSerializer.SerializeToElement
                             {| entries =
-                                [| {| id = "attempt:open"
-                                      kind = "attempt"
+                                [| {| id = "observation:open"
+                                      kind = "observation"
                                       call = "turn"
                                       sequence = 2L
                                       text = raw
@@ -1411,14 +1446,16 @@ let tests =
                                              byte_length = 12L |} |] |} |] |}
 
                     let detailed, _ =
-                        ClientState.update (ClientEvent.Received(Notification.Query("recall", id, page))) requested
+                        ClientState.update
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (id, page)))
+                            requested
 
-                    let attempt =
+                    let observation =
                         detailed.conversations["main"].toolDetails["turn"]
-                        |> List.find (fun item -> item.id = "attempt:open")
+                        |> List.find (fun item -> item.id = "observation:open")
 
-                    Expect.equal attempt.text raw "Attempt retains exact open output"
-                    Expect.equal attempt.parts.Length 2 "inline text and content reference remain distinct"
+                    Expect.equal observation.text raw "CallObservation retains exact open output"
+                    Expect.equal observation.parts.Length 2 "inline text and content reference remain distinct"
 
                     let projected =
                         ClientPresentation.reconcileInteraction ClientPreferences.defaults 100 40 detailed
@@ -1461,16 +1498,16 @@ let tests =
                     let id =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
+                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use page =
                         JsonDocument.Parse
-                            "{\"entries\":[{\"id\":\"call:turn\",\"kind\":\"tool\",\"call\":\"turn\",\"sequence\":1},{\"id\":\"attempt:a\",\"kind\":\"attempt\",\"call\":\"turn\",\"text\":\"old result\",\"sequence\":2}]}"
+                            "{\"entries\":[{\"id\":\"call:turn\",\"kind\":\"tool\",\"call\":\"turn\",\"sequence\":1},{\"id\":\"observation:a\",\"kind\":\"observation\",\"call\":\"turn\",\"text\":\"old result\",\"sequence\":2}]}"
 
                     let detailed, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", id, page.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (id, page.RootElement)))
                             requested
 
                     Expect.isTrue (detailed.conversations["main"].toolDetails.ContainsKey "turn") "detail was cached"
@@ -1504,16 +1541,16 @@ let tests =
 
                     let streamed, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Delta("s", "turn", "a", true, "Visible summary")))
+                            (ClientEvent.Received(Notification.Delta("s", "turn", true, "Visible summary")))
                             bound
 
                     let expanded, effects =
-                        act (ClientAction.ToggleDetails "stream:turn:a:reasoning") streamed
+                        act (ClientAction.ToggleDetails "stream:turn:reasoning") streamed
 
                     Expect.isEmpty effects "reasoning text is already present; tool detail query is inappropriate"
 
                     Expect.isTrue
-                        (expanded.conversations["main"].expanded.Contains "stream:turn:a:reasoning")
+                        (expanded.conversations["main"].expanded.Contains "stream:turn:reasoning")
                         "reasoning expands locally"
 
                     Expect.equal expanded.conversations["main"].items.Count 1 "no model or reply Call rows appear"
@@ -1566,7 +1603,7 @@ let tests =
                     let recallId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
+                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use page =
@@ -1575,7 +1612,7 @@ let tests =
 
                     let retained, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", recallId, page.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (recallId, page.RootElement)))
                             admitted
 
                     Expect.equal retained.conversations["main"].items.Count 1 "history merges into the same row"
@@ -1697,16 +1734,16 @@ let tests =
                     let historyId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
+                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
                             | _ -> None)
 
                     use page =
                         JsonDocument.Parse
-                            "{\"entries\":[{\"id\":\"stream:turn:a\",\"record\":\"attempt-raw\",\"kind\":\"assistant\",\"label\":\"Assistant\",\"text\":\"preview\",\"sequence\":5,\"state\":\"complete\",\"availability\":\"chunked\",\"part_count\":1}],\"cursor\":null}"
+                            "{\"entries\":[{\"id\":\"stream:turn\",\"record\":\"observation-raw\",\"kind\":\"assistant\",\"label\":\"Assistant\",\"text\":\"preview\",\"sequence\":5,\"state\":\"complete\",\"availability\":\"chunked\",\"part_count\":1}],\"cursor\":null}"
 
                     let listed, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", historyId, page.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (historyId, page.RootElement)))
                             loading
 
                     let reference =
@@ -1724,8 +1761,8 @@ let tests =
                                     { view with
                                         items =
                                             view.items.Add(
-                                                "stream:turn:a",
-                                                { view.items["stream:turn:a"] with
+                                                "stream:turn",
+                                                { view.items["stream:turn"] with
                                                     availability = Some "exact"
                                                     parts = [ reference.Deserialize<HistoryPart>() |> nonNull ] }
                                             ) }
@@ -1734,7 +1771,7 @@ let tests =
                     let _, referenceEffects = act ClientAction.CopyLatest referenced
 
                     Expect.equal
-                        (ClientJson.text "view" (sentRecall referenceEffects))
+                        (ClientJson.text "view" (sentHistoryRead referenceEffects))
                         "record_text"
                         "an exact record containing references still requires source loading"
 
@@ -1753,45 +1790,45 @@ let tests =
                     let firstId, firstBody =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, body)) -> Some(id, body)
+                            | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
                             | _ -> None)
 
-                    Expect.equal (ClientJson.text "record" firstBody) "attempt-raw" "query uses raw record"
-                    Expect.equal (ClientJson.text "entry" firstBody) "stream:turn:a" "entry keeps display identity"
+                    Expect.equal (ClientJson.text "record" firstBody) "observation-raw" "query uses raw record"
+                    Expect.equal (ClientJson.text "entry" firstBody) "stream:turn" "entry keeps display identity"
                     Expect.equal (ClientJson.number "maximum_bytes" firstBody) 16384L "backend chunk bound"
 
                     use chunk1 =
                         JsonDocument.Parse
-                            "{\"entry\":\"stream:turn:a\",\"field\":\"text\",\"range_start\":0,\"range_end\":3,\"total_bytes\":8,\"complete\":false,\"text\":\"界\"}"
+                            "{\"entry\":\"stream:turn\",\"field\":\"text\",\"range_start\":0,\"range_end\":3,\"total_bytes\":8,\"complete\":false,\"text\":\"界\"}"
 
                     let partial, effects =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", firstId, chunk1.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (firstId, chunk1.RootElement)))
                             requesting
 
                     let secondId, secondBody =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, body)) -> Some(id, body)
+                            | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
                             | _ -> None)
 
                     Expect.equal (ClientJson.number "offset" secondBody) 3L "next chunk starts at byte boundary"
 
                     Expect.equal
-                        partial.conversations["main"].items["stream:turn:a"].text
+                        partial.conversations["main"].items["stream:turn"].text
                         "preview"
                         "preview remains until complete"
 
                     use chunk2 =
                         JsonDocument.Parse
-                            "{\"entry\":\"stream:turn:a\",\"field\":\"text\",\"range_start\":3,\"range_end\":8,\"total_bytes\":8,\"complete\":true,\"text\":\" done\"}"
+                            "{\"entry\":\"stream:turn\",\"field\":\"text\",\"range_start\":3,\"range_end\":8,\"total_bytes\":8,\"complete\":true,\"text\":\" done\"}"
 
                     let loaded, copied =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", secondId, chunk2.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, chunk2.RootElement)))
                             partial
 
-                    let item = loaded.conversations["main"].items["stream:turn:a"]
+                    let item = loaded.conversations["main"].items["stream:turn"]
                     Expect.equal item.text "界 done" "complete text replaces preview"
                     Expect.equal item.availability (Some "exact") "copy can distinguish completeness"
 
@@ -1802,7 +1839,7 @@ let tests =
 
                     let _, duplicate =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", secondId, chunk2.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, chunk2.RootElement)))
                             loaded
 
                     Expect.isEmpty duplicate "duplicate response cannot overwrite the clipboard twice"
@@ -1812,7 +1849,7 @@ let tests =
 
                     let _, stale =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", secondId, chunk2.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, chunk2.RootElement)))
                             back
 
                     Expect.isEmpty stale "switching away and back cancels the old copy intent"
@@ -1833,7 +1870,7 @@ let tests =
 
                     let invalid =
                         ClientJson.objectValue
-                            [ "entry", ClientJson.value "stream:turn:a"
+                            [ "entry", ClientJson.value "stream:turn"
                               "field", ClientJson.value "text"
                               "range_start", ClientJson.integer 3L
                               "range_end", ClientJson.integer 8L
@@ -1843,7 +1880,7 @@ let tests =
 
                     let rejected, rejectedEffects =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", secondId, invalid)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, invalid)))
                             partial
 
                     Expect.isEmpty rejectedEffects "incorrect byte counts cannot produce a copied result"
@@ -1853,7 +1890,7 @@ let tests =
 
                     let _, late =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", secondId, chunk2.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, chunk2.RootElement)))
                             disconnected
 
                     Expect.isEmpty late "disconnected queries cannot copy late results"
@@ -1863,7 +1900,7 @@ let tests =
 
                     let _, lateCopy =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", secondId, chunk2.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (secondId, chunk2.RootElement)))
                             replaced
 
                     Expect.isEmpty lateCopy "the old background load cannot overwrite the newer selection"
@@ -1879,7 +1916,7 @@ let tests =
                     let historyId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, _)) -> Some id
+                            | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
                             | _ -> None)
 
                     let digest = String.replicate 64 "a"
@@ -1893,7 +1930,7 @@ let tests =
 
                     let listed, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", historyId, page.RootElement)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (historyId, page.RootElement)))
                             loading
 
                     let requesting, effects = act (ClientAction.LoadContentPart("input:1", 0)) listed
@@ -1901,7 +1938,7 @@ let tests =
                     let firstId, firstBody =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, body)) -> Some(id, body)
+                            | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
                             | _ -> None)
 
                     Expect.equal (ClientJson.text "view" firstBody) "content_bytes" "authorized content endpoint"
@@ -1930,7 +1967,7 @@ let tests =
 
                     let late, lateEffects =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", firstId, ClientJson.empty)))
+                            (ClientEvent.Received(HistoryResponseFixtures.notification (firstId, ClientJson.empty)))
                             disconnected
 
                     Expect.isEmpty lateEffects "a disconnected request cannot produce effects"
@@ -1945,7 +1982,9 @@ let tests =
 
                     let partial, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", firstId, firstChunk.RootElement)))
+                            (ClientEvent.Received(
+                                HistoryResponseFixtures.notification (firstId, firstChunk.RootElement)
+                            ))
                             requesting
 
                     Expect.equal
@@ -1958,7 +1997,7 @@ let tests =
                     let secondId, secondBody =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(RecallRequest(id, body)) -> Some(id, body)
+                            | ClientEffect.Send(HistoryRequest(id, body)) -> Some(id, body)
                             | _ -> None)
 
                     Expect.equal (ClientJson.number "offset" secondBody) 3L "More advances by exact byte range"
@@ -1972,7 +2011,9 @@ let tests =
 
                     let complete, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("recall", secondId, finalChunk.RootElement)))
+                            (ClientEvent.Received(
+                                HistoryResponseFixtures.notification (secondId, finalChunk.RootElement)
+                            ))
                             more
 
                     let _, redundant = act (ClientAction.LoadContentPart("input:1", 0)) complete
@@ -1983,16 +2024,16 @@ let tests =
                     let id = "capture-request"
 
                     let request =
-                        Request.Execute(
+                        Request.Workspace(
                             id,
-                            RequestOperation.Workspace WorkspaceOperation.Capture,
-                            ClientJson.objectValue [ "path", ClientJson.value (TestPaths.absolutePath "/tmp/a") ]
+                            { target = WorkspaceTarget.Directory(TestPaths.absolutePath "/tmp")
+                              action = WorkspaceAction.CaptureFile((TestPaths.absolutePath "/tmp/a"), 0L, None, None) }
                         )
 
                     let panel =
                         { name = "files"
                           request = Some id
-                          data = Some(ClientPanelData.Json ClientJson.empty)
+                          data = Some(ClientPanelData.Sessions { entries = []; cursor = None })
                           notice = None }
 
                     let pending, _ =
@@ -2006,7 +2047,12 @@ let tests =
 
                     let received, _ =
                         ClientState.update
-                            (ClientEvent.Received(Notification.Query("workspace", id, captured.RootElement)))
+                            (ClientEvent.Received(
+                                WorkspaceResponseFixtures.notification
+                                    WorkspaceOperation.Capture
+                                    (id)
+                                    (captured.RootElement)
+                            ))
                             pending
 
                     Expect.isNone received.panel.Value.request "matching capture clears Loading"
@@ -2014,7 +2060,7 @@ let tests =
                     Expect.equal (ClientState.conversation received).references.Length 1 "reference is captured" ]
           testList
               "integration"
-              [ testCase "simultaneous candidates share a host and disconnect preserves admitted work"
+              [ testCase "clients share an explicit host and disconnect preserves admitted work"
                 <| fun _ ->
                     if OperatingSystem.IsLinux() then
                         let root =
@@ -2024,42 +2070,32 @@ let tests =
                         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
                         try
-                            use candidates = new Barrier(2)
-                            let mutable launches = 0
-
-                            let start () =
-                                let count = Interlocked.Increment(&launches)
-
-                                if count <= 2 then
-                                    Expect.isTrue
-                                        (candidates.SignalAndWait(TimeSpan.FromSeconds 5., timeout.Token))
-                                        "both clients decide to launch before either candidate starts"
-
-                                let info = ProcessStartInfo("dotnet")
-                                info.ArgumentList.Add(typeof<HostConfiguration>.Assembly.Location)
-                                info.ArgumentList.Add "serve"
-                                info.ArgumentList.Add "--idle-exit"
-                                info.ArgumentList.Add "--detach"
-                                info.Environment["GALATEA_HOME"] <- Path.Combine(root, "galatea")
-                                info.WorkingDirectory <- root
-                                info
-
                             let directory = Path.Combine(root, "galatea")
                             let path = Path.Combine(directory, "backend.json")
+                            use hostStop = new CancellationTokenSource()
+                            let host = AgentHost.start directory hostStop.Token
+
+                            use cleanup =
+                                { new IDisposable with
+                                    member _.Dispose() =
+                                        hostStop.Cancel()
+                                        host.GetAwaiter().GetResult() |> ignore }
+
+                            let ready = DateTime.UtcNow.AddSeconds 5.
+
+                            while not (File.Exists path) && DateTime.UtcNow < ready do
+                                Thread.Sleep 10
 
                             let firstConnection =
-                                Task.Run<IClientConnection>(fun () ->
-                                    Connection.Connect(directory, start, timeout.Token))
+                                Task.Run<IClientConnection>(fun () -> Connection.Attach(directory, timeout.Token))
 
                             let secondConnection =
-                                Task.Run<IClientConnection>(fun () ->
-                                    Connection.Connect(directory, start, timeout.Token))
+                                Task.Run<IClientConnection>(fun () -> Connection.Attach(directory, timeout.Token))
 
                             let connections =
                                 Task.WhenAll(firstConnection, secondConnection).GetAwaiter().GetResult()
 
                             let client, otherClient = connections[0], connections[1]
-                            Expect.isGreaterThanOrEqual launches 2 "both initial candidate hosts were launched"
 
                             File.WriteAllText(Path.Combine(root, "attachment.txt"), "original attachment")
 
@@ -2127,7 +2163,7 @@ let tests =
                                 exchange
                                     client
                                     1_048_576
-                                    ("{\"kind\":\"recall\",\"id\":\"wire-history\",\"view\":\"conversation\",\"session_id\":"
+                                    ("{\"kind\":\"history\",\"id\":\"wire-history\",\"view\":\"conversation\",\"session_id\":"
                                      + JsonSerializer.Serialize(admittedSession)
                                      + ",\"page_size\":32}")
                                     timeout.Token
@@ -2164,10 +2200,15 @@ let tests =
                                 |> ok
 
                             match stillConnected with
-                            | Notification.Query("sessions", "still-connected", _) -> ()
+                            | Notification.Sessions("still-connected", _) -> ()
                             | other -> failtestf "Remaining client lost the shared host: %A" other
 
                             otherClient.Close().WaitAsync(timeout.Token).GetAwaiter().GetResult()
+                            // Let admitted echo replies complete, then stop the explicit owner.
+                            Thread.Sleep 300
+                            Expect.isFalse host.IsCompleted "last client exit keeps the shared host running"
+                            hostStop.Cancel()
+                            Expect.equal (host.GetAwaiter().GetResult()) (Ok true) "explicit shutdown"
                             let until = DateTime.UtcNow.AddSeconds 5.
 
                             let mutable released = None
@@ -2182,9 +2223,11 @@ let tests =
 
                             use store =
                                 released
-                                |> Option.defaultWith (fun () -> failtest "idle host did not release its store")
+                                |> Option.defaultWith (fun () -> failtest "stopped host did not release its store")
 
-                            Expect.isFalse (File.Exists path) "idle host removed discovery before releasing ownership"
+                            Expect.isFalse
+                                (File.Exists path)
+                                "stopped host removed discovery before releasing ownership"
 
                             Expect.isGreaterThan ((store.Sessions() |> ok).Length) 0 "store survives client exit"
                             File.Delete(Path.Combine(root, "attachment.txt"))
@@ -2205,11 +2248,11 @@ let tests =
                                 "host captures bytes before acknowledging"
 
                             let replies =
-                                store.Attempts()
+                                store.Observations()
                                 |> ok
-                                |> List.filter (fun attempt ->
-                                    match attempt.outcome with
-                                    | Some(Galatea.Core.CallOutcome.Returned(Galatea.Core.AttemptOutput.Model response)) ->
+                                |> List.filter (fun observation ->
+                                    match observation.outcome with
+                                    | Some(Galatea.Core.CallOutcome.Returned(Galatea.Core.InvocationOutput.Model response)) ->
                                         response.items
                                         |> List.exists (function
                                             | Galatea.Core.ModelItem.Text _ -> true
@@ -2231,20 +2274,16 @@ let tests =
                     Directory.CreateDirectory root |> ignore
                     use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
-                    let start () =
-                        let info = ProcessStartInfo("dotnet")
-                        info.ArgumentList.Add(typeof<HostConfiguration>.Assembly.Location)
+                    use hostStop = new CancellationTokenSource()
+                    let host = AgentHost.start directory hostStop.Token
+                    let ready = DateTime.UtcNow.AddSeconds 5.
 
-                        for argument in [ "serve"; "--idle-exit"; "--detach" ] do
-                            info.ArgumentList.Add argument
-
-                        info.Environment["GALATEA_HOME"] <- directory
-                        info.WorkingDirectory <- root
-                        info
+                    while not (File.Exists(Path.Combine(directory, "backend.json")))
+                          && DateTime.UtcNow < ready do
+                        Thread.Sleep 10
 
                     try
-                        let client =
-                            Connection.Connect(directory, start, timeout.Token).GetAwaiter().GetResult()
+                        let client = Connection.Attach(directory, timeout.Token).GetAwaiter().GetResult()
 
                         try
                             let request =
@@ -2268,14 +2307,12 @@ let tests =
                                 |> ok
 
                             match ClientProtocol.decode 1048576 response |> ok with
-                            | Notification.Query("sessions", "mine", _) -> ()
+                            | Notification.Sessions("mine", _) -> ()
                             | value -> failtestf "Expected a correlated sessions response, got %A" value
                         finally
                             client.Close().GetAwaiter().GetResult()
 
-                        let until = DateTime.UtcNow.AddSeconds 5.
-
-                        while File.Exists(Path.Combine(directory, "backend.json")) && DateTime.UtcNow < until do
-                            Thread.Sleep 10
                     finally
+                        hostStop.Cancel()
+                        host.GetAwaiter().GetResult() |> ignore
                         Directory.Delete(root, true) ] ]

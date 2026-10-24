@@ -23,15 +23,13 @@ type CheckConfiguration =
 type HostConfiguration =
     { context: ContextPolicy
       model: ProviderConfiguration
-      compactionModel: ProviderConfiguration option
       presets: Map<string, DelegationPreset>
       checks: Map<string, CheckConfiguration>
       maxClients: int
       limits: ExecutionLimits
       historyBytes: int64 option
-      attemptTimeout: TimeSpan
+      operationTimeout: TimeSpan
       inlineResultBytes: int64
-      resultWindow: TimeSpan
       notesRoot: string option
       localRoot: string option
       localEnabled: bool
@@ -205,16 +203,19 @@ module Config =
             use emptyDocument = JsonDocument.Parse "{}"
             let limits = optional root "limits" |> Option.defaultValue emptyDocument.RootElement
 
+            if optional limits "max_attempts" |> Option.isSome then
+                invalidOp
+                    "limits.max_attempts is no longer supported. Interrupted operations are not replayed; resume the Session explicitly."
+
             fields
                 [ "max_running_calls"
-                  "max_attempts"
                   "max_pending_inputs"
                   "max_root_sessions"
                   "max_clients"
                   "max_subagents"
                   "max_output_repairs"
                   "max_goal_continuations"
-                  "attempt_timeout_ms"
+                  "operation_timeout_ms"
                   "max_provider_response_bytes"
                   "max_model_envelope_bytes"
                   "max_history_bytes" ]
@@ -237,7 +238,6 @@ module Config =
                 { execution with
                     maxRunningCalls = integer limits "max_running_calls" execution.maxRunningCalls
                     maxProviderTurns = integer model "max_concurrent_turns" execution.maxProviderTurns
-                    maxAttempts = integer limits "max_attempts" execution.maxAttempts
                     maxPendingInputs = integer limits "max_pending_inputs" execution.maxPendingInputs
                     maxRootSessions = integer limits "max_root_sessions" execution.maxRootSessions
                     maxSubagents = integer limits "max_subagents" execution.maxSubagents
@@ -246,7 +246,12 @@ module Config =
                     maxOutputTokens = outputTokens }
 
             let tools = optional root "tools" |> Option.defaultValue emptyDocument.RootElement
-            fields [ "result_window_ms"; "inline_result_bytes"; "local"; "checks" ] tools
+
+            if optional tools "result_window_ms" |> Option.isSome then
+                invalidOp
+                    "tools.result_window_ms is no longer supported. Tools return an initial result before the next model request; long operations need an adapter handle."
+
+            fields [ "inline_result_bytes"; "local"; "checks" ] tools
 
             let checks =
                 optional tools "checks"
@@ -374,6 +379,7 @@ module Config =
                 |> List.map (fun mount ->
                     fields
                         [ "prefix"
+                          "required"
                           "writes"
                           "auth"
                           "command"
@@ -441,6 +447,7 @@ module Config =
                     | _ -> ()
 
                     { prefix = prefix
+                      required = flag mount "required" false
                       writes = flag mount "writes" true
                       auth = auth
                       transport = transport
@@ -522,62 +529,35 @@ module Config =
             let compaction =
                 optional root "compaction" |> Option.defaultValue emptyDocument.RootElement
 
-            fields
-                [ "model"
-                  "context_window"
-                  "threshold_tokens"
-                  "keep_recent_turns"
-                  "max_summary_bytes" ]
-                compaction
+            for obsolete in [ "model"; "context_window"; "keep_recent_turns" ] do
+                if (optional compaction obsolete).IsSome then
+                    invalidOp (
+                        $"compaction.%s{obsolete} is no longer supported. Summaries use the Session model and the latest eligible history cutoff."
+                    )
 
-            let compactionModel =
-                text compaction "model"
-                |> Option.map (fun name ->
-                    if String.IsNullOrWhiteSpace name then
-                        invalidOp "compaction.model cannot be empty."
-
-                    if stub && name <> "stub" then
-                        invalidOp "The stub provider has no other model."
-
-                    let window = number compaction "context_window" provider.contextWindow
-
-                    if window <= outputTokens then
-                        invalidOp "Compaction context_window must leave room for input."
-
-                    { provider with
-                        model = name
-                        contextWindow = window })
-
-            if compactionModel.IsNone && (optional compaction "context_window").IsSome then
-                invalidOp "compaction.context_window requires compaction.model."
-
-            let recent =
-                match optional compaction "keep_recent_turns" with
-                | None -> 2
-                | Some value ->
-                    let count = value.GetInt32()
-
-                    if count < 0 then
-                        invalidOp "keep_recent_turns must be nonnegative."
-
-                    count
+            fields [ "threshold_tokens"; "max_summary_bytes" ] compaction
 
             let context =
                 { windowTokens = provider.contextWindow
-                  thresholdTokens = number compaction "threshold_tokens" (provider.contextWindow / 4L * 3L)
-                  keepRecentTurns = recent
+                  thresholdTokens =
+                    number
+                        compaction
+                        "threshold_tokens"
+                        (min
+                            (provider.contextWindow / 4L * 3L + provider.contextWindow % 4L * 3L / 4L)
+                            (provider.contextWindow - outputTokens))
                   summaryBytes = number compaction "max_summary_bytes" 4096L }
 
             if
-                context.thresholdTokens >= context.windowTokens
+                context.thresholdTokens > context.windowTokens - outputTokens
                 || context.summaryBytes > 65_024L
             then
-                invalidOp "Compaction threshold must be below context_window; max_summary_bytes must not exceed 65024."
+                invalidOp
+                    "Compaction threshold must leave room for max_tokens; max_summary_bytes must not exceed 65024."
 
             Ok
                 { context = context
                   model = provider
-                  compactionModel = compactionModel
                   presets = presets
                   checks = checks
                   maxClients = integer limits "max_clients" 32
@@ -590,9 +570,9 @@ module Config =
                   localEnabled = flag local "enabled" true
                   localExcluded = localExcluded
                   historyBytes = historyBytes
-                  attemptTimeout = TimeSpan.FromMilliseconds(float (integer limits "attempt_timeout_ms" 120_000))
-                  inlineResultBytes = number tools "inline_result_bytes" 16_384L
-                  resultWindow = TimeSpan.FromMilliseconds(float (integer tools "result_window_ms" 1000)) }
+                  operationTimeout = TimeSpan.FromMilliseconds(float (integer limits "operation_timeout_ms" 120_000))
+                  inlineResultBytes = number tools "inline_result_bytes" 16_384L }
+
         with failure ->
             Error failure.Message
 

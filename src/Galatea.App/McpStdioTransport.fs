@@ -26,11 +26,29 @@ module internal McpStdioTransport =
         for a in args do
             psi.ArgumentList.Add a
 
-        let proc = new Process(StartInfo = psi)
-        proc.Start() |> ignore
+        let owner =
+            if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
+                Some(OwnedProcess.start psi)
+            else
+                None
 
-        // Drain diagnostics as bytes. Line-oriented APIs accumulate an unterminated line without a bound. Disposal does
-        // not join this task: an unconfined descendant may inherit stderr after the root process has already stopped.
+        let proc =
+            match owner with
+            | Some owner -> owner.child
+            | None ->
+                let child = new Process(StartInfo = psi)
+
+                try
+                    if not (child.Start()) then
+                        invalidOp "MCP process did not start."
+
+                    child
+                with _ ->
+                    child.Dispose()
+                    reraise ()
+
+        // Drain bytes without buffering unterminated lines. Do not join diagnostics
+        // outside the bounded process cleanup.
         task {
             try
                 do! proc.StandardError.BaseStream.CopyToAsync Stream.Null
@@ -76,12 +94,17 @@ module internal McpStdioTransport =
           dispose =
             fun () ->
                 try
-                    if not proc.HasExited then
-                        proc.Kill true
+                    match owner with
+                    | Some owner -> owner.close ()
+                    | None ->
+                        if not proc.HasExited then
+                            proc.Kill true
 
-                    if not (proc.WaitForExit 5000) then
-                        raise (TimeoutException "MCP stdio process did not stop after it was killed")
+                        if not (proc.WaitForExit 5000) then
+                            raise (TimeoutException "MCP stdio process did not stop after it was killed")
 
                 finally
-                    proc.Dispose()
+                    if owner.IsNone then
+                        proc.Dispose()
+
                     sendGate.Dispose() }

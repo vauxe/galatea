@@ -135,7 +135,7 @@ module Backup =
             if Directory.Exists staging then
                 Directory.Delete(staging, true)
 
-    let create (store: Store) notesRoot destination =
+    let createWithEvidence (store: Store) notesRoot destination (evidenceRoots: (string * string) list) =
         try
             let notesRoot = fullPath notesRoot
             let destination = fullPath destination
@@ -221,7 +221,14 @@ module Backup =
 
                                 if (direct path).HasFlag FileAttributes.Directory then
                                     copyNotes path relative (depth + 1)
-                                else
+                                elif
+                                    not (
+                                        (relative.StartsWith("store/evidence/", StringComparison.Ordinal)
+                                         && name = "worker.lock")
+                                        || (not evidenceRoots.IsEmpty
+                                            && relative = "store/evidence/availability.json")
+                                    )
+                                then
                                     add (
                                         copyFile
                                             path
@@ -234,6 +241,44 @@ module Backup =
 
                         if Directory.Exists notesRoot then
                             copyNotes notesRoot "notes" 0
+
+                        let archived = Path.Combine(store.Directory, "evidence")
+
+                        if Directory.Exists archived then
+                            copyNotes archived "store/evidence" 0
+
+                        for name, source in evidenceRoots do
+                            if
+                                String.IsNullOrWhiteSpace name
+                                || name |> Seq.exists (fun c -> not (Char.IsAsciiLetterOrDigit c || c = '-'))
+                            then
+                                invalidOp "Evidence name must be one path segment."
+
+                            if Directory.Exists source then
+                                copyNotes source ("store/evidence/" + name) 0
+
+                        if not evidenceRoots.IsEmpty then
+                            let relative = "store/evidence/availability.json"
+                            let target = Path.Combine(staging, "store", "evidence", "availability.json")
+                            directory (Path.GetDirectoryName target |> Option.ofObj |> Option.get)
+
+                            let inventory =
+                                {| retained_evidence_present = Directory.Exists archived
+                                   sources =
+                                    evidenceRoots
+                                    |> List.map (fun (name, source) ->
+                                        {| path = "store/evidence/" + name
+                                           available = Directory.Exists source
+                                           missing =
+                                            if Directory.Exists source then
+                                                None
+                                            else
+                                                Some "No local evidence directory was available at backup." |})
+                                   scope =
+                                    "Only manifest-listed files are retained. Missing files and external effects cannot be reconstructed." |}
+
+                            File.WriteAllBytes(target, Serialization.encode inventory)
+                            add (hashFile target relative)
 
                         let manifest =
                             { notesRoot = notesRoot
@@ -258,6 +303,9 @@ module Backup =
             Ok()
         with failure ->
             Error failure.Message
+
+    let create store notesRoot destination =
+        createWithEvidence store notesRoot destination []
 
     let private readManifest source =
         let path = Path.Combine(source, "manifest.json")
@@ -300,6 +348,7 @@ module Backup =
             relative <> "store/agent.sqlite"
             && not (relative.StartsWith("store/content/", StringComparison.Ordinal))
             && not (relative.StartsWith("notes/", StringComparison.Ordinal))
+            && not (relative.StartsWith("store/evidence/", StringComparison.Ordinal))
         then
             invalidOp "Unknown backup entry."
 
@@ -445,7 +494,7 @@ module Backup =
 
                         let input =
                             { id =
-                                InputId.derive
+                                EntryId.derive
                                     [ "restore"
                                       SessionId.toText session.id
                                       string position
@@ -454,7 +503,7 @@ module Backup =
                               session = session.id
                               position = position
                               source = InputSource.Runtime "restore"
-                              kind = InputKind.Control
+                              kind = InputKind.Notice
                               content =
                                 content
                                     limits

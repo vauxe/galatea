@@ -104,7 +104,7 @@ let tests =
 
                     try
                         peer.ReleaseWrites()
-                        peer.Notify(Notification.Delta("main", "turn", "attempt", false, "alpha beta"))
+                        peer.Notify(Notification.Delta("main", "turn", false, "alpha beta"))
                         terminal.WaitFor("alpha beta", lifetime.Token).GetAwaiter().GetResult()
                         let x, y = findText ()
                         terminal.Push(sprintf "\u001b[<0;%d;%dM" (x + 1) (y + 1))
@@ -118,7 +118,7 @@ let tests =
 
                         rightClick ()
                         terminal.WaitFor("Test clipboard failure.", lifetime.Token).GetAwaiter().GetResult()
-                        Expect.equal copies.Count 2 "the first right click attempted explicit copy"
+                        Expect.equal copies.Count 2 "the first right click observationed explicit copy"
                         let x, y = findText ()
                         Expect.isTrue (selectedCell (x + 2) y) "failed explicit copy retains the selection"
 

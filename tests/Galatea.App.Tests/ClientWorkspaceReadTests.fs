@@ -60,7 +60,13 @@ let private request operation fields state =
     id, loading
 
 let private receive id data state =
-    ClientTransition.update 100 40 (ClientEvent.Received(Notification.Query("workspace", id, data))) state
+    ClientTransition.update
+        100
+        40
+        (ClientEvent.Received(
+            WorkspaceResponseFixtures.forRequest id (state.pending.TryFind id |> Option.map _.request) data
+        ))
+        state
     |> fst
 
 let private loadedText state =
@@ -609,10 +615,7 @@ let tests =
                     let entries =
                         (ClientState.panelModel loaded).directories[(absolutePath "/project")] |> fst
 
-                    Expect.equal
-                        (entries |> List.map (ClientJson.text "name"))
-                        [ "new.fs" ]
-                        "only current response is installed"
+                    Expect.equal (entries |> List.map _.name) [ "new.fs" ] "only current response is installed"
 
                 testCase "workdir changes retire workspace reads even after changing back"
                 <| fun () ->
@@ -847,6 +850,76 @@ let tests =
                         Expect.isEmpty (ClientState.conversation failed).references "mismatched selection refused"
                         Expect.isSome failed.notice "failure is visible"
 
+                testCase "workspace replies retain typed data and operation identity across transport"
+                <| fun () ->
+                    let search =
+                        json
+                            {| hits = [||]
+                               continuation = (None: string option)
+                               complete = true
+                               skipped_excluded = 0
+                               skipped_links = 0
+                               skipped_binary = 0
+                               skipped_oversized = 0 |}
+
+                    let selected =
+                        json
+                            {| kind = "text"
+                               id = "selected"
+                               version = "v1" |}
+
+                    let cases =
+                        [ WorkspaceOperation.List, directoryPage "next" [ "a.fs" ]
+                          WorkspaceOperation.Search, search
+                          WorkspaceOperation.Preview, preview 0L 5L 5L "hello"
+                          WorkspaceOperation.GitStatus, statusPage "v1" "next" 2 [ "a.fs" ]
+                          WorkspaceOperation.GitDiff, diff 0L 5L 5L "hello"
+                          WorkspaceOperation.Mkdir,
+                          json
+                              {| path = absolutePath "/project/new"
+                                 created = true |}
+                          WorkspaceOperation.Capture,
+                          WorkspaceResponseFixtures.captureFile "file-token" (absolutePath "/project/a.fs") "hello"
+                          WorkspaceOperation.Capture,
+                          WorkspaceResponseFixtures.captureText "text-token" "hello" selected ]
+
+                    for operation, data in cases do
+                        let reply = WorkspaceResponseFixtures.decoded operation data
+                        let wire = Protocol.encode (Notification.Workspace("reply", reply))
+
+                        match ClientProtocol.decode 1_048_576 wire with
+                        | Ok(Notification.Workspace(id, actual)) ->
+                            Expect.equal id "reply" "identity is retained"
+                            Expect.equal actual reply "typed data is retained"
+                            Expect.equal (WorkspaceReply.operation actual) operation "operation is explicit"
+                        | other -> failtestf "Typed reply failed: %A" other
+
+                    let request =
+                        Request.Workspace(
+                            "reply",
+                            { target = WorkspaceTarget.Directory(absolutePath "/project")
+                              action = WorkspaceAction.List(".", None, 128, false) }
+                        )
+
+                    let mismatched = WorkspaceResponseFixtures.decoded WorkspaceOperation.Search search
+
+                    Expect.isFalse
+                        (Response.matches request (Notification.Workspace("reply", mismatched)))
+                        "another operation cannot satisfy the request"
+
+                    for operation in [ "unknown"; "" ] do
+                        let wire =
+                            JsonSerializer.Serialize
+                                {| kind = "workspace"
+                                   id = "reply"
+                                   operation = operation
+                                   items = search |}
+
+                        match ClientProtocol.decode 4096 wire with
+                        | Ok(Notification.Problem problem) ->
+                            Expect.equal problem.id (Some "reply") "invalid operation retains correlation"
+                        | other -> failtestf "Invalid operation accepted: %A" other
+
                 testCase "non-text contracts require fields and distinguish skipped search content from pagination"
                 <| fun () ->
                     let capture =
@@ -863,7 +936,7 @@ let tests =
                                skipped_oversized = 0 |}
 
                     Expect.isError
-                        (WorkspaceResponse.tryValidate WorkspaceOperation.List (directoryPage "" [ "" ]))
+                        (WorkspaceResponse.decode WorkspaceOperation.List (directoryPage "" [ "" ]))
                         "empty filename is invalid"
 
                     for operation, valid in
@@ -876,9 +949,13 @@ let tests =
                           json
                               {| path = (absolutePath "/project/new")
                                  created = true |} ] do
-                        Expect.isOk (WorkspaceResponse.tryValidate operation valid) "valid response"
+                        Expect.isOk (WorkspaceResponse.decode operation valid) "valid response"
 
                         for field in valid.EnumerateObject() do
-                            Expect.isError
-                                (WorkspaceResponse.tryValidate operation (change field.Name None valid))
-                                ("required " + field.Name) ] ]
+                            let missing = change field.Name None valid
+                            Expect.isError (WorkspaceResponse.decode operation missing) ("required " + field.Name)
+
+                            match WorkspaceResponseFixtures.notification operation "missing-field" missing with
+                            | Notification.Problem problem ->
+                                Expect.equal problem.id (Some "missing-field") "malformed data retires its own request"
+                            | other -> failtestf "Missing field accepted: %A" other ] ]

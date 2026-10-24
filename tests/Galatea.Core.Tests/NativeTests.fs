@@ -42,7 +42,72 @@ let tests =
         "native"
         [ testList
               "unit"
-              [ testCase "tool identity excludes prose but binds name and input schema"
+              [ testCase "response bounds apply to the total neutral output"
+                <| fun () ->
+                    let accepted =
+                        response
+                            [ ModelItem.Text(body (String.replicate 512 "a"))
+                              ModelItem.Text(body (String.replicate 512 "b")) ]
+
+                    Expect.isOk (Admission.response limits accepted) "exact aggregate byte boundary"
+
+                    let rejected =
+                        [ response (List.replicate 9 (ModelItem.Text(body "a")))
+                          response
+                              [ ModelItem.Text(body (String.replicate 600 "a"))
+                                ModelItem.Text(body (String.replicate 600 "b")) ]
+                          response
+                              [ ModelItem.Text(body (String.replicate 512 "a"))
+                                ModelItem.ToolCall(tool "call" "sum" (String.replicate 513 "b")) ]
+                          { response [ ModelItem.Text(body (String.replicate 512 "a")) ] with
+                              visibleReasoning = Some(String.replicate 513 "b") }
+                          response
+                              [ ModelItem.Text(body (String.replicate 300 "界"))
+                                ModelItem.Text(body (String.replicate 300 "界")) ]
+                          response [ ModelItem.Invalid(String.replicate 1025 "x") ]
+                          response [ ModelItem.ToolCall(tool (String.replicate 257 "x") "sum" "{}") ] ]
+
+                    for value in rejected do
+                        Expect.isError (Admission.response limits value) "every stored neutral component is bounded"
+
+                    Expect.isOk (Admission.response limits (response [])) "an empty natural stop is valid"
+                testCase "response limits sum references and previews across text items"
+                <| fun () ->
+                    let reference bytes preview =
+                        ExactContentRef.tryCreate
+                            (ContentDigest.compute [| 1uy |])
+                            "text/plain"
+                            bytes
+                            (Some(exact preview))
+                        |> ok
+
+                    let item reference =
+                        AgentContent.tryCreate limits [ ContentPart.Reference reference ]
+                        |> ok
+                        |> ModelItem.Text
+
+                    Expect.isError
+                        (Admission.response limits (response [ item (reference 3000L "a"); item (reference 3000L "b") ]))
+                        "referenced bytes cannot multiply by splitting items"
+
+                    Expect.isError
+                        (Admission.response
+                            limits
+                            (response
+                                [ item (reference 1L (String.replicate 150 "a"))
+                                  item (reference 1L (String.replicate 150 "b")) ]))
+                        "preview bytes cannot multiply by splitting items"
+                testCase "response part limits include parts inside individual items"
+                <| fun () ->
+                    let item =
+                        AgentContent.tryCreate limits (List.replicate 5 (ContentPart.Text(exact "a")))
+                        |> ok
+                        |> ModelItem.Text
+
+                    Expect.isError
+                        (Admission.response limits (response [ item; item ]))
+                        "two items can exceed the total part limit"
+                testCase "tool identity excludes prose but binds name and input schema"
                 <| fun () ->
                     let original = ToolDeclaration.create "sum" "sum numbers" (exact "{}")
 
@@ -119,7 +184,7 @@ let tests =
                     let source = InputSource.User
 
                     let input id position kind text =
-                        { id = InputId.derive [ id ] |> ok
+                        { id = EntryId.derive [ id ] |> ok
                           session = session
                           position = position
                           source = source

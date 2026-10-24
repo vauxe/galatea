@@ -6,13 +6,13 @@ open Galatea.Core
 open Galatea.Runtime
 
 module internal DelegateTool =
-    let create limits (store: Store) (tools: ToolAdapter list) (presets: Map<string, DelegationPreset>) =
+    let create limits (store: Store) (presets: Map<string, DelegationPreset>) =
         let declaration =
             ToolContracts.declaration
                 "delegate"
-                ("Start a child task, steer it, or cancel it. Give a clear objective and selected context. The handle identifies the start Call; progress and a final report arrive later. Children share workspace files and the root budget, and can only narrow inherited access. Assign separate write ownership for concurrent edits. Configured presets: "
+                ("Start or reuse a child Session, send a sourced message, inspect state, wait, or cancel current work. Targets are Session IDs. send does not start idle recipients; followup authorizes a new task. Children share workspace files and the root budget. Assign separate write ownership. Presets: "
                  + (presets |> Map.toList |> List.map fst |> String.concat ", "))
-                """{"type":"object","properties":{"operation":{"type":"string","enum":["start","steer","cancel"]},"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"preset":{"type":"string"},"requirements":{"type":"array","items":{"type":"string"}},"goal":{"type":"boolean"},"deadline":{"type":"string"},"handle":{"type":"string"},"message":{"type":"string"},"brief":{"type":"object","properties":{"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"requirements":{"type":"array","items":{"type":"string"}},"goal":{"type":"boolean"},"deadline":{"type":"string"}},"additionalProperties":false}},"required":["operation"],"additionalProperties":false}"""
+                """{"type":"object","properties":{"operation":{"type":"string","enum":["start","send","followup","status","wait","cancel"]},"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"preset":{"type":"string"},"goal":{"type":"boolean"},"message":{"type":"string"},"target":{"type":"string","description":"Direct child Session ID; send also accepts the parent Session ID."},"timeout_ms":{"type":"integer","minimum":1,"maximum":60000},"goal_change":{"type":"object","properties":{"action":{"type":"string","enum":["set","clear","reactivate"]},"expected_revision":{"type":"integer","minimum":0},"objective":{"type":"string"}},"required":["action","expected_revision"],"additionalProperties":false}},"required":["operation"],"additionalProperties":false}"""
 
 
         let inputs session (value: JsonElement) =
@@ -49,29 +49,12 @@ module internal DelegateTool =
             | _ -> invalidOp "inputs must be text or an object containing text and references."
 
 
-        let fingerprint =
-            [ declaration.contractKey
-              presets
-              |> Map.toList
-              |> List.map (fun (name, preset) ->
-                  Canonical.encodeFields
-                      [ name
-                        Canonical.encodeOptionalString preset.model
-                        Canonical.encodeOptionalString preset.reasoningEffort
-                        Canonical.encodeOptionalString (preset.tools |> Option.map Canonical.encodeFields)
-                        Canonical.encodeOptionalString preset.workingDirectory
-                        Canonical.encodeOptionalString (preset.readScope |> Option.map Canonical.encodeFields)
-                        Canonical.encodeOptionalString (preset.writeScope |> Option.map Canonical.encodeFields) ])
-              |> Canonical.encodeFields
-              tools |> List.map _.declaration.name |> List.sort |> Canonical.encodeFields ]
-            |> ToolContracts.fingerprint
-
         { declaration = declaration
           isAvailable = fun _ -> true
-          bind = ToolAdapter.binding (fingerprint) ReplayPolicy.Repeatable (fun _ _ -> Ok None)
-          reconcile = None
+          resourceKey = (fun _ _ -> Ok None)
+
           execute =
-            fun context call _ ->
+            fun context call cancellation ->
                 task {
                     do! System.Threading.Tasks.Task.Yield()
 
@@ -101,17 +84,36 @@ module internal DelegateTool =
                                   "workdir"
                                   "read_scope"
                                   "write_scope"
-                                  "requirements"
+
                                   "goal"
-                                  "deadline"
                                   "preset" ]
-                            | "steer" -> [ "operation"; "handle"; "message"; "brief" ]
-                            | "cancel" -> [ "operation"; "handle" ]
+                            | "send" -> [ "operation"; "target"; "message" ]
+                            | "followup" -> [ "operation"; "target"; "message"; "goal_change" ]
+                            | "status"
+                            | "cancel" -> [ "operation"; "target" ]
+                            | "wait" -> [ "operation"; "target"; "timeout_ms" ]
                             | _ -> invalidOp "Unknown delegation operation."
 
                         for field in arguments.EnumerateObject() do
                             if not (List.contains field.Name fields) then
                                 invalidOp ("Unsupported delegation field: " + field.Name)
+
+                        let target () =
+                            text "target" |> SessionId.tryParse |> Failures.require
+
+                        let! waitResult =
+                            if operation = "wait" then
+                                let target =
+                                    optional "target" |> Option.map (SessionId.tryParse >> Failures.require)
+
+                                let timeout =
+                                    JsonValue.field arguments "timeout_ms"
+                                    |> Option.map _.GetInt32()
+                                    |> Option.defaultValue 30000
+
+                                store.WaitDelegate(context.callId, target, timeout, cancellation)
+                            else
+                                System.Threading.Tasks.Task.FromResult(Ok "")
 
                         let result =
                             match operation with
@@ -161,18 +163,11 @@ module internal DelegateTool =
                                             |> Option.map (inputs parent.id)
                                             |> Option.defaultWith (fun () -> Content.text limits "" |> Failures.require)
 
-                                        let deadline =
-                                            optional "deadline"
-                                            |> Option.map (Instant.tryParseUtc >> Failures.require)
-                                            |> Option.orElse (store.CallDeadline context.callId |> Failures.require)
-
                                         let brief =
                                             { definition =
                                                 { objective =
                                                     ExactText.tryCreate limits.maxInlineUtf8Bytes (text "objective")
-                                                    |> Failures.require
-                                                  requiredChecks = strings "requirements" [] |> Set.ofList
-                                                  deadline = deadline }
+                                                    |> Failures.require }
                                               inputs = inputs
                                               binding = binding
                                               goal =
@@ -185,95 +180,81 @@ module internal DelegateTool =
 
                                 JsonSerializer.Serialize
                                     {| status = "pending"
-                                       handle = CallId.toText context.callId
+                                       source_invocation = CallId.toText context.callId
                                        child = SessionId.toText child |}
-                            | "steer" ->
-                                let handle = text "handle" |> CallId.tryParse |> Failures.require
+                            | "send"
+                            | "followup" ->
+                                let change =
+                                    JsonValue.field arguments "goal_change"
+                                    |> Option.map (fun value ->
+                                        for field in value.EnumerateObject() do
+                                            if
+                                                not (
+                                                    List.contains
+                                                        field.Name
+                                                        [ "action"; "expected_revision"; "objective" ]
+                                                )
+                                            then
+                                                invalidOp ("Unknown Goal change field: " + field.Name)
 
-                                if not (store.HasSteeredChild(context.callId, handle) |> Failures.require) then
-                                    let revision =
-                                        JsonValue.field arguments "brief"
-                                        |> Option.map (fun value ->
-                                            if value.ValueKind <> JsonValueKind.Object then
-                                                invalidOp "brief must be an object."
+                                        let action = JsonValue.stringField value "action"
 
-                                            for field in value.EnumerateObject() do
-                                                if
-                                                    not (
-                                                        List.contains
-                                                            field.Name
-                                                            [ "objective"
-                                                              "inputs"
-                                                              "tools"
-                                                              "workdir"
-                                                              "read_scope"
-                                                              "write_scope"
-                                                              "requirements"
-                                                              "goal"
-                                                              "deadline" ]
-                                                    )
-                                                then
-                                                    invalidOp ("Unsupported brief revision field: " + field.Name)
+                                        if action <> "set" && (JsonValue.field value "objective").IsSome then
+                                            invalidOp "Only set accepts an objective."
 
-                                            let strings name =
-                                                JsonValue.field value name
-                                                |> Option.map (fun array ->
-                                                    JsonValue.items array |> List.map JsonValue.asString)
+                                        let action =
+                                            match action with
+                                            | "set" ->
+                                                ChildGoalAction.Set
+                                                    { objective =
+                                                        JsonValue.stringField value "objective"
+                                                        |> ExactText.tryCreate limits.maxInlineUtf8Bytes
+                                                        |> Failures.require }
+                                            | "clear" -> ChildGoalAction.Clear
+                                            | "reactivate" -> ChildGoalAction.Reactivate
+                                            | _ -> invalidOp "Unknown Goal change action."
 
-                                            let write = strings "write_scope"
-                                            let offered = strings "tools" |> Option.map Set.ofList
+                                        { expectedRevision = value.GetProperty("expected_revision").GetInt64()
+                                          action = action })
 
-                                            { objective =
-                                                JsonValue.optionalString value "objective"
-                                                |> Option.map (fun text ->
-                                                    ExactText.tryCreate limits.maxInlineUtf8Bytes text
-                                                    |> Failures.require)
-                                              inputs =
-                                                JsonValue.field value "inputs" |> Option.map (inputs context.session)
-                                              tools = offered
-                                              workingDirectory = JsonValue.optionalString value "workdir"
-                                              readScope = strings "read_scope"
-                                              writeScope = write
-                                              requiredChecks = strings "requirements" |> Option.map Set.ofList
-                                              goal =
-                                                JsonValue.field value "goal"
-                                                |> Option.map (fun item -> item.GetBoolean())
-                                              deadline =
-                                                JsonValue.optionalString value "deadline"
-                                                |> Option.map (Instant.tryParseUtc >> Failures.require) })
-
-                                    store.SteerChild(
+                                let receipt =
+                                    store.SendDelegateMessage(
                                         limits,
                                         context.callId,
-                                        handle,
+                                        target (),
                                         Content.text limits (text "message") |> Failures.require,
-                                        revision
+                                        (operation = "followup"),
+                                        change
                                     )
                                     |> Failures.require
-
 
                                 JsonSerializer.Serialize
                                     {| status = "accepted"
-                                       handle = CallId.toText handle |}
+                                       target = SessionId.toText receipt.session
+                                       message = EntryId.toText receipt.entry |}
+                            | "status" ->
+                                store.DelegateStatus(context.callId, target ())
+                                |> Failures.require
+                                |> JsonSerializer.Serialize
+                            | "wait" -> JsonSerializer.Serialize {| status = waitResult |> Failures.require |}
                             | _ ->
-                                let handle = text "handle" |> CallId.tryParse |> Failures.require
-                                let child = store.ChildForCall(context.callId, handle) |> Failures.require
+                                let child = target ()
 
-                                if not (store.Controls child.id |> Failures.require).ended then
-                                    store.ApplyControl(
-                                        limits,
-                                        child.id,
-                                        CallId.toText context.callId,
-                                        InputSource.Session context.session,
-                                        SessionControl.Cancel,
-                                        Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
-                                    )
-                                    |> Failures.require
-                                    |> ignore
+                                store.ApplyControl(
+                                    limits,
+                                    child,
+                                    CallId.toText context.callId,
+                                    InputSource.Session context.session,
+                                    SessionControl.Cancel,
+                                    Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                                    sourceCall = context.callId
+                                )
+                                |> Failures.require
+                                |> ignore
 
                                 JsonSerializer.Serialize
                                     {| status = "cancelled"
-                                       handle = CallId.toText handle |}
+                                       target = SessionId.toText child |}
 
                         return CallOutcome.Returned(ToolOutput.Content(Some(Content.resultText result)))
                     with

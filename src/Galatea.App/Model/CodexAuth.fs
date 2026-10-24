@@ -492,7 +492,7 @@ module CodexAuth =
                 request.Headers.Add("originator", originator)
 
                 // A refresh grant may rotate the refresh token. Once the POST starts, finish this state-changing exchange
-                // under its own finite deadline so model-attempt cancellation cannot discard a successful rotation.
+                // under its own finite deadline so model-observation cancellation cannot discard a successful rotation.
                 use deadline = new CancellationTokenSource(refreshTimeout)
                 use! response = authHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token)
 

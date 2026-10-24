@@ -10,11 +10,10 @@
     <Compile Include="NativeTests.fs" />
     <Compile Include="SchedulingTests.fs" />
     <Compile Include="ContentTests.fs" />
-    <Compile Include="RecallTests.fs" />
+    <Compile Include="HistoryTests.fs" />
     <Compile Include="CompactionTests.fs" />
     <Compile Include="RetentionTests.fs" />
     <Compile Include="BackupTests.fs" />
-    <Compile Include="DeferredTests.fs" />
     <Compile Include="DelegationTests.fs" />
     <Compile Include="GoalTests.fs" />
     <Compile Include="GoalLoopTests.fs" />

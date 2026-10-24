@@ -1,178 +1,188 @@
 # Delegation
 
-An agent can delegate work to a child Session.
-The child uses its parent's model loop and recovery rules.
-A task brief defines the objective and permitted parent resources.
-A review is a child task with evaluation criteria and selected evidence.
-[Checks](tool-interface.md#checks) defines reviews.
+Delegation creates another Session running the same model loop.
+The parent supplies a task description, selected context, and an authority ceiling.
+Agents communicate through sourced messages; each retains its own context and execution state.
+[Architecture](../ARCHITECTURE.md#sessions) defines Session behavior.
+[Implementation status](status.md#design-transition) records the implementation gaps.
 
 ## Starting a child
 
-The `delegate` tool supports `start`, `steer`, and `cancel`.
-The `start` operation accepts a **delegation brief**:
+Use one `delegate` interface for child creation, communication, inspection, waiting, and cancellation.
+These operations express different effects without requiring separate tool frameworks:
 
-| field | meaning |
+| operation | effect |
 |---|---|
-| `objective` | The information or result that the child must produce. |
-| `inputs` | Selected context and references to paths, content, or history. |
-| `tools` | An optional tool subset. The default uses preset or parent tools within granted access. |
-| `workdir` | An optional working directory. The default uses the preset or parent directory. |
-| `read_scope` | Optional readable paths within inherited authority. The default uses the preset or parent scope. |
-| `write_scope` | Optional writable paths within inherited authority. The default uses the preset or parent scope. |
-| `preset` | Configured defaults for the model, reasoning effort, tools, directory, and scopes. |
-| `requirements` | Optional checks for returned work. Their verdicts accompany the report. |
-| `goal` | `true` enables continued work under [Goals](../ARCHITECTURE.md#goals). The default is `false`. |
-| `deadline` | An optional deadline in the [shared UTC time format](tool-interface.md#built-in-tools), no later than the parent's deadline. |
+| `start` | Create a child Session and submit its initial task. Return the child Session ID. |
+| `send` | Queue a message for the parent or a direct child. Do not start an idle recipient. |
+| `followup` | Submit another task to a direct child. Permit new execution when that child is idle and current controls allow it. |
+| `status` | Read child controls, Goal revision, final-notification identity, and bounded active invocation IDs. |
+| `wait` | Wait for child messages or state changes, user input, cancellation, or a bounded timeout. |
+| `cancel` | Cancel a direct child's current execution and its owned descendants under Session cancellation rules. |
 
-The `start` Call identity is the child's handle. It determines the child
-Session identity and first Input. A retry of that Call finds the existing
-child. The operation returns the handle before the child finishes.
-The final report arrives as that Call's deferred completion.
-Waiting for the report does not occupy an execution slot.
+`send` and `followup` require `target` and `message`; `status` and `cancel` require `target`.
+`wait` accepts an optional child `target` and a timeout within host limits; omission observes all direct children.
+Existing unread child messages make `wait` return immediately.
+Reject unknown targets, unauthorized relationships, invalid timeouts, and oversized messages before acceptance.
+
+Use the child Session ID as the target for later operations.
+The host supplies the parent Session ID to the child.
+Creation records the parent relation and initial message together.
+The initiating invocation identity deduplicates creation within the store; repeated accepted requests return the existing child.
+Messages retain their own identities and actual senders.
+
+Children execute in their parent's foreground host.
+The same Runtime owns each child under [Session ownership](../ARCHITECTURE.md#session-ownership).
+Clients inspect and control children through that Runtime under the existing authority rules.
+Explicit Session close rejects later tasks; ordinary task completion leaves the child available.
+
+| field | purpose |
+|---|---|
+| objective | State the result or information requested from the child. |
+| inputs | Supply selected context and authorized content references. |
+| model or preset | Select configured model settings within the parent's authority. |
+| workdir | Select an accessible directory; this grants no additional permissions. |
+| tools and scopes | Narrow inherited tool and file access. |
+| goal | Optionally authorize continued iteration for the assigned objective. |
+
+An ordinary child needs no Goal or separate Work record.
+The initial request describes its task; follow-up requests enter the same conversation.
+Conversation inheritance is explicit; selected context is sufficient for an independent task.
+Tests and reviews use ordinary child Sessions with appropriate instructions, evidence, and access.
 
 ## Scope
 
-Parent messages retain the parent's Session identity.
-A child report never becomes a human instruction.
-The brief can narrow tools, data access, deadlines, and execution authority.
-It cannot widen them. Further delegation remains within those limits.
+A child cannot gain authority, credentials, or resource allowance through its own text.
+The host checks inherited and current authority at dispatch.
+Parent guidance retains its parent identity; child reports remain attributed evidence.
+A message cannot impersonate user input or grant permissions.
+The baseline permits parent-child communication; sibling routing and a separate agent directory are unnecessary.
 
-Working directory, read visibility, and write permission are separate.
-Local file tools enforce allowed paths and exclusions.
-An execution adapter must enforce the granted boundary or refuse the binding.
-A shell working directory does not restrict filesystem access.
-Read-only children receive no writing tools.
-MCP mounts remain [root-only service capabilities](tool-interface.md#mcp-discovery).
-Explicit [plan-file access](memory.md#notes) remains a separate exception.
+Directories can be shared with parents, siblings, users, and unrelated processes.
+Delegation does not create a worktree, filesystem lock, or private snapshot.
+The model can assign editing responsibilities and inspect conflicts.
+Those arrangements do not constrain external writers.
 
-Children use the parent's working directory by default.
-A brief or preset can select another directory within inherited authority.
-Galatea uses that directory directly, and changes affect the shared files.
-The parent assigns write ownership to prevent overlapping edits.
-File and process adapters enforce each child's scope.
-The shell requires authority over its full configured workspace.
-
-The parent can read returned content references.
-[Delegation configuration](layout-and-config.md#delegation) defines presets and limits.
-
-Notes follow inherited scope and any narrowing in the brief.
-An ordinary reviewer can use a read-only preset.
-A [configured snapshot review](layout-and-config.md#named-checks) reads saved
-content without live filesystem access.
-After creation, its producer cannot add steering messages or revise the brief.
-The producer can still cancel it.
-
-Both review types use the same child Session lifecycle.
+A snapshot review reads retained bytes supplied in its context and identifies that snapshot in its report.
+It does not certify a workspace that subsequently changes.
+Tool and service access follows [Authority](tool-interface.md#authority).
 
 ## Running
 
-Parent and child share the scheduler. Model usage from both counts toward the
-root Session's budget.
+The host applies provider and tool capacity across Sessions.
+Children share their configured parent budget ceiling.
+Child capacity counts executions that still owe a final notification; completed idle Sessions do not consume it.
+Waiting uses a bounded Session subscription and holds neither provider nor tool execution capacity.
+`wait` observes notifications without polling; its timeout does not cancel the child.
+Waiting reports availability or the reason it ended; messages enter context through the normal input path without duplicate insertion.
 
-For ordinary children, `steer` admits a message with the parent's recorded source.
-An optional revised brief updates the parent grant and current work atomically.
-The revision preserves inherited requirements and authority.
-Runtime presents the revised brief on the next request.
-A retry of an earlier steer cannot overwrite a later revision.
-Compatible work continues after the revision.
+Messages are saved before receipt confirmation.
+Receipt means acceptance, not model consumption, agreement, or completion.
+During execution, eligible messages join the next model request after current tool results are available.
+Receiving a message does not change a model request already sent.
+Ordinary messages to idle Sessions remain pending until authorized execution starts.
 
-Child replies deliver progress, questions, findings, or blockers as parent
-message Inputs. They do not finish the assignment or replace its final report.
-Reply Call identities prevent duplicate delivery.
-Normal Input limits bound these messages.
-The model reports useful changes instead of every observation.
+`followup` permits a fresh execution in an idle child, or joins the next request when it is already running.
+Independent pause, restart suspension, resource limits, and parent cancellation still apply.
+After cancellation and final notification, an authorized follow-up can start fresh work under the ordinary new-input rule.
+Without a Goal change, a follow-up leaves the existing Goal definition and terminal status unchanged.
 
-Waiting occupies no execution slot. A child with a goal can explain what it
-needs and wait for a parent answer. The next `steer` wakes an ordinary delegated
-child. A child without a goal can return a question or partial result for the
-parent to handle.
+An optional `goal_change` carries `set`, `clear`, or `reactivate` and the reviewed `expected_revision`.
+`set` supplies the complete objective; `reactivate` retains the objective.
+An absent Goal uses revision zero until first assignment; clearing retains a revision marker for conflict checks.
+The parent must have authority to assign that direct child.
 
-A parent pause applies to descendants. Resume removes inherited pauses but
-preserves independent child pauses and exhausted limits.
-Parent cancellation revokes descendant work under the
-[cancellation boundary](../ARCHITECTURE.md#session-state).
-Runtime retains late replies and results without restarting cancelled work.
+Apply the Goal change and admit the follow-up message in one transaction using the existing Goal control rules.
+A revision conflict rejects both changes and reports the current revision.
+`set` and `reactivate` authorize continuation; `clear` permits only ordinary execution.
+These changes cannot clear independent pause, restart suspension, or resource limits.
+Closed Sessions reject messages and follow-ups; start a new child when needed.
+
+Parent cancellation requests cancellation of owned descendants and prevents old work from continuing.
+Late results retain their source but cannot restart cancelled work.
+Physical termination remains tool-specific.
+A parent Goal completing does not silently cancel unrelated child operations.
+The parent must handle outstanding children explicitly.
 
 ## Report
 
-Every child has a `Work` record, including children without continued execution authority.
-The [work policy](../ARCHITECTURE.md#work) determines whether failed verification returns observations or continues execution.
-The shared work state determines completion. Report delivery does not independently infer another terminal outcome.
-After work ends, new guidance is rejected even if its final report remains pending.
-Redelivery of already accepted guidance retains its original receipt.
+A child uses `send` for a progress update, question, or other message to its parent.
+Ordinary commentary stays in the child's history unless explicitly sent.
+The host automatically sends the child's final result or terminal status to the parent.
+Clients can inspect retained child history; `status` reads current state without starting the model.
 
+An ordinary execution finishes at a natural model stop with no unread guidance or unfinished in-loop tool requests.
+An active or waiting child Goal follows the same continuation rules as a root Goal.
+Before accepting a final result, recheck the originating execution and unread guidance.
+Guidance accepted first prevents an outdated response from ending that execution.
+A follow-up accepted after completion starts a new execution in the same open Session.
 
-An ordinary child needs a final model response before it can report.
-It must have no unread useful Input or owed deferred completion.
-A response with tool requests or an output-limit stop does not end the
-assignment. The child does not need a goal decision.
+Completion records a final report for that execution and makes the child idle when no Goal requires continuation.
+It does not close the child Session or authorize another model request by itself.
+Each execution has its own final-report identity; a reused child can produce several reports over time.
+Cancellation, suspension, and failure report their actual statuses.
 
-If the child's binding grants `check`, Runtime automatically admits the brief's required
-checks as ordinary Calls after other operations settle. Session or budget pauses delay admission of new checks.
-The report waits for check Calls and their deferred results.
-A blocked required check can contribute an unknown verdict.
-Before normal reporting, all other Calls must settle.
-The child cannot ignore unfinished work merely by calling it irrelevant.
+Owned local processes need cleanup or an explicit tool-supported handoff before normal completion.
+If cleanup cannot be confirmed, suspend with the handle and observed reason instead of claiming successful cleanup.
+Cleanup I/O occurs outside storage transactions; eligible messages and controls remain acceptable while cleanup waits.
+Before further dispatch, recheck pending guidance and resource ownership.
+Retained handles remain relevant after restart or tool configuration changes.
 
-If `check` authority becomes unavailable, the report uses available verdicts
-and marks missing evidence as unknown. Cancellation, deadline exhaustion, or
-execution failure can produce a report before checks finish.
+Final reports identify the child, execution boundary, source invocation, source response, outcome, and message identity.
+The execution boundary is the saved position of the task's admission; it is not a separate task record.
+Final reports include at most 32 unresolved tool handles and an `unresolved_more` flag.
+Other handles remain in child history; sampling does not settle or discard them.
+The parent model remains responsible for integration and task-level judgment.
 
-A child with a goal returns when that goal ends.
-Its working model can request checks for feedback while working.
-On a completion decision, Runtime runs the required checks under [Goals](../ARCHITECTURE.md#goals).
-Failed verification reopens the goal. An ordinary child instead returns its result with the available check verdicts.
+A report can satisfy an active `wait` and join the parent's next model request.
+Eligible child questions, progress messages, and final reports can continue an existing waiting Goal under [Goal policy](../ARCHITECTURE.md#goals).
+This resumes authorized waiting work; it does not authorize an otherwise idle Session.
+The wait check includes unread messages already committed before the waiting decision.
+Ordinary messages and reports do not start a new execution in an otherwise idle parent.
+They never clear cancellation, explicit pause, restart suspension, or resource limits.
 
-The report completes the parent's deferred `delegate` Call.
-It identifies the start Call and child Session.
-Large reports use exact content references that the parent can read with `open`.
-The inline limit does not prevent terminal report delivery.
+For local delivery, one transaction inserts the recipient message and records its identity.
+There is no intermediate outbox or separate message dispatcher.
+A stable message identity prevents duplicate insertion.
+Preserve source order for each sender and recipient pair.
+Concurrent senders follow recipient commit order; no global order across Sessions is required.
+The [whole-response limits](providers.md) bound output before local insertion.
 
-The `returned` status means that the child supplied a result.
-It does not prove that the objective succeeded.
-The report includes any goal outcome, check verdicts, and artifact references.
-If the child already delivered its final text as a reply, the report references
-that reply instead of repeating it.
+Explicit sends rejected for capacity return an error instead of claiming acceptance.
+Before admitting child execution, reserve capacity for one bounded final notification in the parent inbox.
+Save the reservation with its originating execution so restart preserves pending delivery capacity.
+Ordinary sends cannot consume that reservation.
+If capacity is unavailable, reject creation or follow-up before starting new child execution.
 
-The `failed` status identifies execution failure, deadline exhaustion, or a
-failed goal. The `cancelled` status identifies cancellation.
-Missing evidence never prevents a failure or partial report.
-The parent decides how to use the work.
-Only satisfied requirements support a verified-success claim.
+The notification references retained child output instead of copying an unbounded final response.
+Publish report text as parent-authorized saved content before committing its notification.
 
-For ordinary children, a blocked model Call with a definitive failure or refusal
-ends the assignment. The report includes its failure reason.
-Retryable outcomes, unknown results, and context-repair refusals remain available
-for recovery. An Attempt limit does not convert them into known failures.
+Admission during an existing execution reuses its reservation.
 
-In one transaction, Runtime records the terminal outcome, ends the assignment, and admits the parent report.
-Runtime refuses unstarted Calls.
-It cancels active unrelated work where possible and reconciles it otherwise.
-Runtime permits no later turn to commit on the ended child.
-Reports identify unresolved effects.
+An automatic report uses that reservation, even when ordinary message capacity is full.
+Completion and local report insertion share one transaction before another child execution can start.
+Delivery converts the reservation to a queued notification; consumption or explicit retirement releases its capacity.
+Closed or cancelled parents retire the reservation under the same delivery rules.
+This preserves bounded storage without another task lifecycle or message broker.
 
-Durable shell workers independently observe that end and request [command termination](shell.md#session-lifetime).
-The report does not wait for worker cleanup or prove that sandbox commands stopped.
-
-A new brief can reference the child's retained history and artifacts for
-follow-up work.
+Parent closure or cancellation can retire pending delivery without erasing retained child output.
+After restart, unfinished local insertion can resume under current controls.
+The guarantee covers database insertion and deduplication, not eventual model consumption or correct interpretation.
 
 ## Recovery
 
-Startup reconstructs children and pending reports from recorded Calls,
-terminal turns, and goal outcomes. Stable identities prevent duplicate children,
-progress messages, and terminal reports for the same operation.
-Pending children run under `max_subagents`.
+History preserves child identity, parent relations, accepted messages, and per-execution reports.
+Interrupted execution becomes suspended with unknown operations identified.
+Explicit resume starts fresh observation under current authority; uncertain tool actions are not replayed automatically.
+Stored ordinary messages do not authorize automatic execution after restart.
 
-Retention protects assignment and goal sources until the child ends.
-It protects undelivered reports until delivery or explicit cancellation.
-[Result window](tool-interface.md#result-window) defines deferred-result retention.
+Completed output and pending local delivery remain inspectable under retention rules.
+Users can recover useful results even when the parent never resumes.
+[Context and memory](memory.md#retention) defines retention dependencies.
 
 ## When to delegate
 
-Delegate when a separate investigation, implementation, or review justifies
-its coordination cost. Supply enough context and a clear expected result.
-Explain how to integrate the work.
-For independent tool operations, use parallel tool calls.
-The model chooses roles, team size, and task division.
-[Evaluation](evaluation.md) tests those choices.
+Use delegation when independent work justifies coordination and integration cost.
+The model chooses decomposition, team size, and review strategy.
+The harness supplies bounded creation, communication, inspection, waiting, and cancellation.
+Reuse Session controls and message admission; do not add a parallel task lifecycle for each assignment.
