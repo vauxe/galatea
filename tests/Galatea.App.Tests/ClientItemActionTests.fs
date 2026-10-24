@@ -14,13 +14,14 @@ let private item id kind text availability =
     { id = id
       kind = kind
       label = "Agent"
+      tool = None
       textContent = ClientText.ofString text
       source = ClientItemSource.Record 1L
-      state = "complete"
+      state = ItemState.Complete
       call = None
       turn = None
 
-      record = Some("record:" + id)
+      record = Some(RecordId.create ("record:" + id))
       arguments = None
       parts = []
       availability = availability
@@ -59,7 +60,8 @@ let private withItemMenu source selected contextText code check =
             session = Some "session" }
 
     let panel =
-        { name = "item"
+        { owner = "draft"
+          name = PanelKind.Item
           request = None
           data = None
           notice = None }
@@ -72,7 +74,9 @@ let private withItemMenu source selected contextText code check =
     let mutable state =
         { initial with
             conversations = initial.conversations.Add("draft", conversation)
-            panel = Some panel
+            activePanel = Some 1L
+            viewSequence = 1L
+            panels = initial.panels.Add(1L, panel)
             panelModels = initial.panelModels.Add("draft", model) }
 
     let gate = obj ()
@@ -147,12 +151,46 @@ let tests =
         "item actions"
         [ testList
               "integration"
-              [ testCase "complete message has one copy action that copies its source without opening details"
+              [ testCase "withdraw uses retained input identity and requires it"
+                <| fun () ->
+                    for identity in [ Some "raw:input:record"; None ] do
+                        let source =
+                            { item "input:display:input:slot" ItemKind.User "pending" None with
+                                state = ItemState.Pending
+                                record = identity |> Option.map RecordId.create }
+
+                        withItemMenu source false "pending" None (fun presentation _ effects _ cancellation ->
+                            Expect.equal
+                                (presentation.Screen.Contains "Withdraw pending message")
+                                identity.IsSome
+                                "display ids never create authority to withdraw"
+
+                            match identity with
+                            | None -> ()
+                            | Some expected ->
+                                activateAction presentation cancellation 1
+
+                                let withdrawal () =
+                                    effects.ToArray()
+                                    |> Array.tryPick (function
+                                        | ClientEffect.Send(Request.Control(_,
+                                                                            ControlRequest.WithdrawInput(session, input))) ->
+                                            Some(session, input)
+                                        | _ -> None)
+
+                                waitUntil presentation cancellation "withdraw request" (fun () ->
+                                    (withdrawal ()).IsSome)
+
+                                Expect.equal
+                                    (withdrawal ())
+                                    (Some("session", expected))
+                                    "raw identity is passed unchanged")
+                testCase "complete message has one copy action that copies its source without opening details"
                 <| fun _ ->
                     let source = "A **bold** retained answer"
 
                     withItemMenu
-                        (item "reply" "assistant" source None)
+                        (item "reply" ItemKind.Assistant source None)
                         false
                         source
                         None
@@ -177,13 +215,13 @@ let tests =
                             Expect.isFalse
                                 (seen.ToArray()
                                  |> Array.exists (function
-                                     | ClientAction.OpenPanel "diagnostics" -> true
+                                     | ClientAction.OpenPanel PanelKind.Diagnostics -> true
                                      | _ -> false))
                                 "copy does not open diagnostics")
                 testCase "selected text offers only selection actions and copies the selected range"
                 <| fun _ ->
                     withItemMenu
-                        (item "reply" "assistant" "whole message" None)
+                        (item "reply" ItemKind.Assistant "whole message" None)
                         true
                         "selected words"
                         (Some "code without fences")
@@ -202,7 +240,7 @@ let tests =
                 testCase "chunked message requests complete retained text instead of copying its preview"
                 <| fun _ ->
                     withItemMenu
-                        (item "reply" "assistant" "bounded preview" (Some "chunked"))
+                        (item "reply" ItemKind.Assistant "bounded preview" (Some ContentAvailability.Chunked))
                         false
                         "bounded preview"
                         None
@@ -234,7 +272,7 @@ let tests =
                     let code = "let answer = 42\n"
 
                     withItemMenu
-                        (item "reply" "assistant" ("```fsharp\n" + code + "```") None)
+                        (item "reply" ItemKind.Assistant ("```fsharp\n" + code + "```") None)
                         false
                         "rendered code"
                         (Some code)
@@ -246,7 +284,7 @@ let tests =
                 testCase "tool actions distinguish displayed output from disclosure and diagnostics"
                 <| fun _ ->
                     withItemMenu
-                        (item "tool" "tool" "retained raw output" None)
+                        (item "tool" ItemKind.Tool "retained raw output" None)
                         false
                         "displayed output"
                         None
@@ -266,6 +304,6 @@ let tests =
                                 (seen.ToArray()
                                  |> Array.exists (function
                                      | ClientAction.ToggleDetails _
-                                     | ClientAction.OpenPanel "diagnostics" -> true
+                                     | ClientAction.OpenPanel PanelKind.Diagnostics -> true
                                      | _ -> false))
                                 "copy does not disclose or inspect the tool") ] ]

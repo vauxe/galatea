@@ -7,11 +7,7 @@ open Galatea.Terminal
 /// Snapshot queries shared by input routing, frame composition, and reader preparation.
 module ClientComposer =
     let key (state: ClientSnapshot) =
-        state.selected
-        + (if (ClientState.conversation state).shellMode then
-               ":shell"
-           else
-               ":message")
+        EditorKey.composer state.selected (ClientState.conversation state).shellMode
 
     let editor (state: ClientSnapshot) =
         state.interaction.editors.TryFind(key state)
@@ -19,7 +15,9 @@ module ClientComposer =
 
     let focused state =
         let origin = ClientNavigation.origin state
-        origin.region = "composer" && origin.key |> Option.forall ((=) "composer")
+
+        origin.region = FocusRegion.Composer
+        && (origin.key.IsNone || origin.composerControl = Some ComposerControl.Editor)
 
     let tabCompletes (state: ClientSnapshot) =
         let preferences = state.interaction.preferences
@@ -27,7 +25,7 @@ module ClientComposer =
         not (
             ClientPreferences.usesChord
                 { preferences with
-                    bindings = preferences.bindings.Remove "panel.next-control" }
+                    bindings = preferences.bindings.Remove KeyActionId.PanelNextControl }
                 "Tab"
         )
 
@@ -75,7 +73,7 @@ module ClientComposer =
 
     let jumpVisible state =
         not (welcoming state)
-        && (state.interaction.readers.TryFind state.selected
+        && (state.interaction.readers.TryFind(ReaderKey.Conversation state.selected)
             |> Option.exists (fun reader -> not reader.Follow))
 
     let referenceCandidates state =
@@ -83,7 +81,7 @@ module ClientComposer =
 
         state.panel
         |> Option.filter (fun panel ->
-            panel.name = "reference"
+            panel.name = PanelKind.Reference
             && panel.request.IsNone
             && (model.fileSearchResult
                 |> Option.exists (fun (query, _) -> query = model.referenceQuery)))

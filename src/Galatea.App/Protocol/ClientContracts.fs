@@ -51,7 +51,7 @@ type SessionsQuery =
     { session_id: string option
       query: string option
       directory: string option
-      state: string option
+      state: SessionRunState option
       include_ended: bool
       attention_only: bool
       cursor: string option
@@ -100,7 +100,7 @@ module SessionsQuery =
         { session_id = text "session_id"
           query = text "query"
           directory = text "directory"
-          state = text "state"
+          state = text "state" |> Option.map SessionRunState.ofKey
           include_ended = flag "include_ended"
           attention_only = flag "attention_only"
           cursor = text "cursor"
@@ -118,7 +118,7 @@ module SessionsQuery =
         optional "session_id" query.session_id
         optional "query" query.query
         optional "directory" query.directory
-        optional "state" query.state
+        optional "state" (query.state |> Option.map _.key)
         optional "cursor" query.cursor
 
         if query.include_ended then
@@ -133,7 +133,7 @@ module SessionsQuery =
         JsonSerializer.SerializeToElement root
 
 type HistoryPart =
-    { kind: string
+    { kind: ContentPartKind
       text: string option
       digest: string option
       media_type: string option
@@ -143,14 +143,15 @@ type HistoryPart =
 /// A neutral retained conversation item; metadata remains an operation-specific payload.
 type HistoryItem =
     { id: string
-      record: string
+      record: RecordId option
       session: string
       sequence: int64
       recorded_at_ms: int64
-      kind: string
+      kind: ItemKind
       label: string
+      tool: string option
       text: string option
-      state: string option
+      state: ItemState option
       call: string option
       turn: string option
 
@@ -159,7 +160,7 @@ type HistoryItem =
       part_count: int
       arguments: string option
       metadata: JsonElement option
-      availability: string }
+      availability: ContentAvailability }
 
 module HistoryItem =
     let ofJson (value: JsonElement) =
@@ -185,11 +186,18 @@ module HistoryItem =
 
         { decoded with
             id = text decoded.id
-            record = text decoded.record
             session = text decoded.session
-            kind = text decoded.kind
+            kind =
+                if isNull (box decoded.kind) then
+                    ItemKind.Other ""
+                else
+                    decoded.kind
             label = text decoded.label
-            availability = text decoded.availability
+            availability =
+                if isNull (box decoded.availability) then
+                    ContentAvailability.Other ""
+                else
+                    decoded.availability
             parts = parts
             part_count = partCount }
 
@@ -261,8 +269,8 @@ type HistoryRange = { offset: int64; maximumBytes: int }
 
 type ConversationQuery =
     { query: string option
-      around: string option
-      record: string option
+      around: RecordId option
+      record: RecordId option
       cursor: string option
       after: int64 option
       through: int64 option
@@ -281,12 +289,46 @@ module ConversationQuery =
 [<RequireQualifiedAccess>]
 type HistoryReadView =
     | ContentBytes of digest: string * range: HistoryRange
-    | RecordText of record: string * entry: string option * field: string * range: HistoryRange
+    | RecordText of record: RecordId * entry: string option * field: RecordField * range: HistoryRange
     | Conversation of ConversationQuery
 
 type HistoryRead =
     { session: string
       view: HistoryReadView }
+
+module private LegacyHistoryIdentity =
+    let private split (value: string) =
+        match value.Split(':', 2) with
+        | [| prefix; rest |] -> prefix, rest
+        | _ -> value, ""
+
+    let record value =
+        let prefix, rest = split value
+
+        match prefix with
+        | "stream"
+        | "reply" ->
+            let identity = rest.Split(':', 2)[0]
+
+            if String.IsNullOrWhiteSpace identity then
+                invalidOp "Record identity is malformed."
+
+            "observation:" + identity
+        | _ -> value
+
+    let anchor value =
+        let prefix, rest = split (record value)
+
+        match prefix with
+        | "input"
+        | "control"
+        | "call"
+        | "observation" ->
+            if String.IsNullOrWhiteSpace rest then
+                invalidOp "Record identity is malformed."
+
+            rest
+        | _ -> value
 
 module HistoryRead =
     let ofJson (root: JsonElement) =
@@ -341,16 +383,18 @@ module HistoryRead =
                 | "content_bytes" -> HistoryReadView.ContentBytes(required "digest", range ())
                 | "record_text" ->
                     HistoryReadView.RecordText(
-                        required "record",
+                        required "record" |> LegacyHistoryIdentity.record |> RecordId.create,
                         text "entry",
-                        text "field" |> Option.defaultValue "text",
+                        text "field"
+                        |> Option.map RecordField.ofKey
+                        |> Option.defaultValue RecordField.Text,
                         range ()
                     )
                 | _ ->
                     HistoryReadView.Conversation
                         { query = text "query"
-                          around = text "around"
-                          record = text "record"
+                          around = text "around" |> Option.map (LegacyHistoryIdentity.anchor >> RecordId.create)
+                          record = text "record" |> Option.map (LegacyHistoryIdentity.anchor >> RecordId.create)
                           cursor = text "cursor"
                           after = position "after"
                           through = position "through"
@@ -379,15 +423,15 @@ module HistoryRead =
             range slice
         | HistoryReadView.RecordText(record, entry, field, slice) ->
             text "view" "record_text"
-            text "record" record
+            text "record" record.value
             optional "entry" entry
-            text "field" field
+            text "field" field.key
             range slice
         | HistoryReadView.Conversation query ->
             text "view" "conversation"
             optional "query" query.query
-            optional "around" query.around
-            optional "record" query.record
+            optional "around" (query.around |> Option.map _.value)
+            optional "record" (query.record |> Option.map _.value)
             optional "cursor" query.cursor
 
             query.after

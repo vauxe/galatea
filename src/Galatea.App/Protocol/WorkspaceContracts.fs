@@ -55,7 +55,7 @@ type WorkspaceSearchMode =
 
 /// User-supplied provenance stays unverified, even when it names a file.
 type CaptureSource =
-    { kind: string
+    { kind: CaptureKind
       id: string
       version: string option
       path: string option
@@ -67,7 +67,7 @@ type CaptureSource =
 module CaptureSource =
     let toJson source =
         let root = JsonObject()
-        root["kind"] <- JsonValue.Create source.kind
+        root["kind"] <- JsonValue.Create source.kind.key
         root["id"] <- JsonValue.Create source.id
 
         for name, value in
@@ -87,14 +87,10 @@ module CaptureSource =
             if String.IsNullOrWhiteSpace value || Encoding.UTF8.GetByteCount value > 256 then
                 invalidOp ("Invalid capture source " + name + ".")
 
-        required "kind" source.kind
         required "id" source.id
         source.version |> Option.iter (required "version")
 
-        if not (List.contains source.kind [ "diff"; "message"; "log"; "text" ]) then
-            invalidOp "Unknown capture source kind."
-
-        if source.kind = "diff" then
+        if source.kind = CaptureKind.Diff then
             required "base" (source.baseVersion |> Option.defaultValue "")
             required "target" (source.target |> Option.defaultValue "")
 
@@ -138,7 +134,7 @@ module CaptureSource =
             | _ -> invalidOp (name + " must be text.")
 
         let source =
-            { kind = text "kind" |> Option.defaultValue ""
+            { kind = text "kind" |> Option.defaultValue "" |> CaptureKind.ofKey
               id = text "id" |> Option.defaultValue ""
               version = text "version"
               path = text "path"

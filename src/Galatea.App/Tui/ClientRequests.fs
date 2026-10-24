@@ -1,8 +1,7 @@
 namespace Galatea.Tui
 
 open System
-open System.Text
-open System.Text.Json
+open System.IO
 open Galatea.Protocol
 
 /// Request identity, response ownership, supersession, and admission to the transport.
@@ -17,61 +16,40 @@ module internal ClientRequests =
             | None -> true
         | _ -> true
 
-    let localOwner target action = "local:" + target + ":" + action
+    let localOwner target action = FeedbackOwner.Local(target, action)
 
-    let operationOwner target operation = "request:" + target + ":" + operation
+    let operationOwner target operation =
+        FeedbackOwner.Request(target, operation, RequestSource.Operation)
 
     let settingsReadOwner target panel =
-        operationOwner target "get" + ":" + panel
+        FeedbackOwner.Request(
+            target,
+            (ClientOperation.Settings SettingsOperation.Get),
+            RequestSource.SettingsPanel panel
+        )
 
     let requestOwner (pending: PendingRequest) =
-        let owner = operationOwner pending.target pending.operation
-
         match pending.request with
-        | Request.Settings(_, SettingsRequest.Get _) ->
-            match pending.purpose with
-            | PendingPurpose.SettingsRead panel -> settingsReadOwner pending.target panel
-            | _ -> owner
-        | Request.Message message -> "message:" + pending.target + ":" + message.id
-        | Request.ReadHistory(_, read) ->
+        | Request.Message message -> FeedbackOwner.Message(pending.target, message.id)
+        | request ->
             let source =
-                match read.view with
-                | HistoryReadView.ContentBytes(digest, _) -> [ digest ]
-                | HistoryReadView.RecordText(record, entry, field, _) -> [ record; defaultArg entry ""; field ]
-                | HistoryReadView.Conversation _ -> []
+                match request, pending.purpose with
+                | Request.Settings(_, SettingsRequest.Get _), PendingPurpose.SettingsRead panel ->
+                    RequestSource.SettingsPanel panel
+                | Request.ReadHistory(_, { view = HistoryReadView.ContentBytes(digest, _) }), _ ->
+                    RequestSource.Content digest
+                | Request.ReadHistory(_, { view = HistoryReadView.RecordText(record, entry, field, _) }), _ ->
+                    RequestSource.RecordText(record, entry, field)
+                | Request.Workspace(_, { action = WorkspaceAction.List(path, _, _, _) }), _ ->
+                    RequestSource.Directory path
+                | Request.Workspace(_, { action = WorkspaceAction.CaptureText(_, source) }), _ ->
+                    // A retry for the same selection owns its previous failure, even after the source changes.
+                    RequestSource.TextCapture { source with version = None }
+                | Request.Workspace(_, { action = WorkspaceAction.CaptureFile(path, offset, maximum, _) }), _ ->
+                    RequestSource.FileCapture(path, offset, maximum)
+                | _ -> RequestSource.Operation
 
-            owner + ":" + JsonSerializer.Serialize source
-        | Request.Workspace(_, request) ->
-            let source =
-                match request.action with
-                | WorkspaceAction.List(path, _, _, _) -> Some(JsonSerializer.Serialize path)
-                | WorkspaceAction.CaptureText(_, source) ->
-                    Some(
-                        JsonSerializer.Serialize(
-                            (source.kind,
-                             source.id,
-                             source.path,
-                             source.baseVersion,
-                             source.target,
-                             source.rangeStart,
-                             source.rangeEnd)
-                        )
-                    )
-                | WorkspaceAction.CaptureFile(path, offset, maximum, _) ->
-                    Some(JsonSerializer.Serialize((path, offset, maximum)))
-                | _ -> None
-
-            match source with
-            | None -> owner
-            | Some source ->
-                let identity =
-                    source
-                    |> Encoding.UTF8.GetBytes
-                    |> System.Security.Cryptography.SHA256.HashData
-                    |> Convert.ToHexString
-
-                owner + ":" + identity
-        | _ -> owner
+            FeedbackOwner.Request(pending.target, pending.operation, source)
 
     let localFeedback action text (state: ClientSnapshot) =
         let owner = localOwner state.selected action
@@ -95,39 +73,46 @@ module internal ClientRequests =
         else
             state.feedback
 
-    /// Navigation determines which panels still own directory reads, including covered panels.
-    let reconcileDirectoryRequests (before: ClientSnapshot) (state: ClientSnapshot) =
-        let owners target =
-            ClientPanels.forTarget target state |> List.map _.name |> Set.ofList
+    let private directoryPath (state: ClientSnapshot) (pending: PendingRequest) =
+        match pending.request with
+        | Request.Workspace(_, { action = WorkspaceAction.List(path, _, _, _) }) ->
+            let workdir = state.conversations[pending.target].workdir
 
-        let models =
-            state.panelModels
-            |> Map.map (fun target model ->
-                let live = owners target
+            let path =
+                try
+                    Path.GetFullPath(path, Path.GetFullPath workdir)
+                    |> Path.TrimEndingDirectorySeparator
+                with
+                | :? ArgumentException
+                | :? NotSupportedException -> path
 
-                { model with
-                    directoryRequests =
-                        model.directoryRequests
-                        |> Map.filter (fun (panel, _) id -> live.Contains panel && state.pending.ContainsKey id) })
+            Some path
+        | _ -> None
 
-        let identities models =
-            models
-            |> Map.values
-            |> Seq.collect (fun model -> model.directoryRequests |> Map.values)
-            |> Set.ofSeq
+    let ownsDirectory (pending: PendingRequest) (state: ClientSnapshot) =
+        pending.current
+        && pending.view
+           |> Option.bind state.panels.TryFind
+           |> Option.exists (fun panel ->
+               panel.owner = pending.target
+               && (panel.name = PanelKind.Files || panel.name = PanelKind.Reference))
 
-        let retired =
-            Set.union (identities before.panelModels) (identities state.panelModels)
-            - identities models
-
+    /// Pending reads contain their page identity; navigation needs no second request index.
+    let retainPages (state: ClientSnapshot) =
         { state with
-            panelModels = models
-            pending = state.pending |> Map.filter (fun id _ -> not (retired.Contains id))
+            pending =
+                state.pending
+                |> Map.filter (fun _ pending ->
+                    match pending.request, pending.view with
+                    | Request.Workspace(_, { action = WorkspaceAction.List _ }), Some _ -> ownsDirectory pending state
+                    | _ -> true)
             interaction =
                 { state.interaction with
                     referenceOrigin =
                         state.interaction.referenceOrigin
-                        |> Option.filter (fun (target, _) -> (owners target).Contains "reference") } }
+                        |> Option.filter (fun (target, _) ->
+                            ClientPanels.forTarget target state
+                            |> List.exists (fun panel -> panel.name = PanelKind.Reference)) } }
 
     /// A workspace request belongs to the binding that issued it, even after changing back.
     let invalidateWorkspace (before: ClientSnapshot) (state: ClientSnapshot) =
@@ -160,14 +145,15 @@ module internal ClientRequests =
                             models
                             |> Map.change
                                 target
-                                (Option.map (TerminalPanelModel.ensureWorkspace (target + "\u0000" + view.workdir))))
+                                (Option.map (TerminalPanelModel.ensureWorkspace (target, view.workdir))))
                     conversations =
                         state.conversations
                         |> Map.map (fun target view ->
                             if
                                 changed.ContainsKey target
                                 && view.reader
-                                   |> Option.exists (fun reader -> reader.kind = "files" || reader.kind = "changes")
+                                   |> Option.exists (fun reader ->
+                                       reader.kind = PanelKind.Files || reader.kind = PanelKind.Changes)
                             then
                                 { view with
                                     reader = None
@@ -179,7 +165,7 @@ module internal ClientRequests =
                 (fun target panel ->
                     if
                         changed.ContainsKey target
-                        && (List.contains panel.name [ "files"; "changes"; "reference" ]
+                        && (List.contains panel.name [ PanelKind.Files; PanelKind.Changes; PanelKind.Reference ]
                             || panel.request |> Option.exists retired.ContainsKey)
                     then
                         { panel with
@@ -206,8 +192,8 @@ module internal ClientRequests =
     let savingDefaults (state: ClientSnapshot) =
         state.pending |> Map.exists (fun _ pending -> isDefaultSave pending.request)
 
-    let sendAs target (purpose: PendingPurpose) request state =
-        let operation = purpose.operation
+    let sendAs target view (purpose: PendingPurpose) request state =
+        let operation = purpose.operation (ClientOperation.ofRequest request)
 
         if not state.connected then
             { state with
@@ -220,29 +206,35 @@ module internal ClientRequests =
 
             let pending =
                 { target = target
+                  view = view
                   purpose = purpose
                   request = request
                   current = true }
 
             let owner = requestOwner pending
-
-            let replacedRead =
-                if target <> state.selected then
-                    None
-                else
-                    match state.panel with
-                    | Some panel -> panel.request
-                    | None when state.workView = ClientWorkView.Settings -> state.settings.request
-                    | None -> None
+            let directory = directoryPath state pending
 
             let supersedes previous =
                 if isDefaultSave previous.request then
                     false
                 else
-                    match purpose, previous.purpose with
-                    | PendingPurpose.SettingsRead _, PendingPurpose.SettingsRead _ ->
-                        previous.target = target && replacedRead = Some(Request.id previous.request)
-                    | _ -> requestOwner previous = owner
+                    match directory, directoryPath state previous with
+                    | Some path, Some previousPath ->
+                        previous.target = target
+                        && previous.view = view
+                        && String.Equals(
+                            path,
+                            previousPath,
+                            if OperatingSystem.IsWindows() then
+                                StringComparison.OrdinalIgnoreCase
+                            else
+                                StringComparison.Ordinal
+                        )
+                    | _ ->
+                        match purpose, previous.purpose with
+                        | PendingPurpose.SettingsRead _, PendingPurpose.SettingsRead _ ->
+                            previous.target = target && view.IsSome && previous.view = view
+                        | _ -> requestOwner previous = owner
 
             let order =
                 match request with
@@ -258,5 +250,16 @@ module internal ClientRequests =
                             { previous with current = false }
                         else
                             previous)
-                    |> Map.add id pending },
+                    |> Map.add id pending }
+            |> (fun next ->
+                match view with
+                | Some view ->
+                    ClientPanels.update
+                        view
+                        (fun panel ->
+                            { panel with
+                                request = Some id
+                                notice = None })
+                        next
+                | None -> next),
             [ ClientEffect.Send request ]

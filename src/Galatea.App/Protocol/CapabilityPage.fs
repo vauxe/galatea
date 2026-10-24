@@ -5,14 +5,14 @@ open System.Text.Json
 
 type CapabilityEntry =
     { id: string
-      kind: string
+      kind: CapabilityKind
       name: string
       description: string
       source: string option
       contract_key: string option
       selected: bool option
       available: bool option
-      activation: string option
+      activation: ActivationState option
       reason: string option
       shortened: bool }
 
@@ -65,8 +65,7 @@ module CapabilityPage =
                       "shortened" ]
                     value
 
-                let kind = required "kind" value
-                require (List.contains kind [ "tool"; "skill"; "mcp" ]) "Unknown capability kind."
+                let kind = required "kind" value |> CapabilityKind.ofKey
 
                 { id = required "id" value
                   kind = kind
@@ -76,7 +75,7 @@ module CapabilityPage =
                   contract_key = WireJson.optionalText value "contract_key"
                   selected = optionalFlag "selected" value
                   available = optionalFlag "available" value
-                  activation = WireJson.optionalText value "activation"
+                  activation = WireJson.optionalText value "activation" |> Option.map ActivationState.ofKey
                   reason = WireJson.optionalText value "reason"
                   shortened = value.GetProperty("shortened").GetBoolean() }
 

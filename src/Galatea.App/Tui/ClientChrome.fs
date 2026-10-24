@@ -123,9 +123,11 @@ module ClientChrome =
                 true, "History gap", "History: incomplete; reload history to retry.")
 
     let execution (state: ClientSnapshot) =
+        let snapshot = selected state
+
         let agent =
-            selected state
-            |> Option.map _.state
+            snapshot
+            |> Option.map _.state.key
             |> Option.defaultValue (
                 if (ClientState.conversation state).session.IsSome then
                     "Unavailable"
@@ -143,10 +145,12 @@ module ClientChrome =
                 else
                     "Shell running"
 
-            if agent.Equals("idle", StringComparison.OrdinalIgnoreCase) then
-                shell
-            else
-                shell + "; " + agent
+            let idle =
+                match snapshot with
+                | Some session -> session.state = SessionRunState.Idle
+                | None -> view.session.IsNone
+
+            if idle then shell else shell + "; " + agent
         else
             agent
 
@@ -168,17 +172,17 @@ module ClientChrome =
                 state.calls
                 |> Map.toSeq
                 |> Seq.map snd
-                |> Seq.filter (fun call -> Some call.session = view.session && call.state = "running")
+                |> Seq.filter (fun call -> Some call.session = view.session && call.state = CallRunState.Running)
                 |> Seq.sortBy (fun call -> call.sequence, call.call)
                 |> Seq.toList
 
             match active with
             | call :: _ ->
                 let name =
-                    if call.target = "model" then
+                    if call.target.isModel then
                         "Waiting for model"
                     else
-                        "Running " + singleLine call.target
+                        "Running " + singleLine call.target.name
 
                 let extra =
                     if active.Length > 1 then
@@ -189,7 +193,7 @@ module ClientChrome =
                 Some(call.call, name + extra)
             | [] ->
                 match selected state with
-                | Some session when session.state = "running" || session.running_calls > 0 ->
+                | Some session when session.state = SessionRunState.Running || session.running_calls > 0 ->
                     Some("session:" + session.session, "Working")
                 | _ -> None
 
@@ -307,7 +311,12 @@ module ClientChrome =
 
               match session.goal with
               | Some goal ->
-                  "State: " + singleLine goal.state + " (revision " + string goal.revision + ")"
+                  "State: "
+                  + singleLine goal.state.key
+                  + " (revision "
+                  + string goal.revision
+                  + ")"
+
                   "Objective: " + goal.objective
                   "Reason: " + (if goal.reason = "" then "Not supplied" else goal.reason)
 
@@ -433,16 +442,16 @@ module ClientChrome =
                 Some(StatusRole.Attention, if columns < 32 then "Offline" else "Disconnected")
             else
                 match session with
-                | Some value when value.state = "failed" -> Some(StatusRole.Error, "Failed")
-                | Some value when value.state = "paused" -> Some(StatusRole.Attention, "Paused")
-                | Some value when value.state = "stopped" -> Some(StatusRole.Attention, "Stopped")
-                | Some value when value.state = "blocked" || not value.blocked_calls.IsEmpty ->
+                | Some value when value.state = SessionRunState.Failed -> Some(StatusRole.Error, "Failed")
+                | Some value when value.state = SessionRunState.Paused -> Some(StatusRole.Attention, "Paused")
+                | Some value when value.state = SessionRunState.Stopped -> Some(StatusRole.Attention, "Stopped")
+                | Some value when value.state = SessionRunState.Blocked || not value.blocked_calls.IsEmpty ->
                     Some(StatusRole.Attention, "Blocked")
-                | Some value when value.goal |> Option.exists (fun goal -> goal.state = "waiting") ->
+                | Some value when value.goal |> Option.exists (fun goal -> goal.state = GoalRunState.Waiting) ->
                     Some(StatusRole.Attention, "Waiting")
-                | Some value when value.goal |> Option.exists (fun goal -> goal.state = "verifying") ->
+                | Some value when value.goal |> Option.exists (fun goal -> goal.state = GoalRunState.Verifying) ->
                     Some(StatusRole.Secondary, "Verifying")
-                | Some value when value.state = "ended" -> Some(StatusRole.Secondary, "Ended")
+                | Some value when value.state = SessionRunState.Ended -> Some(StatusRole.Secondary, "Ended")
                 | None when conversation.session.IsSome -> Some(StatusRole.Attention, "Unavailable")
                 | _ -> None
 
@@ -456,7 +465,9 @@ module ClientChrome =
                 |> Option.bind (fun value ->
                     if
                         value.running_calls > 0
-                        || List.contains value.state [ "running"; "working"; "runnable" ]
+                        || List.contains
+                            value.state
+                            [ SessionRunState.Running; SessionRunState.Working; SessionRunState.Runnable ]
                     then
                         Some(execution state)
                     else
@@ -478,31 +489,32 @@ module ClientChrome =
             |> List.mapi (fun index name ->
                 let value, role, whole =
                     match name with
-                    | "model" -> model, StatusRole.Accent, false
-                    | "reasoning" -> reasoning, StatusRole.Secondary, true
-                    | "context" ->
+                    | StatusFieldKind.Model -> model, StatusRole.Accent, false
+                    | StatusFieldKind.Reasoning -> reasoning, StatusRole.Secondary, true
+                    | StatusFieldKind.Context ->
                         context |> Option.map fst,
                         context |> Option.map snd |> Option.defaultValue StatusRole.Primary,
                         true
-                    | "tokens" ->
+                    | StatusFieldKind.Tokens ->
                         session |> Option.map (fun value -> string value.tokens_charged + " tokens"),
                         StatusRole.Primary,
                         true
-                    | "budget" ->
+                    | StatusFieldKind.Budget ->
                         session
                         |> Option.bind (fun value ->
                             value.balance |> Option.map (fun amount -> string amount + " left")),
                         StatusRole.Primary,
                         true
-                    | _ -> None, StatusRole.Primary, true
 
-                field (3 + index) role columns 3 whole value)
+                field (3 + index) role columns 3 whole value
+                |> Option.map (fun value -> name, value))
             |> List.choose id
 
         let contextFirst =
             if exceptionState.IsSome then
                 optional
-                |> List.filter (fun candidate -> candidate.value.StartsWith("Context ~", StringComparison.Ordinal))
+                |> List.filter (fun candidate -> fst candidate = StatusFieldKind.Context)
+                |> List.map snd
             else
                 []
 
@@ -558,6 +570,7 @@ module ClientChrome =
                 @ (field 0 StatusRole.Secondary (min 20 (max 8 (columns / 5))) 4 false (Some conversation.workdir)
                    |> Option.toList)
                 @ (optional
+                   |> List.map snd
                    |> List.filter (fun candidate -> not (List.contains candidate contextFirst)))
                 @ (field
                     1

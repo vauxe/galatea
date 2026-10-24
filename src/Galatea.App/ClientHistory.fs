@@ -8,16 +8,6 @@ open Galatea.Protocol
 
 module internal ClientHistory =
 
-    let private recordId (identity: string) =
-        match identity.Split(':') with
-        | parts when parts[0] = "stream" ->
-            if parts.Length < 2 then
-                invalidOp "Record identity is malformed."
-
-            "observation:" + parts[1]
-        | parts when parts[0] = "reply" -> "observation:" + parts[1]
-        | _ -> identity
-
     let private contentReference (store: Store) session digest =
         let digest = ContentDigest.tryParse digest |> Failures.require
 
@@ -72,9 +62,9 @@ module internal ClientHistory =
 
         page
 
-    let private recordText (store: Store) session identity entry field offset maximum =
+    let private recordText (store: Store) session (identity: RecordId) entry field offset maximum =
         let selected =
-            store.ConversationRecord(session, recordId identity)
+            store.ConversationRecord(session, identity.value)
             |> Failures.require
             |> Option.defaultWith (fun () -> invalidOp "Conversation record is unavailable.")
             |> ClientPresentation.conversationEntry session entry
@@ -94,7 +84,17 @@ module internal ClientHistory =
         ClientPresentation.recordText readReference selected field offset maximum
 
 
-    let private conversation (store: Store) session query anchor identity cursor size after through =
+    let private conversation
+        (store: Store)
+        session
+        query
+        (anchor: RecordId option)
+        (identity: RecordId option)
+        cursor
+        size
+        after
+        through
+        =
         let rec fit (page: ConversationPage) =
             let entries =
                 page.entries
@@ -127,8 +127,8 @@ module internal ClientHistory =
         store.ConversationPage(
             session,
             query,
-            Option.map (fun value -> (recordId value).Split(':') |> Array.last) anchor,
-            Option.map (fun (value: string) -> value.Split(':') |> Array.last) identity,
+            anchor |> Option.map _.value,
+            identity |> Option.map _.value,
             cursor,
             size,
             ?after = after,

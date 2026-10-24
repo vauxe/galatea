@@ -26,8 +26,12 @@ module TerminalKeys =
         // Validation keeps them distinct from every configured local action.
         for definition in ClientPreferences.actions do
             if
-                definition.scope = "application"
-                || List.contains definition.id [ "composer.interrupt"; "panel.next-control"; "panel.previous-control" ]
+                definition.scope = KeyScope.Application
+                || List.contains
+                    definition.id
+                    [ KeyActionId.ComposerInterrupt
+                      KeyActionId.PanelNextControl
+                      KeyActionId.PanelPreviousControl ]
             then
                 for chord in configured preferences definition.id do
                     removeChord bindings chord
@@ -40,10 +44,10 @@ module TerminalKeys =
         removeChord bindings "Tab"
         removeChord bindings "Shift+Tab"
 
-        for chord in configured preferences "panel.next-control" do
+        for chord in configured preferences KeyActionId.PanelNextControl do
             bind bindings chord bindings.Focus.FocusNext
 
-        for chord in configured preferences "panel.previous-control" do
+        for chord in configured preferences KeyActionId.PanelPreviousControl do
             bind bindings chord bindings.Focus.FocusPrevious
 
     /// Rebind a button or list activation to the configured accept keys,
@@ -55,14 +59,14 @@ module TerminalKeys =
 
         activate
         |> Option.iter (fun action ->
-            for chord in configured preferences "panel.accept" do
+            for chord in configured preferences KeyActionId.PanelAccept do
                 bind bindings chord action)
 
     /// Panel text fields have their own accept callback.
     let configureEditorAccept preferences accept (bindings: Bindings) =
         removeChord bindings "Enter"
 
-        for chord in configured preferences "panel.accept" do
+        for chord in configured preferences KeyActionId.PanelAccept do
             bind bindings chord accept
 
     let configureEditing preferences (editor: TextEditor) onChange interrupt exit dismiss (bindings: Bindings) =
@@ -70,19 +74,21 @@ module TerminalKeys =
             for chord in configured preferences name do
                 bind bindings chord callback
 
-        for definition in ClientPreferences.actions |> List.filter (fun item -> item.scope = "composer") do
+        for definition in
+            ClientPreferences.actions
+            |> List.filter (fun item -> item.scope = KeyScope.Composer) do
             for chord in definition.defaultKeys do
                 removeChord bindings chord
 
         removeChord bindings "Esc"
         configureNavigation preferences bindings
-        action "composer.interrupt" interrupt
-        action "composer.exit" exit
-        action "composer.newline" (fun () -> onChange (editor.Insert "\n"))
-        action "composer.start-line" (fun () -> onChange (editor.MoveLineStart()))
-        action "composer.end-line" (fun () -> onChange (editor.MoveLineEnd()))
-        action "composer.delete-before" (fun () -> onChange (editor.DeleteToLineStart()))
-        action "composer.delete-after" (fun () -> onChange (editor.DeleteToLineEnd()))
-        action "composer.delete-word" (fun () -> onChange (editor.DeleteWordBackward()))
-        action "composer.undo" (fun () -> onChange (editor.Undo()))
-        action "panel.dismiss" dismiss
+        action KeyActionId.ComposerInterrupt interrupt
+        action KeyActionId.ComposerExit exit
+        action KeyActionId.ComposerNewline (fun () -> onChange (editor.Insert "\n"))
+        action KeyActionId.ComposerStartLine (fun () -> onChange (editor.MoveLineStart()))
+        action KeyActionId.ComposerEndLine (fun () -> onChange (editor.MoveLineEnd()))
+        action KeyActionId.ComposerDeleteBefore (fun () -> onChange (editor.DeleteToLineStart()))
+        action KeyActionId.ComposerDeleteAfter (fun () -> onChange (editor.DeleteToLineEnd()))
+        action KeyActionId.ComposerDeleteWord (fun () -> onChange (editor.DeleteWordBackward()))
+        action KeyActionId.ComposerUndo (fun () -> onChange (editor.Undo()))
+        action KeyActionId.PanelDismiss dismiss

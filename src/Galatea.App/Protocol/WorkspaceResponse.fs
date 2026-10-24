@@ -44,7 +44,7 @@ type GitStatusPage =
 
 type FileSearchHit =
     { path: string
-      kind: string
+      kind: SearchHitKind
       line: int64 option
       column: int64 option
       preview: string option
@@ -293,8 +293,7 @@ module WorkspaceResponse =
                         array "hits" root
                         |> List.map (fun hit ->
                             objectValue hit
-                            let kind = text "kind" hit
-                            require (List.contains kind [ "File"; "Directory"; "Text" ]) "Invalid search hit kind."
+                            let kind = SearchHitKind.ofKey (text "kind" hit)
 
                             let coordinate name =
                                 if (field name hit).ValueKind = JsonValueKind.Null then

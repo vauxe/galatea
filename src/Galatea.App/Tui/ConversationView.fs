@@ -1,5 +1,7 @@
 namespace Galatea.Tui
 
+open Galatea.Protocol
+
 open System
 open Galatea.Terminal
 
@@ -112,7 +114,7 @@ module ConversationView =
             let row = rows[y]
 
             let entry = state.Entry row.entryId
-            let entryState = entry |> Option.map _.state |> Option.defaultValue ""
+            let entryState = entry |> Option.map _.state |> Option.defaultValue ItemState.None
 
             let secondary =
                 row.kind = TranscriptKind.Tool || row.kind = TranscriptKind.Reasoning
@@ -124,7 +126,7 @@ module ConversationView =
                     None
 
             let policy = TranscriptPresentation.statePolicy entryState
-            let failed = entryState = "failed" || entryState = "refused"
+            let failed = entryState = ItemState.Failed || entryState = ItemState.Refused
 
             let attributes =
                 match row.style with

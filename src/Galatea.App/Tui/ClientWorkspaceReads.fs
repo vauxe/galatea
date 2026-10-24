@@ -48,7 +48,7 @@ module internal ClientWorkspaceReads =
                 Error "Workspace response does not match the requested range."
             elif diff && (expectedVersion |> Option.exists ((<>) page.version)) then
                 Error "Diff changed; refresh its first page."
-            elif diff && (page.comparison = Some "HEAD to index") <> staged then
+            elif diff && (page.comparison = Some DiffComparison.HeadToIndex) <> staged then
                 Error "Diff response does not match the requested comparison."
             elif diff && offset > 0L then
                 match
@@ -112,7 +112,7 @@ module internal ClientWorkspaceReads =
             if cursor.IsSome then
                 require
                     (model.directories.TryFind page.path
-                     |> Option.exists (fun (_, saved) -> Some saved = cursor))
+                     |> Option.exists (fun saved -> saved.cursor = cursor))
                     "Directory continuation has no matching page; refresh the directory."
 
                 require (page.cursor <> cursor) "Directory continuation makes no progress."
@@ -124,11 +124,7 @@ module internal ClientWorkspaceReads =
                 if cursor.IsNone then
                     count
                 else
-                    let previous =
-                        model.browserData.TryFind "changes"
-                        |> Option.bind (function
-                            | WorkspaceReply.GitStatus page -> Some page
-                            | _ -> None)
+                    let previous = model.gitStatus
 
                     require
                         (cursor = Some model.gitStatusCursor && previous.IsSome)
@@ -142,13 +138,14 @@ module internal ClientWorkspaceReads =
                          && previous.total_entries = page.total_entries)
                         "Git status changed; refresh Changes."
 
+                    let entries = model.gitStatusEntries
+
                     require
-                        (page.entries
-                         |> List.forall (fun entry -> not (model.gitStatusEntries.ContainsKey entry.path)))
+                        (page.entries |> List.forall (fun entry -> not (entries.ContainsKey entry.path)))
                         "Git continuation repeats an earlier entry."
 
                     require (page.cursor <> cursor) "Git continuation makes no progress."
-                    int64 model.gitStatusEntries.Count + count
+                    int64 entries.Count + count
 
             require
                 (accumulated <= page.total_entries

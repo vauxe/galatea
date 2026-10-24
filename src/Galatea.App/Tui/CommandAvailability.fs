@@ -1,5 +1,7 @@
 namespace Galatea.Tui
 
+open Galatea.Protocol
+
 /// Explain local prerequisites without hiding commands or predicting backend admission.
 module CommandAvailability =
     let messageReason (state: ClientSnapshot) =
@@ -13,35 +15,49 @@ module CommandAvailability =
         | ClientAction.NewSession _
         | ClientAction.OpenSettings
         | ClientAction.SetShellMode _
-        | ClientAction.OpenPanel "help"
-        | ClientAction.OpenPanel "status"
-        | ClientAction.OpenPanel "notice" -> None
+        | ClientAction.OpenPanel PanelKind.Help
+        | ClientAction.OpenPanel PanelKind.Status
+        | ClientAction.OpenPanel PanelKind.Notice -> None
         | ClientAction.CopyLatest ->
             if
                 view.items
-                |> Map.exists (fun _ item -> item.kind = "assistant" && item.state = "complete")
+                |> Map.exists (fun _ item -> item.kind = ItemKind.Assistant && item.state = ItemState.Complete)
             then
                 None
             else
                 Some "There is no completed reply to copy."
         | ClientAction.OpenPanel name when
-            List.contains name [ "pause"; "resume"; "cancel"; "close"; "goal"; "budget"; "compact" ]
+            List.contains
+                name
+                [ PanelKind.Pause
+                  PanelKind.Resume
+                  PanelKind.Cancel
+                  PanelKind.Close
+                  PanelKind.Goal
+                  PanelKind.Budget
+                  PanelKind.Compact ]
             && view.session.IsNone
             ->
             Some "Send the first message to create this Session."
         | ClientAction.OpenPanel name when
-            List.contains name [ "pause"; "resume"; "cancel"; "close"; "compact" ]
+            List.contains
+                name
+                [ PanelKind.Pause
+                  PanelKind.Resume
+                  PanelKind.Cancel
+                  PanelKind.Close
+                  PanelKind.Compact ]
             && (ClientState.selectedSession state
-                |> Option.exists (fun session -> session.state = "ended"))
+                |> Option.exists (fun session -> session.state = SessionRunState.Ended))
             ->
             Some "This Session has ended."
         | _ when not state.connected -> Some "Reconnect to the backend first."
-        | ClientAction.OpenPanel "resume" when
+        | ClientAction.OpenPanel PanelKind.Resume when
             ClientState.selectedSession state
             |> Option.exists (fun session ->
-                session.state <> "paused"
-                && session.state <> "stopped"
-                && session.state <> "blocked")
+                session.state <> SessionRunState.Paused
+                && session.state <> SessionRunState.Stopped
+                && session.state <> SessionRunState.Blocked)
             ->
             Some "This Session is not paused."
         | _ -> None

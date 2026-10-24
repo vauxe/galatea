@@ -12,6 +12,29 @@ open Galatea.Terminal
 
 module TerminalClient =
 
+    /// Serialize input and replies; synchronous effect results run after their triggering event.
+    let internal eventHandler gate running handle changed =
+        let events = Queue<ClientEvent>()
+        let mutable processing = false
+
+        fun event ->
+            lock gate (fun () ->
+                if running () then
+                    events.Enqueue event
+
+                    if not processing then
+                        processing <- true
+
+                        try
+                            while events.Count > 0 && running () do
+                                handle (events.Dequeue())
+
+                            changed ()
+                        finally
+                            events.Clear()
+                            processing <- false)
+
+
     let private safe (text: string) =
         text
         |> Seq.filter (fun c -> not (Char.IsControl c) || c = '\n' || c = '\t')
@@ -20,8 +43,8 @@ module TerminalClient =
 
     let private bind = TerminalKeys.bind
 
-    let private regionStart name (target: FocusTarget) =
-        target.Region = name && (name <> "composer" || target.IsEditor)
+    let private regionStart (name: FocusRegion) (target: FocusTarget) =
+        target.Region = name.key && (name <> FocusRegion.Composer || target.IsEditor)
 
     let private configureEditing = TerminalKeys.configureEditing
 
@@ -91,8 +114,7 @@ module TerminalClient =
             let setEditor key value =
                 act (ClientAction.SetEditor(key, value))
 
-            let composerKey target shell =
-                target + (if shell then ":shell" else ":message")
+            let composerKey target shell = (EditorKey.composer target shell)
 
             let currentEditorKey () =
                 composerKey state.selected (ClientState.conversation state).shellMode
@@ -130,7 +152,7 @@ module TerminalClient =
                 let editor = editorFor (composerKey key false)
                 setEditor (composerKey key false) ((editor.SetCursor editor.Length).Insert text)
                 act ClientAction.ClosePanel
-                focus "composer"
+                focus FocusRegion.Composer
 
             let executionActive () = ClientComposer.executionActive state
 
@@ -217,7 +239,7 @@ module TerminalClient =
                     else
                         act (
                             ClientAction.ValidationFailed(
-                                "copy",
+                                ClientOperation.Copy,
                                 "Clipboard busy; try again after the current copy finishes."
                             )
                         ))
@@ -443,41 +465,35 @@ module TerminalClient =
                     | Some HostMode.Standalone -> requestQuitAgent ()
                     | _ -> requestExit ()
 
-            // Network reads apply one event before reading another, providing backpressure.
-            // UI input uses this same short commit and never waits for a connection write.
+            let handle event =
+                match event with
+                | ClientEvent.Received(Notification.Problem problem) when quitting ->
+                    match problem.id |> Option.bind state.pending.TryFind with
+                    | Some pending ->
+                        match pending.request with
+                        | Request.Message _ -> exitRejected <- true
+                        | _ -> ()
+                    | None -> ()
+                | _ -> ()
+
+                let event =
+                    match event with
+                    | ClientEvent.Act(ClientAction.SubmitDraft _ | ClientAction.SubmitComposer) when quitting ->
+                        ClientEvent.Act(ClientAction.Notice "Exit is in progress; the draft has been kept.")
+                    | _ -> event
+
+                let effects = apply event
+
+                for effect in effects do
+                    execute effect
+
+
             submit <-
-                fun event ->
-                    lock gate (fun () ->
-                        if not stopped && not lifetime.IsCancellationRequested then
-                            match event with
-                            | ClientEvent.Received(Notification.Problem problem) when quitting ->
-                                match problem.id |> Option.bind state.pending.TryFind with
-                                | Some pending ->
-                                    match pending.request with
-                                    | Request.Message _ -> exitRejected <- true
-                                    | _ -> ()
-                                | None -> ()
-                            | _ -> ()
+                eventHandler gate (fun () -> not stopped && not lifetime.IsCancellationRequested) handle (fun () ->
+                    if pendingChanged.CurrentCount = 0 then
+                        pendingChanged.Release() |> ignore
 
-                            let event =
-                                match event with
-                                | ClientEvent.Act(ClientAction.SubmitDraft _ | ClientAction.SubmitComposer) when
-                                    quitting
-                                    ->
-                                    ClientEvent.Act(
-                                        ClientAction.Notice "Exit is in progress; the draft has been kept."
-                                    )
-                                | _ -> event
-
-                            let effects = apply event
-
-                            for effect in effects do
-                                execute effect
-
-                            if pendingChanged.CurrentCount = 0 then
-                                pendingChanged.Release() |> ignore
-
-                            invalidate ())
+                    invalidate ())
 
             sender <- Some(createSender connection)
 
@@ -545,7 +561,10 @@ module TerminalClient =
                     match panelInstance with
                     | Some(owner, _) when owner <> snapshot.selected -> panelInstance <- None
                     | Some(_, panels) when
-                        not (snapshot.panel |> Option.exists (fun panel -> panel.name = "diagnostics"))
+                        not (
+                            snapshot.panel
+                            |> Option.exists (fun panel -> panel.name = PanelKind.Diagnostics)
+                        )
                         ->
                         panels.ClearToolDetailsCache()
                     | _ -> ()
@@ -576,12 +595,17 @@ module TerminalClient =
 
                     let openCommands () =
                         setEditor ((editor.SetCursor 0).Insert "/")
-                        focus "composer"
+                        focus FocusRegion.Composer
 
                     let canOpenSessionsFromComposer () = ClientComposer.canOpenSessions state
                     let welcoming = ClientComposer.welcoming snapshot
 
-                    let readerKey = if welcoming then "welcome" else snapshot.selected
+                    let readerKey =
+                        if welcoming then
+                            ReaderKey.Welcome
+                        else
+                            ReaderKey.Conversation snapshot.selected
+
                     let reader = readerFor readerKey
                     let activeRegion = (focusOrigin snapshot).region
                     let setReader = setReader readerKey
@@ -611,7 +635,7 @@ module TerminalClient =
                             let text =
                                 if reader.SelectedText <> "" then
                                     reader.SelectedText
-                                elif item |> Option.exists (fun entry -> entry.kind = "tool") then
+                                elif item |> Option.exists (fun entry -> entry.kind = ItemKind.Tool) then
                                     match reader.Entries |> List.tryFind (fun entry -> entry.id = id) with
                                     | Some entry ->
                                         let displayed =
@@ -637,7 +661,7 @@ module TerminalClient =
                                 )
                             )
 
-                            act (ClientAction.OpenPanel "item")
+                            act (ClientAction.OpenPanel PanelKind.Item)
 
                     let button key label action =
                         Ui.button label action
@@ -653,14 +677,14 @@ module TerminalClient =
 
                     let exitShell () =
                         act (ClientAction.SetShellMode false)
-                        focus "composer"
+                        focus FocusRegion.Composer
 
                     let escape () =
                         if dismissInteraction () then
                             ()
                         elif
                             reader.Selection.IsSome
-                            && (not conversation.readerVisible || activeRegion = "conversation")
+                            && (not conversation.readerVisible || activeRegion = FocusRegion.Conversation)
                         then
                             setReader (reader.ClearSelection())
                         elif conversation.readerVisible then
@@ -675,7 +699,7 @@ module TerminalClient =
                         elif (ClientState.conversation state).shellMode then
                             exitShell ()
                         else
-                            focus "composer"
+                            focus FocusRegion.Composer
 
                     let conversationWidget =
                         ConversationView.element
@@ -694,30 +718,32 @@ module TerminalClient =
                             (fun target ->
                                 if state.selected = snapshot.selected then
                                     openLink target)
-                            (fun () -> app |> Option.iter (fun current -> current.FocusWhere(regionStart "composer")))
+                            (fun () ->
+                                app
+                                |> Option.iter (fun current -> current.FocusWhere(regionStart FocusRegion.Composer)))
                             (fun bindings ->
                                 TerminalKeys.configureNavigation state.interaction.preferences bindings
                                 bindings.Remove(KeyPress.Of Key.Space)
                                 bindings.Remove(KeyPress.Of Key.Escape)
 
-                                bindAction bindings "conversation.select" (fun () ->
+                                bindAction bindings KeyActionId.ConversationSelect (fun () ->
                                     setReader (
                                         ((readerFor readerKey).Layout(bindings.Bounds.Width, bindings.Bounds.Height))
                                             .ToggleKeyboardSelection()
                                     ))
 
-                                bindAction bindings "panel.dismiss" escape
+                                bindAction bindings KeyActionId.PanelDismiss escape
 
                                 if reader.Selection.IsSome then
-                                    bindAction bindings "conversation.clear-selection" (fun () ->
+                                    bindAction bindings KeyActionId.ConversationClearSelection (fun () ->
                                         setReader ((readerFor readerKey).ClearSelection())))
-                        |> Ui.region "conversation"
+                        |> Ui.region FocusRegion.Conversation.key
                         |> Ui.fill
 
                     let exitEmptyComposer () =
                         let recoveredWork =
                             state.recoveredDrafts
-                            |> Map.exists (fun _ draft -> draft.admission <> "accepted")
+                            |> Map.exists (fun _ draft -> draft.admission <> AdmissionState.Accepted)
 
                         let retainedWork =
                             state.retainedNewerDrafts
@@ -729,7 +755,7 @@ module TerminalClient =
                                     "Recovered drafts remain. Review them before exiting, or use /quit."
                             )
 
-                            act (ClientAction.OpenPanel "notice")
+                            act (ClientAction.OpenPanel PanelKind.Notice)
                         elif
                             state.workView = ClientWorkView.Conversation
                             && not (ClientState.conversation state).readerVisible
@@ -773,7 +799,9 @@ module TerminalClient =
                         let candidates = referenceCandidates ()
 
                         let selected =
-                            (ClientState.panelModel state).listSelections.TryFind "reference:completion"
+                            (ClientState.panelModel state).listSelections.TryFind
+                                { panel = PanelKind.Reference
+                                  slot = PanelListSlot.Completion }
 
                         candidates
                         |> List.tryFind (fun item -> Some(item.path) = selected)
@@ -794,7 +822,7 @@ module TerminalClient =
                                 not (TerminalLayout.isWorkArea panel.name || TerminalLayout.isInline panel.name))
 
                         match blockingPanel with
-                        | Some panel when panel.name = "reference" -> (panels ()).SearchReference()
+                        | Some panel when panel.name = PanelKind.Reference -> (panels ()).SearchReference()
                         | Some _ -> ()
                         | None when
                             not current.shellMode
@@ -808,7 +836,7 @@ module TerminalClient =
                         | None -> act ClientAction.SubmitComposer
 
                     let submit () =
-                        if state.panel |> Option.exists (fun panel -> panel.name = "reference") then
+                        if state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference) then
                             if ClientState.hasPendingCapture state.selected state then
                                 act (ClientAction.Progress "Attaching reference…")
                             elif (referenceCandidates ()).IsEmpty then
@@ -858,7 +886,10 @@ module TerminalClient =
                                 bindings.Bind(
                                     KeyPress.Of key,
                                     fun () ->
-                                        if state.panel |> Option.exists (fun panel -> panel.name = "reference") then
+                                        if
+                                            state.panel
+                                            |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
+                                        then
                                             let candidates = referenceCandidates ()
 
                                             if not candidates.IsEmpty then
@@ -875,7 +906,8 @@ module TerminalClient =
                                                     ClientAction.UpdatePanel(
                                                         state.selected,
                                                         TerminalPanelAction.SelectList(
-                                                            "reference:completion",
+                                                            { panel = PanelKind.Reference
+                                                              slot = PanelListSlot.Completion },
                                                             candidates[next].path
                                                         )
                                                     )
@@ -893,7 +925,7 @@ module TerminalClient =
                                 KeyPress.Of Key.Left,
                                 fun () ->
                                     if canOpenSessionsFromComposer () then
-                                        act (ClientAction.OpenPanel "sessions")
+                                        act (ClientAction.OpenPanel PanelKind.Sessions)
                                     else
                                         left |> Option.iter (fun action -> action ())
                             )
@@ -904,7 +936,9 @@ module TerminalClient =
                             bindings.Bind(
                                 KeyPress.Of Key.Tab,
                                 fun () ->
-                                    if state.panel |> Option.exists (fun panel -> panel.name = "reference") then
+                                    if
+                                        state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
+                                    then
                                         acceptReference ()
                                     elif completionVisible () then
                                         (completion ()).Selected
@@ -946,7 +980,7 @@ module TerminalClient =
                             Some(fun part ->
                                 // Prefix characters change the target of the characters after them.
                                 match state.panel with
-                                | Some panel when panel.name = "reference" ->
+                                | Some panel when panel.name = PanelKind.Reference ->
                                     setCurrentEditor ((currentEditor ()).Insert part)
                                 | Some panel when
                                     not (TerminalLayout.isWorkArea panel.name || TerminalLayout.isInline panel.name)
@@ -960,13 +994,13 @@ module TerminalClient =
                             Some(fun part ->
                                 part = "!"
                                 || part = "@"
-                                || (state.panel |> Option.exists (fun panel -> panel.name = "reference")
+                                || (state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
                                     && (part |> Seq.exists Char.IsWhiteSpace)))
 
                         bindings.TextBatch <-
                             Some(fun text ->
                                 match state.panel with
-                                | Some panel when panel.name = "reference" ->
+                                | Some panel when panel.name = PanelKind.Reference ->
                                     setCurrentEditor ((currentEditor ()).Insert text)
                                 | Some panel when
                                     not (TerminalLayout.isWorkArea panel.name || TerminalLayout.isInline panel.name)
@@ -982,7 +1016,9 @@ module TerminalClient =
                                             "Paste exceeds 262,144 characters. Nothing was inserted; add a file reference or paste a smaller excerpt."
                                     )
                                 else
-                                    if state.panel |> Option.exists (fun panel -> panel.name = "reference") then
+                                    if
+                                        state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
+                                    then
                                         act ClientAction.ClosePanel
 
                                     setEditor (editor.Insert(pasted.Replace("\r\n", "\n").Replace("\r", "\n")))
@@ -991,7 +1027,7 @@ module TerminalClient =
 
                                 true)
 
-                        bindAction bindings "composer.send" submit
+                        bindAction bindings KeyActionId.ComposerSend submit
 
                     let editorWidget =
                         Ui.editor
@@ -1021,8 +1057,15 @@ module TerminalClient =
                               Wrap = true
                               Multiline = true
                               MaximumRows = 6 }
-                        |> Ui.key "composer"
+                        |> Ui.key ComposerControl.Editor.key
                         |> Ui.bind configureComposer
+
+                    let suggestion disabledReason (name: string, description, run) =
+                        { command = name.ToLowerInvariant()
+                          name = name
+                          description = description
+                          disabledReason = disabledReason
+                          run = run }
 
                     let retries =
                         snapshot.pending
@@ -1048,6 +1091,15 @@ module TerminalClient =
                                 )
                             | _ -> None)
 
+                        |> List.map (
+                            suggestion (
+                                if snapshot.connected then
+                                    None
+                                else
+                                    Some "Reconnect before retrying admission"
+                            )
+                        )
+
                     let recoveries =
                         snapshot.recoveredDrafts
                         |> Map.toList
@@ -1058,7 +1110,7 @@ module TerminalClient =
                                 let description =
                                     safe (ClientChrome.abbreviate 40 recovered.text)
                                     + " · "
-                                    + recovered.admission
+                                    + recovered.admission.label
                                     + sprintf " · %d references · %s" recovered.references.Length id
 
                                 [ "Restore recovered message",
@@ -1081,9 +1133,11 @@ module TerminalClient =
                                     fun () -> act (ClientAction.ReturnNewerDraft id)
                                 ))
 
-                    let openNotice () = act (ClientAction.OpenPanel "notice")
+                    let openNotice () =
+                        act (ClientAction.OpenPanel PanelKind.Notice)
 
-                    let openStatus () = act (ClientAction.OpenPanel "status")
+                    let openStatus () =
+                        act (ClientAction.OpenPanel PanelKind.Status)
 
                     let contextualActions =
                         [ match reader.FocusedEntryId with
@@ -1102,7 +1156,7 @@ module TerminalClient =
                               yield
                                   "File actions",
                                   inspected.path,
-                                  (fun () -> act (ClientAction.OpenPanel "reader-actions"))
+                                  (fun () -> act (ClientAction.OpenPanel PanelKind.ReaderActions))
                           | _ -> () ]
 
                     let extraActions =
@@ -1114,9 +1168,10 @@ module TerminalClient =
                                       if reconnect.CurrentCount = 0 then
                                           reconnect.Release() |> ignore)
                           yield
-                              "Attach file", "find workspace context", (fun () -> act (ClientAction.OpenPanel "files"))
+                              "Attach file",
+                              "find workspace context",
+                              (fun () -> act (ClientAction.OpenPanel PanelKind.Files))
                           yield "Insert literal !", "", (fun () -> append snapshot.selected "!") ]
-                        @ retries
                         @ recoveries
                         @ retainedDrafts
                         @ (if
@@ -1124,29 +1179,18 @@ module TerminalClient =
                                |> Option.exists (fun (target, _, _, _) -> target = snapshot.selected)
                            then
                                [ (state.interaction.searchReturn
-                                  |> Option.map (fun (_, panel, _, _) -> "Back to " + panel.name)
+                                  |> Option.bind (fun (_, panel, _, _) ->
+                                      state.panels.TryFind panel
+                                      |> Option.map (fun panel -> "Back to " + panel.name.key))
                                   |> Option.defaultValue "Back"),
                                  "",
                                  returnToSearch ]
                            else
                                [])
 
-                    let suggestion (name: string, description, run) =
-                        { command = name.ToLowerInvariant()
-                          name = name
-                          description = description
-                          disabledReason =
-                            if
-                                not snapshot.connected
-                                && name.StartsWith("Retry admission", StringComparison.Ordinal)
-                            then
-                                Some "Reconnect before retrying admission"
-                            else
-                                None
-                          run = run }
-
                     commandChoices <-
-                        (contextualActions |> List.map suggestion)
+                        (contextualActions |> List.map (suggestion None))
+                        @ retries
                         @ (ClientCommands.forState snapshot
                            |> List.filter (fun command ->
                                match command.action with
@@ -1166,11 +1210,11 @@ module TerminalClient =
                                        | ClientAction.NewSession _ ->
                                            act (ClientAction.NewSession(Guid.NewGuid().ToString("N")))
                                        | action -> act action }))
-                        @ (extraActions |> List.map suggestion)
+                        @ (extraActions |> List.map (suggestion None))
 
 
                     let panelWidget (panel: ClientPanel) =
-                        if panel.name = "reference" then
+                        if panel.name = PanelKind.Reference then
                             let candidates = referenceCandidates ()
                             let selected = referenceSelected () |> Option.map _.path
 
@@ -1184,13 +1228,13 @@ module TerminalClient =
                                           let accept =
                                               ClientPreferences.bindingsFor
                                                   snapshot.interaction.preferences
-                                                  "composer.send"
+                                                  KeyActionId.ComposerSend
                                               |> String.concat "/"
 
                                           let back =
                                               ClientPreferences.bindingsFor
                                                   snapshot.interaction.preferences
-                                                  "panel.dismiss"
+                                                  KeyActionId.PanelDismiss
                                               |> String.concat "/"
 
                                           "References · " + accept + action + " · " + back + " close"
@@ -1210,7 +1254,8 @@ module TerminalClient =
                                                       ClientAction.UpdatePanel(
                                                           state.selected,
                                                           TerminalPanelAction.SelectList(
-                                                              "reference:completion",
+                                                              { panel = PanelKind.Reference
+                                                                slot = PanelListSlot.Completion },
                                                               candidates[index].path
                                                           )
                                                       )
@@ -1224,15 +1269,18 @@ module TerminalClient =
                         else
                             (panels ())
                                 .Render(
-                                    { snapshot with panel = Some panel },
+                                    snapshot,
+                                    panel = panel,
                                     prepareReader =
                                         (fun key reader -> preparedReaders <- preparedReaders.Add(key, reader)),
                                     width =
                                         (if TerminalLayout.isBrowser panel.name then
                                              columns - 2
-                                         elif panel.name = "settings" || TerminalLayout.isWorkArea panel.name then
+                                         elif
+                                             panel.name = PanelKind.Settings || TerminalLayout.isWorkArea panel.name
+                                         then
                                              columns
-                                         elif panel.name = "reader" then
+                                         elif panel.name = PanelKind.Reader then
                                              match layout.reader with
                                              | ReaderLayout.Beside width -> columns - width - 1
                                              | _ -> columns
@@ -1241,9 +1289,11 @@ module TerminalClient =
                                     height =
                                         (if TerminalLayout.isBrowser panel.name then
                                              max 1 (lines - 4)
-                                         elif panel.name = "settings" || TerminalLayout.isWorkArea panel.name then
+                                         elif
+                                             panel.name = PanelKind.Settings || TerminalLayout.isWorkArea panel.name
+                                         then
                                              layout.workRows
-                                         elif panel.name = "reader" then
+                                         elif panel.name = PanelKind.Reader then
                                              match layout.reader with
                                              | ReaderLayout.Below rows -> layout.workRows - rows - 1
                                              | _ -> layout.workRows
@@ -1273,7 +1323,7 @@ module TerminalClient =
                                 |> Ui.fill
                                 |> Ui.bind (fun bindings ->
                                     TerminalKeys.configureNavigation state.interaction.preferences bindings
-                                    bindAction bindings "panel.dismiss" escape)
+                                    bindAction bindings KeyActionId.PanelDismiss escape)
                             else
                                 content.Fill()
 
@@ -1282,7 +1332,7 @@ module TerminalClient =
                         |> Ui.fill
                         |> Ui.bind (fun bindings ->
                             TerminalKeys.configureNavigation state.interaction.preferences bindings
-                            bindAction bindings "panel.dismiss" escape)
+                            bindAction bindings KeyActionId.PanelDismiss escape)
 
                     let content =
                         if
@@ -1303,7 +1353,7 @@ module TerminalClient =
                         else
                             match ClientState.readerPanel snapshot with
                             | Some saved when conversation.readerVisible ->
-                                let readerPanel = { saved with name = "reader" }
+                                let readerPanel = { saved with name = PanelKind.Reader }
                                 let readerView = renderPanel "reader" false readerPanel
                                 let separator = TerminalTheme.foreground palette.Outline
 
@@ -1340,7 +1390,7 @@ module TerminalClient =
                                     |> Ui.fill
                                 | ReaderLayout.Single ->
                                     match snapshot.interaction.lastReadingRegion.TryFind snapshot.selected with
-                                    | Some "conversation" -> conversationView
+                                    | Some FocusRegion.Conversation -> conversationView
                                     | _ -> readerView
                             | _ -> conversationView
 
@@ -1364,7 +1414,7 @@ module TerminalClient =
                                 (fun () ->
                                     setReader (reader.JumpToLatest())
                                     act ClientAction.ShowConversation
-                                    focus "conversation") }
+                                    focus FocusRegion.Conversation) }
 
                     let tooSmall =
                         columns < (if conversation.shellMode then 28 else 20)
@@ -1451,7 +1501,7 @@ module TerminalClient =
                                          if row >= 0 && row < visibleRows && first + row < count then
                                              acceptCompletion ((completion ()).Select(first + row)).Selected
                                          else
-                                             focus "composer"
+                                             focus FocusRegion.Composer
                                              invalidate ())
 
                                  bindings.Wheel <-
@@ -1466,7 +1516,7 @@ module TerminalClient =
                         | None -> [ Ui.layer screen ]
                         | Some panel when TerminalLayout.isWorkArea panel.name || TerminalLayout.isInline panel.name ->
                             [ Ui.layer screen ]
-                        | Some panel when panel.name = "reference" ->
+                        | Some panel when panel.name = PanelKind.Reference ->
                             let height =
                                 min (max 1 layout.workRows) (UiMeasure.height (panelWidget panel) (columns - 2) + 2)
 
@@ -1481,7 +1531,7 @@ module TerminalClient =
                               ) ]
                         | Some panel when TerminalLayout.isBrowser panel.name ->
                             let backKeys =
-                                [ "panel.dismiss"; "composer.interrupt" ]
+                                [ KeyActionId.PanelDismiss; KeyActionId.ComposerInterrupt ]
                                 |> List.collect (ClientPreferences.bindingsFor state.interaction.preferences)
                                 |> List.distinct
                                 |> String.concat " / "
@@ -1512,7 +1562,7 @@ module TerminalClient =
                                                           (fun () -> act ClientAction.OpenAttention)
                                                   TerminalTheme.line
                                                       [ TerminalTheme.secondary palette (backKeys + " back") ] ]
-                                            |> Ui.region "panel" ])
+                                            |> Ui.region FocusRegion.Panel.key ])
                                    |> Ui.key "file-browser"
                                    |> Ui.fill) ]
                         | Some panel ->
@@ -1552,9 +1602,9 @@ module TerminalClient =
                             Background = palette.Background }
                     |> Ui.bind (fun bindings ->
                         TerminalKeys.configureNavigation state.interaction.preferences bindings
-                        bindAction bindings "panel.dismiss" escape
+                        bindAction bindings KeyActionId.PanelDismiss escape
 
-                        bindAction bindings "composer.interrupt" (fun () ->
+                        bindAction bindings KeyActionId.ComposerInterrupt (fun () ->
                             if not (dismissInteraction ()) && executionActive () then
                                 act ClientAction.Interrupt)
 
@@ -1562,7 +1612,7 @@ module TerminalClient =
                             let visible =
                                 app
                                 |> Option.map (fun value -> value.Targets |> List.map _.Region |> Set.ofList)
-                                |> Option.defaultValue (set [ "composer" ])
+                                |> Option.defaultValue (set [ FocusRegion.Composer.key ])
 
                             let regions =
                                 if
@@ -1573,40 +1623,41 @@ module TerminalClient =
                                             || TerminalLayout.isInline panel.name
                                         ))
                                 then
-                                    [ "panel" ]
+                                    [ FocusRegion.Panel ]
                                 else
-                                    [ "conversation"; "reader"; "settings"; "panel"; "composer" ]
-                                    |> List.filter visible.Contains
+                                    [ FocusRegion.Conversation
+                                      FocusRegion.Reader
+                                      FocusRegion.Settings
+                                      FocusRegion.Panel
+                                      FocusRegion.Composer ]
+                                    |> List.filter (fun region -> visible.Contains region.key)
 
                             let focused =
                                 app
                                 |> Option.bind _.FocusedRegion
+                                |> Option.map FocusRegion.ofKey
                                 |> Option.defaultValue (focusOrigin state).region
 
                             if not regions.IsEmpty then
                                 let index = regions |> List.tryFindIndex ((=) focused) |> Option.defaultValue 0
                                 focus regions[(index + direction + regions.Length) % regions.Length]
 
-                        bindAction bindings "application.next-region" (move 1)
-                        bindAction bindings "application.previous-region" (move -1)
+                        bindAction bindings KeyActionId.ApplicationNextRegion (move 1)
+                        bindAction bindings KeyActionId.ApplicationPreviousRegion (move -1)
 
-                        bindAction bindings "application.actions" (fun () ->
-                            let focused = app |> Option.bind _.FocusedRegion |> Option.defaultValue ""
+                        bindAction bindings KeyActionId.ApplicationActions (fun () ->
+                            let focused = app |> Option.bind _.FocusedRegion |> Option.map FocusRegion.ofKey
 
-                            if focused = "conversation" && reader.FocusedEntryId.IsSome then
+                            if focused = Some FocusRegion.Conversation && reader.FocusedEntryId.IsSome then
                                 context reader.FocusedEntryId.Value
-                            elif focused = "reader" then
-                                act (ClientAction.OpenPanel "reader-actions")
+                            elif focused = Some FocusRegion.Reader then
+                                act (ClientAction.OpenPanel PanelKind.ReaderActions)
                             else
                                 openCommands ())
 
                         for command in ClientCommands.forState snapshot do
-                            match command.slash with
-                            | Some slash ->
-                                let name = slash.TrimStart('/')
-                                let action = command.action
-                                bindAction bindings ("application." + name) (fun () -> act action)
-                            | None -> ()))
+                            command.binding
+                            |> Option.iter (fun key -> bindAction bindings key (fun () -> act command.action))))
 
             let mutable failure: exn option = None
 
@@ -1656,7 +1707,7 @@ module TerminalClient =
                 fun target ->
                     target
                     |> Option.iter (fun target ->
-                        ui.Post(fun () -> act (ClientAction.ReadingRegionChanged target.Region)))
+                        ui.Post(fun () -> act (ClientAction.ReadingRegionChanged(FocusRegion.ofKey target.Region))))
 
             use _resizeSubscription = device.Resized.Subscribe(fun _ -> lock gate reconcile)
             reconcile ()

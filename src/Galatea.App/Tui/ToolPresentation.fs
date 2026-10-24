@@ -1,5 +1,7 @@
 namespace Galatea.Tui
 
+open Galatea.Protocol
+
 open System
 open System.Text
 open System.Text.Encodings.Web
@@ -26,18 +28,18 @@ module ToolPresentation =
     let private hideDuplicateReadReference (item: ClientItem) =
         match item.parts with
         | metadataPart :: referencePart :: _ when
-            metadataPart.kind = "text"
-            && referencePart.kind = "reference"
+            metadataPart.kind = ContentPartKind.Text
+            && referencePart.kind = ContentPartKind.Reference
             && (metadataPart.digest |> Option.defaultValue "") = ""
             && (referencePart.digest |> Option.defaultValue "") <> ""
-            && item.availability <> Some "chunked"
-            && item.availability <> Some "provisional"
-            && item.availability <> Some "unavailable"
+            && item.availability <> Some ContentAvailability.Chunked
+            && item.availability <> Some ContentAvailability.Provisional
+            && item.availability <> Some ContentAvailability.Unavailable
             ->
             match metadataPart.text with
             | Some raw ->
                 try
-                    let displayed = item.fullText.TryFind "part:0" |> Option.defaultValue raw
+                    let displayed = item.fullText.TryFind(RecordField.Part 0) |> Option.defaultValue raw
 
                     use document = JsonDocument.Parse displayed
                     let metadata = document.RootElement
@@ -69,7 +71,7 @@ module ToolPresentation =
             let kind = part.kind
 
             let preview =
-                item.fullText.TryFind(sprintf "part:%d" index)
+                item.fullText.TryFind(RecordField.Part index)
                 |> Option.defaultValue (
                     let exact = part.text |> Option.defaultValue ""
 
@@ -81,7 +83,7 @@ module ToolPresentation =
 
             if index = 1 && hideReadReference then
                 ""
-            elif kind = "text" then
+            elif kind = ContentPartKind.Text then
                 if preview <> "" then
                     renderText index preview
                 elif (part.digest |> Option.defaultValue "") <> "" then
@@ -541,7 +543,7 @@ module ToolPresentation =
     /// The ordinary transcript uses only the latest output projection.
     let detailProjection (tool: string) (call: ClientItem) (records: ClientItem list) : ToolDetailsProjection =
         let rawArguments =
-            call.fullText.TryFind "arguments"
+            call.fullText.TryFind RecordField.Arguments
             |> Option.orElse call.arguments
             |> Option.orElseWith (fun () -> records |> List.tryPick _.arguments)
 
@@ -580,14 +582,20 @@ module ToolPresentation =
             |> Option.iter (fun rawOutput -> sections.Add("## Result\n\n" + output target rawOutput))
 
         for record in records do
-            let identity = record.record |> Option.defaultValue record.id
-            let state = if record.state = "" then "unknown" else record.state
+            let identity =
+                record.record |> Option.map _.value |> Option.defaultValue "unavailable"
+
+            let state =
+                if record.state = ItemState.None then
+                    ItemState.Unknown
+                else
+                    record.state
 
             let heading =
-                if record.kind = "observation" then
+                if record.kind = ItemKind.Observation then
                     "CallObservation"
                 else
-                    "Diagnostic · " + record.kind
+                    "Diagnostic · " + record.kind.key
 
             sections.Add(
                 "## "
@@ -595,32 +603,37 @@ module ToolPresentation =
                 + " · record position "
                 + (record.recordPosition |> Option.map string |> Option.defaultValue "unknown")
                 + "\n\nState: "
-                + state
+                + state.key
                 + "\n\nSource identity:\n\n"
                 + literal identity
             )
 
-            let retained = record.fullText.TryFind "text" |> Option.defaultValue record.text
+            let retained =
+                record.fullText.TryFind RecordField.Text |> Option.defaultValue record.text
 
             if retained <> "" && record.arguments <> Some retained then
                 sections.Add(
                     "Retained output:\n\n"
-                    + (if record.kind = "observation" then
+                    + (if record.kind = ItemKind.Observation then
                            output target retained
                        else
                            literal retained)
                 )
-            elif state = "failed" || state = "blocked" then
+            elif state = ItemState.Failed || state = ItemState.Blocked then
                 sections.Add("The record failed without retained output.")
-            elif state = "waiting" || state = "unknown" || state = "indeterminate" then
+            elif
+                state = ItemState.Waiting
+                || state = ItemState.Unknown
+                || state = ItemState.Indeterminate
+            then
                 sections.Add("No output is available yet; the outcome remains unresolved.")
             else
                 sections.Add("No output was retained.")
 
             match record.availability with
-            | Some "chunked" when record.fullText.TryFind "text" |> Option.isNone ->
+            | Some ContentAvailability.Chunked when record.fullText.TryFind RecordField.Text |> Option.isNone ->
                 sections.Add("Partial output · load the exact retained text to inspect the full result.")
-            | Some "unavailable" -> sections.Add("Retained output is unavailable.")
+            | Some ContentAvailability.Unavailable -> sections.Add("Retained output is unavailable.")
             | _ -> ()
 
             for index, part in List.indexed record.parts do
@@ -628,8 +641,8 @@ module ToolPresentation =
                 let media = part.media_type |> Option.defaultValue ""
                 let size = part.byte_length |> Option.defaultValue 0L
 
-                if kind = "text" then
-                    let field = sprintf "part:%d" index
+                if kind = ContentPartKind.Text then
+                    let field = RecordField.Part index
 
                     let preview =
                         record.fullText.TryFind field
@@ -637,7 +650,9 @@ module ToolPresentation =
 
                     sections.Add(sprintf "Part %d · text\n\n%s" (index + 1) (literal preview))
                 else
-                    sections.Add(sprintf "Retained content part %d · %s · %s · %d bytes." (index + 1) kind media size)
+                    sections.Add(
+                        sprintf "Retained content part %d · %s · %s · %d bytes." (index + 1) kind.key media size
+                    )
 
                     record.contentSlices.TryFind index
                     |> Option.iter (fun slice ->

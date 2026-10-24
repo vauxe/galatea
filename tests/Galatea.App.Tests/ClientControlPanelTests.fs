@@ -12,11 +12,11 @@ open Galatea.App.TerminalInteractionTests
 
 let private goal =
     { revision = 7L
-      state = "waiting"
+      state = GoalRunState.Waiting
       objective = "Ship the report"
 
       reason = "Waiting for approval"
-      evidence = [ "report-record" ] }
+      evidence = [ RecordId.create "report-record" ] }
 
 let private session id parent =
     { session = id
@@ -24,7 +24,7 @@ let private session id parent =
       title = Some "Report"
       preview = ""
       parent = parent
-      state = "idle"
+      state = SessionRunState.Idle
       goal = Some goal
       binding =
         { model = "fixture"
@@ -50,7 +50,7 @@ let private session id parent =
 let private call state =
     { session = "root"
       call = "approval-call"
-      target = "check"
+      target = (CallTargetView.Tool "check")
       state = state
       sequence = 10L
 
@@ -72,12 +72,17 @@ let private initial panelName =
                     session = Some selected.session
                     workdir = selected.binding.workdir }
             )
-        panel =
-            Some
-                { name = panelName
+        activePanel = Some 1L
+        viewSequence = 1L
+        panels =
+            created.panels.Add(
+                1L,
+                { owner = created.selected
+                  name = panelName
                   request = None
                   data = None
-                  notice = None } }
+                  notice = None }
+            ) }
 
 let private inspectSized columns lines state verify =
     let mutable current = state
@@ -113,11 +118,18 @@ let private inspectSized columns lines state verify =
                 let displayed =
                     if current.panel.IsNone && current.workView = ClientWorkView.Settings then
                         { current with
-                            panel = Some current.settings }
+                            activePanel = Some current.settingsView }
                     else
                         current
 
-                panels.Render(displayed, width = columns, height = lines))
+                let reader =
+                    if displayed.panel.IsNone && displayed.workView = ClientWorkView.Conversation then
+                        ClientState.readerPanel displayed
+                        |> Option.map (fun panel -> { panel with name = PanelKind.Reader })
+                    else
+                        None
+
+                panels.Render(displayed, ?panel = reader, width = columns, height = lines))
             cancellation.Token
 
     invalidate <- app.Invalidate
@@ -157,11 +169,11 @@ let tests =
               "unit"
               [ testCase "a stopped Session keeps Resume available"
                 <| fun _ ->
-                    let state = initial "resume"
+                    let state = initial PanelKind.Resume
 
                     let stopped =
                         { state.sessions["root"] with
-                            state = "stopped"
+                            state = SessionRunState.Stopped
                             goal = None }
 
                     let state =
@@ -169,11 +181,11 @@ let tests =
                             sessions = state.sessions.Add("root", stopped) }
 
                     Expect.isNone
-                        (CommandAvailability.reason state (ClientAction.OpenPanel "resume"))
+                        (CommandAvailability.reason state (ClientAction.OpenPanel PanelKind.Resume))
                         "stopping differs from idle"
                 testCase "Preferences key editor stages changes without altering the composer"
                 <| fun _ ->
-                    let initialState = initial "preferences"
+                    let initialState = initial PanelKind.Preferences
                     let composer = TextEditor "unsent draft"
                     let completion = CommandCompletion()
                     let history = [| "older draft" |], 0
@@ -185,10 +197,18 @@ let tests =
                             workView = ClientWorkView.Settings
                             interaction =
                                 { initialState.interaction with
-                                    editors = initialState.interaction.editors.Add("draft:message", composer)
-                                    completions = initialState.interaction.completions.Add("draft:message", completion)
+                                    editors =
+                                        initialState.interaction.editors.Add((EditorKey.Message "draft"), composer)
+                                    completions =
+                                        initialState.interaction.completions.Add(
+                                            (EditorKey.Message "draft"),
+                                            completion
+                                        )
                                     historyPositions =
-                                        initialState.interaction.historyPositions.Add("draft:message", history) } }
+                                        initialState.interaction.historyPositions.Add(
+                                            (EditorKey.Message "draft"),
+                                            history
+                                        ) } }
 
                     inspectSized 110 72 state (fun presentation token _ _ snapshot ->
                         shown presentation token "Key bindings (comma-separated keys)"
@@ -207,7 +227,7 @@ let tests =
                         Expect.isTrue
                             (SpinWait.SpinUntil(
                                 (fun () ->
-                                    (fst (snapshot ())).interaction.editors.TryFind "$preferences.keys"
+                                    (fst (snapshot ())).interaction.editors.TryFind EditorKey.PreferenceKeys
                                     |> Option.exists (fun editor -> editor.Text = "F9")),
                                 TimeSpan.FromSeconds 2.
                             ))
@@ -237,7 +257,7 @@ let tests =
                                     let current, _ = snapshot ()
 
                                     current.interaction.preferenceAction = secondAction
-                                    && (current.interaction.editors.TryFind "$preferences.keys"
+                                    && (current.interaction.editors.TryFind EditorKey.PreferenceKeys
                                         |> Option.exists (fun editor -> editor.Text = ""))),
                                 TimeSpan.FromSeconds 2.
                             ))
@@ -260,21 +280,24 @@ let tests =
                             "effective keys stay unchanged"
 
                         Expect.isTrue
-                            (obj.ReferenceEquals(current.interaction.editors["draft:message"], composer))
+                            (obj.ReferenceEquals(current.interaction.editors[(EditorKey.Message "draft")], composer))
                             "composer editor is untouched"
 
                         Expect.isTrue
-                            (obj.ReferenceEquals(current.interaction.completions["draft:message"], completion))
+                            (obj.ReferenceEquals(
+                                current.interaction.completions[(EditorKey.Message "draft")],
+                                completion
+                            ))
                             "composer completion is untouched"
 
                         Expect.equal
-                            current.interaction.historyPositions["draft:message"]
+                            current.interaction.historyPositions[(EditorKey.Message "draft")]
                             history
                             "history is untouched")
 
                 testCase "waiting goal is presented as Session attention"
                 <| fun _ ->
-                    let state = initial "sessions"
+                    let state = initial PanelKind.Sessions
 
                     let entry =
                         JsonSerializer.SerializeToElement
@@ -296,7 +319,7 @@ let tests =
 
                 testCase "Goal shows recorded definition and preserves a prefilled edit"
                 <| fun _ ->
-                    inspect (initial "goal") (fun presentation token act _ _ ->
+                    inspect (initial PanelKind.Goal) (fun presentation token act _ _ ->
                         shown presentation token "Ship the report"
                         shown presentation token "Observations"
                         shown presentation token "Waiting for approval"
@@ -307,12 +330,14 @@ let tests =
                 testCase "Goal apply submits the complete definition and reviews a changed revision"
                 <| fun _ ->
                     let editing, _ =
-                        ClientState.update (ClientEvent.Act ClientAction.BeginGoalEdit) (initial "goal")
+                        (ClientTransition.update 120 40)
+                            (ClientEvent.Act ClientAction.BeginGoalEdit)
+                            (initial PanelKind.Goal)
 
                     let model = ClientState.panelModel editing
 
                     Expect.equal
-                        model.fieldDrafts[("draft", "goal", "", "Objective")]
+                        model.fields[PanelField.GoalObjective].Text
                         goal.objective
                         "the edit begins with the current objective"
 
@@ -333,16 +358,16 @@ let tests =
                                 ) }
 
                     let review, held =
-                        ClientState.update (ClientEvent.Act ClientAction.ApplyGoalEdit) changed
+                        (ClientTransition.update 120 40) (ClientEvent.Act ClientAction.ApplyGoalEdit) changed
 
                     Expect.isEmpty held "first apply after a live revision change only requests review"
                     Expect.isTrue ((ClientState.panelModel review).goalEdit.NeedsReview(Some 8L)) "review is explicit"
 
                     let reviewed, _ =
-                        ClientState.update (ClientEvent.Act ClientAction.ReviewGoalEdit) review
+                        (ClientTransition.update 120 40) (ClientEvent.Act ClientAction.ReviewGoalEdit) review
 
                     let _, effects =
-                        ClientState.update (ClientEvent.Act ClientAction.ApplyGoalEdit) reviewed
+                        (ClientTransition.update 120 40) (ClientEvent.Act ClientAction.ApplyGoalEdit) reviewed
 
                     let payload =
                         effects
@@ -357,7 +382,7 @@ let tests =
 
                 testCase "child Budget names the shared owner and has no child mutation"
                 <| fun _ ->
-                    let state = initial "budget"
+                    let state = initial PanelKind.Budget
                     let child = session "child" (Some "root")
 
                     let state =
@@ -380,7 +405,7 @@ let tests =
                 <| fun _ ->
                     let entry: CapabilityEntry =
                         { id = "tool:file.read"
-                          kind = "tool"
+                          kind = CapabilityKind.Tool
                           name = "file.read"
                           description = "Read a file"
                           source = Some "built-in"
@@ -391,7 +416,7 @@ let tests =
                           reason = Some "Scope denied"
                           shortened = false }
 
-                    let state = initial "tools"
+                    let state = initial PanelKind.Tools
 
                     let state =
                         { state with
@@ -403,7 +428,7 @@ let tests =
                                         cursor = None
                                         version = "v1"
                                         sessionId = "root"
-                                        status = "ready"
+                                        status = CapabilityStatus.Ready
                                         notice = None } ] }
 
                     inspect state (fun presentation token _ _ _ ->
@@ -413,15 +438,17 @@ let tests =
 
                 testCase "a pending panel response does not move the controls below the title"
                 <| fun _ ->
-                    let settled = initial "settings"
+                    let settled = initial PanelKind.Settings
 
                     let pending =
                         { settled with
-                            panel =
-                                settled.panel
-                                |> Option.map (fun panel ->
-                                    { panel with
-                                        request = Some "settings-get" }) }
+                            panels =
+                                settled.panels
+                                |> Map.change
+                                    settled.activePanel.Value
+                                    (Option.map (fun panel ->
+                                        { panel with
+                                            request = Some "settings-get" })) }
 
                     inspect pending (fun presentation token _ replace _ ->
                         shown presentation token "Loading"
@@ -434,9 +461,181 @@ let tests =
                         replace settled
                         absent presentation token "Loading"
                         Expect.equal (tabRow ()) loadingY "the response leaves each control in place")
+                testCase "setup and settings share field text, cursor and undo without staging cursor movement"
+                <| fun () ->
+                    let state =
+                        initial PanelKind.Setup
+                        |> ClientPanels.update 1L (fun panel ->
+                            { panel with
+                                data = Some(ClientPanelData.Settings SettingsFixtures.defaults) })
+
+                    inspectSized 110 50 state (fun presentation token act _ snapshot ->
+                        shown presentation token "model:"
+                        click presentation "setup:entry:model"
+                        presentation.Push "\u001b[H"
+
+                        let focused () =
+                            let state, _ = snapshot ()
+                            (ClientState.panelModel state).fields.TryFind(PanelField.Default SettingField.Model)
+
+                        Expect.isTrue
+                            (SpinWait.SpinUntil(
+                                (fun () -> focused () |> Option.exists (fun editor -> editor.Cursor = 0)),
+                                2000
+                            ))
+                            "cursor moved"
+
+                        let before, _ = snapshot ()
+
+                        Expect.isNone
+                            (ClientState.panelModel before).defaultsDraft
+                            "focus and cursor movement stage no write"
+
+                        presentation.Push "next-"
+                        shown presentation token "next-echo"
+                        let edited, _ = snapshot ()
+
+                        let field =
+                            (ClientState.panelModel edited).fields[PanelField.Default SettingField.Model]
+
+                        Expect.equal
+                            (ClientState.panelModel edited).defaultValues
+                            (Map.ofList [ SettingField.Model, "next-echo" ])
+                            "only edited text is submitted"
+
+                        act ClientAction.OpenSettings
+
+                        act (
+                            ClientAction.UpdatePanel(
+                                "draft",
+                                TerminalPanelAction.SetSettingsScope SettingsScope.Defaults
+                            )
+                        )
+
+                        act (
+                            ClientAction.UpdatePanel(
+                                "draft",
+                                TerminalPanelAction.SelectDefaultField(SettingField.Model, "server", "later")
+                            )
+                        )
+
+                        shown presentation token "next-echo"
+                        let selected, _ = snapshot ()
+
+                        let returned =
+                            (ClientState.panelModel selected).fields[PanelField.Default SettingField.Model]
+
+                        Expect.equal returned.Cursor field.Cursor "switching editors preserves cursor"
+                        Expect.equal (returned.Undo()).Text "echo" "undo retains the original edit history"
+
+                        Expect.equal
+                            (ClientState.panelModel selected).defaultsDraft.Value.version
+                            SettingsFixtures.defaults.version
+                            "switching does not rebase edits")
+
+                testCase "model choices keep Session scope after editing defaults"
+                <| fun () ->
+                    let state = initial PanelKind.Model
+
+                    let state =
+                        { state with
+                            panelModels =
+                                Map.ofList
+                                    [ "draft",
+                                      { TerminalPanelModel.empty with
+                                          settingsScope = SettingsScope.Defaults } ] }
+
+                    inspect state (fun presentation token _ _ snapshot ->
+                        shown presentation token "Model:"
+                        click presentation "model:entry:Model"
+                        presentation.Push "\u001b[Hnew-"
+                        shown presentation token "new-"
+                        click presentation "model:button:Use in this Session"
+
+                        let submitted () =
+                            let _, effects = snapshot ()
+
+                            effects
+                            |> List.tryPick (function
+                                | ClientEffect.Send(Request.Control(_, ControlRequest.Bind(_, binding))) ->
+                                    binding.model
+                                | _ -> None)
+
+                        Expect.isTrue
+                            (SpinWait.SpinUntil((fun () -> submitted().IsSome), 2000))
+                            "Apply sends the visible edited model"
+
+                        Expect.isTrue
+                            (submitted().Value.StartsWith("new-", StringComparison.Ordinal))
+                            "the prior defaults scope cannot hide the candidate")
+
+                testCase "reader actions submit the byte offset belonging to the displayed file"
+                <| fun () ->
+                    for file, offset in [ "/report/a.txt", 2L; "/report/b.txt", 5L ] do
+                        let state = initial PanelKind.ReaderActions
+
+                        let page =
+                            { path = file
+                              version = "v1"
+                              text = Some "0123456789"
+                              rangeStart = 0L
+                              rangeEnd = 10L
+                              totalBytes = 10L
+                              comparison = None
+                              mediaType = Some "text/plain"
+                              lineStart = Some 1L }
+
+                        let reader =
+                            { kind = PanelKind.Files
+                              path = file
+                              request = None
+                              data = Some(ClientPanelData.WorkspaceText page)
+                              notice = None }
+
+                        let model =
+                            { TerminalPanelModel.empty with
+                                fields =
+                                    Map.ofList
+                                        [ PanelField.ByteOffset "/report/a.txt", TextEditor "2"
+                                          PanelField.ByteOffset "/report/b.txt", TextEditor "5" ] }
+
+                        let view =
+                            { state.conversations["draft"] with
+                                reader = Some reader
+                                readerVisible = true }
+
+                        let state =
+                            { state with
+                                panelModels = Map.ofList [ "draft", model ]
+                                conversations = state.conversations.Add("draft", view) }
+
+                        inspectSized 110 50 state (fun presentation token _ _ snapshot ->
+                            shown presentation token "Go to byte"
+                            click presentation "reader-actions:button:Go"
+
+                            let submitted =
+                                SpinWait.SpinUntil(
+                                    (fun () ->
+                                        let _, effects = snapshot ()
+
+                                        effects
+                                        |> List.exists (function
+                                            | ClientEffect.Send(Request.Workspace(_,
+                                                                                  { action = WorkspaceAction.Preview(path,
+                                                                                                                     PreviewPosition.Offset position,
+                                                                                                                     _) })) ->
+                                                path = file && position = offset
+                                            | _ -> false)),
+                                    TimeSpan.FromSeconds 2.
+                                )
+
+                            Expect.isTrue
+                                submitted
+                                "navigation uses the displayed file and its independent draft offset")
+
                 testCase "settings and connection setup submit the reviewed draft version"
                 <| fun _ ->
-                    for panelName, buttonName in [ "settings", "Apply"; "setup", "Save defaults" ] do
+                    for panelName, buttonName in [ PanelKind.Settings, "Apply"; PanelKind.Setup, "Save defaults" ] do
                         let state = initial panelName
 
                         let settings =
@@ -445,24 +644,26 @@ let tests =
 
                         let model =
                             { TerminalPanelModel.empty with
-                                settingsScope = "Defaults" }
+                                settingsScope = SettingsScope.Defaults }
                             |> TerminalPanelModel.update (
-                                TerminalPanelAction.SelectDefaultField("model", "my-edit", "v1")
+                                TerminalPanelAction.SelectDefaultField(SettingField.Model, "my-edit", "v1")
                             )
 
                         let state =
                             { state with
-                                panel =
-                                    state.panel
-                                    |> Option.map (fun panel ->
-                                        { panel with
-                                            data = Some(ClientPanelData.Settings settings) })
+                                panels =
+                                    state.panels
+                                    |> Map.change
+                                        state.activePanel.Value
+                                        (Option.map (fun panel ->
+                                            { panel with
+                                                data = Some(ClientPanelData.Settings settings) }))
                                 panelModels = Map.ofList [ "draft", model ] }
 
                         inspectSized 110 50 state (fun presentation token _ _ snapshot ->
                             shown presentation token "Saved model: echo"
                             shown presentation token buttonName
-                            click presentation (panelName + ":button:" + buttonName)
+                            click presentation (panelName.key + ":button:" + buttonName)
 
                             let submitted =
                                 SpinWait.SpinUntil(
@@ -493,11 +694,11 @@ let tests =
                             shown presentation token "Saving defaults. New edits remain in the draft."
 
                             Expect.isNone
-                                (presentation.Bounds(panelName + ":button:" + buttonName))
+                                (presentation.Bounds(panelName.key + ":button:" + buttonName))
                                 "the form shows its pending save instead of another save button")
                 testCase "Tools Edit access opens current Session settings and Apply binds this Session"
                 <| fun _ ->
-                    let state = initial "tools"
+                    let state = initial PanelKind.Tools
 
                     let state =
                         { state with
@@ -505,7 +706,7 @@ let tests =
                                 Map.ofList
                                     [ "draft",
                                       { TerminalPanelModel.empty with
-                                          settingsScope = "Defaults" } ] }
+                                          settingsScope = SettingsScope.Defaults } ] }
 
                     inspect state (fun presentation token act _ snapshot ->
                         shown presentation token "Edit access"
@@ -513,16 +714,16 @@ let tests =
                         shown presentation token "Current Session. Changes are refused"
 
                         let opened, _ = snapshot ()
-                        Expect.equal (ClientState.panelModel opened).settingsScope "Session" "scope is reset"
+
+                        Expect.equal
+                            (ClientState.panelModel opened).settingsScope
+                            SettingsScope.Session
+                            "scope is reset"
 
                         act (
                             ClientAction.UpdatePanel(
                                 "draft",
-                                TerminalPanelAction.SelectSessionField(
-                                    ("draft", "settings", "Session", "read_scope"),
-                                    "read_scope",
-                                    "/report\n/shared"
-                                )
+                                TerminalPanelAction.SelectSessionField(SettingField.ReadScope, "/report\n/shared")
                             )
                         )
 
@@ -566,10 +767,10 @@ let tests =
                 testCase "Archived Session panels show unavailable details and request exact metadata"
                 <| fun _ ->
                     for panelName, unavailableText, falseClaim in
-                        [ "status", "Session details are unavailable", "Local conversation draft"
-                          "goal", "Goal information is unavailable", "No goal is recorded"
-                          "budget", "Budget information is unavailable", "local draft"
-                          "tools", "Session tool binding is unavailable", "Local conversation draft" ] do
+                        [ PanelKind.Status, "Session details are unavailable", "Local conversation draft"
+                          PanelKind.Goal, "Goal information is unavailable", "No goal is recorded"
+                          PanelKind.Budget, "Budget information is unavailable", "local draft"
+                          PanelKind.Tools, "Session tool binding is unavailable", "Local conversation draft" ] do
                         let archived =
                             { initial panelName with
                                 sessions = Map.empty }
@@ -578,7 +779,7 @@ let tests =
                             shown presentation token unavailableText
                             absent presentation token falseClaim
                             shown presentation token "Refresh Session details"
-                            click presentation (panelName + ":button:Refresh Session details")
+                            click presentation (panelName.key + ":button:Refresh Session details")
 
                             let requested =
                                 SpinWait.SpinUntil(
@@ -593,7 +794,7 @@ let tests =
                                     TimeSpan.FromSeconds 2.
                                 )
 
-                            Expect.isTrue requested (panelName + " refreshes exact archived metadata"))
+                            Expect.isTrue requested (panelName.key + " refreshes exact archived metadata"))
 
                 testCase "Notice offers return to the retained newer editor after restore"
                 <| fun _ ->
@@ -602,9 +803,9 @@ let tests =
                           text = "failed message"
                           references = []
                           editor = TextEditor("failed message")
-                          admission = "rejected" }
+                          admission = AdmissionState.Refused }
 
-                    let state = initial "notice"
+                    let state = initial PanelKind.Notice
 
                     let state =
                         { state with
@@ -616,7 +817,8 @@ let tests =
                                         references = [] } ]
                             interaction =
                                 { state.interaction with
-                                    editors = state.interaction.editors.Add("draft:message", recovered.editor) } }
+                                    editors =
+                                        state.interaction.editors.Add((EditorKey.Message "draft"), recovered.editor) } }
 
                     inspect state (fun presentation token _ _ snapshot ->
                         shown presentation token "Return to newer draft"
@@ -626,7 +828,7 @@ let tests =
                         let returned, _ = snapshot ()
 
                         Expect.equal
-                            returned.interaction.editors["draft:message"].Text
+                            returned.interaction.editors[(EditorKey.Message "draft")].Text
                             "newer message"
                             "return restores editor")
 
@@ -637,10 +839,10 @@ let tests =
                           text = "already accepted"
                           references = []
                           editor = TextEditor("already accepted")
-                          admission = "accepted" }
+                          admission = AdmissionState.Accepted }
 
                     let state =
-                        { initial "notice" with
+                        { initial PanelKind.Notice with
                             recoveredDrafts = Map.ofList [ "request-1", recovered ] }
 
                     inspect state (fun presentation token _ _ _ ->
@@ -662,7 +864,7 @@ let tests =
                                last_activity = 1
                                binding = {| workdir = "/report" |} |}
 
-                    let state = initial "sessions"
+                    let state = initial PanelKind.Sessions
 
                     let state =
                         { state with
@@ -671,7 +873,12 @@ let tests =
                                 Map.ofList
                                     [ "draft",
                                       { TerminalPanelModel.empty with
-                                          sessionRows = Map.ofList [ "root", QueryResponseFixtures.entry row ]
+                                          browserData =
+                                              Map.ofList
+                                                  [ PanelKind.Sessions,
+                                                    ClientPanelData.Sessions
+                                                        { entries = [ QueryResponseFixtures.entry row ]
+                                                          cursor = None } ]
                                           focusedSessionId = Some "root" } ] }
 
                     inspect state (fun presentation token _ _ snapshot ->
@@ -680,7 +887,7 @@ let tests =
                         shown presentation token "Session details are loading"
 
                         let opened, effects = snapshot ()
-                        Expect.equal opened.panel.Value.name "status" "known attention leads to Status source"
+                        Expect.equal opened.panel.Value.name PanelKind.Status "known attention leads to Status source"
 
                         Expect.isTrue
                             (effects
@@ -692,7 +899,7 @@ let tests =
 
                 testCase "unknown outcomes remain inspectable without result replacement controls"
                 <| fun _ ->
-                    let state = initial "call"
+                    let state = initial PanelKind.Call
 
                     let model =
                         { TerminalPanelModel.empty with
@@ -700,7 +907,7 @@ let tests =
 
                     let state =
                         { state with
-                            calls = Map.ofList [ "approval-call", call "blocked" ]
+                            calls = Map.ofList [ "approval-call", call CallRunState.Blocked ]
                             panelModels = Map.ofList [ "draft", model ] }
 
                     inspect state (fun presentation token _ replace _ ->
@@ -709,13 +916,13 @@ let tests =
 
                         replace
                             { state with
-                                calls = Map.ofList [ "approval-call", call "completed" ] }
+                                calls = Map.ofList [ "approval-call", call (CallRunState.Other "completed") ] }
 
                         absent presentation token "Mark failed")
 
                 testCase "Call source remains actionable when only the Session blocker ID is cached"
                 <| fun _ ->
-                    let state = initial "call"
+                    let state = initial PanelKind.Call
                     let selected = state.sessions["root"]
 
                     let state =

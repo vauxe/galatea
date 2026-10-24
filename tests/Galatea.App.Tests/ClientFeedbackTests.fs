@@ -6,16 +6,17 @@ open Galatea.Protocol
 open Galatea.Tui
 
 let private act action state =
-    ClientState.update (ClientEvent.Act action) state |> fst
+    (ClientTransition.update 120 40) (ClientEvent.Act action) state |> fst
 
 let private event notification state =
-    ClientState.update (ClientEvent.Received notification) state |> fst
+    (ClientTransition.update 120 40) (ClientEvent.Received notification) state
+    |> fst
 
 let private query text state =
     let action =
         WorkspaceResponseFixtures.query WorkspaceOperation.Search [ "query", JsonFixture.value text ] state
 
-    let state, effects = ClientState.update (ClientEvent.Act action) state
+    let state, effects = (ClientTransition.update 120 40) (ClientEvent.Act action) state
 
     let id =
         effects
@@ -33,7 +34,7 @@ let private capture id state =
             [ "path", JsonFixture.value "file"
               "workdir", JsonFixture.value (absolutePath "/project") ]
 
-    act (ClientAction.SendRequest("capture", request)) state
+    act (ClientAction.SendRequest request) state
 
 let private captured id token state =
     let payload =
@@ -52,7 +53,36 @@ let tests =
         "client feedback"
         [ testList
               "unit"
-              [ testCase "session diagnostics retain independent owners across wire delivery"
+              [ testCase "typed feedback operations remain independent across conversation names"
+                <| fun () ->
+                    let first =
+                        ClientState.create "/project" "a:b"
+                        |> act (ClientAction.ValidationFailed(ClientOperation.Notice, "first"))
+
+                    let second =
+                        { first with
+                            selected = "a"
+                            conversations = first.conversations.Add("a", first.conversations["a:b"]) }
+
+                    let second =
+                        second |> act (ClientAction.ValidationFailed(ClientOperation.Notice, "second"))
+
+                    Expect.equal
+                        second.feedback.conditions.Count
+                        2
+                        "independent owners cannot collide through string concatenation"
+
+                    let resolved =
+                        ClientFeedback.resolve (FeedbackOwner.Local("a", ClientOperation.Notice)) second.feedback
+
+                    Expect.equal resolved.conditions.Count 1 "resolving one leaves the other failure"
+
+                    Expect.equal
+                        resolved.conditions[FeedbackOwner.Local("a:b", ClientOperation.Notice)].text
+                        "first"
+                        "the original failure survives"
+
+                testCase "session diagnostics retain independent owners across wire delivery"
                 <| fun () ->
                     let initial = ClientState.create (absolutePath "/project") "B"
                     let view = ClientState.conversation initial
@@ -66,12 +96,17 @@ let tests =
 
                     let ready =
                         { ready with
-                            panel =
-                                Some
-                                    { name = "status"
-                                      request = None
-                                      data = None
-                                      notice = Some "existing panel note" } }
+                            activePanel = Some 1L
+                            viewSequence = 1L
+                            panels =
+                                Map.ofList
+                                    [ 0L, ready.settings
+                                      1L,
+                                      { owner = ready.selected
+                                        name = PanelKind.Status
+                                        request = None
+                                        data = None
+                                        notice = Some "existing panel note" } ] }
 
                     let receive session text state =
                         let wire =
@@ -98,25 +133,29 @@ let tests =
                     Expect.equal warned.feedback.conditions.Count 3 "independent failures do not overwrite each other"
 
                     Expect.equal
-                        warned.feedback.conditions["server:a"].target
+                        warned.feedback.conditions[FeedbackOwner.Server(Some "a")].target
                         (Some "draft-a")
                         "Session identity resolves its local view"
 
                     Expect.equal
-                        warned.feedback.conditions["server:b"].target
+                        warned.feedback.conditions[FeedbackOwner.Server(Some "b")].target
                         (Some "B")
                         "the second Session retains its own failure"
 
-                    Expect.isNone warned.feedback.conditions["server"].target "global failures remain global"
+                    Expect.isNone
+                        warned.feedback.conditions[FeedbackOwner.Server None].target
+                        "global failures remain global"
 
                     Expect.equal
-                        warned.feedback.conditions["server:a"].text
+                        warned.feedback.conditions[FeedbackOwner.Server(Some "a")].text
                         "A cannot prepare its context"
                         "later failures preserve the first diagnostic"
 
                 testCase "clipboard completion retains its owner and retry clears only its failure"
                 <| fun () ->
-                    let update change state = ClientState.update change state |> fst
+                    let update change state =
+                        (ClientTransition.update 120 40) change state |> fst
+
                     let initial = ClientState.create (absolutePath "/project") "A"
                     let started = initial |> update (ClientEvent.ClipboardStarted("one", "A", None))
 
@@ -124,7 +163,13 @@ let tests =
                         { started with
                             selected = "B"
                             conversations = started.conversations.Add("B", started.conversations["A"])
-                            feedback = ClientFeedback.report "unrelated" "other" (Some "B") "keep this" started.feedback }
+                            feedback =
+                                ClientFeedback.report
+                                    (FeedbackOwner.Local("test", ClientOperation.Notice))
+                                    "other"
+                                    (Some "B")
+                                    "keep this"
+                                    started.feedback }
 
                     let failed =
                         switched
@@ -133,7 +178,7 @@ let tests =
                     Expect.equal failed.selected "B" "completion does not navigate"
 
                     Expect.equal
-                        failed.feedback.conditions["local:A:copy"].target
+                        failed.feedback.conditions[FeedbackOwner.Local("A", ClientOperation.Copy)].target
                         (Some "A")
                         "failure belongs to initiating view"
 
@@ -148,17 +193,19 @@ let tests =
                         "stale completion cannot retire retry"
 
                     Expect.isFalse
-                        (stale.feedback.conditions.ContainsKey "local:A:copy")
+                        (stale.feedback.conditions.ContainsKey(FeedbackOwner.Local("A", ClientOperation.Copy)))
                         "retry clears prior copy failure"
 
                     let succeeded = stale |> update (ClientEvent.ClipboardFinished("two", "A", Ok()))
                     Expect.isNone succeeded.interaction.clipboardPending "matching completion retires operation"
 
                     Expect.isFalse
-                        (succeeded.feedback.conditions.ContainsKey "local:A:copy")
+                        (succeeded.feedback.conditions.ContainsKey(FeedbackOwner.Local("A", ClientOperation.Copy)))
                         "successful retry has no stale failure"
 
-                    Expect.isTrue (succeeded.feedback.conditions.ContainsKey "unrelated") "unrelated feedback survives"
+                    Expect.isTrue
+                        (succeeded.feedback.conditions.ContainsKey(FeedbackOwner.Local("test", ClientOperation.Notice)))
+                        "unrelated feedback survives"
 
                 testCase "local validation retry preserves unrelated failures"
                 <| fun () ->
@@ -166,18 +213,72 @@ let tests =
 
                     let failed =
                         initial
-                        |> act (ClientAction.ValidationFailed("binding", "Choose a model"))
-                        |> act (ClientAction.ValidationFailed("budget", "Enter a number"))
+                        |> act (ClientAction.ValidationFailed(ClientOperation.Binding, "Choose a model"))
+                        |> act (ClientAction.ValidationFailed(ClientOperation.Budget, "Enter a number"))
 
                     let retried = failed |> act (ClientAction.SetBinding(None, Some "fixture", None))
 
                     Expect.isFalse
-                        (retried.feedback.conditions.ContainsKey "local:main:binding")
+                        (retried.feedback.conditions.ContainsKey(FeedbackOwner.Local("main", ClientOperation.Binding)))
                         "matching action retires its validation"
 
                     Expect.isTrue
-                        (retried.feedback.conditions.ContainsKey "local:main:budget")
+                        (retried.feedback.conditions.ContainsKey(FeedbackOwner.Local("main", ClientOperation.Budget)))
                         "another action retains its failure"
+
+                testCase "history and workspace searches cannot supersede each other"
+                <| fun () ->
+                    let history =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> act (
+                            ClientAction.QueryHistory(
+                                PendingPurpose.Search,
+                                { session = "s"
+                                  view =
+                                    HistoryReadView.Conversation
+                                        { ConversationQuery.empty with
+                                            query = Some "history" } }
+                            )
+                        )
+
+                    let historyId = history.pending |> Map.keys |> Seq.exactlyOne
+                    let pending, workspaceId = query "file" history
+                    Expect.isTrue pending.pending[historyId].current "workspace search cannot supersede history search"
+                    Expect.isTrue pending.pending[workspaceId].current "workspace search is independently current"
+
+                    let failed =
+                        pending
+                        |> event (
+                            Notification.Problem
+                                { id = Some historyId
+                                  session = None
+                                  text = "history failed" }
+                        )
+                        |> event (
+                            Notification.Problem
+                                { id = Some workspaceId
+                                  session = None
+                                  text = "workspace failed" }
+                        )
+
+                    Expect.equal failed.feedback.conditions.Count 2 "both failures retain distinct semantic owners"
+                    let retried, retryId = query "another file" failed
+
+                    let failedAgain =
+                        retried
+                        |> event (
+                            Notification.Problem
+                                { id = Some retryId
+                                  session = None
+                                  text = "workspace failed again" }
+                        )
+
+                    Expect.equal failedAgain.feedback.conditions.Count 2 "a retry replaces only its own failure"
+
+                    Expect.isTrue
+                        (failedAgain.feedback.conditions
+                         |> Map.exists (fun _ condition -> condition.text = "history failed"))
+                        "workspace retry preserves history feedback"
 
                 testCase "parallel directory requests retain independent failures"
                 <| fun () ->
@@ -191,7 +292,7 @@ let tests =
                                 [ "path", JsonFixture.value path
                                   "workdir", JsonFixture.value (absolutePath "/project") ]
 
-                        act (ClientAction.SendRequest("list", request)) state
+                        act (ClientAction.SendRequest request) state
 
                     let pending = initial |> request "first" "a" |> request "second" "b"
 
@@ -231,9 +332,11 @@ let tests =
                         |> event (Notification.HistoryLimit(Some 120L))
 
                     let disconnected =
-                        ClientState.update (ClientEvent.Disconnected "offline") warned |> fst
+                        (ClientTransition.update 120 40) (ClientEvent.Disconnected "offline") warned
+                        |> fst
 
-                    let reconnected = ClientState.update ClientEvent.Reconnected disconnected |> fst
+                    let reconnected =
+                        (ClientTransition.update 120 40) ClientEvent.Reconnected disconnected |> fst
 
                     let failed =
                         event
@@ -246,7 +349,7 @@ let tests =
                     let synced = event (Notification.HistoryLimit None) failed
 
                     Expect.isFalse
-                        (synced.feedback.conditions.ContainsKey "history_limit")
+                        (synced.feedback.conditions.ContainsKey FeedbackOwner.HistoryLimit)
                         "snapshot resolves missed recovery"
 
                     Expect.stringContains
@@ -310,7 +413,7 @@ let tests =
                                   "path", JsonFixture.value path
                                   "expected_version", JsonFixture.value (WorkspaceResponseFixtures.digest "content") ]
 
-                        act (ClientAction.SendRequest("capture", request)) state
+                        act (ClientAction.SendRequest request) state
 
                     let requested =
                         ClientState.create (absolutePath "/project") "main"
@@ -351,7 +454,7 @@ let tests =
                                   "source", source
                                   "workdir", JsonFixture.value (absolutePath "/project") ]
 
-                        act (ClientAction.SendRequest("capture", request)) state
+                        act (ClientAction.SendRequest request) state
 
                     let textFailed = retried |> captureText "c" "v1" false |> captured "c" ""
                     Expect.equal textFailed.feedback.conditions.Count 2 "text source has independent feedback"
@@ -391,7 +494,9 @@ let tests =
                     Expect.stringContains emptyTitle.notice.Value "Enter a Session title" "empty title is rejected"
 
                     let requested, effects =
-                        ClientState.update (ClientEvent.Act(ClientAction.RenameSession "Title")) emptyTitle
+                        (ClientTransition.update 120 40)
+                            (ClientEvent.Act(ClientAction.RenameSession "Title"))
+                            emptyTitle
 
                     let id =
                         effects
@@ -412,7 +517,8 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "main"
 
                     let offline =
-                        ClientState.update (ClientEvent.Disconnected "wire lost") initial |> fst
+                        (ClientTransition.update 120 40) (ClientEvent.Disconnected "wire lost") initial
+                        |> fst
 
                     let copied = act (ClientAction.Progress "Copied.") offline
                     Expect.equal copied.notice offline.notice "unresolved failure wins over success"
@@ -420,10 +526,12 @@ let tests =
                     let dismissed = act ClientAction.DismissNotice copied
                     Expect.isNone dismissed.notice "dismissal hides announcement"
                     Expect.stringContains (ClientState.noticeDetails dismissed) "wire lost" "dismissal retains source"
-                    let reconnected = ClientState.update ClientEvent.Reconnected dismissed |> fst
+
+                    let reconnected =
+                        (ClientTransition.update 120 40) ClientEvent.Reconnected dismissed |> fst
 
                     Expect.isFalse
-                        (reconnected.feedback.conditions.ContainsKey "connection")
+                        (reconnected.feedback.conditions.ContainsKey FeedbackOwner.Connection)
                         "reconnect resolves condition"
 
                 testCase "obsolete query failures and successes cannot replace a newer failure"
@@ -533,7 +641,8 @@ let tests =
                         "active query is tracked"
 
                     let offline =
-                        ClientState.update (ClientEvent.Disconnected "wire lost") requested |> fst
+                        (ClientTransition.update 120 40) (ClientEvent.Disconnected "wire lost") requested
+                        |> fst
 
                     Expect.isEmpty offline.pending "query no longer awaits a reply"
 
@@ -541,17 +650,34 @@ let tests =
                 <| fun _ ->
                     let first =
                         ClientFeedback.empty
-                        |> ClientFeedback.report "source" "op1" (Some "main") "blocked"
+                        |> ClientFeedback.report
+                            (FeedbackOwner.Local("test", ClientOperation.Notice))
+                            "op1"
+                            (Some "main")
+                            "blocked"
 
                     let first = ClientFeedback.select "main" first
                     let dismissed = ClientFeedback.dismiss first
 
                     let repeat =
-                        ClientFeedback.report "source" "op1" (Some "main") "still blocked" dismissed
+                        ClientFeedback.report
+                            (FeedbackOwner.Local("test", ClientOperation.Notice))
+                            "op1"
+                            (Some "main")
+                            "still blocked"
+                            dismissed
 
                     let selected = ClientFeedback.select "main" repeat
                     Expect.isNone selected.notice "same condition remains dismissed"
-                    let next = ClientFeedback.report "source" "op2" (Some "main") "blocked again" repeat
+
+                    let next =
+                        ClientFeedback.report
+                            (FeedbackOwner.Local("test", ClientOperation.Notice))
+                            "op2"
+                            (Some "main")
+                            "blocked again"
+                            repeat
+
                     let selected = ClientFeedback.select "main" next
                     Expect.equal selected.notice (Some "blocked again") "new operation may announce a failure"
 
@@ -573,7 +699,9 @@ let tests =
                     let secondId = second.interaction.preferencesPending.Value
 
                     let late =
-                        ClientState.update (ClientEvent.PreferencesSaved(firstId, Error "old error")) second
+                        (ClientTransition.update 120 40)
+                            (ClientEvent.PreferencesSaved(firstId, Error "old error"))
+                            second
                         |> fst
 
                     Expect.equal
@@ -584,7 +712,9 @@ let tests =
                     Expect.isEmpty late.feedback.conditions "obsolete save failure is not announced"
 
                     let failed =
-                        ClientState.update (ClientEvent.PreferencesSaved(secondId, Error "disk full")) late
+                        (ClientTransition.update 120 40)
+                            (ClientEvent.PreferencesSaved(secondId, Error "disk full"))
+                            late
                         |> fst
 
                     Expect.equal
@@ -600,7 +730,7 @@ let tests =
                     let retry = failed |> act (ClientAction.ChangePreferences(light, true))
 
                     let doneState =
-                        ClientState.update
+                        (ClientTransition.update 120 40)
                             (ClientEvent.PreferencesSaved(retry.interaction.preferencesPending.Value, Ok()))
                             retry
                         |> fst
