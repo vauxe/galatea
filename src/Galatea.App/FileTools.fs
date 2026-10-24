@@ -228,7 +228,7 @@ module internal FileTools =
 
             { declaration = declaration
               isAvailable = fun session -> name <> "apply_patch" || ToolAdapter.writable session.binding
-              resourceKey = ((fun _ _ -> Ok None))
+              resources = ((fun _ _ -> Ok(CallResources.execution None)))
 
               execute =
                 fun context call cancellation ->

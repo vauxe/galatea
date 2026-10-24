@@ -16,7 +16,7 @@ type ModelAdapter =
 type ToolAdapter =
     { declaration: ToolDeclaration
       isAvailable: Session -> bool
-      resourceKey: CallId -> ToolRequest -> Result<string option, string>
+      resources: CallId -> ToolRequest -> Result<CallResources, string>
       execute: OperationContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<ToolOutput>> }
 
 type ToolPublicationPolicy =
@@ -80,9 +80,9 @@ module ToolAdapter =
                 invalidOp "This tool catalog requires a discovery adapter."
         | None -> declarations
 
-    let resourceKey id call adapter =
+    let resources id call adapter =
         try
-            adapter.resourceKey id call
+            adapter.resources id call
         with
         | :? StoreFailure -> reraise ()
         | failure -> Error("Tool resource could not be determined: " + failure.Message)
@@ -285,7 +285,7 @@ type Execution
     let goalTool =
         { declaration = GoalTool.declaration
           isAvailable = fun _ -> true
-          resourceKey = fun _ _ -> Ok(None)
+          resources = fun _ _ -> Ok(CallResources.execution None)
 
           execute =
             fun _ _ _ ->
@@ -397,10 +397,10 @@ type Execution
                 if (store.Controls session |> require).ended then
                     closedChildResources.TryRemove session |> ignore
 
-    let toolResourceKey id (call: ToolRequest) =
+    let toolResources id (call: ToolRequest) =
         match Map.tryFind call.name tools with
         | None -> Error "Tool adapter is unavailable."
-        | Some adapter -> ToolAdapter.resourceKey id call adapter
+        | Some adapter -> ToolAdapter.resources id call adapter
 
     let context (call: Call) (observation: CallObservation) emit =
         let (Instant now) = settings.clock ()
@@ -670,7 +670,7 @@ type Execution
                   replies = [] }
             | ModelPurpose.Respond, CallOutcome.Returned response ->
                 let completed, admitted, replies =
-                    store.CommitTurn(settings.contentLimits, observation.id, response, toolResourceKey, at)
+                    store.CommitTurn(settings.contentLimits, observation.id, response, toolResources, at)
                     |> require
 
                 { observation = completed
@@ -839,9 +839,10 @@ type Execution
         |> Seq.forall (fun (other, work) ->
             work.IsCompleted
             || (other.id <> call.id
-                && (call.exclusionKey.IsNone || call.exclusionKey <> other.exclusionKey)))
+                && (call.resources.exclusionKey.IsNone
+                    || call.resources.exclusionKey <> other.resources.exclusionKey)))
 
-    let hasCapacity target =
+    let hasCapacity target resources =
         let occupied =
             seq {
                 yield! running.Values |> Seq.map _.call
@@ -850,11 +851,11 @@ type Execution
                     physical.Values
                     |> Seq.choose (fun (call, work) -> if work.IsCompleted then None else Some call)
             }
-            |> Seq.filter (fun call -> InvocationCapacity.consumesSlot call.target)
+            |> Seq.filter (fun call -> call.resources.consumesSlot)
             |> Seq.distinctBy _.id
             |> Seq.toArray
 
-        (not (InvocationCapacity.consumesSlot target)
+        (not (resources.consumesSlot)
          || occupied.Length < settings.limits.maxRunningCalls)
         && (target <> CallTarget.Model
             || (occupied
@@ -940,7 +941,7 @@ type Execution
         store.ReadyTools(sessionId)
         |> require
         |> List.exists (fun call ->
-            if hasCapacity call.target && physicallyEligible call then
+            if hasCapacity call.target call.resources && physicallyEligible call then
                 store.StartToolForDispatch(call.id, settings.clock ())
                 |> fun claimed -> launch sessionId startTool claimed cancellation
             else
@@ -1088,7 +1089,7 @@ type Execution
         if
             activeModel
             || modelStillRunning
-            || not (hasCapacity CallTarget.Model)
+            || not (hasCapacity CallTarget.Model (CallResources.execution None))
             || (store.HasUnobservedToolResults sessionId |> require)
         then
             false

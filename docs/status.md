@@ -17,6 +17,7 @@ Validation evidence and remaining limits appear below.
 |---|---|
 | Invocation identity | One CallId associates request, start, result, usage, history, and stream. There is no Attempt identity or retry lifecycle. |
 | Session loop | Model requests start directly. Tools share bounded capacity and preserve native result pairing across parallel completion. |
+| Invocation resources | Adapters declare slot use and exclusion keys at admission. Saved requirements drive storage and physical-task capacity checks. |
 | Child communication | `start`, `send`, `followup`, `status`, `wait`, and `cancel` use Session IDs. Local messages enter inboxes directly. |
 | Child reuse | Completion leaves the child open. Each accepted task reserves its final notification; later tasks use a new admission boundary. |
 | Child Goals | Follow-up messages and revision-checked Goal changes commit atomically. Waiting rejects unread messages and resumes on eligible notifications. |
@@ -26,6 +27,7 @@ Validation evidence and remaining limits appear below.
 | MCP | Optional setup failures remain visible as unavailable capabilities. Only explicit `required` mounts block startup. |
 | Backup | Available shell evidence and unknown outcomes can be archived after excluding local writers. Restore creates no live shell authority. |
 | History interface | Typed conversation pages, record text, and content slices carry an explicit view and retain request correlation. |
+| Client requests | Actions construct typed workspace, settings, and history requests directly. Settings text validation belongs to the transition. |
 
 ### Decisions and gaps
 
@@ -41,6 +43,8 @@ These numbers identify formats, not development iterations.
 Published incompatible formats require distinct numbers.
 
 The store uses schema format 1 and validates its exact structure.
+The current structure includes saved invocation resources and the `calls.consumes_slot` column.
+Earlier development stores without that structure are incompatible.
 No automatic migration or importer is provided.
 An incompatible store is rejected without rewriting or deleting it.
 Retain the matching build for old history; select a fresh data directory for the new format.
@@ -96,6 +100,18 @@ The verification section records test scope; outstanding acceptance remains expl
 - History, settings, workspace results, Session lists, and capability pages use shared typed records.
   Protocol decoding validates replies before client state changes; rename receipts match their requested Session.
 - Panel names remain local routing keys.
+- Typed requests replace the generic JSON request-construction path.
+  Default settings and connection setup share versioned drafts; refreshes preserve their reviewed version, and save receipts preserve newer edits.
+  Connection setup reads current settings on each open. Current and covered panels receive correlated read results through the same path.
+  Settings refresh replaces the active view's request; covered same-name instances retain their own requests.
+  A client admits one pending configuration write across conversations, preserving its receipt and any newer edits.
+  Successful writes update every retained configuration view and retire outstanding editor reads, preventing stale values and obsolete refresh errors.
+  Failed writes preserve independent reads and report their own failure.
+  Default and Session field selections have separate owners.
+  Other panel interaction state still combines drafts and selection maps.
+- Protocol errors carry text and correlation identities, without stable machine-readable error codes.
+- Direct and HTTP clients share operations. The TUI remains part of App; separately packaged clients and generated cross-language contracts are unimplemented.
+- No framework replacement benchmark or language migration has been completed. Separate packaging and framework replacement remain conditional design options.
 - Frame preparation commits focus, scroll position, and reader geometry under the terminal lock.
   This view-state commit runs no transition or effect; policy-changing focus events follow the frame, as the design requires.
 - User `!` commands require the documented Linux [process-owner capabilities](sandbox.md#host-side-adapters). The Windows detached-process path compiles but has no acceptance. macOS is unsupported.
@@ -128,13 +144,28 @@ This table records current limits within that scope.
 
 ## Verification
 
-On 2026-10-24, the final `check` run passed: 1,073 tests passed, one was ignored, and none failed or errored.
+On 2026-10-25, the final `check` run passed: 1,099 tests passed, one was ignored, and none failed or errored.
 The run included locked restore, dependency audit, formatting, analyzers, build, unit, integration, and e2e checks.
+
+Resource regressions cover stored subscriptions, full execution capacity, and configured tool aliases.
+Alias regressions cover all delegation operations, captured and current grants, cancellation, and original Call identity.
+Storage-failure regressions verify fatal propagation and transaction rollback across sibling tool admissions.
+
+Client regressions cover typed capture validation, preserved drafts, and bounded file-link line numbers.
+Configuration regressions cover concurrent edits, explicit clearing, in-flight draft changes, originating-conversation ownership, and both settings forms.
+They also cover reopening setup, covered read and save replies, panel-scoped supersession, and Session-editor preservation after default save or discard.
+Nested same-name views retain independent reads. Real-file tests verify repeated saves produce one write and preserve its successful receipt.
+Save admission tests cover other conversations, newer drafts, failures, and disconnect without automatic resend.
+
+Save-confirmation tests cover returning editors, overlapping refresh failures, both response orders, and subsequent explicit refresh.
+They also verify preserved drafts across conversations and independent reads of running defaults.
+Successful save confirmation resolves earlier editor-read errors even after their panels close.
 
 Fresh reviews without conversation history compared Runtime and App paths with local Codex and Pi sources.
 Reported defects received fixes and regression coverage, including MCP startup cancellation, diagnostic ownership, clipboard completion, and reader selection.
 
-The code refactor is complete within the implemented scope above. External-environment and human acceptance remain separate.
+The changes above do not complete every design recommendation. Remaining architecture work and conditional options are listed above.
+External-environment and human acceptance remain separate.
 These reviews and tests remain bounded by the acceptance limits below.
 
 [AGENTS.md](../AGENTS.md) defines the build and test targets.

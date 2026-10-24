@@ -1420,6 +1420,23 @@ Keep focused fields and errors visible. Hidden or read-only controls are not Tab
 stops. Nested choices return to their field. Unapplied values retain their
 original scope across navigation and resize.
 
+Default settings and connection setup share edited fields within the originating conversation.
+Save submits only those fields. An empty optional field clears its saved value.
+When the configuration version changes, show the current saved values beside the retained edits.
+The user can explicitly keep edits against that version or discard them.
+Saving never clears edits made while waiting for the response.
+
+While a configuration save is pending, show its progress instead of another save button.
+Repeated activation does not send another write, including from another conversation in the same client.
+The response confirms or rejects that save; new edits remain available for later submission.
+
+Opening connection setup reads current saved settings. It does not reuse the startup snapshot.
+Refresh saved settings rereads configuration without changing the draft's reviewed version.
+Successful saves update visible and covered configuration panels, including panels opened from another conversation.
+Outstanding editor refreshes finish with that confirmed snapshot; their late results cannot replace it or report obsolete failures.
+Refresh after confirmation reads configuration again.
+Saving or discarding default edits leaves the Session editor open with its text unchanged.
+
 `/model` is a short choice for the current Session or unsent conversation. Show
 model and supported reasoning effort together, with current, candidate, and
 saved default distinguished. Supplied descriptions and unavailable reasons are

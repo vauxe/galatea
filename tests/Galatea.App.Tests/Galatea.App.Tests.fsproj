@@ -10,6 +10,7 @@
     <Compile Include="..\TerminalSupport\TestTerminalDevice.fs"><Link>TestTerminalDevice.fs</Link></Compile>
     <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
     <Compile Include="TestPaths.fs" />
+    <Compile Include="JsonFixture.fs" />
     <Compile Include="SettingsFixtures.fs" />
     <Compile Include="QueryResponseFixtures.fs" />
     <Compile Include="HistoryResponseFixtures.fs" />

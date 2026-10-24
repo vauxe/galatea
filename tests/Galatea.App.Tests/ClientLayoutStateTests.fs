@@ -16,7 +16,7 @@ let private sentId effects =
         | _ -> None)
 
 let private workspace operation path state =
-    ClientState.query operation (Request.operationName operation) [ "path", ClientJson.value path ] state
+    WorkspaceResponseFixtures.query operation [ "path", JsonFixture.value path ] state
 
 let private reply kind id data state =
     let notification =
@@ -99,9 +99,7 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "first"
 
                     let requested, effects =
-                        act
-                            (workspace (RequestOperation.Workspace WorkspaceOperation.Preview) "src/One.fs" initial)
-                            initial
+                        act (workspace WorkspaceOperation.Preview "src/One.fs" initial) initial
 
                     let firstId = sentId effects
 
@@ -134,17 +132,13 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "first"
 
                     let first, firstEffects =
-                        act
-                            (workspace (RequestOperation.Workspace WorkspaceOperation.Preview) "src/One.fs" initial)
-                            initial
+                        act (workspace WorkspaceOperation.Preview "src/One.fs" initial) initial
 
                     let firstId = sentId firstEffects
                     let second, _ = act (ClientAction.NewSession "second") first
 
                     let second, secondEffects =
-                        act
-                            (workspace (RequestOperation.Workspace WorkspaceOperation.Preview) "src/Two.fs" second)
-                            second
+                        act (workspace WorkspaceOperation.Preview "src/Two.fs" second) second
 
                     let secondId = sentId secondEffects
 
@@ -186,12 +180,10 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "first"
 
                     let first, firstEffects =
-                        act
-                            (workspace (RequestOperation.Workspace WorkspaceOperation.Preview) "src/One.fs" initial)
-                            initial
+                        act (workspace WorkspaceOperation.Preview "src/One.fs" initial) initial
 
                     let second, secondEffects =
-                        act (workspace (RequestOperation.Workspace WorkspaceOperation.Preview) "src/Two.fs" first) first
+                        act (workspace WorkspaceOperation.Preview "src/Two.fs" first) first
 
                     let failed, _ =
                         ClientState.update
@@ -215,9 +207,7 @@ let tests =
                     let opened, _ = act (ClientAction.OpenPanel "reference") initial
 
                     let preview, effects =
-                        act
-                            (workspace (RequestOperation.Workspace WorkspaceOperation.Preview) "src/One.fs" opened)
-                            opened
+                        act (workspace WorkspaceOperation.Preview "src/One.fs" opened) opened
 
                     let id = sentId effects
 
@@ -267,16 +257,14 @@ let tests =
                         reply "settings" (sentId getEffects) (json {| version = "old" |}) opened
 
                     let apply =
-                        ClientState.query
-                            (RequestOperation.Settings SettingsOperation.SetDefaults)
-                            "set_defaults"
-                            [ "expected_version", ClientJson.value "old"
-                              "values", ClientJson.objectValue [ "model", ClientJson.value "new" ] ]
-                            loaded
+                        ClientAction.QuerySettings(
+                            SettingsRequest.SetDefaults("old", [ SettingEdit.Model(Some "new") ])
+                        )
 
                     let applying, applyEffects = act apply loaded
                     let applyId = sentId applyEffects
-                    Expect.equal applying.settings.request (Some applyId) "settings owns the save request"
+                    Expect.isTrue (applying.pending.ContainsKey applyId) "the pending operation owns the save"
+                    Expect.isNone applying.settings.request "saving does not replace the settings read"
 
                     let saved = reply "settings" applyId (json {| version = "new" |}) applying
 
@@ -290,6 +278,7 @@ let tests =
                     Expect.isSome saved.settings.notice "save is confirmed"
 
                     let retrying, retryEffects = act apply saved
+                    Expect.isNone retrying.settings.notice "another save clears the previous confirmation"
 
                     let failed, _ =
                         ClientState.update
@@ -302,7 +291,8 @@ let tests =
                             retrying
 
                     Expect.isNone failed.settings.request "failure clears pending marker"
-                    Expect.equal failed.settings.notice (Some "conflict") "failure stays visible in settings"
+                    Expect.isFalse (failed.pending.ContainsKey(sentId retryEffects)) "failure finishes the write"
+                    Expect.equal failed.notice (Some "conflict") "the write failure stays visible"
 
                     Expect.equal
                         (failed.settings.data
@@ -315,10 +305,9 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "first"
 
                     let request =
-                        ClientState.query
-                            (RequestOperation.Workspace WorkspaceOperation.Capture)
-                            "capture"
-                            [ "path", ClientJson.value "src/One.fs" ]
+                        WorkspaceResponseFixtures.query
+                            WorkspaceOperation.Capture
+                            [ "path", JsonFixture.value "src/One.fs" ]
                             initial
 
                     let first, effects = act request initial

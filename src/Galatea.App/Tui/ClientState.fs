@@ -76,7 +76,12 @@ module ClientState =
         | ClientAction.ReturnNewerDraft _
         | ClientAction.CopyRecovered _ -> Some "recovery"
         | ClientAction.LoadContentPart _ -> Some "content_bytes"
-        | ClientAction.CreateRequest(_, operation, _)
+        | ClientAction.QueryWorkspace request ->
+            Some(WorkspaceAction.operation request.action |> WorkspaceOperation.name)
+        | ClientAction.QueryConfiguration -> Some "configuration"
+        | ClientAction.ApplyDefaults -> Some "set_defaults"
+        | ClientAction.QuerySettings request -> Some(SettingsRequest.operation request |> SettingsOperation.name)
+        | ClientAction.QueryHistory(operation, _)
         | ClientAction.SendRequest(operation, _) -> Some operation
         | _ -> None
 
@@ -179,7 +184,7 @@ module ClientState =
           shellInputs = Map.empty
           recordProgress = Map.empty
           pendingCopy = None
-          configuration = None
+          conversationDefaults = None
           capabilities = Map.empty
           workView = ClientWorkView.Conversation
           settings =
@@ -196,7 +201,7 @@ module ClientState =
 
     let private draft state workdir =
         let model, effort =
-            match state.configuration with
+            match state.conversationDefaults with
             | Some settings ->
                 match settings.project with
                 | Some project when project.workdir = workdir -> Some project.model, project.reasoning_effort
@@ -233,25 +238,25 @@ module ClientState =
             |> Seq.map snd
             |> Seq.tryFind (fun s -> s.selector = state.selected)
 
-    let targetFields state =
-        match (conversation state).session with
-        | Some id -> [ "session_id", ClientJson.value id ]
-        | None -> [ "workdir", ClientJson.value (conversation state).workdir ]
-
     let private nonempty text =
         if String.IsNullOrEmpty text then None else Some text
 
-    let query request operation fields state =
-        let target =
-            if Request.isSettings request then
-                []
-            else
-                targetFields state
+    let workspace action state =
+        let view = conversation state
 
-        ClientAction.CreateRequest(request, operation, target @ fields)
+        ClientAction.QueryWorkspace
+            { target =
+                match view.session with
+                | Some id -> WorkspaceTarget.Session id
+                | None -> WorkspaceTarget.Directory view.workdir
+              action = action }
 
-    let queryConfiguration () =
-        ClientAction.CreateRequest((RequestOperation.Settings SettingsOperation.Get), "configuration", [])
+    let queryHistory operation query state =
+        ClientAction.QueryHistory(
+            operation,
+            { session = (conversation state).session |> Option.defaultValue ""
+              view = HistoryReadView.Conversation query }
+        )
 
     let private currentDefaults (pending: PendingRequest) state =
         pending.current
@@ -292,7 +297,10 @@ module ClientState =
                         owner + ":message", editor.Version, start, ending - start))
                 |> PendingPurpose.Capture
             else
-                PendingPurpose.Operation operation
+                match request with
+                | Request.Settings(_, SettingsRequest.Get _) when operation = "get" ->
+                    PendingPurpose.SettingsRead(state.panel |> Option.map _.name |> Option.defaultValue "settings")
+                | _ -> PendingPurpose.Operation operation
 
         sendAs target purpose request state
 
@@ -343,6 +351,8 @@ module ClientState =
 
             let next =
                 match request, operation with
+                | Request.Settings(_, SettingsRequest.SetDefaults _), _ ->
+                    ClientPanels.mapConfiguration (fun _ panel -> { panel with notice = None }) next
                 | Request.Workspace _, ("preview" | "git_diff") when
                     next.panel |> Option.exists (fun panel -> panel.name = "reference")
                     ->
@@ -379,7 +389,7 @@ module ClientState =
                                           data = previous |> Option.bind _.data
                                           notice = None } })
                         next
-                | Request.Settings _, ("get" | "set_defaults")
+                | Request.Settings _, "get"
                 | Request.Control _, "control" when next.workView = ClientWorkView.Settings && next.panel.IsNone ->
                     { next with
                         settings =
@@ -1083,7 +1093,7 @@ module ClientState =
                         panel = None
                         feedback = { state.feedback with transient = None } }
 
-                update (ClientEvent.Act(queryConfiguration ())) next
+                update (ClientEvent.Act(ClientAction.QueryConfiguration)) next
             | ClientAction.SelectSession id ->
                 let key = keyFor id state
 
@@ -1186,7 +1196,8 @@ module ClientState =
                 let requested =
                     match name with
                     | "sessions" -> Some(ClientAction.QuerySessions(sessionQuery model))
-                    | "model" -> Some(query (RequestOperation.Settings SettingsOperation.Get) "get" [] next)
+                    | "model"
+                    | "setup" -> Some(ClientAction.QuerySettings(SettingsRequest.Get None))
                     | "files" ->
                         let model = browser |> Option.defaultValue TerminalPanelModel.empty
 
@@ -1197,11 +1208,14 @@ module ClientState =
                                 | _ -> false)
                         then
                             Some(
-                                query
-                                    (RequestOperation.Workspace WorkspaceOperation.Search)
-                                    "search"
-                                    [ "path", ClientJson.value model.fileSearchDirectory
-                                      "query", ClientJson.value model.fileSearch ]
+                                workspace
+                                    (WorkspaceAction.Search(
+                                        model.fileSearchDirectory,
+                                        model.fileSearch,
+                                        WorkspaceSearchMode.Paths,
+                                        None,
+                                        50
+                                    ))
                                     next
                             )
                         else
@@ -1211,15 +1225,8 @@ module ClientState =
                                 else
                                     model.directoryRoot
 
-                            Some(
-                                query
-                                    (RequestOperation.Workspace WorkspaceOperation.List)
-                                    "list"
-                                    [ "path", ClientJson.value root ]
-                                    next
-                            )
-                    | "changes" ->
-                        Some(query (RequestOperation.Workspace WorkspaceOperation.GitStatus) "git_status" [] next)
+                            Some(workspace (WorkspaceAction.List(root, None, 128, false)) next)
+                    | "changes" -> Some(workspace (WorkspaceAction.GitStatus(".", None, 50)) next)
                     | "tools" -> None
                     | _ -> None
 
@@ -1278,10 +1285,10 @@ module ClientState =
                     let loading, emitted =
                         update
                             (ClientEvent.Act(
-                                query
-                                    RequestOperation.History
+                                queryHistory
                                     "detail"
-                                    [ "view", ClientJson.value "conversation"; "record", ClientJson.value callId ]
+                                    { ConversationQuery.empty with
+                                        record = Some callId }
                                     opened
                             ))
                             opened
@@ -1370,10 +1377,8 @@ module ClientState =
 
                     update
                         (ClientEvent.Act(
-                            query
-                                (RequestOperation.Workspace WorkspaceOperation.Search)
-                                "search"
-                                [ "path", ClientJson.value directory; "query", ClientJson.value queryText ]
+                            workspace
+                                (WorkspaceAction.Search(directory, queryText, WorkspaceSearchMode.Paths, None, 50))
                                 next
                         ))
                         next
@@ -1695,7 +1700,7 @@ module ClientState =
                         panel = None
                         settings = { state.settings with notice = None } }
 
-                update (ClientEvent.Act(query (RequestOperation.Settings SettingsOperation.Get) "get" [] next)) next
+                update (ClientEvent.Act(ClientAction.QuerySettings(SettingsRequest.Get None))) next
             | ClientAction.SendMessage(id, text) ->
                 beginMessage state.selected (conversation state).references id text false None state
             | ClientAction.SubmitDraft(id, target, editorKey, text, editorVersion, references) ->
@@ -1909,14 +1914,12 @@ module ClientState =
 
                         update
                             (ClientEvent.Act(
-                                ClientAction.CreateRequest(
-                                    (RequestOperation.Settings SettingsOperation.Capabilities),
-                                    "capabilities",
-                                    [ "session_id", ClientJson.value session
-                                      "query", ClientJson.value queryText
-                                      "page_size", ClientJson.integer 30L
-                                      if cursor.IsSome then
-                                          "cursor", ClientJson.value cursor.Value ]
+                                ClientAction.QuerySettings(
+                                    SettingsRequest.Capabilities
+                                        { session_id = session
+                                          query = queryText
+                                          page_size = 30
+                                          cursor = cursor }
                                 )
                             ))
                             next
@@ -2019,28 +2022,55 @@ module ClientState =
             | ClientAction.QuerySessions query ->
                 let id, next = requestId state
                 sendRequest "sessions" (Request.Sessions(id, query)) next
-            | ClientAction.CreateRequest(requestOperation, operation, fields) ->
+            | ClientAction.ApplyDefaults ->
+                let request =
+                    (panelModel state).defaultsDraft
+                    |> Option.map ConfigurationDraft.request
+                    |> Option.defaultValue (Error "No settings were supplied.")
+
+                match request with
+                | Ok request -> update (ClientEvent.Act(ClientAction.QuerySettings request)) state
+                | Error reason -> update (ClientEvent.Act(ClientAction.ValidationFailed("set_defaults", reason))) state
+            | ClientAction.QueryWorkspace request ->
+                let operation = WorkspaceAction.operation request.action |> WorkspaceOperation.name
+
+                let validation =
+                    try
+                        match request.action with
+                        | WorkspaceAction.CaptureText(_, source) -> CaptureSource.validate source
+                        | _ -> ()
+
+                        Ok()
+                    with :? InvalidOperationException as failure ->
+                        Error failure.Message
+
+                match validation with
+                | Error reason -> update (ClientEvent.Act(ClientAction.ValidationFailed(operation, reason))) state
+                | Ok() ->
+                    let id, next = requestId state
+                    sendRequest operation (Request.Workspace(id, request)) next
+            | ClientAction.QuerySettings request ->
                 let id, next = requestId state
 
-                let fields =
-                    if operation = "configuration" && (conversation state).session.IsNone then
-                        fields @ [ "workdir", ClientJson.value (conversation state).workdir ]
-                    else
-                        fields
+                sendRequest
+                    (SettingsRequest.operation request |> SettingsOperation.name)
+                    (Request.Settings(id, request))
+                    next
+            | ClientAction.QueryHistory(operation, request) ->
+                if String.IsNullOrWhiteSpace request.session then
+                    update
+                        (ClientEvent.Act(ClientAction.ValidationFailed(operation, "History reads require a Session.")))
+                        state
+                else
+                    let id, next = requestId state
+                    sendRequest operation (Request.ReadHistory(id, request)) next
+            | ClientAction.QueryConfiguration ->
+                let view = conversation state
+                let directory = if view.session.IsNone then Some view.workdir else None
 
-                try
-                    let request = Request.create id requestOperation fields
-                    update (ClientEvent.Act(ClientAction.SendRequest(operation, request))) next
-                with failure ->
-                    { next with
-                        feedback =
-                            ClientFeedback.report
-                                (localOwner next.selected operation)
-                                operation
-                                (Some next.selected)
-                                failure.Message
-                                next.feedback },
-                    []
+                let id, next = requestId state
+                sendRequest "configuration" (Request.Settings(id, SettingsRequest.Get directory)) next
+
             | ClientAction.SendRequest(operation, request) -> sendRequest operation request state
             | ClientAction.SendControl control ->
                 let id, next = requestId state
@@ -2094,11 +2124,10 @@ module ClientState =
                 | Some value when view.expanded.Contains id && value.kind = "tool" && value.call.IsSome ->
                     update
                         (ClientEvent.Act(
-                            query
-                                RequestOperation.History
+                            queryHistory
                                 "detail"
-                                [ "view", ClientJson.value "conversation"
-                                  "record", ClientJson.value value.call.Value ]
+                                { ConversationQuery.empty with
+                                    record = Some value.call.Value }
                                 next
                         ))
                         next
@@ -2131,7 +2160,7 @@ module ClientState =
                             state
 
                     if directoryChanged then
-                        update (ClientEvent.Act(queryConfiguration ())) next
+                        update (ClientEvent.Act(ClientAction.QueryConfiguration)) next
                     else
                         next, []
                 else if workdir.IsNone && model.IsNone && effort.IsNone then
@@ -2154,7 +2183,7 @@ module ClientState =
                                     effortChoice = BindingChoice.Inherited((draft state v.workdir).effort) })
                             state
 
-                    update (ClientEvent.Act(queryConfiguration ())) next
+                    update (ClientEvent.Act(ClientAction.QueryConfiguration)) next
                 else
                     update
                         (ClientEvent.Act(
@@ -3065,7 +3094,7 @@ module ClientState =
                         else
                             let configured =
                                 { next with
-                                    configuration = Some settings }
+                                    conversationDefaults = Some settings }
 
                             let next =
                                 change
@@ -3091,30 +3120,57 @@ module ClientState =
                                     else
                                         next.feedback },
                             []
+                    elif pending.operation = "set_defaults" then
+                        // The write confirms application-wide saved settings, independently of any view's read.
+                        let retired, remaining =
+                            next.pending
+                            |> Map.partition (fun _ pending ->
+                                match pending.purpose with
+                                | PendingPurpose.SettingsRead _ -> true
+                                | _ -> false)
+
+                        let feedback =
+                            (next.feedback, next.conversations)
+                            ||> Map.fold (fun feedback target _ ->
+                                (feedback, ClientPanels.configurationNames)
+                                ||> List.fold (fun feedback panel ->
+                                    ClientFeedback.resolve (ClientRequests.settingsReadOwner target panel) feedback))
+
+                        let next =
+                            ClientPanels.mapConfiguration
+                                (fun _ panel ->
+                                    { panel with
+                                        request =
+                                            panel.request |> Option.filter (fun id -> not (retired.ContainsKey id))
+                                        data = Some(ClientPanelData.Settings settings)
+                                        notice = Some "Defaults saved. Restart the backend to apply them." })
+                                next
+
+                        { next with
+                            pending = remaining
+                            feedback = feedback
+                            panelModels =
+                                next.panelModels
+                                |> Map.change pending.target (fun model ->
+                                    model
+                                    |> Option.map (fun model ->
+                                        match pending.request, model.defaultsDraft with
+                                        | Request.Settings(_, (SettingsRequest.SetDefaults _ as submitted)),
+                                          Some draft when ConfigurationDraft.request draft = Ok submitted ->
+                                            { model with defaultsDraft = None }
+                                        | _ -> model)) },
+                        []
                     else
                         let receive (panel: ClientPanel) =
                             if panel.request = Some id then
                                 { panel with
                                     request = None
                                     data = Some(ClientPanelData.Settings settings)
-                                    notice =
-                                        if pending.operation = "set_defaults" then
-                                            Some "Defaults saved. Restart the backend to apply them."
-                                        else
-                                            None }
+                                    notice = None }
                             else
                                 panel
 
-                        { next with
-                            settings = receive next.settings
-                            panel = next.panel |> Option.map receive
-                            panelModels =
-                                next.panelModels
-                                |> Map.change pending.target (fun model ->
-                                    Some
-                                        { defaultArg model TerminalPanelModel.empty with
-                                            settingsVersion = settings.version }) },
-                        []
+                        ClientPanels.map (fun _ panel -> receive panel) next, []
             | Notification.Workspace(id, reply) ->
                 match state.pending.TryFind id with
                 | None -> state, []

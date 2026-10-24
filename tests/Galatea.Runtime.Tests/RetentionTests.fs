@@ -84,7 +84,13 @@ let private turn (store: Store) binding session tools items =
         store.BeginModelStep(request store binding session tools, Instant 1L) |> ok
 
     let _, children, _ =
-        store.CommitTurn(limits, observation.id, response items, (fun _ _ -> Ok(None)), Instant 2L)
+        store.CommitTurn(
+            limits,
+            observation.id,
+            response items,
+            (fun _ _ -> Ok(CallResources.execution None)),
+            Instant 2L
+        )
         |> ok
 
     call, children

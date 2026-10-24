@@ -83,7 +83,7 @@ let private request (store: Store) session =
 let private commit (store: Store) session items =
     let _, observation = store.BeginModelStep(request store session, now ()) |> ok
 
-    store.CommitTurn(limits, observation.id, response items, (fun _ _ -> Ok(None)), now ())
+    store.CommitTurn(limits, observation.id, response items, (fun _ _ -> Ok(CallResources.execution None)), now ())
     |> ok
     |> (fun (_, calls, _) -> calls)
 
@@ -219,7 +219,7 @@ let tests =
                             let writer =
                                 { declaration = declaration "write"
                                   isAvailable = fun session -> ToolAdapter.writable session.binding
-                                  resourceKey = (fun _ _ -> Ok None)
+                                  resources = (fun _ _ -> Ok(CallResources.execution None))
 
                                   execute =
                                     fun context _ cancellation ->
@@ -317,7 +317,7 @@ let tests =
                         let merge =
                             { declaration = declaration "merge"
                               isAvailable = fun session -> ToolAdapter.writable session.binding
-                              resourceKey = (fun _ _ -> Ok None)
+                              resources = (fun _ _ -> Ok(CallResources.execution None))
 
                               execute =
                                 fun context _ _ ->
@@ -349,7 +349,7 @@ let tests =
                         let check =
                             { declaration = declaration "check"
                               isAvailable = fun _ -> true
-                              resourceKey = (fun _ _ -> Ok None)
+                              resources = (fun _ _ -> Ok(CallResources.execution None))
 
                               execute =
                                 fun _ _ _ ->

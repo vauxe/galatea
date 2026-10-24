@@ -43,33 +43,34 @@ let private temporary action =
 let private invoke store authority root reads writes raw =
     let body = request raw
 
-    match
-        RequestOperation.parse "workspace" (body.GetProperty("operation").GetString() |> Option.ofObj |> Option.get)
-    with
-    | RequestOperation.Workspace operation ->
-        let decoded =
-            try
-                Ok(WorkspaceAction.ofJson operation body)
-            with failure ->
-                Error failure.Message
+    let operation =
+        body.GetProperty("operation").GetString()
+        |> Option.ofObj
+        |> Option.get
+        |> WorkspaceOperation.parse
 
-        decoded
-        |> Result.bind (fun action ->
-            ClientWorkspace.handle limits store authority root reads writes action Threading.CancellationToken.None)
+    let decoded =
+        try
+            Ok(WorkspaceAction.ofJson operation body)
+        with failure ->
+            Error failure.Message
 
-        |> Result.map (fun reply ->
-            let reply =
-                match reply with
-                | WorkspaceReply.Capture capture ->
-                    WorkspaceReply.Capture
-                        { capture with
-                            token = "host-issued-token" }
-                | reply -> reply
+    decoded
+    |> Result.bind (fun action ->
+        ClientWorkspace.handle limits store authority root reads writes action Threading.CancellationToken.None)
 
-            let response = WorkspaceReply.toJson reply
-            Expect.isOk (WorkspaceResponse.decode operation response) "backend emits a valid workspace response"
-            response)
-    | _ -> failtest "Expected a workspace operation."
+    |> Result.map (fun reply ->
+        let reply =
+            match reply with
+            | WorkspaceReply.Capture capture ->
+                WorkspaceReply.Capture
+                    { capture with
+                        token = "host-issued-token" }
+            | reply -> reply
+
+        let response = WorkspaceReply.toJson reply
+        Expect.isOk (WorkspaceResponse.decode operation response) "backend emits a valid workspace response"
+        response)
 
 let private git root args =
     let info = ProcessStartInfo("git", UseShellExecute = false, WorkingDirectory = root)
@@ -540,6 +541,28 @@ let tests =
                           []
                           """{"operation":"capture","text":"x","source":{"kind":"diff","id":"one","version":"v"}}""")
                       "diff requires both comparison sides"
+
+                  let invalidSource =
+                      { kind = "diff"
+                        id = "one"
+                        version = Some "v"
+                        path = None
+                        baseVersion = None
+                        target = None
+                        rangeStart = None
+                        rangeEnd = None }
+
+                  Expect.isError
+                      (ClientWorkspace.handle
+                          limits
+                          store
+                          authority
+                          root
+                          [ root ]
+                          []
+                          (WorkspaceAction.CaptureText("x", invalidSource))
+                          Threading.CancellationToken.None)
+                      "direct typed calls enforce the same provenance contract"
 
                   let longText = String.replicate 1366 "猫"
 

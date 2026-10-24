@@ -523,7 +523,7 @@ module Skills =
                         Some
                             { declaration = declaration
                               isAvailable = fun _ -> true
-                              resourceKey = (fun _ _ -> Ok None)
+                              resources = (fun _ _ -> Ok(CallResources.execution None))
 
                               execute =
                                 fun _ call cancellation ->

@@ -51,7 +51,19 @@ module internal DelegateTool =
 
         { declaration = declaration
           isAvailable = fun _ -> true
-          resourceKey = (fun _ _ -> Ok None)
+          resources =
+            fun _ call ->
+                MachineJson.parseObject "delegate arguments" (ExactText.value call.arguments)
+                |> Result.bind (fun arguments ->
+                    match JsonValue.field arguments "operation" with
+                    | Some value when value.ValueKind = JsonValueKind.String ->
+                        Ok(
+                            if value.GetString() = "wait" then
+                                CallResources.subscription
+                            else
+                                CallResources.execution None
+                        )
+                    | _ -> Error "A delegation operation is required.")
 
           execute =
             fun context call cancellation ->

@@ -811,16 +811,10 @@ module SessionStore =
                 | None ->
                     sourceCall
                     |> Option.iter (fun callId ->
-                        let call, state = callIn transaction callId
+                        let call = requireDelegationCall transaction callId
 
-                        match source, call.target with
-                        | InputSource.Session parent, CallTarget.Tool(tool, _) when
-                            parent = call.session
-                            && tool.name = "delegate"
-                            && state = "running"
-                            && not (callCancelled transaction call)
-                            ->
-                            ()
+                        match source with
+                        | InputSource.Session parent when parent = call.session -> ()
                         | _ ->
                             Dispatch.reject
                                 "The originating delegation invocation can no longer control this Session.")

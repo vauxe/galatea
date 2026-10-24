@@ -489,6 +489,7 @@ module internal ClientWorkspace =
     let private captured limits (store: Store) authority workdir reads request =
         match request with
         | WorkspaceAction.CaptureText(text, source) ->
+            CaptureSource.validate source
             let bytes = Utf8.encode text
 
             if bytes.Length = 0 || int64 bytes.Length > limits.maxReferencedBytes then

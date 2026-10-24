@@ -279,7 +279,9 @@ let tests =
                             "unavailable, mismatched and undecodable results retain their reference"
                 testCase "displayed capture keeps real identity without claiming raw tool provenance"
                 <| fun _ ->
-                    let displayed = ItemCaptureSource.fromContext "call:record-1" None true true
+                    let displayed =
+                        ItemCaptureSource.fromContext "call:record-1" None true true
+                        |> CaptureSource.toJson
 
                     Expect.equal
                         (ClientJson.text "kind" displayed)
@@ -288,11 +290,15 @@ let tests =
 
                     Expect.equal (ClientJson.text "id" displayed) "call:record-1" "record identity is preserved"
 
-                    let rawCall = ItemCaptureSource.fromContext "call:record-1" None false false
+                    let rawCall =
+                        ItemCaptureSource.fromContext "call:record-1" None false false
+                        |> CaptureSource.toJson
 
                     Expect.equal (ClientJson.text "kind" rawCall) "log" "whole raw Call retains log provenance"
 
-                    let rawMessage = ItemCaptureSource.fromContext "input:record-2" None false false
+                    let rawMessage =
+                        ItemCaptureSource.fromContext "input:record-2" None false false
+                        |> CaptureSource.toJson
 
                     Expect.equal
                         (ClientJson.text "kind" rawMessage)

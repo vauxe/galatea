@@ -59,7 +59,7 @@ let private fixture action =
 let private tool name available =
     { declaration = ToolContracts.declaration name ("Description of " + name) "{\"type\":\"object\"}"
       isAvailable = available
-      resourceKey = fun _ _ -> failtest "Inspection must not bind a Call."
+      resources = fun _ _ -> failtest "Inspection must not bind a Call."
 
       execute = fun _ _ _ -> failtest "Inspection must not execute a tool." }
 

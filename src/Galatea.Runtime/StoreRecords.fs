@@ -200,6 +200,23 @@ module internal StoreRecords =
         || (scalar transaction "SELECT cancelled FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
             |> unbox<int64> = 2L)
 
+    let requireDelegationCall transaction id =
+        let call, state = callIn transaction id
+
+        if state <> "running" || callCancelled transaction call then
+            Dispatch.reject "This delegation Call can no longer change work."
+
+        let current = effectiveSessionIn transaction call.session |> Option.get
+
+        match call.target with
+        | CallTarget.Tool(tool, _) when
+            [ call.binding; current.binding ]
+            |> List.forall (fun binding ->
+                Set.contains tool.name binding.tools && Set.contains "delegate" binding.tools)
+            ->
+            call
+        | _ -> Dispatch.reject "Delegation requires an admitted tool Call with delegation authority."
+
     let observationIn transaction id =
         query
             transaction
@@ -422,13 +439,14 @@ module internal StoreRecords =
 
         execute
             transaction
-            "INSERT INTO calls(id, session_id, position, parent_id, goal_revision, exclusion_key, kind, state, initial_result, metadata, payload) VALUES (@id, @session, @position, @parent, @revision, @key, @kind, @state, @initial, @metadata, @payload);"
+            "INSERT INTO calls(id, session_id, position, parent_id, goal_revision, exclusion_key, consumes_slot, kind, state, initial_result, metadata, payload) VALUES (@id, @session, @position, @parent, @revision, @key, @slot, @kind, @state, @initial, @metadata, @payload);"
             [ "@id", box (CallId.toText call.id)
               "@session", box (SessionId.toText call.session)
               "@position", box call.position
               "@parent", call.parent |> Option.map CallId.toText |> Database.optionalText
               "@revision", if isNull revision then box DBNull.Value else revision
-              "@key", Database.optionalText call.exclusionKey
+              "@key", Database.optionalText call.resources.exclusionKey
+              "@slot", box (if call.resources.consumesSlot then 1 else 0)
               "@kind", box kind
               "@state", box (if kind = "model" then "running" else "admitted")
               "@initial",
@@ -587,15 +605,13 @@ module internal StoreRecords =
                     ToolReadiness.Ready
             | _ -> ToolReadiness.Blocked "Tool is not eligible to start."
 
-    let private checkOperationCapacity transaction target =
-        if InvocationCapacity.consumesSlot target then
+    let private checkOperationCapacity transaction resources =
+        if resources.consumesSlot then
             let count =
-                query transaction "SELECT payload FROM calls WHERE state = 'running';" [] (fun reader ->
-                    Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0))
-                |> List.filter (fun call -> InvocationCapacity.consumesSlot call.target)
-                |> List.length
+                scalar transaction "SELECT COUNT(*) FROM calls WHERE state = 'running' AND consumes_slot = 1;" []
+                |> unbox<int64>
 
-            if count >= transaction.limits.maxRunningCalls then
+            if count >= int64 transaction.limits.maxRunningCalls then
                 Dispatch.reject "Running operation capacity is full."
 
     // This is one observation record per invocation, not a retry or scheduling entity.
@@ -654,7 +670,7 @@ module internal StoreRecords =
         if modelInFlightIn transaction call.session then
             Dispatch.reject "Session already has a model request in flight."
 
-        checkOperationCapacity transaction call.target
+        checkOperationCapacity transaction call.resources
 
         let providerRunning =
             scalar transaction "SELECT COUNT(*) FROM calls WHERE kind = 'model' AND state = 'running';" []
@@ -691,9 +707,9 @@ module internal StoreRecords =
         | ToolReadiness.Blocked reason -> Dispatch.reject reason
         | _ -> Dispatch.reject "Tool is not eligible to start."
 
-        checkOperationCapacity transaction call.target
+        checkOperationCapacity transaction call.resources
 
-        match call.exclusionKey with
+        match call.resources.exclusionKey with
         | Some key ->
             let preceding =
                 scalar

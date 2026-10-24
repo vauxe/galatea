@@ -154,13 +154,7 @@ module TerminalClient =
                     with error ->
                         act (ClientAction.Notice("Cannot open link: " + error.Message))
                 | Some(ConversationLink.File(path, line)) ->
-                    act (
-                        ClientState.query
-                            (RequestOperation.Workspace WorkspaceOperation.Preview)
-                            "preview"
-                            [ "path", ClientJson.value path; "line", ClientJson.integer line ]
-                            state
-                    )
+                    act (ClientState.workspace (WorkspaceAction.Preview(path, PreviewPosition.Line line, 8192)) state)
                 | None -> act (ClientAction.Notice "This link is not a web address or a workspace file location.")
 
             let revealResult id =
@@ -491,7 +485,7 @@ module TerminalClient =
             | Some path -> act (ClientAction.LoadPreferences(ClientPreferences.load path))
             | None -> ()
 
-            let loadConfiguration () = act (ClientState.queryConfiguration ())
+            let loadConfiguration () = act (ClientAction.QueryConfiguration)
             loadConfiguration ()
 
             let receive =
@@ -788,13 +782,7 @@ module TerminalClient =
                     let acceptReference () =
                         referenceSelected ()
                         |> Option.iter (fun item ->
-                            act (
-                                ClientState.query
-                                    (RequestOperation.Workspace WorkspaceOperation.Capture)
-                                    "capture"
-                                    [ "path", ClientJson.value (item.path) ]
-                                    state
-                            ))
+                            act (ClientState.workspace (WorkspaceAction.CaptureFile(item.path, 0L, None, None)) state))
 
                     let submitMessage () =
                         let current = ClientState.conversation state
