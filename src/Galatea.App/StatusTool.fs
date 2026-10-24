@@ -16,8 +16,8 @@ module internal StatusTool =
 
         [ { declaration = status
             isAvailable = fun _ -> true
-            bind = ToolAdapter.binding (status.contractKey) ReplayPolicy.Repeatable (fun _ _ -> Ok None)
-            reconcile = None
+            resourceKey = (fun _ _ -> Ok None)
+
             execute =
               fun context call _ ->
                   task {
@@ -42,30 +42,22 @@ module internal StatusTool =
                           let offered =
                               ToolAdapter.offered
                                   ToolContracts.publication
-                                  (goal |> Option.exists Work.isOpen)
+                                  (goal |> Option.exists Goal.isOpen)
                                   (store.ToolSelection context.session |> Failures.require)
                                   session
                                   (catalog ())
-
-                          let checks = store.LatestChecks context.session |> Failures.require
 
                           let calls = store.ActiveCalls(session = context.session) |> Failures.require
 
                           let value =
                               {| state = store.SessionState context.session |> Failures.require
                                  goal = goal |> Option.map GoalPresentation.snapshot
-                                 latest_checks =
-                                  checks
-                                  |> List.map (fun item ->
-                                      {| call = CallId.toText item.call
-                                         requirement = item.checkName
-                                         verdict = CheckResults.verdict item.verdict |})
                                  binding = session.binding
                                  balance = resources.balance
                                  tokens_charged = resources.tokens_charged
                                  capacity = resources.capacity
                                  offered_tools = offered |> List.map _.name
-                                 pending_completions = store.DeferredResults context.session |> Failures.require
+                                 pending_children = store.PendingChildren context.session |> Failures.require
                                  calls =
                                   calls
                                   |> List.truncate 32

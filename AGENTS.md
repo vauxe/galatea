@@ -14,7 +14,7 @@ specification.
 | change area | owning document |
 |---|---|
 | CLI, directories, configuration, limits, budgets, backup | [Layout and configuration](docs/layout-and-config.md) |
-| request composition, compaction, notes, recall, retention | [Context and memory](docs/memory.md) |
+| request composition, compaction, notes, history access, retention | [Context and memory](docs/memory.md) |
 | model adapters, dialects, operating instruction | [Provider boundary](docs/providers.md) |
 | Call lifecycle, authority, tools, checks, packages, MCP client | [Tool interface](docs/tool-interface.md) |
 | Docker Sandbox shell | [Durable shell](docs/shell.md) |
@@ -31,20 +31,22 @@ specification.
 
 | path | responsibility |
 |---|---|
-| `src/Galatea.Core` | semantic types, native item validation, pure rules, and model-context construction |
-| `src/Galatea.Runtime` | persistence, admission, capacity, scheduling, Attempts, recovery, history, retention, and backup |
+| `src/Galatea.Runtime/Core` | semantic types, native item validation, pure rules, and model-context construction |
+| `src/Galatea.Runtime` | persistence, admission, capacity, scheduling, invocation observations, recovery, history, retention, and backup |
 | `src/Galatea.App` | configuration, providers, tools, packages, processes, networks, and backend client operations |
-| `src/Galatea.Protocol` | client wire types, codecs, and bounded framing |
-| `src/Galatea.Terminal` | terminal input, text editing, layout, cell grid, and frame output; no Galatea dependencies |
-| `src/Galatea.Tui` | terminal rendering, interaction, and client-side state |
+| `src/Galatea.App/Protocol` | client wire types, codecs, and bounded framing |
+| `src/Galatea.App/Terminal` | terminal input, text editing, layout, cell grid, and frame output; no Runtime or conversation dependencies |
+| `src/Galatea.App/Tui` | terminal rendering, interaction, and client-side state |
 | `docs/` | detailed subsystem contracts |
 
+Production assemblies are App and Runtime. Other source groups are modules within their owner.
 Dependencies point inward:
 
 ```text
-Galatea.App -> Galatea.Runtime -> Galatea.Core
-Galatea.App ------------------> Galatea.Core
-Galatea.App -> Galatea.Protocol <- Galatea.Tui -> Galatea.Terminal
+Galatea.App -> Galatea.Runtime
+App.Tui -> App.Protocol
+App.Tui -> App.Terminal
+Runtime execution -> Runtime.Core
 ```
 
 ## Documentation rules

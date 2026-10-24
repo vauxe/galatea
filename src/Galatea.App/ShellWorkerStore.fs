@@ -88,15 +88,6 @@ module internal ShellWorkerStore =
         [<DllImport("libc", EntryPoint = "close", SetLastError = true)>]
         extern int closeDirectory(int descriptor)
 
-        [<DllImport("libc", EntryPoint = "kill", SetLastError = true)>]
-        extern int signalProcess(int processId, int signal)
-
-        [<DllImport("libc", EntryPoint = "prctl", SetLastError = true)>]
-        extern int configureProcess(int option, unativeint arg2, unativeint arg3, unativeint arg4, unativeint arg5)
-
-        [<DllImport("libc", EntryPoint = "waitpid", SetLastError = true)>]
-        extern int waitForChild(int processId, int& status, int options)
-
     module internal Durable =
 
         let private pathPart label path value =

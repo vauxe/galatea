@@ -60,7 +60,7 @@ let private native name id =
 
 let private request (store: Store) session =
     match store.PresentationEpoch session |> ok with
-    | Some epoch -> store.RecordPresentation(limits, session, epoch, None) |> ok
+    | Some epoch -> store.RecordPresentation(limits, session, epoch) |> ok
     | None -> ()
 
     let history, envelopes = store.Conversation(session, limits) |> ok
@@ -81,15 +81,9 @@ let private request (store: Store) session =
       inputs = pending |> List.map _.id }
 
 let private commit (store: Store) session items =
-    let _, attempt = store.ClaimTurn(request store session, "model", now ()) |> ok
+    let _, observation = store.BeginModelStep(request store session, now ()) |> ok
 
-    store.CommitTurn(
-        limits,
-        attempt.id,
-        response items,
-        (fun _ _ -> Ok("fixture", ReplayPolicy.Repeatable, None)),
-        now ()
-    )
+    store.CommitTurn(limits, observation.id, response items, (fun _ _ -> Ok(None)), now ())
     |> ok
     |> (fun (_, calls, _) -> calls)
 
@@ -97,16 +91,16 @@ let private settings model tools =
     { context = ContextPolicy.defaults
       contentLimits = limits
       model = fun _ -> model
-      compactionModel = None
+
       tools = tools
       toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "instructions"
-      presentation = fun _ -> None
+
       notify = ignore
       clock = now
-      attemptTimeout = TimeSpan.FromSeconds 10.
+      operationTimeout = TimeSpan.FromSeconds 10.
       inlineResultBytes = 4096L
-      resultWindow = TimeSpan.Zero
+
       limits = ExecutionLimits.defaults }
 
 let tests =
@@ -121,9 +115,8 @@ let tests =
                         Path.Combine(Path.GetTempPath(), "galatea-integrated-" + Guid.NewGuid().ToString("N"))
 
                     try
-                        let parent, children, reference, compactCall, interruptedAttempt =
+                        let parent, children, reference, compactCall, interruptedObservation =
                             use store = Store.openDirectory root |> ok
-                            store.ConfigureChecks(set [ "total" ])
 
                             let receipt =
                                 store.AdmitMessage(
@@ -152,10 +145,7 @@ let tests =
                                 owner,
                                 SessionControl.Goal(
                                     0L,
-                                    Some
-                                        { objective = exact "Produce total.txt with the verified total."
-                                          requiredChecks = set [ "total" ]
-                                          deadline = None }
+                                    Some { objective = exact "Produce total.txt with the verified total." }
                                 ),
                                 now ()
                             )
@@ -163,7 +153,7 @@ let tests =
                             |> ignore
 
                             let scan = commit store receipt.session [ native "scan" "scan" ] |> List.exactlyOne
-                            let _, attempt = store.ClaimCall(limits, scan.id, now ()) |> ok
+                            let _, observation = store.StartTool(scan.id, now ()) |> ok
                             let bytes = Utf8.encode (String.replicate 20000 "0\n" + "12\n")
 
                             let reference =
@@ -175,9 +165,9 @@ let tests =
                                 )
                                 |> ok
 
-                            store.CompleteCall(
+                            store.CompleteTool(
                                 limits,
-                                attempt.id,
+                                observation.id,
                                 CallOutcome.Returned(
                                     ToolOutput.Content(
                                         Some(AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok)
@@ -194,16 +184,13 @@ let tests =
                             let children =
                                 calls
                                 |> List.mapi (fun index call ->
-                                    let _, attempt = store.ClaimCall(limits, call.id, now ()) |> ok
+                                    let _, observation = store.StartTool(call.id, now ()) |> ok
 
                                     let child =
                                         store.StartChild(
                                             limits,
                                             call.id,
-                                            { definition =
-                                                { objective = exact (string ((index + 1) * 10))
-                                                  requiredChecks = Set.empty
-                                                  deadline = None }
+                                            { definition = { objective = exact (string ((index + 1) * 10)) }
                                               inputs = body "Write your integer to a private artifact."
                                               binding =
                                                 { call.binding with
@@ -212,9 +199,9 @@ let tests =
                                         )
                                         |> ok
 
-                                    store.CompleteCall(
+                                    store.CompleteTool(
                                         limits,
-                                        attempt.id,
+                                        observation.id,
                                         CallOutcome.Returned(ToolOutput.Content(Some(body "Child is pending."))),
                                         now ()
                                     )
@@ -232,8 +219,8 @@ let tests =
                             let writer =
                                 { declaration = declaration "write"
                                   isAvailable = fun session -> ToolAdapter.writable session.binding
-                                  bind = ToolAdapter.binding "writer" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
-                                  reconcile = None
+                                  resourceKey = (fun _ _ -> Ok None)
+
                                   execute =
                                     fun context _ cancellation ->
                                         task {
@@ -259,8 +246,7 @@ let tests =
                                         } }
 
                             let childModel =
-                                { adapter = "model"
-                                  turn =
+                                { turn =
                                     fun context req _ ->
                                         Expect.equal
                                             req.purpose
@@ -306,9 +292,7 @@ let tests =
 
                             Expect.equal started 2 "both artifact writes overlap and execute once"
 
-                            store.AdvanceChildren(limits, now (), (fun _ _ -> Error "No child checks"))
-                            |> ok
-                            |> ignore
+                            store.AdvanceChildren(limits, now ()) |> ok |> ignore
 
                             let current = request store receipt.session
 
@@ -317,25 +301,24 @@ let tests =
                                     current,
                                     current.conversation.Length - current.inputs.Length,
                                     128000L,
-                                    1,
+                                    4096L,
                                     limits
                                 )
                                 |> ok
                                 |> Option.get
 
-                            let call, attempt = store.ClaimCompaction(compact, "model", now ()) |> ok
+                            let call, observation = store.BeginCompaction(compact, now ()) |> ok
                             // Simulate process loss after the durable claim, without committing a summary.
-                            receipt.session, children, reference, call.id, attempt.id
+                            receipt.session, children, reference, call.id, observation.id
 
                         use store = Store.openDirectory root |> ok
-                        store.ConfigureChecks(set [ "total" ])
                         let totalPath = Path.Combine(root, "total.txt")
 
                         let merge =
                             { declaration = declaration "merge"
                               isAvailable = fun session -> ToolAdapter.writable session.binding
-                              bind = ToolAdapter.binding "merge" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
-                              reconcile = None
+                              resourceKey = (fun _ _ -> Ok None)
+
                               execute =
                                 fun context _ _ ->
                                     Expect.equal context.session parent "only the parent integrates"
@@ -366,26 +349,22 @@ let tests =
                         let check =
                             { declaration = declaration "check"
                               isAvailable = fun _ -> true
-                              bind = ToolAdapter.binding "check-total" ReplayPolicy.Repeatable (fun _ _ -> Ok None)
-                              reconcile = None
+                              resourceKey = (fun _ _ -> Ok None)
+
                               execute =
                                 fun _ _ _ ->
-                                    let report =
-                                        { checkName = "total"
-                                          verdict =
-                                            if File.ReadAllText totalPath = "42" then
-                                                CheckVerdict.Pass
-                                            else
-                                                CheckVerdict.Fail
-                                          details = body "Read the combined file and compared its integer with 42." }
+                                    let verdict = if File.ReadAllText totalPath = "42" then "pass" else "fail"
 
-                                    Task.FromResult(CallOutcome.Returned(ToolOutput.Check report)) }
+                                    Task.FromResult(
+                                        CallOutcome.Returned(
+                                            ToolOutput.Content(Some(body ("{\"verdict\":\"" + verdict + "\"}")))
+                                        )
+                                    ) }
 
                         let mutable summaries = 0
 
                         let model =
-                            { adapter = "model"
-                              turn =
+                            { turn =
                                 fun _ req _ ->
                                     let items =
                                         match req.purpose with
@@ -400,12 +379,25 @@ let tests =
                                             Expect.isGreaterThan
                                                 summaries
                                                 0
-                                                "recovery finishes compaction before task work"
+                                                "explicitly resumed compaction finishes before task work"
 
                                             if not (File.Exists totalPath) then
                                                 [ native "merge" "merge" ]
+                                            elif
+                                                not (
+                                                    req.conversation
+                                                    |> List.exists (function
+                                                        | TranscriptItem.ToolResult(_, result) ->
+                                                            Content.preview result = "{\"verdict\":\"pass\"}"
+                                                        | _ -> false)
+                                                )
+                                            then
+                                                [ ModelItem.ToolCall
+                                                      { name = "check"
+                                                        providerCallId = "check-total"
+                                                        arguments = exact "{\"name\":\"total\"}" } ]
                                             else
-                                                // Runtime runs the required check on the final artifact.
+                                                // The model inspects the ordinary check result before deciding.
                                                 [ ModelItem.ToolCall
                                                       { name = "goal_decide"
                                                         providerCallId = "complete"
@@ -417,6 +409,33 @@ let tests =
 
                         let execution = Execution(store, settings model [ merge; check ])
                         execution.Recover()
+
+                        Expect.isTrue
+                            (store.Controls parent |> ok).paused
+                            "interrupted compaction requires explicit resume"
+
+                        store.ApplyControl(
+                            limits,
+                            parent,
+                            "resume-after-restart",
+                            InputSource.User,
+                            SessionControl.Resume,
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        store.ApplyControl(
+                            limits,
+                            parent,
+                            "compact-after-restart",
+                            InputSource.User,
+                            SessionControl.Compact,
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
                         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                         execution.RunUntilIdle(parent, timeout.Token).GetAwaiter().GetResult()
 
@@ -427,23 +446,27 @@ let tests =
 
                         Expect.equal
                             (store.Goal parent |> ok |> Option.get).state
-                            WorkState.Completed
+                            GoalState.Completed
                             "only checked work succeeds"
 
                         Expect.equal summaries 1 "one successful summary after interruption"
 
-                        let attempts =
-                            store.Attempts()
+                        let observations =
+                            store.Observations()
                             |> ok
-                            |> List.filter (fun attempt -> attempt.call = compactCall)
+                            |> List.filter (fun observation -> observation.id = compactCall)
 
-                        Expect.equal attempts.Length 2 "compaction retries the original Call"
-                        Expect.equal attempts.Head.id interruptedAttempt "the abandoned Attempt remains evidence"
+                        Expect.equal observations.Length 1 "the interrupted summary request is never replayed"
+
+                        Expect.equal
+                            observations.Head.id
+                            interruptedObservation
+                            "the abandoned CallObservation remains evidence"
 
                         for child in children do
-                            Expect.equal (store.SessionState child |> ok) "ended" "children are not restarted"
+                            Expect.equal (store.SessionState child |> ok) "idle" "children are not restarted"
 
-                        Expect.isEmpty (store.DeferredResults parent |> ok) "reports are delivered once"
+                        Expect.isEmpty (store.PendingChildren parent |> ok) "reports are delivered once"
                         execution.Recover()
                         execution.RunUntilIdle(parent, timeout.Token).GetAwaiter().GetResult()
                         Expect.equal summaries 1 "repeated recovery cannot duplicate completed work"

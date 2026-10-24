@@ -3,8 +3,9 @@
 Configuration lives in the automatically created [application data directory](layout-and-config.md#application-data).
 Stop the backend before you edit `config.json`.
 After the change, restart the backend.
-Closing a terminal client leaves the backend and admitted work running.
-If you run `serve` in the foreground, press Ctrl+C to request backend shutdown.
+Default launch owns Runtime; closing its terminal client stops execution.
+An attached `open` client leaves the explicit shared host running when it closes.
+If you run `serve` in the foreground, press Ctrl+C to request host shutdown.
 
 ## Use a real model provider
 
@@ -22,7 +23,7 @@ Then run this command:
 dotnet run --project src/Galatea.App --no-build -- serve
 ```
 
-In another terminal, open the client.
+In another terminal, run `dotnet run --project src/Galatea.App --no-build -- open`.
 Send a message.
 A reply confirms that the selected model handled a request.
 The client shows credential or endpoint failures as problems.
@@ -73,11 +74,13 @@ Its selections supply tool contracts for subsequent requests.
 
 ## Keep working toward a goal
 
+Start `serve` before the attached script commands below.
+
 After you start a conversation, send a `goal` control with an `objective`.
 Identify the Session with its identity or root selector.
 For an existing goal, read its revision and send it as `expected_revision`.
 Use `0` for a Session without a goal record.
-For example, these requests create a conversation selected as `docs` and give it a goal:
+These requests create a conversation selected as `docs` and give it a goal.
 Replace `/path/to/workspace` with an existing absolute directory.
 
 ```sh
@@ -100,10 +103,12 @@ printf '%s\n' '{"kind":"sessions","id":"docs-state-1","query":"docs"}' | dotnet 
 ```
 
 The response contains matching Session snapshots with goal and budget state.
-To require checks before success, add their configured names to `requirements`.
-If the Session can use the configured `tests` check, specify `"requirements":["tests"]`.
+Describe acceptance criteria in the objective.
+The model selects ordinary tools for tests and reviews before deciding completion.
+The control rejects the obsolete `requirements` field.
 
-A goal continues across natural model stops and backend restarts.
+A goal continues across natural model stops.
+After restart, unfinished work stays paused until explicit resume.
 When it needs input, the goal waits.
 When it reaches a resource or continuation limit, the goal pauses.
 Completion, failure, and cancellation each produce a structured outcome.
@@ -112,31 +117,39 @@ Use a real model for goals.
 The echo stub cannot make goal decisions.
 See [goal control fields](client.md#inbound-objects).
 
-## Resolve blocked work
+<a id="resolve-blocked-work"></a>
 
-Before you resolve an unknown outcome, inspect the Call and its external effect.
-Send an authorized `resolve` control with evidence.
-Select `retry`, `returned`, or `failed`.
-Retrying reuses the original Call identity.
-Runtime refuses `returned` resolutions for model Calls because such resolutions would invent a model response.
-See [operator resolution](tool-interface.md#operator-resolution).
+## Inspect unknown outcomes
+
+After interruption, inspect the saved request and available tool handles.
+Send observations as a message with their source.
+Resume the Session explicitly when it should continue.
+The next model request includes retained guidance and tool results.
+
+Interrupted external operations are not replayed.
+New observations do not replace an unknown result.
+The obsolete `resolve` control is rejected.
 
 A pause stops new task dispatch.
 Tools that already run continue.
-Runtime continues to record results and reconcile effects.
+Runtime continues to record results from running tools.
 
-A cancel records a boundary that prevents later task actions.
+Cancel stops the selected run and its open Goal, while retaining unread guidance.
+The Session displays Stopped and waits for a new user message, Session resume, or explicit Goal activation.
+A new message does not clear an independent pause or resource block.
+Resume permits pending work without reactivating a cancelled Goal.
+The next request includes the retained guidance and stop boundary.
+
 Cancellation does not prove that an external process stopped.
 Use `shell` termination and its observed result to assess a command process.
 
 ## Inspect history and compact a conversation
 
-The `recall` tool searches the Session's history or retained content metadata.
-A cursor continues the same snapshot.
-To see later commits, start a new query.
-Empty pages can have a cursor because each scan is bounded.
-To read the rest of a large record, specify its identity, `offset`, and `max_bytes`.
-`open` reads content digests that the Session has received.
+Open a saved Session to load its conversation history.
+Use the conversation search and content reader to inspect retained records.
+Script clients use `history` with `session_id` and a `conversation`, `record_text`, or `content_bytes` view.
+A cursor continues the same snapshot; a new query includes later commits.
+The model can use `open` for content digests that its Session has received.
 
 Send a `compact` control to summarize older conversation while retaining complete recent turns.
 This records a model Call and consumes budget.

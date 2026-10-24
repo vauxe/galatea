@@ -2,12 +2,16 @@
 
 The `shell` tool runs commands in a configured Docker Sandbox.
 It saves command identities, pipe state, and output to disk.
-If the Galatea host loop restarts, the adapter can reconnect to the same command session.
+After host restart, execution stays paused. A new authorized query can inspect saved command state and output.
+It does not restart the command.
 
 ## Activation
 
-Production requires Linux or Android with `/usr/bin/setsid` and a verified Docker Sandbox binding whose workspace is the local file root.
-Exact configuration, exclusions, activation checks, and fingerprint inputs are defined in [Layout and configuration](layout-and-config.md#docker-sandbox-and-local-tools).
+Production requires Linux or Android on x64 or arm64, Linux 5.4 or later, and `/usr/bin/setsid`.
+A pidfd is a kernel handle for a process.
+The kernel must allow pidfd operations and expose procfs for the helper's PID namespace.
+The verified Docker Sandbox binding must use the local file root as its workspace.
+Exact configuration, exclusions, and activation checks are defined in [Layout and configuration](layout-and-config.md#docker-sandbox-and-local-tools).
 
 For a selected working directory and command, the worker starts:
 
@@ -35,7 +39,9 @@ A `run` request also needs a nonblank `command`.
 `interact` and `terminate` need the `session` handle that `run` returned.
 That handle belongs to the Galatea Session that launched the command.
 Another Session cannot interact with or terminate it.
-The worker requests termination when the owning Session ends.
+
+The worker requests termination when its host exits or its owning run is cancelled.
+Session closure also requests termination.
 See [Session lifetime](#session-lifetime) for inherited cancellation and uncertain termination.
 
 For example, start a pipe command that echoes its input:
@@ -65,7 +71,7 @@ To request termination of a running command, send this request:
 This value observes the snapshot without a further wait.
 
 For input, EOF, or termination, the adapter first waits for the control acknowledgement.
-The wait ends after 60 seconds or at the current Attempt deadline, whichever occurs first.
+The wait ends after 60 seconds or at the current operation deadline, whichever occurs first.
 `wait_ms` then bounds the snapshot wait.
 It does not bound the command's lifetime.
 One call can return while the session continues.
@@ -99,8 +105,8 @@ An input write waiting for pipe capacity leaves the control loop available to pr
 Termination closes stdin and interrupts the pending write.
 If the worker may have delivered input partially, its outcome remains indeterminate.
 
-Before sending input or termination, reconciliation searches for an existing request or acknowledgement.
-A retry does not duplicate the logical control action.
+Before sending input or termination, the worker checks the request identity for an existing acknowledgement.
+Duplicate delivery of that worker request does not repeat the control action.
 
 The shell adapter also derives `shell:<session>` as its exclusion key.
 Runtime allows different sessions to overlap.
@@ -132,8 +138,8 @@ A result selects one bounded slice with `output_start`, `output_end`, and `more_
 The adapter can return strict UTF-8 inline.
 Binary or larger data becomes an exact content reference.
 
-After Runtime records a terminal `Returned` Attempt for the receiving Call, the worker advances the consumed position.
-Restart recovery can therefore redeliver an uncommitted slice without skipping accepted output.
+After Runtime records a `Returned` result for the receiving invocation, the worker advances the consumed position.
+A new authorized query can therefore read an uncommitted slice after restart.
 The worker can then remove fully consumed segments and reuse their buffer space.
 
 ## Bounds and backpressure
@@ -163,32 +169,51 @@ Stopping blocked capture after a confirmed natural exit preserves the command's 
 
 A command belongs to its launching Session, even after the launch Call settles.
 The worker checks the owner's committed state before launch and approximately once per second afterward.
-It uses a separate read-only connection, so checks continue without the backend.
+It reads the launch cancellation boundary through a separate read-only connection.
+Stop invalidates old launches even if the Session immediately resumes.
+
+The worker creates its own operating system session to isolate host terminal signals.
+The host retains a lifetime pipe to each worker.
+When that pipe closes, the worker requests command termination.
+Host cleanup closes every owned pipe and waits for the workers within the shared cleanup interval.
+Host death also closes the pipe; worker failure can prevent cleanup.
+
+Before launch, the worker checks kernel support for stable process handles and child waiting.
+It adopts orphaned descendants and sends signals through [pidfd handles](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html).
+Cleanup continues with newly adopted children after their parents exit.
+A new process group or session does not release child ownership.
+Worker errors also start a bounded cleanup attempt; a forced worker kill can bypass it.
 
 | condition | worker behavior |
 |---|---|
-| Child completion, cancellation, or inherited termination; root closure | Request termination. |
-| Session pause or backend restart | Keep command ownership. |
-| Root task cancellation | Keep root commands; request termination for existing child assignments. |
+| Normal child completion | Request termination and confirm cleanup before closing the assignment. |
+| Child cancellation or inherited termination; root closure | Request termination. |
+| Session pause while the host remains open | Keep command ownership. |
+| Root Stop, including immediate Resume afterward | Request termination of commands from the cancelled run. |
+| Host exit or loss of its lifetime pipe | Request termination and preserve output and observed state. |
 | Ownership lookup failure | Request termination and record the failure. Do not infer that the Session ended. |
 
-Cleanup does not wait for output consumption or delay Session reports.
+Cleanup does not wait for output consumption.
+Before normal child closure, App checks that child's retained command handles, even when shell execution is disabled.
+Commands share a five-second cleanup wait.
+
+An unknown result pauses the child with its handle and reason; it cannot become a successful report.
+Resume checks retained state again.
+Cancellation reports cancellation without claiming that external effects stopped.
+
 Captured output and termination evidence remain in worker records.
 Ended Sessions cannot collect remaining output through model tools.
 Session completion does not prove that external effects stopped.
-The [execution-boundary rules](#attempt-recovery) below determine whether termination is conclusive.
+The [execution-boundary rules](#invocation-recovery) below determine whether termination is conclusive.
 
-### Attempt recovery
+### Invocation recovery
 
-The adapter uses `ReplayPolicy.AtMostOnce` with reconciliation.
-During recovery, the adapter uses these rules:
-
-- Launch derives the same session and returns its durable snapshot.
-- An acknowledged control request returns the resulting snapshot.
-- A queued request retains the same Call identity.
-  Worker loss or stdin closure cannot prove that the original input was never delivered.
-- The adapter enqueues an absent request once.
-- Missing or conflicting ownership evidence produces `Indeterminate`.
+Interrupted external requests remain unknown and are not replayed.
+The Session stays paused until explicit resume.
+Use a new authorized shell query to inspect the retained command handle.
+That query records a new observation and preserves the original unknown outcome.
+Worker loss or stdin closure cannot prove that input was never delivered.
+Missing or conflicting ownership evidence produces `Indeterminate`.
 
 The worker can terminate the local `sbx exec` process tree and confirm it has stopped.
 The command inside Docker Sandbox may keep running after that client is killed.
@@ -196,14 +221,15 @@ This termination path therefore reports `lost`, which the adapter returns as `In
 When ownership is incomplete, the operator must establish the external result at that boundary.
 When the attached process exits on its own, the worker can still observe its exit status.
 
-A Runtime Attempt deadline ends the current wait without claiming that the worker or sandboxed command stopped.
-Reconciliation later observes the same session and control identity.
+A Runtime operation deadline ends the current wait without claiming that the worker or sandboxed command stopped.
+A later authorized query can inspect the same command session.
 
-The portable Runtime backup excludes `store/shell-sessions/`.
-The backup command refuses running or blocked shell Calls, including command checks, even when a worker has exited without output.
-Before you create a backup, commit or resolve those outcomes.
+Portable backup copies available worker records into `store/evidence/` after excluding active local writers.
+Unknown outcomes and unread saved output remain evidence; they do not block backup by themselves.
+Restore keeps this evidence separate from live worker state and never replays commands.
+The availability record and manifest identify included evidence and missing roots.
+A user message cannot convert an unknown outcome into a confirmed return.
+[Storage and backup](layout-and-config.md#store-and-backup) defines the executable commands.
 
-If the worker record is missing, reconciliation cannot launch the command.
-Its outcome remains unknown until the user supplies evidence.
-Even after scope narrowing or working-directory removal, reconciliation reads existing worker evidence.
-Reconciliation cannot start a new command.
+If the worker record is missing, the outcome stays unknown.
+A new query cannot reconstruct missing execution evidence.

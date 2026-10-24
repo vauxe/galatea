@@ -94,26 +94,60 @@ If sampling variation can change the conclusion, run more trials on both
 versions. When expected behavior changes, update the task and baseline.
 Record the reason for that change.
 
-Repository tests also check the following behavior without a real provider:
+Repository tests must check the following contracts without a real provider:
 
-- Goals continue after restart. Goal revisions retain work that still applies.
-- Cancellation suppresses new work and retains execution outcomes and usage.
-  Restart does not retry cancelled model Calls.
-- Concurrent children cannot reserve the same remaining tokens. Retries have
-  separate charges. Unknown usage retains its reservation.
-- Content-reference reads work without workspace access. Concurrent patches
-  cannot both pass a stale version check and overwrite each other.
-- Unread guidance invalidates goal verification, including after restart. Unrelated settled results do not invalidate a decision.
-  Runtime runs fresh required checks for each completion request. Artifact adapters own binding checks to the delivered version.
-- Pending timer notices survive compaction, retention, backup, and restart in
-  the tested cases. Delivery occurs once, unless cancellation removes the
-  obligation.
-- Child reports survive restart without duplicate delivery. Ordinary children
-  report without a goal decision. Failed checks do not prevent truthful
-  reports.
-- Child feedback and results do not produce duplicate deliveries. Writes stay
-  within their authorized scope. Recovery does not repeat uncertain actions
-  without an adapter contract that permits repetition.
+- Acknowledged input survives reopening. Identical redelivery returns its receipt; conflicting reuse is rejected.
+- Multiple clients submit to the same Session. Runtime preserves committed order and starts no duplicate execution loop.
+- Subscribed clients receive committed updates without losing local drafts. Reconnect repairs gaps without duplicate messages or replayed actions.
+- Snapshot capture and subscription registration leave no update gap; queue overflow forces a fresh subscription without blocking execution.
+- Messages before cancellation remain pending without restarting work; new messages afterward follow the fresh-run rule.
+- Explicit pause and restart suspension require Session resume; that control never reactivates a terminal Goal.
+- Goal reactivation advances its revision and preserves earlier decisions without bypassing resource blocks.
+- Eligible Sessions share available slots in round-robin order. Long operations retain occupied slots; controls remain responsive.
+- Cancellation from one client affects the selected shared Session. Conflicting Goal edits preserve the losing client's draft.
+- Closing an attached client leaves shared execution running. Standalone exit and Quit agent stop their Runtime and owned children.
+- A competing Runtime host cannot open the same writable store. Additional clients can connect to the explicit shared host.
+
+- Restart suspends interrupted Sessions and preserves their Goals. Explicit resume does not replay unfinished external actions.
+- Cancellation rejects stale dispatch and Goal decisions while retaining observed outcomes and usage.
+- Concurrent children share their parent's resource ceiling. Unknown usage remains accounted for.
+- Retained content is readable without substituting current workspace files.
+- File tools report observed conflicts. External-writer tests document the limits of local locking.
+- Changing a source file preserves retained observations. A later read records the new content separately.
+- A rejected edit does not retry with an updated digest automatically.
+- Goal decisions reject stale revisions and unread guidance. Completion does not claim independent semantic verification.
+- Ordinary continuation appends new entries without replacing earlier conversation content.
+- Queued guidance joins the next request without breaking native tool-result pairing.
+- Invalid tool arguments and denied authority prevent external dispatch and produce an attributed refusal.
+- Shared UI and model controls enforce the same owning rules while preserving their distinct allowed capabilities.
+- A partial failure or unknown tool outcome does not become task success or an automatic retry.
+- Short operations need no handle; long-operation inspection and cancellation enforce handle scope and lifetime.
+- Independent tool calls overlap within capacity. Calls that finish out of order retain their matching results.
+- A slow or failed call does not block independent calls when capacity is available.
+- Cancellation prevents waiting calls from starting. Running calls retain their observed outcomes and resource accounting.
+- Users can submit messages during model generation and tool execution. Accepted messages enter the next request once.
+- Model continuation waits for all initial tool results to be saved. Message submission alone does not cancel execution.
+- Compaction preserves protocol pairing, current objectives, unconsumed guidance, and live operation references.
+- Messages arriving during compaction remain after its cutoff and enter the next eligible request once.
+- Failed summary validation or persistence preserves the previous context selection. Cancellation rejects a late summary.
+- Oversized summary inputs or task requests suspend explicitly without silently deleting history from the request.
+- Default and configured compaction thresholds reserve output space; unconsumed observations stay outside the summarized prefix.
+- Summary byte limits reject oversized text without truncation; absence of an eligible prefix permits unchanged dispatch only within the hard context limit.
+- Tool truncation identifies unavailable output. Retained source references read saved bytes rather than changed workspace files.
+- Child insertion is transactional and deduplicated. A pending report survives restart without requiring another tool execution.
+- Long-operation handles report tool-specific status. Unknown outcomes remain unknown until a new attributed observation arrives.
+- Storage failure prevents new dispatch. Queue and content limits produce explicit refusals or suspension.
+
+Evaluate compaction on tasks that require an early constraint, a precise error, or an unresolved external outcome.
+Include large repetitive tool results and instructions arriving during summarization.
+Measure continued task success, source rereads, token cost, and delay; summary length alone does not establish quality.
+These semantic checks use task evaluations, not structural validation of summary text.
+
+Compare a simpler harness against the existing implementation before replacing its execution path.
+Measure task outcome, elapsed time, token cost, human intervention, and recovery behavior.
+Include tasks that need no Goal, continued Goals, shared-file conflicts, and interrupted external actions.
+For model upgrades, repeat the comparison with optional strategies removed.
+Retain a strategy only when its benefit justifies its maintenance and execution cost.
 
 Evaluation results apply to the tested tasks and model/runtime versions.
 They do not rank models generally or certify safety. They do not replace the

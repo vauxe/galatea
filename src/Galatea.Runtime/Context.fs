@@ -6,14 +6,12 @@ open System.Text.Json
 type ContextPolicy =
     { windowTokens: int64
       thresholdTokens: int64
-      keepRecentTurns: int
       summaryBytes: int64 }
 
 module ContextPolicy =
     let defaults =
         { windowTokens = 128_000L
           thresholdTokens = 96_000L
-          keepRecentTurns = 2
           summaryBytes = 4096L }
 
 /// How Runtime uses a composed model request.
@@ -24,6 +22,7 @@ type TurnPlan =
     /// Keep required context and send only the ordinary messages that fit.
     | FitPending
     | Refuse
+    | Unchanged
 
 module Context =
     // Count the content sent to models, not the persistence encoding of F# records.
@@ -149,19 +148,24 @@ module Context =
             Error
                 "The instructions, retained history, or tool results exceed the context window. Reduce their size or increase the configured window."
         else
-            let refused, candidates =
-                messages |> List.partition (fun input -> not (fits (required @ [ input ])))
+            match messages |> List.tryFind (fun input -> not (fits (required @ [ input ]))) with
+            | Some input ->
+                Error(
+                    "Input "
+                    + EntryId.toText input.id
+                    + " cannot fit the context window. It remains pending. Shorten the context or increase the configured window before resuming."
+                )
+            | None ->
+                let mutable selected = required
+                let mutable full = false
 
-            let mutable selected = required
-            let mutable full = false
+                for input in messages do
+                    if not full && fits (selected @ [ input ]) then
+                        selected <- selected @ [ input ]
+                    else
+                        full <- true
 
-            for input in candidates do
-                if not full && fits (selected @ [ input ]) then
-                    selected <- selected @ [ input ]
-                else
-                    full <- true
-
-            Ok(compose selected, refused)
+                Ok(compose selected)
 
     /// Compaction is wanted on request, after a provider context rejection, above the
     /// threshold, or when the reserved output would not fit the window.
@@ -178,8 +182,10 @@ module Context =
             TurnPlan.Send
         elif compactionAvailable then
             TurnPlan.Compact
-        elif compactRequested || rejected then
+        elif rejected then
             TurnPlan.Refuse
+        elif compactRequested then
+            TurnPlan.Unchanged
         elif estimated + maxOutput <= policy.windowTokens then
             TurnPlan.Send
         else

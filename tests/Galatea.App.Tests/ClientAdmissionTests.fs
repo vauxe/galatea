@@ -149,7 +149,7 @@ let tests =
                     let reference =
                         { token = "ready"
                           label = "file"
-                          source = ClientJson.empty }
+                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
 
                     let initial = ClientState.create "/project" "main"
 
@@ -199,7 +199,7 @@ let tests =
                     let reference =
                         { token = "ready"
                           label = "file"
-                          source = ClientJson.empty }
+                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
 
                     let full =
                         { full with
@@ -349,12 +349,12 @@ let tests =
                     let oldReference =
                         { token = "old"
                           label = "old.txt"
-                          source = ClientJson.empty }
+                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
 
                     let newReference =
                         { token = "new"
                           label = "new.txt"
-                          source = ClientJson.empty }
+                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
 
                     for disconnect in [ false; true ] do
                         let initial = ClientState.create "/project" "main"
@@ -643,7 +643,7 @@ let tests =
                     let reference =
                         { token = "capture"
                           label = "file"
-                          source = ClientJson.empty }
+                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
 
                     let initial = ClientState.create "/project" "main"
 

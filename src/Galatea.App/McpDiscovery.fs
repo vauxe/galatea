@@ -34,7 +34,12 @@ module internal McpDiscovery =
         else
             cursor
 
-    let internal listAll (client: McpClient) (methodName: string) (arrayName: string) : Task<JsonElement list> =
+    let internal listAll
+        (client: McpClient)
+        (methodName: string)
+        (arrayName: string)
+        (cancellation: CancellationToken)
+        : Task<JsonElement list> =
         task {
             let items = ResizeArray<JsonElement>()
             let mutable cursor = None
@@ -43,6 +48,8 @@ module internal McpDiscovery =
             let mutable more = true
 
             while more do
+                cancellation.ThrowIfCancellationRequested()
+
                 if pages >= maxListPages then
                     failwithf "mcp %s pagination exceeded %d pages" methodName maxListPages
 
@@ -54,7 +61,7 @@ module internal McpDiscovery =
                         box {| cursor = value |} |> nonNull
 
                 pages <- pages + 1
-                let! response = client.call methodName parameters CancellationToken.None
+                let! response = client.call methodName parameters cancellation
 
                 if response.ValueKind <> JsonValueKind.Object then
                     invalidOp (sprintf "mcp %s result must be a JSON object" methodName)
@@ -147,13 +154,20 @@ module internal McpDiscovery =
           serverName = serverName }
 
     // A failed or expired setup disposes the client and reports the original failure.
-    let private bounded (timeout: TimeSpan) (client: McpClient) (work: Task<'value>) : Task<'value> =
+    let private bounded
+        (timeout: TimeSpan)
+        (client: McpClient)
+        (cancellation: CancellationToken)
+        (work: Task<'value>)
+        : Task<'value> =
         task {
             if timeout <= TimeSpan.Zero then
                 invalidArg (nameof timeout) "MCP discovery timeout must be positive"
 
             try
-                return! work.WaitAsync timeout
+                let! value = work.WaitAsync(timeout, cancellation)
+                cancellation.ThrowIfCancellationRequested()
+                return value
             with error ->
                 let original = ExceptionDispatchInfo.Capture error
 
@@ -163,16 +177,16 @@ module internal McpDiscovery =
                 )
                 |> ignore
 
-                try
-                    client.dispose ()
-                with _ ->
-                    ()
+                let! failures = ResourceCleanup.close ResourceCleanup.timeout [ "MCP setup", client.dispose ]
+
+                if not failures.IsEmpty then
+                    raise (AggregateException(error, InvalidOperationException(String.concat "\n" failures)))
 
                 original.Throw()
                 return raise error
         }
 
-    let private handshake (client: McpClient) =
+    let private handshake (client: McpClient) (cancellation: CancellationToken) =
         task {
             let! initialized =
                 client.call
@@ -180,20 +194,22 @@ module internal McpDiscovery =
                     {| protocolVersion = McpHandshake.protocolVersion
                        capabilities = McpJsonRpcClient.emptyObj
                        clientInfo = {| name = "galatea"; version = "1" |} |}
-                    CancellationToken.None
+                    cancellation
 
+            cancellation.ThrowIfCancellationRequested()
             let capabilities = McpHandshake.validateInitializeResult initialized
             do! client.notify "notifications/initialized" McpJsonRpcClient.emptyObj
             return capabilities
         }
 
     /// Starts a session on a replacement connection. The mounted catalog stays frozen.
-    let internal initialize (timeout: TimeSpan) (client: McpClient) : Task<unit> =
+    let internal initialize (timeout: TimeSpan) (client: McpClient) (cancellation: CancellationToken) : Task<unit> =
         bounded
             timeout
             client
+            cancellation
             (task {
-                let! _ = handshake client
+                let! _ = handshake client cancellation
                 return ()
             })
 
@@ -201,16 +217,18 @@ module internal McpDiscovery =
         (prefix: string)
         (timeout: TimeSpan)
         (client: McpClient)
+        (cancellation: CancellationToken)
         : Task<MountedDeclaration list> =
         bounded
             timeout
             client
+            cancellation
             (task {
-                let! capabilities = handshake client
+                let! capabilities = handshake client cancellation
 
                 let! values =
                     if capabilities.TryGetProperty("tools") |> fst then
-                        listAll client "tools/list" "tools"
+                        listAll client "tools/list" "tools" cancellation
                     else
                         Task.FromResult<JsonElement list> []
 

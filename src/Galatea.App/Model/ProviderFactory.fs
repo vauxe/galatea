@@ -10,27 +10,6 @@ open JsonValue
 open ProviderJson
 
 module internal ProviderFactory =
-    let private fingerprint configuration =
-        let capabilities = configuration.capabilities
-
-        Canonical.encodeFields
-            [ "model-provider"
-              ProviderKind.name configuration.kind
-              configuration.model
-              configuration.baseUrl
-              Canonical.encodeOptionalString configuration.keyEnvironment
-              Canonical.encodeOptionalString configuration.authFile
-              string (configuration.maxOutputTokens: int64)
-              Canonical.encodeOptionalString configuration.reasoningEffort
-              string (capabilities.parallelTools: bool)
-              string (capabilities.strictSchema: bool)
-              sprintf "%A" capabilities.reasoningReplay
-              Canonical.encodeOptionalString capabilities.reasoningField
-              Canonical.encodeOptionalString capabilities.reasoningSummary ]
-        |> Utf8.encode
-        |> ContentDigest.compute
-        |> ContentDigest.toText
-
     let private createAuthorizer
         sourceFor
         (configuration: ProviderConfiguration)
@@ -80,8 +59,7 @@ module internal ProviderFactory =
 
     let private createAdapter limits resolve (configuration: ProviderConfiguration) authorize =
         if configuration.kind = ProviderKind.Stub then
-            { adapter = fingerprint configuration
-              turn =
+            { turn =
                 fun context request _ ->
                     let body =
                         match List.tryLast request.conversation with
@@ -93,7 +71,7 @@ module internal ProviderFactory =
                         context.stream
                             { session = context.session
                               turn = context.callId
-                              attempt = context.attemptId
+
                               reasoning = false
                               text = Content.preview body })
 
@@ -112,8 +90,7 @@ module internal ProviderFactory =
             let subscription = ProviderKind.isCodex configuration.kind
 
 
-            { adapter = fingerprint configuration
-              turn =
+            { turn =
                 fun context request cancellation ->
                     ProviderHttp.captureOutcome limits cancellation (fun () ->
                         task {

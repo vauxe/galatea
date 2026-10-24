@@ -11,20 +11,27 @@ architecture](client-architecture.md) for state and rendering rules, and
 [Terminal client](terminal-client.md) for interaction requirements. Test
 commands and CI gates belong to [AGENTS.md](../AGENTS.md#build-test-and-run).
 
+Workspace browser and capture acceptance applies only when those optional features are enabled.
+Existing feature tests remain useful regression coverage.
+The baseline still requires path or attachment input, source inspection, and read-only diff display.
+
 ## Tests
 
 Preserve coverage for implemented behavior and failure contracts.
 For workspace text, test malformed ranges, UTF-8 alignment, version changes, duplicate replies, and independent picker and reader ownership.
 For lists, test multiple pages, covered responses, Back navigation, stale cursors, and changed Git versions.
 Reject malformed directory, search, and capture responses before they change accepted data or drafts.
+
 Check real backend workspace responses against the shared validators.
 Invalid replies must preserve content and report failure, including replies to saved return panels.
 Shared terminal fixtures live under `tests/TerminalSupport`.
-The App test harness supplies an in-process stdio transport.
-Test host liveness between a committed Call claim and worker registration.
+The App test harness injects interface operations.
+
+Test host liveness between a recorded invocation and worker registration.
 Before sending selection keys, PTY tests wait for the requested options to appear.
-Production clients use HTTP.
+Test both in-process operations and the local transport with the same accepted inputs.
 Optional extensions need acceptance when they enter the supported scope.
+
 Record the operating system, terminal, and features covered by each real-window check.
 
 Test targets, pending states, outcomes, and recovery with pure-transition unit
@@ -35,16 +42,15 @@ evidence.
 
 | boundary | required cases |
 |---|---|
-| protocol and host | Test Unicode requests near the byte limit, unknown operation names, and wrong-type responses. Test duplicate admission, stale replies, request correlation, unauthorized targets, ended targets, late deltas, and slow clients. Test simultaneous startup and continuing work after client exit. Test idle exit with future work, scheduler failure, and shutdown that waits for cleanup. |
-| local HTTP access | Test missing or invalid access keys, private discovery replacement, concurrent startup, and stale endpoints. Reject non-loopback endpoints and redirects. Verify shared Session access and stable request deduplication across key changes. Test explicit directories and Session file scopes. |
-| HTTP events and lifecycle | Interleave POST responses, snapshots, and live events. Reject older Session revisions from either source. Test backend instance changes and Sessions closed during disconnection. Verify long-lived streams and incomplete-output markers after gaps. Test missed history, unknown POST admission, and idle shutdown races. Keep controls responsive with full event capacity and slow subscribers. |
-| script interface | Test one request and several requests with the same output rules. Interleave responses and events. Test EOF with pending requests, rejection, disconnection, and deadline expiry. Verify request correlation, unknown admission, and continuing backend work after exit. |
+| interface and lifetime | Test malformed script input, strict typed boundaries, request matching, stale results, and multiple clients sharing one Session. Test quit, terminal closure, signals, owned-process cleanup, and storage failure. |
+| script interface | Test one or several requests, EOF while work runs, waiting for input, limits, broken output, and explicit quit. Verify standalone draining and shutdown. Verify attached-client disconnection without host shutdown and truthful exit status. |
 | commit and effects | Test a batch containing a picker-dismissal key followed by text. Test blocked sends while input and events continue. Test old picker results, old connection results, and shutdown with pending effects. Verify that repeated drawing emits no actions and changes no state. |
-| admission recovery | Test rejection before and after new typing. Verify preservation of the cursor, selection, undo history, and references. Test recovered-message ownership and return to the newer draft. Test deferred admission and global capacity limits. Test reconnect after unknown admission without replay, then retry with the same identity. Verify bounded exit without waiting for model output. |
-| status and controls | Test absent estimates, absent budgets, exhausted balances, reservations, root and child scope, and disconnection. Test links and return navigation. Test complete goal revisions, deadlines, and concurrent edits. Verify the difference between Clear and Stop. Verify the distinction between effective and pending bindings. |
+| admission recovery | Test rejection before and after new typing. Verify preservation of the cursor, selection, undo history, and references. Test recovered-message ownership and return to the newer draft. Test deferred admission and global capacity limits. Test reopening after unknown admission without replay, then explicit redelivery with the same identity. Verify host shutdown stops execution while attached-client disconnection preserves it. |
+| pending input withdrawal | Test overflow without a larger model, dispatch conflicts, repeated withdrawal, retained history, and two-client synchronization. Verify withdrawal before dispatch and preservation of independent stops. Verify that a shorter replacement can proceed after explicit resume. |
+| status and controls | Test absent estimates, absent budgets, exhausted balances, reservations, root and child scope, and disconnection. Test links and return navigation. Test Goal revisions, waiting, suspension, explicit resume, and concurrent edits. Verify the difference between Clear and Stop. Verify the distinction between effective and pending bindings. |
 | capabilities | Test selected tools that are unavailable or hidden by discovery. Test failed activation, unloaded Skills, access failures, and sanitized source descriptions. Test pagination after binding or permission changes. Verify that inspection does not execute tools, request models, load Skills, or connect to MCP servers. |
-| attention and feedback | Test filtered pages containing idle waiting goals, duplicate titles, and known child reasons. Test competing, hidden, and repeated conditions, plus late success. Verify that inspection does not resolve a condition. Verify that concurrent resolution preserves evidence drafts. Test results arriving before the next frame and long waits without invented progress or retries. |
-| conversation and streams | Edit, read, select, and resize during output. Test parallel tools and streaming across the 20-row and 21-row boundaries. Test identity through confirmation, changed text, shortened previews, interruption, and retry. Verify retained reasoning after reconnect. Verify that the client neither duplicates replies nor fabricates success. |
+| attention and feedback | Test filtered pages containing idle waiting goals, duplicate titles, and known child reasons. Test competing, hidden, and repeated conditions, plus late success. Verify that inspection does not resolve a condition. Verify that concurrent updates preserve observation drafts. Test results arriving before the next frame and long waits without invented progress or retries. |
+| conversation and streams | Edit, read, select, and resize during output. Test concurrent Sessions and explicit long operations. Test streaming across the 20-row and 21-row boundaries. Test identity through confirmation, changed text, shortened previews, interruption, and retry. Verify retained reasoning after reopening saved state. Verify that the client neither duplicates replies nor fabricates success. |
 | source and content | Test structured text and media parts, including a 66-byte retained text part. Test identical but distinct parts, missing previews, and unavailable bytes. Verify that full reads replace previews and that diagnostics remain separate. Verify unchanged literal text and labels for folded, unloaded, truncated, and stale content. Verify that complete copying cannot substitute a preview or current file. |
 | search and request independence | Test matches in hidden reasoning, tool text, and across page boundaries. Reveal the matching source, then return to the original folds and anchor. With identical backend input, verify identical request fixtures after display, inspection, and appearance changes. |
 | Markdown and geometry | Test growing tables with widening columns, late reference definitions, open fences, open links, and changed confirmation. Test horizontal reading, cache eviction, reflow, and height-only resize. Test full parsing when an append cannot preserve the existing layout. Verify correct preservation or invalidation of source-based selections. |
@@ -52,7 +58,7 @@ evidence.
 | paste and completion | With a menu open, send a bracketed paste containing multiline text, `/`, `!`, and `@`. Verify one undo step and full refusal when the paste exceeds its limit. Test completion before a suffix, dismissal of individual occurrences, and stale token or directory results. Verify that completion does not implicitly create references, upload content, or send messages. |
 | browsers and navigation | Verify full available list height in Sessions, Files, Changes, and Search. Test preservation of filters, scroll, and identity through return and refresh. Distinguish child disclosure from Right and Open. Test the guarded empty-composer Left action and one anchored menu. Test consumed outside-dismissal clicks, nested return, and removal of the origin. Verify that hidden controls receive no input. |
 | workspace and references | Test directory queries and capture before Session creation, identical filenames, changed previews, diff bases, byte limits, and redelivery. Verify that capture stays with its original draft and blocks only that draft's submission. Verify that browsing never attaches content and sending never rereads a path. |
-| settings | Test current values, candidates, defaults, complete goal fields, ISO dates, locale independence, explicit scope, and Apply. Test preview, Discard, default restoration, and preserved fields after failure. Test serialized saves, stale completions, and explicit retry. Verify that saving establishes neither authority nor connection readiness. |
+| settings | Test current values, candidates, defaults, complete Goal objectives, locale independence, explicit scope, and Apply. Test preview, Discard, default restoration, and preserved fields after failure. Test serialized saves, stale completions, and explicit retry. Verify that saving establishes neither authority nor connection readiness. |
 | user shell | Test EOF input, absence of a terminal, local-directory refusal, and target and sharing choices captured at launch. Test separate stderr, nonzero exits, empty results, interruption, exit, and descendants. Test output controls, screen omissions, capture limits, and incomplete pipes. Test the 64 KiB message boundary with the descriptive prefix included. Above that limit, verify a visible refusal and retained local output. Verify that delivery retry neither reruns the command nor wakes the model. Verify that local-only content stays outside backend history and application logs. |
 | selection and clipboard | In views that support text selection, test summaries, bodies, blank separators, pages, wide content, soft wraps, code, and literal formulas. Test pointer and keyboard paths. Verify one copy per release or double-click, and no clipboard writes from empty clicks or redraws. Distinguish selection gestures from disclosure and control activation. Verify that right-click clears only its matching selection after success. Verify that failure and late feedback preserve newer selections. Test `/copy` with missing, referenced, and unfinished replies. |
 | appearance and hints | Test dark, light, and unknown backgrounds, Color Off, and palette reduction. Verify that selection, focus, and state remain clear without color. Test theme, symbol, and binding changes, plus hints for current actions and unavailability. Test quantized contrast, grapheme clipping, CJK punctuation, and glyphs with ambiguous widths. |
@@ -93,11 +99,11 @@ Complete journeys combine these boundaries:
 | journey | observations |
 |---|---|
 | configure, compose, capture, send | readiness differs from saved settings; setup preserves draft; capture binds version; admission differs from execution |
-| read older output, inspect a child/Call, send guidance | target scope, folds, selection and anchors survive; only explicit return resumes following |
+| read older output, inspect a child/operation, send guidance | target scope, folds, selection and anchors survive; only explicit return resumes following |
 | search or inspect file/diff, copy/add excerpt, return | source/completeness/copy scope, query, selection, draft and origin remain correct |
 | inspect waiting/failure, visit Settings, return/retry | inspection is not resolution; obsolete controls disappear without erasing input; retry does not rerun unrelated work |
 | preview settings, reopen, discard/apply, fail saving | draft/effective/default remain separate; only Apply takes effect; persistence failure is visible |
-| run/cancel local shell, leave and reopen retained work | useful compact output and explicit sharing; owned-process cleanup differs from continuing backend work and unsaved drafts |
+| run/cancel local shell, leave and reopen retained work | useful compact output and explicit sharing; owned execution stops on exit; saved work requires explicit resume |
 
 Run keyboard-only and pointer paths with background and other-client updates.
 During pending operations, switch Sessions, resize, and remove the return
@@ -114,7 +120,7 @@ and streaming announcements.
 
 Start with the user's actual operating system and terminal.
 Verify editing, Chinese input, bracketed paste, sending, history, copying, resize, and interruption during streaming.
-Exercise disconnection, reconnection, rejected admission, and explicit recovery while preserving a newer draft.
+Exercise interrupted execution, reopening saved state, rejected admission, and explicit resume while preserving a newer draft.
 For enabled local commands, verify output, cancellation, and sharing refusal at the message limit.
 Verify copying by pasting into another application.
 
@@ -195,3 +201,47 @@ The [terminal interaction contract](terminal-client.md) and [client
 protocol](client.md) are authoritative. References to other clients do not
 introduce their queueing, permission, or approval models. Implementation and
 acceptance gaps stay in [Status](status.md).
+
+## Simplified harness transition
+
+This refactor covers existing TUI and script clients.
+A new WebUI is not an acceptance requirement.
+
+Test standalone quit, terminal closure, and supported termination signals during model requests, tools, and child execution.
+Verify that no new work starts after shutdown begins and no agent process detaches to continue execution.
+Check owned process trees and terminal restoration, including failed or timed-out cleanup.
+Test forced termination separately; it cannot establish that shutdown handlers ran.
+
+Test standalone script EOF with accepted work, an active Goal, required user input, and resource exhaustion.
+Accepted work drains in the same foreground process.
+Explicit quit, signals, and broken stdout stop it.
+Verify the reported exit outcome and absence of hidden execution after process exit.
+
+Test preserved Goals and unknown observations after restart.
+Require explicit resume and never replay the old tool invocation.
+Test stale decisions, unread guidance, and capacity retained by running local processes.
+Keep lifecycle tests separate from task-quality grading and real-terminal acceptance.
+
+Test attached-client Quit agent, silent connection loss, and slow-client eviction.
+Client disconnection must leave the foreground host's execution and Goal state unchanged.
+Verify visible host status and the distinction between Stop work, Close Session, and Quit agent.
+Reconnect must refresh history without resubmitting actions or duplicating model requests.
+
+Test attached-client closure and signals with local user commands; clean up those commands without stopping the shared host.
+Test messages committed immediately before and after cancellation, explicit pause, and restart suspension.
+Distinguish Session resume from Goal reactivation in controls, labels, and resulting state.
+Test snapshot subscription while commits arrive and after bounded-queue overflow.
+Test the target command modes and rejection of removed hosting and compaction options.
+
+Test multiple TUI windows and script clients submitting to one Session.
+Verify ordered messages, synchronized committed results, local drafts, and one execution loop.
+Test the last client closing and any authorized client requesting host shutdown.
+Test a lost shutdown receipt without treating disconnection as confirmed termination.
+Host restart must require explicit resume; client reconnection must not.
+Verify connection checks for attached TUI and script clients; direct in-process calls need no transport credential.
+
+With equivalent accepted inputs, TUI and script entry points must invoke the same Runtime rules for Goals, authority, and cancellation.
+
+Test Session selection captured at submission, source attribution, conflicting request IDs, and Goal controls independently.
+Test HTTP body limits, script line limits, file reads, queue capacity, and model-context fit at their respective boundaries.
+A refusal must identify the relevant boundary, preserve a locally held draft, and avoid partial message admission.

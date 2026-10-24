@@ -2,6 +2,8 @@ module Galatea.Runtime.DelegationTests
 
 open System
 open System.IO
+open System.Threading
+open System.Threading.Tasks
 open Expecto
 open Galatea.Core
 open Galatea.Runtime
@@ -41,7 +43,7 @@ let private temporary action =
 
 let private request (store: Store) session =
     match store.PresentationEpoch session |> ok with
-    | Some epoch -> store.RecordPresentation(limits, session, epoch, None) |> ok
+    | Some epoch -> store.RecordPresentation(limits, session, epoch) |> ok
     | None -> ()
 
     let current = store.Session session |> ok |> Option.get
@@ -58,7 +60,7 @@ let private request (store: Store) session =
       envelopes = envelopes
       inputs = inputs |> List.map _.id }
 
-let private prepareWithGoal (store: Store) root count goal =
+let private prepareAt (store: Store) root count goal selector =
     store.Configure
         { ExecutionLimits.defaults with
             maxOutputTokens = 128L }
@@ -75,8 +77,8 @@ let private prepareWithGoal (store: Store) root count goal =
     let receipt =
         store.AdmitMessage(
             limits,
-            { requestId = "start"
-              selector = "main"
+            { requestId = (if selector = "main" then "start" else selector + "-start")
+              selector = selector
               requestedWorkdir = None
               binding = binding
               content = body "divide work" }
@@ -102,11 +104,10 @@ let private prepareWithGoal (store: Store) root count goal =
           inputSchema = exact "{}"
           contractKey = "delegate" }
 
-    let _, attempt =
-        store.ClaimTurn(
+    let _, observation =
+        store.BeginModelStep(
             { request store receipt.session with
                 tools = [ declaration ] },
-            "model",
             Instant 1L
         )
         |> ok
@@ -120,37 +121,36 @@ let private prepareWithGoal (store: Store) root count goal =
 
     let _, calls, _ =
         store.CommitTurn(
-            limits,
-            attempt.id,
+            { limits with
+                maxParts = max limits.maxParts count },
+            observation.id,
             { response items with
                 visibleReasoning = None
                 stopReason = StopReason.ToolUse },
-            (fun _ _ -> Ok("delegate", ReplayPolicy.Repeatable, None)),
+            (fun _ _ -> Ok(None)),
             Instant 2L
         )
         |> ok
 
     receipt.session, calls
 
+let private prepareWithGoal store root count goal = prepareAt store root count goal "main"
 let private prepare store root count = prepareWithGoal store root count None
 
 let private start (store: Store) (call: Call) =
-    let _, attempt = store.ClaimCall(limits, call.id, Instant 3L) |> ok
+    let _, observation = store.StartTool(call.id, Instant 3L) |> ok
 
     let brief =
-        { definition =
-            { objective = exact "Produce a useful result."
-              requiredChecks = Set.empty
-              deadline = None }
+        { definition = { objective = exact "Produce a useful result." }
           inputs = body "Selected context."
           binding = call.binding
           goal = false }
 
     let child = store.StartChild(limits, call.id, brief) |> ok
 
-    store.CompleteCall(
+    store.CompleteTool(
         limits,
-        attempt.id,
+        observation.id,
         CallOutcome.Returned(ToolOutput.Content(Some(body "pending child"))),
         Instant 4L
     )
@@ -159,29 +159,1132 @@ let private start (store: Store) (call: Call) =
 
     child, brief
 
-let private noRevision: DelegationRevision =
-    { objective = None
-      inputs = None
-      tools = None
-      workingDirectory = None
-      readScope = None
-      writeScope = None
-      requiredChecks = None
-      goal = None
-      deadline = None }
+let private cleanupFixture (store: Store) root =
+    let parent, calls = prepare store root 1
+    let child, _ = start store calls.Head
+    let _, observation = store.BeginModelStep(request store child, Instant 5L) |> ok
+
+    store.CommitTurn(limits, observation.id, response [], (fun _ _ -> Error "No tools"), Instant 6L)
+    |> ok
+    |> ignore
+
+    store.ApplyControl(limits, parent, "hold-parent", owner, SessionControl.Pause, Instant 7L)
+    |> ok
+    |> ignore
+
+    let settings =
+        { context = ContextPolicy.defaults
+          contentLimits = limits
+          model = fun _ -> { turn = fun _ _ _ -> failtest "paused fixture cannot request a model" }
+          tools = []
+          toolPublication = ToolPublicationPolicy.empty
+          prefix = fun _ -> body "instructions"
+          notify = ignore
+          clock = fun () -> Instant 10L
+          operationTimeout = TimeSpan.FromSeconds 3.
+          inlineResultBytes = 4096L
+          limits = ExecutionLimits.defaults }
+
+    parent, child, settings
+
+let private stepUntil (execution: Execution) parent predicate =
+    let timer = Diagnostics.Stopwatch.StartNew()
+
+    while not (predicate ()) do
+        Expect.isLessThan timer.Elapsed (TimeSpan.FromSeconds 3.) "child cleanup fixture progressed"
+
+        execution.Step(parent, CancellationToken.None).GetAwaiter().GetResult()
+        |> ignore
+
+        Thread.Sleep 5
 
 let tests =
     testList
         "delegation"
         [ testList
               "integration"
-              [ testCase "clearing an absent goal preserves ordinary assigned work"
+              [ testCase "child closure waits for cleanup and rechecks new guidance"
+                <| fun () ->
+                    for guidance in [ false; true ] do
+                        temporary (fun root ->
+                            use store = Store.openDirectory root |> ok
+                            let parent, child, settings = cleanupFixture store root
+
+                            let entered =
+                                TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                            let release =
+                                TaskCompletionSource<Result<unit, string>>(
+                                    TaskCreationOptions.RunContinuationsAsynchronously
+                                )
+
+                            let mutable current: Execution option = None
+                            let mutable busyAtCommit = None
+
+                            let settings =
+                                { settings with
+                                    notify =
+                                        function
+                                        | RuntimeEvent.SessionChanged selected when selected = child ->
+                                            busyAtCommit <- current |> Option.map _.IsBusy
+                                        | _ -> () }
+
+                            let execution =
+                                Execution(
+                                    store,
+                                    settings,
+                                    closeChild =
+                                        (fun selected _ ->
+                                            Expect.equal selected child "cleanup receives the ending child"
+                                            entered.TrySetResult() |> ignore
+                                            release.Task)
+                                )
+
+                            current <- Some execution
+
+                            Expect.isTrue
+                                execution.IsBusy
+                                "ready child closure keeps EOF waiting before cleanup starts"
+
+                            try
+                                stepUntil execution parent (fun () -> entered.Task.IsCompleted)
+                                Expect.isFalse (store.Controls child |> ok).ended "no success before cleanup"
+                                Expect.isTrue execution.IsBusy "pending cleanup belongs to execution"
+
+                                if guidance then
+                                    let selected = store.Session child |> ok |> Option.get
+
+                                    store.AdmitMessage(
+                                        limits,
+                                        { requestId = "new-guidance"
+                                          selector = selected.selector
+                                          requestedWorkdir = None
+                                          binding = selected.binding
+                                          content = body "Inspect another case" },
+                                        target = child
+                                    )
+                                    |> ok
+                                    |> ignore
+
+                                release.SetResult(Ok())
+                                stepUntil execution parent (fun () -> not execution.IsBusy)
+
+                                Expect.equal
+                                    busyAtCommit
+                                    (Some true)
+                                    "script drain stays busy between cleanup and report commit"
+
+                                Expect.equal
+                                    (store.PendingChildren parent |> ok |> List.isEmpty)
+                                    (not guidance)
+                                    "finalization checks current guidance after cleanup"
+
+                                if guidance then
+                                    Expect.equal
+                                        (store.PendingInputs child |> ok |> List.length)
+                                        1
+                                        "guidance remains available"
+                            finally
+                                release.TrySetResult(Ok()) |> ignore
+                                execution.Drain().GetAwaiter().GetResult())
+                testCase "completed children accept explicit followups and idle sends do not start work"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let parent, calls = prepare store root 4
+                        let child, _ = start store calls[0]
+
+                        let finish text =
+                            let _, model = store.BeginModelStep(request store child, Instant 5L) |> ok
+
+                            store.CommitTurn(
+                                limits,
+                                model.id,
+                                response [ ModelItem.Text(body text) ],
+                                (fun _ _ -> Error "no tools"),
+                                Instant 6L
+                            )
+                            |> ok
+                            |> ignore
+
+                            Expect.equal (store.AdvanceChildren(limits, Instant 7L) |> ok) 1 "one final notification"
+
+                        finish "first result"
+                        Expect.isFalse (store.Controls child |> ok).ended "Session remains open"
+                        store.StartTool(calls[1].id, Instant 8L) |> ok |> ignore
+
+                        let sent =
+                            store.SendDelegateMessage(
+                                limits,
+                                calls[1].id,
+                                child,
+                                body "context only until next task",
+                                false,
+                                None
+                            )
+                            |> ok
+
+                        Expect.equal (store.SessionState child |> ok) "idle" "send does not start the model"
+
+                        Expect.isError
+                            (store.BeginModelStep(request store child, Instant 9L))
+                            "idle messages do not authorize work"
+
+                        store.StartTool(calls[2].id, Instant 10L) |> ok |> ignore
+
+                        store.SendDelegateMessage(limits, calls[2].id, child, body "next task", true, None)
+                        |> ok
+                        |> ignore
+
+                        Expect.isTrue
+                            (store.PendingInputs child
+                             |> ok
+                             |> List.exists (fun item -> item.id = sent.entry))
+                            "queued context survives"
+
+                        store.CompleteTool(
+                            limits,
+                            calls[2].id,
+                            CallOutcome.Returned(ToolOutput.Content None),
+                            Instant 11L
+                        )
+                        |> ok
+                        |> ignore
+
+                        finish "second result"
+
+                        let reports =
+                            store.PendingInputs parent
+                            |> ok
+                            |> List.filter (fun input -> input.kind = InputKind.Observation)
+
+                        Expect.equal reports.Length 2 "each execution has a final report"
+                        Expect.notEqual reports[0].id reports[1].id "reports have separate identities"
+                        Expect.equal (store.AdvanceChildren(limits, Instant 11L) |> ok) 0 "no duplicate report"
+
+                        store.ApplyControl(limits, child, "close", owner, SessionControl.Close, Instant 12L)
+                        |> ok
+                        |> ignore
+
+                        store.StartTool(calls[3].id, Instant 13L) |> ok |> ignore
+
+                        Expect.isError
+                            (store.SendDelegateMessage(limits, calls[3].id, child, body "too late", true, None))
+                            "closed children reject new tasks")
+                testCase "followup Goal changes are atomic revision checked and preserve independent pause"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let _, calls = prepare store root 7
+                        let child, _ = start store calls[0]
+
+                        store.ApplyControl(limits, child, "pause", owner, SessionControl.Pause, Instant 5L)
+                        |> ok
+                        |> ignore
+
+                        let change index expected action text =
+                            store.StartTool(calls[index].id, Instant 6L) |> ok |> ignore
+
+                            store.SendDelegateMessage(
+                                limits,
+                                calls[index].id,
+                                child,
+                                body text,
+                                true,
+                                Some
+                                    { expectedRevision = expected
+                                      action = action }
+                            )
+
+                        let set text =
+                            ChildGoalAction.Set { objective = exact text }
+
+                        let first = change 1 0L (set "first objective") "first task" |> ok
+                        Expect.isTrue (store.Controls child |> ok).paused "followup cannot clear pause"
+                        Expect.isError (change 2 0L (set "stale") "stale input") "stale change rejects"
+
+                        Expect.isFalse
+                            (store.PendingInputs child
+                             |> ok
+                             |> List.exists (fun item -> Content.preview item.content = "stale input"))
+                            "message rolls back with objective"
+
+                        change 3 1L ChildGoalAction.Clear "ordinary task" |> ok |> ignore
+                        Expect.isNone (store.Goal child |> ok) "clear removes continuation policy"
+                        Expect.isError (change 4 1L (set "obsolete") "obsolete input") "clear keeps revision tombstone"
+
+                        Expect.isError
+                            (change 5 2L ChildGoalAction.Reactivate "no objective")
+                            "reactivation requires a retained objective"
+
+                        change 6 2L (set "fresh objective") "fresh task" |> ok |> ignore
+
+                        Expect.equal
+                            (store.Goal child |> ok |> Option.get).revision
+                            3L
+                            "revision increases across clear"
+
+                        let repeated =
+                            store.SendDelegateMessage(
+                                limits,
+                                calls[1].id,
+                                child,
+                                body "first task",
+                                true,
+                                Some
+                                    { expectedRevision = 0L
+                                      action = set "first objective" }
+                            )
+                            |> ok
+
+                        Expect.equal repeated.entry first.entry "accepted message deduplicates after later changes"
+
+                        Expect.equal
+                            (store.Goal child |> ok |> Option.get).revision
+                            3L
+                            "deduplication cannot roll back Goal")
+                testCase "final notifications use reserved capacity and preserve exact output access"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let parent, calls = prepare store root 2
+
+                        store.Configure
+                            { ExecutionLimits.defaults with
+                                maxPendingInputs = 2 }
+
+                        let child, _ = start store calls[0]
+
+                        let admit id =
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = id
+                                  selector = "main"
+                                  requestedWorkdir = None
+                                  binding = calls[0].binding
+                                  content = body id }
+                            )
+
+                        admit "fills ordinary capacity" |> ok |> ignore
+
+                        Expect.isError
+                            (admit "cannot use reservation")
+                            "user input cannot consume reserved notification"
+
+                        store.StartTool(calls[1].id, Instant 5L) |> ok |> ignore
+
+                        Expect.isError
+                            (store.StartChild(
+                                limits,
+                                calls[1].id,
+                                { definition = { objective = exact "new child" }
+                                  inputs = body ""
+                                  binding = calls[1].binding
+                                  goal = false }
+                            ))
+                            "child creation reserves before execution"
+
+                        let _, model = store.BeginModelStep(request store child, Instant 6L) |> ok
+
+                        store.CommitTurn(
+                            limits,
+                            model.id,
+                            response [ ModelItem.Text(body "exact final answer") ],
+                            (fun _ _ -> Error "no tools"),
+                            Instant 7L
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.isFalse
+                            (store.PendingInputs parent
+                             |> ok
+                             |> List.exists (fun input -> input.source = InputSource.Session child))
+                            "ordinary commentary stays local"
+
+                        Expect.equal
+                            (store.AdvanceChildren(limits, Instant 8L) |> ok)
+                            1
+                            "full ordinary inbox cannot block final notification"
+
+                        let report =
+                            store.PendingInputs parent
+                            |> ok
+                            |> List.find (fun input -> input.kind = InputKind.Observation)
+
+                        use json = System.Text.Json.JsonDocument.Parse(Content.preview report.content)
+
+                        let digest =
+                            (json.RootElement.GetProperty("output")).[0].GetString()
+                            |> ContentDigest.tryParse
+                            |> ok
+
+                        Expect.isTrue
+                            (store.CanReadContent(parent, digest) |> ok)
+                            "parent receives exact output authority"
+
+                        let reference = store.ContentReference digest |> ok |> Option.get
+                        let bytes = store.ReadContent(reference, 0L, 4096, 4096) |> ok
+
+                        Expect.stringContains
+                            (Utf8.decode bytes)
+                            "exact final answer"
+                            "reference retains original final text")
+                testCase "delegate wait is cancellable observes messages and excludes unrelated targets"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let parent, calls = prepare store root 2
+                        let child, _ = start store calls[0]
+                        store.StartTool(calls[1].id, Instant 5L) |> ok |> ignore
+                        let wait = store.WaitDelegate(calls[1].id, Some child, 1000, CancellationToken.None)
+                        Expect.isFalse wait.IsCompleted "subscription waits without polling"
+
+                        store.AdmitMessage(
+                            limits,
+                            { requestId = "while waiting"
+                              selector = "main"
+                              requestedWorkdir = None
+                              binding = calls[0].binding
+                              content = body "new guidance" }
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.equal (wait.GetAwaiter().GetResult() |> ok) "messages" "user input wakes waiting tool"
+                        let unknown = SessionId.derive [ "unrelated" ] |> ok
+
+                        Expect.isError
+                            (store
+                                .WaitDelegate(calls[1].id, Some unknown, 100, CancellationToken.None)
+                                .GetAwaiter()
+                                .GetResult())
+                            "unknown target rejects"
+
+                        Expect.isTrue
+                            (store.PendingInputs parent
+                             |> ok
+                             |> List.exists (fun input -> input.source = owner))
+                            "wait does not consume messages")
+                testCase "local wait leaves a single execution slot available for child progress"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let parent, calls = prepare store root 1
+                        let child, _ = start store calls[0]
+
+                        store.Configure
+                            { ExecutionLimits.defaults with
+                                maxRunningCalls = 1 }
+
+                        let native =
+                            { name = "delegate"
+                              providerCallId = "wait"
+                              arguments = exact """{"operation":"wait","timeout_ms":1000}""" }
+
+                        let declaration =
+                            { name = "delegate"
+                              description = "delegate"
+                              inputSchema = exact "{}"
+                              contractKey = "delegate" }
+
+                        let _, model =
+                            store.BeginModelStep(
+                                { request store parent with
+                                    tools = [ declaration ] },
+                                Instant 5L
+                            )
+                            |> ok
+
+                        let _, waiting, _ =
+                            store.CommitTurn(
+                                limits,
+                                model.id,
+                                response [ ModelItem.ToolCall native ],
+                                (fun _ _ -> Ok None),
+                                Instant 6L
+                            )
+                            |> ok
+
+                        let waiting = List.exactlyOne waiting
+                        store.StartTool(waiting.id, Instant 7L) |> ok |> ignore
+
+                        let changed =
+                            store.WaitDelegate(waiting.id, Some child, 1000, CancellationToken.None)
+
+                        Expect.isOk
+                            (store.BeginModelStep(request store child, Instant 8L))
+                            "local waiting owns no execution slot"
+
+                        Expect.equal
+                            (changed.GetAwaiter().GetResult() |> ok)
+                            "changed"
+                            "child progress wakes the subscription")
+                testCase "host suspension preserves child Goals and interrupted results through restart"
+                <| fun () ->
+                    for sourceReturned in [ true; false ] do
+                        temporary (fun root ->
+                            let parent, child =
+                                use store = Store.openDirectory root |> ok
+                                let parent, calls = prepare store root 1
+                                store.StartTool(calls[0].id, Instant 3L) |> ok |> ignore
+
+                                let child =
+                                    store.StartChild(
+                                        limits,
+                                        calls[0].id,
+                                        { definition = { objective = exact "Continue after restart" }
+                                          inputs = body "context"
+                                          binding = calls[0].binding
+                                          goal = true }
+                                    )
+                                    |> ok
+
+                                if sourceReturned then
+                                    store.CompleteTool(
+                                        limits,
+                                        calls[0].id,
+                                        CallOutcome.Returned(ToolOutput.Content None),
+                                        Instant 4L
+                                    )
+                                    |> ok
+                                    |> ignore
+
+                                store.StopAdmission()
+                                store.SuspendExecution(limits, Instant 5L) |> ok |> ignore
+
+                                if not sourceReturned then
+                                    store.CompleteTool(
+                                        limits,
+                                        calls[0].id,
+                                        CallOutcome.Indeterminate(Problem.create (body "host stopped")),
+                                        Instant 6L
+                                    )
+                                    |> ok
+                                    |> ignore
+
+                                store.AdvanceChildren(limits, Instant 7L) |> ok |> ignore
+
+                                Expect.equal
+                                    (store.Goal child |> ok |> Option.get).state
+                                    GoalState.Active
+                                    "shutdown is not a Goal cancellation"
+
+                                parent, child
+
+                            use reopened = Store.openDirectory root |> ok
+                            reopened.AbandonRunning(limits, Instant 8L) |> ok |> ignore
+
+                            reopened.ApplyControl(limits, parent, "resume", owner, SessionControl.Resume, Instant 9L)
+                            |> ok
+                            |> ignore
+
+                            Expect.isFalse
+                                (reopened.Controls child |> ok).stopped
+                                "interrupted source does not revoke child authority"
+
+                            Expect.isOk
+                                (reopened.BeginModelStep(request reopened child, Instant 10L))
+                                "saved child work resumes"
+
+                            let parentRequest = request reopened parent
+
+                            Expect.isTrue
+                                (reopened.PendingInputs parent
+                                 |> ok
+                                 |> List.exists (fun input ->
+                                     (Content.preview input.content)
+                                         .Contains(SessionId.toText child, StringComparison.Ordinal)))
+                                "parent presentation retains its interrupted-source child"
+
+                            if not sourceReturned then
+                                Expect.isOk
+                                    (reopened.BeginModelStep(parentRequest, Instant 11L))
+                                    "interrupted tool result wakes the parent after resume")
+                testCase "unknown delegation source does not prevent a confirmed child final report"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let parent, calls = prepare store root 1
+                        store.StartTool(calls[0].id, Instant 3L) |> ok |> ignore
+
+                        let child =
+                            store.StartChild(
+                                limits,
+                                calls[0].id,
+                                { definition = { objective = exact "Finish" }
+                                  inputs = body "context"
+                                  binding = calls[0].binding
+                                  goal = false }
+                            )
+                            |> ok
+
+                        store.CompleteTool(
+                            limits,
+                            calls[0].id,
+                            CallOutcome.Indeterminate(Problem.create (body "deadline")),
+                            Instant 4L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let _, model = store.BeginModelStep(request store child, Instant 5L) |> ok
+
+                        store.CommitTurn(
+                            limits,
+                            model.id,
+                            response [ ModelItem.Text(body "done") ],
+                            (fun _ _ -> Ok None),
+                            Instant 6L
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.equal
+                            (store.AdvanceChildren(limits, Instant 7L) |> ok)
+                            1
+                            "confirmed child report survives uncertain source outcome"
+
+                        Expect.isEmpty (store.PendingChildren parent |> ok) "reservation is released")
+                testCase "child capacity counts tasks and context-only input does not create a task"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let parent, calls = prepare store root 3
+
+                        store.Configure
+                            { ExecutionLimits.defaults with
+                                maxSubagents = 1 }
+
+                        let child, brief = start store calls[0]
+                        let _, model = store.BeginModelStep(request store child, Instant 5L) |> ok
+
+                        store.CommitTurn(
+                            limits,
+                            model.id,
+                            response [ ModelItem.Text(body "done") ],
+                            (fun _ _ -> Ok None),
+                            Instant 6L
+                        )
+                        |> ok
+                        |> ignore
+
+                        store.AdvanceChildren(limits, Instant 7L) |> ok |> ignore
+
+                        let admission =
+                            { requestId = "context"
+                              selector = "child"
+                              requestedWorkdir = None
+                              binding = brief.binding
+                              content = body "captured output" }
+
+                        store.AdmitMessage(limits, admission, target = child, contextOnly = "{}")
+                        |> ok
+                        |> ignore
+
+                        Expect.isEmpty
+                            (store.PendingChildren parent |> ok)
+                            "context-only input owns no task reservation"
+
+                        Expect.equal
+                            (store.AdvanceChildren(limits, Instant 8L) |> ok)
+                            0
+                            "no synthetic cancelled report"
+
+                        start store calls[1] |> ignore
+                        store.StartTool(calls[2].id, Instant 9L) |> ok |> ignore
+
+                        Expect.isError
+                            (store.SendDelegateMessage(limits, calls[2].id, child, body "follow up", true, None))
+                            "followup respects active task capacity"
+
+                        Expect.isError
+                            (store.AdmitMessage(
+                                limits,
+                                { admission with
+                                    requestId = "new-task" },
+                                target = child
+                            ))
+                            "direct user task respects capacity")
+                testCase "a stale delegation invocation cannot cancel newly authorized child work"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let parent, calls = prepare store root 2
+                        let child, _ = start store calls[0]
+                        store.StartTool(calls[1].id, Instant 5L) |> ok |> ignore
+
+                        store.CompleteTool(
+                            limits,
+                            calls[1].id,
+                            CallOutcome.Refused(Problem.create (body "obsolete")),
+                            Instant 6L
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.isError
+                            (store.ApplyControl(
+                                limits,
+                                child,
+                                "stale-cancel",
+                                InputSource.Session parent,
+                                SessionControl.Cancel,
+                                Instant 7L,
+                                sourceCall = calls[1].id
+                            ))
+                            "source validation shares the cancellation transaction"
+
+                        Expect.isFalse (store.Controls child |> ok).stopped "the newer work remains authorized")
+                testCase "child messages prevent stale waiting and wake an existing waiting Goal without clearing pause"
+                <| fun () ->
+                    for beforeDecision in [ true; false ] do
+                        temporary (fun root ->
+                            use store = Store.openDirectory root |> ok
+
+                            let parent, calls =
+                                prepareWithGoal store root 1 (Some { objective = exact "Coordinate children" })
+
+                            let child, _ = start store calls[0]
+
+                            let native session declaration arguments =
+                                let _, model =
+                                    store.BeginModelStep(
+                                        { request store session with
+                                            tools = [ declaration ] },
+                                        Instant 5L
+                                    )
+                                    |> ok
+
+                                let call =
+                                    { name = declaration.name
+                                      providerCallId = "operation"
+                                      arguments = exact arguments }
+
+                                let _, calls, _ =
+                                    store.CommitTurn(
+                                        limits,
+                                        model.id,
+                                        response [ ModelItem.ToolCall call ],
+                                        (fun _ _ -> Ok None),
+                                        Instant 6L
+                                    )
+                                    |> ok
+
+                                let call = List.exactlyOne calls
+                                store.StartTool(call.id, Instant 7L) |> ok |> ignore
+                                call
+
+                            let send =
+                                native
+                                    child
+                                    { name = "delegate"
+                                      description = "delegate"
+                                      inputSchema = exact "{}"
+                                      contractKey = "delegate" }
+                                    "{}"
+
+                            let waiting =
+                                native
+                                    parent
+                                    GoalTool.declaration
+                                    """{"action":"wait","reason":"Await child question"}"""
+
+                            let message () =
+                                store.SendDelegateMessage(
+                                    limits,
+                                    send.id,
+                                    parent,
+                                    body "Which output format?",
+                                    false,
+                                    None
+                                )
+                                |> ok
+                                |> ignore
+
+                            if beforeDecision then
+                                message ()
+
+                            let outcome, _ =
+                                store.CompleteTool(
+                                    limits,
+                                    waiting.id,
+                                    CallOutcome.Returned(ToolOutput.Content None),
+                                    Instant 8L
+                                )
+                                |> ok
+
+                            if beforeDecision then
+                                match outcome.outcome with
+                                | Some(CallOutcome.Refused _) -> ()
+                                | value -> failtestf "Stale waiting decision was accepted: %A" value
+                            else
+                                Expect.equal
+                                    (store.Goal parent |> ok |> Option.get).state
+                                    GoalState.Waiting
+                                    "Goal waits before message"
+
+                                store.ApplyControl(limits, parent, "pause", owner, SessionControl.Pause, Instant 9L)
+                                |> ok
+                                |> ignore
+
+                                message ()
+
+                                Expect.isTrue
+                                    (store.Controls parent |> ok).paused
+                                    "message cannot remove explicit pause"
+
+                            Expect.equal
+                                (store.Goal parent |> ok |> Option.get).state
+                                GoalState.Active
+                                "question remains actionable")
+                testCase "direct user tasks in reused children reserve a fresh report and withdrawal releases it"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let parent, calls = prepare store root 1
+                        let child, _ = start store calls[0]
+                        let _, model = store.BeginModelStep(request store child, Instant 5L) |> ok
+
+                        store.CommitTurn(limits, model.id, response [], (fun _ _ -> Error "no tools"), Instant 6L)
+                        |> ok
+                        |> ignore
+
+                        Expect.equal (store.AdvanceChildren(limits, Instant 7L) |> ok) 1 "original execution ends"
+                        let selected = store.Session child |> ok |> Option.get
+
+                        let task =
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = "new child task"
+                                  selector = selected.selector
+                                  requestedWorkdir = None
+                                  binding = selected.binding
+                                  content = body "inspect another file" },
+                                target = child
+                            )
+                            |> ok
+
+                        Expect.equal
+                            (store.AdvanceChildren(limits, Instant 8L) |> ok)
+                            0
+                            "old output cannot finish the new task"
+
+                        store.ApplyControl(
+                            limits,
+                            child,
+                            "withdraw",
+                            owner,
+                            SessionControl.WithdrawInput task.entry,
+                            Instant 9L
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.equal
+                            (store.AdvanceChildren(limits, Instant 10L) |> ok)
+                            1
+                            "withdrawal settles the unused notification reservation"
+
+                        let reports =
+                            store.PendingInputs parent
+                            |> ok
+                            |> List.filter (fun input -> input.kind = InputKind.Observation)
+
+                        Expect.equal reports.Length 2 "new task has a separate final notification"
+                        Expect.equal (store.SessionState child |> ok) "idle" "no task runs after withdrawal")
+                testCase "unknown child cleanup pauses without a success report and Resume rechecks resources"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let parent, child, settings = cleanupFixture store root
+                        let mutable observations = 0
+                        let mutable resolved = false
+
+                        let execution =
+                            Execution(
+                                store,
+                                settings,
+                                closeChild =
+                                    (fun _ _ ->
+                                        Interlocked.Increment(&observations) |> ignore
+
+                                        Task.FromResult(
+                                            if resolved then
+                                                Ok()
+                                            else
+                                                Error "session_owned: external termination is unknown"
+                                        ))
+                            )
+
+                        try
+                            stepUntil execution parent (fun () ->
+                                (store.Transact(fun transaction -> StoreRecords.controlsIn transaction child)
+                                 |> ok)
+                                    .paused)
+
+                            Expect.isFalse
+                                (store.Controls child |> ok).ended
+                                "unknown cleanup does not close the assignment"
+
+                            Expect.isFalse execution.HasPendingWork "suspension does not keep script drain active"
+
+                            Expect.equal observations 1 "a suspended child does not automatically retry cleanup"
+                            let notices = store.PendingInputs child |> ok
+
+                            Expect.isTrue
+                                (notices
+                                 |> List.exists (fun input -> input.source = InputSource.Runtime "child-cleanup"))
+                                "cleanup reason is retained"
+
+                            resolved <- true
+
+                            store.ApplyControl(
+                                limits,
+                                child,
+                                "resume-cleanup",
+                                owner,
+                                SessionControl.Resume,
+                                Instant 11L
+                            )
+                            |> ok
+                            |> ignore
+
+                            Expect.isTrue execution.IsBusy "Resume keeps EOF waiting before the next cleanup starts"
+                            stepUntil execution parent (fun () -> store.PendingChildren parent |> ok |> List.isEmpty)
+                            Expect.equal observations 2 "explicit Resume rechecks the actual resource state"
+                        finally
+                            execution.Drain().GetAwaiter().GetResult())
+                testCase "shutdown cannot bypass unfinished child cleanup"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let _, child, settings = cleanupFixture store root
+
+                        let entered =
+                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let release =
+                            TaskCompletionSource<Result<unit, string>>(
+                                TaskCreationOptions.RunContinuationsAsynchronously
+                            )
+
+                        let returned =
+                            TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                        let execution =
+                            Execution(
+                                store,
+                                settings,
+                                shutdownTimeout = TimeSpan.FromMilliseconds 100.,
+                                closeChild =
+                                    (fun _ _ ->
+                                        task {
+                                            entered.TrySetResult() |> ignore
+                                            let! result = release.Task
+                                            returned.TrySetResult() |> ignore
+                                            return result
+                                        })
+                            )
+
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                        let running = execution.Run stop.Token
+
+                        try
+                            entered.Task.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+                            stop.Cancel()
+
+                            Expect.throwsT<AggregateException>
+                                (fun () -> running.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult())
+                                "bounded shutdown reports unfinished cleanup"
+
+                            Expect.isFalse
+                                (store.Controls child |> ok).ended
+                                "shutdown cannot manufacture successful closure"
+
+                            Expect.isTrue
+                                (store.Transact(fun transaction -> StoreRecords.controlsIn transaction child)
+                                 |> ok)
+                                    .paused
+                                "unfinished cleanup is suspended"
+
+                            (store :> IDisposable).Dispose()
+                            release.SetResult(Ok())
+                            returned.Task.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+                        finally
+                            stop.Cancel()
+                            release.TrySetResult(Ok()) |> ignore
+
+                            try
+                                running.GetAwaiter().GetResult()
+                            with :? AggregateException ->
+                                ())
+                testCase "parent stop closes child admission before report cleanup"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let parent, calls = prepare store root 1
+                        let child, _ = start store calls.Head
+
+                        store.ApplyControl(limits, parent, "stop", owner, SessionControl.Cancel, Instant 5L)
+                        |> ok
+                        |> ignore
+
+                        let selected = store.Session child |> ok |> Option.get
+
+                        Expect.isError
+                            (store.AdmitMessage(
+                                limits,
+                                { requestId = "late-child-guidance"
+                                  selector = selected.selector
+                                  requestedWorkdir = None
+                                  binding = selected.binding
+                                  content = body "Continue" },
+                                target = child
+                            ))
+                            "inherited cancellation prevents new child work before its report is delivered"
+
+                        store.ApplyControl(limits, parent, "resume", owner, SessionControl.Resume, Instant 6L)
+                        |> ok
+                        |> ignore
+
+                        Expect.isTrue
+                            (store.Controls child |> ok).stopped
+                            "parent resume cannot revive the cancelled assignment")
+                testCase "captured tool content needs a live invocation and retained bytes"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let parent, calls = prepare store root 1
+
+                        let reference =
+                            store.RetainContent(1024L, "text/plain", None, Utf8.encode "snapshot") |> ok
+
+                        let captured =
+                            AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok
+
+                        Expect.isError
+                            (store.GrantToolContent(calls.Head.id, captured))
+                            "an unstarted tool cannot grant content"
+
+                        Expect.isFalse
+                            (store.CanReadContent(parent, ExactContentRef.digest reference) |> ok)
+                            "refusal grants nothing"
+
+                        store.StartTool(calls.Head.id, Instant 3L) |> ok |> ignore
+                        store.GrantToolContent(calls.Head.id, captured) |> ok
+
+                        Expect.isTrue
+                            (store.CanReadContent(parent, ExactContentRef.digest reference) |> ok)
+                            "the running adapter can expose captured bytes"
+
+                        let missing =
+                            ExactContentRef.tryCreate
+                                (ContentDigest.compute (Utf8.encode "missing"))
+                                "text/plain"
+                                7L
+                                None
+                            |> ok
+
+                        let absent = AgentContent.tryCreate limits [ ContentPart.Reference missing ] |> ok
+
+                        Expect.isError
+                            (store.GrantToolContent(calls.Head.id, absent))
+                            "unretained bytes cannot be granted"
+
+                        store.ApplyControl(limits, parent, "cancel", owner, SessionControl.Cancel, Instant 4L)
+                        |> ok
+                        |> ignore
+
+                        Expect.isError
+                            (store.GrantToolContent(calls.Head.id, captured))
+                            "cancellation invalidates capture authority")
+                testCase "pending final or cancellation reports suspend their parent on restart"
+                <| fun () ->
+                    for cancelChild in [ false; true ] do
+                        temporary (fun root ->
+                            let parent, child =
+                                use store = Store.openDirectory root |> ok
+                                let parent, calls = prepare store root 1
+                                let child, _ = start store calls.Head
+
+                                let finish session at =
+                                    let _, turn = store.BeginModelStep(request store session, Instant at) |> ok
+
+                                    store.CommitTurn(
+                                        limits,
+                                        turn.id,
+                                        response [],
+                                        (fun _ _ -> Error "no tools"),
+                                        Instant(at + 1L)
+                                    )
+                                    |> ok
+                                    |> ignore
+
+                                finish parent 5L
+                                finish child 7L
+
+                                if cancelChild then
+                                    store.ApplyControl(
+                                        limits,
+                                        child,
+                                        "cancel-child",
+                                        owner,
+                                        SessionControl.Cancel,
+                                        Instant 9L
+                                    )
+                                    |> ok
+                                    |> ignore
+
+                                Expect.isEmpty (store.ActiveCalls() |> ok) "no external operation remains"
+
+                                Expect.isEmpty
+                                    (store.PendingInputs parent |> ok)
+                                    "parent already consumed the initial tool result"
+
+                                Expect.isTrue
+                                    (store.HasPendingChildReport() |> ok)
+                                    "only local final insertion remains"
+
+                                parent, child
+
+                            use store = Store.openDirectory root |> ok
+                            store.AbandonRunning(limits, Instant 10L) |> ok
+
+                            Expect.isTrue
+                                (store.Controls parent |> ok).paused
+                                "unfinished local report belongs to the suspended root"
+
+                            Expect.equal
+                                (store.AdvanceChildren(limits, Instant 11L) |> ok)
+                                1
+                                "local report insertion can finish"
+
+                            Expect.isFalse (store.Controls child |> ok).ended "final reporting keeps the child open"
+
+                            Expect.isTrue
+                                (store.Controls parent |> ok).paused
+                                "local delivery does not resume model execution"
+
+                            Expect.isError
+                                (store.BeginModelStep(request store parent, Instant 12L))
+                                "no automatic model request"
+
+                            store.ApplyControl(limits, parent, "resume", owner, SessionControl.Resume, Instant 13L)
+                            |> ok
+                            |> ignore
+
+                            Expect.isOk
+                                (store.BeginModelStep(request store parent, Instant 14L))
+                                "explicit resume permits observation of the report")
+                testCase "clearing an absent goal preserves ordinary assigned work"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
                         let _, calls = prepare store root 1
                         let child, _ = start store calls.Head
-                        let before = store.Work child |> ok |> Option.get
+                        let before = store.Goal child |> ok
+                        Expect.isNone before "ordinary children have no Goal"
                         Expect.isNone (store.Goal child |> ok) "ordinary work has no continued goal"
 
                         let clear () =
@@ -200,11 +1303,93 @@ let tests =
                         Expect.isTrue (clear ()).duplicate "retry returns the same receipt"
 
                         Expect.equal
-                            (store.Work child |> ok |> Option.get)
+                            (store.Goal child |> ok)
                             before
                             "clearing no goal cannot cancel or revise its assignment"
 
                         Expect.isFalse (store.Controls child |> ok).ended "the child remains available")
+                testCase "child cancellation reports bound unresolved handles without hiding additional work"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let parent, delegates = prepare store root 1
+                        let child, _ = start store delegates.Head
+
+                        let declaration =
+                            { name = "patch"
+                              description = "patch"
+                              inputSchema = exact "{}"
+                              contractKey = "patch" }
+
+                        let _, model =
+                            store.BeginModelStep(
+                                { request store child with
+                                    tools = [ declaration ] },
+                                Instant 5L
+                            )
+                            |> ok
+
+                        let items =
+                            [ for index in 1..40 ->
+                                  ModelItem.ToolCall
+                                      { name = "patch"
+                                        providerCallId = string index
+                                        arguments = exact "{}" } ]
+
+                        let _, calls, _ =
+                            store.CommitTurn(
+                                { limits with maxParts = 64 },
+                                model.id,
+                                response items,
+                                (fun _ _ -> Ok None),
+                                Instant 6L
+                            )
+                            |> ok
+
+                        for call in calls do
+                            let _, observation = store.StartTool(call.id, Instant 7L) |> ok
+
+                            store.CompleteTool(
+                                limits,
+                                observation.id,
+                                CallOutcome.Indeterminate(Problem.create (body "Unknown external effect.")),
+                                Instant 8L
+                            )
+                            |> ok
+                            |> ignore
+
+                        store.ApplyControl(limits, child, "cancel", owner, SessionControl.Cancel, Instant 9L)
+                        |> ok
+                        |> ignore
+
+                        Expect.equal
+                            (store.AdvanceChildren(limits, Instant 10L) |> ok)
+                            1
+                            "cancellation report is delivered"
+
+                        let report =
+                            store.PendingInputs parent
+                            |> ok
+                            |> List.find (fun input -> input.kind = InputKind.Observation)
+
+                        use json = System.Text.Json.JsonDocument.Parse(Content.preview report.content)
+
+                        Expect.equal
+                            (json.RootElement.GetProperty("unresolved").GetArrayLength())
+                            32
+                            "bounded handle sample"
+
+                        Expect.isTrue
+                            (json.RootElement.GetProperty("unresolved_more").GetBoolean())
+                            "additional handles remain explicit"
+
+                        Expect.equal
+                            (store.Calls()
+                             |> ok
+                             |> List.filter (fun (call, _) -> call.session = child)
+                             |> List.length)
+                            41
+                            "sampling does not discard tool history")
                 testCase "child preview falls back to its saved brief objective"
                 <| fun () ->
                     temporary (fun root ->
@@ -230,7 +1415,7 @@ let tests =
                             use store = Store.openDirectory root |> ok
                             let parent, calls = prepare store root 1
                             let child, _ = start store calls.Head
-                            let _, turn = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
+                            let _, turn = store.BeginModelStep(request store child, Instant 5L) |> ok
 
                             store.CommitTurn(limits, turn.id, response [], (fun _ _ -> Error "no tools"), Instant 6L)
                             |> ok
@@ -240,15 +1425,12 @@ let tests =
                                 { limits with
                                     maxInlineUtf8Bytes = 128L }
 
-                            Expect.equal
-                                (store.AdvanceChildren(bounded, Instant 7L, (fun _ _ -> Error "no checks")) |> ok)
-                                1
-                                "large report delivered"
+                            Expect.equal (store.AdvanceChildren(bounded, Instant 7L) |> ok) 1 "large report delivered"
 
                             let report =
                                 store.PendingInputs parent
                                 |> ok
-                                |> List.find (fun input -> input.kind = InputKind.DeferredResult)
+                                |> List.find (fun input -> input.kind = InputKind.Observation)
 
                             let reference = AgentContent.references report.content |> List.exactlyOne
 
@@ -279,20 +1461,19 @@ let tests =
                         use reopened = Store.openDirectory root |> ok
 
                         Expect.equal
-                            (reopened.AdvanceChildren(limits, Instant 8L, (fun _ _ -> Error "no checks"))
-                             |> ok)
+                            (reopened.AdvanceChildren(limits, Instant 8L) |> ok)
                             0
                             "restart does not deliver twice"
 
                         Expect.equal
                             (reopened.SessionState child |> ok)
-                            "ended"
+                            "idle"
                             "child completion committed with report"
 
                         Expect.equal
                             (reopened.PendingInputs parent
                              |> ok
-                             |> List.filter (fun input -> input.kind = InputKind.DeferredResult)
+                             |> List.filter (fun input -> input.kind = InputKind.Observation)
                              |> List.map _.id)
                             [ reportId ]
                             "one durable report"
@@ -307,20 +1488,17 @@ let tests =
                         use store = Store.openDirectory root |> ok
                         let parent, calls = prepare store root 2
                         let call = calls.Head
-                        let _, started = store.ClaimCall(limits, call.id, Instant 3L) |> ok
+                        let _, started = store.StartTool(call.id, Instant 3L) |> ok
 
                         let brief: DelegationBrief =
-                            { definition =
-                                { objective = exact "Finish the artifact"
-                                  requiredChecks = Set.empty
-                                  deadline = None }
+                            { definition = { objective = exact "Finish the artifact" }
                               inputs = body "Evidence"
                               binding = call.binding
                               goal = true }
 
                         let child = store.StartChild(limits, call.id, brief) |> ok
 
-                        store.CompleteCall(
+                        store.CompleteTool(
                             limits,
                             started.id,
                             CallOutcome.Returned(ToolOutput.Content None),
@@ -332,9 +1510,9 @@ let tests =
                         let bind _ _ = Error "No checks"
 
                         let turn () =
-                            let _, attempt = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
+                            let _, observation = store.BeginModelStep(request store child, Instant 5L) |> ok
 
-                            store.CommitTurn(limits, attempt.id, response [], bind, Instant 6L)
+                            store.CommitTurn(limits, observation.id, response [], bind, Instant 6L)
                             |> ok
                             |> ignore
 
@@ -345,15 +1523,14 @@ let tests =
                                 { request store child with
                                     tools = [ GoalTool.declaration ] }
 
-                            let _, model = store.ClaimTurn(request, "model", Instant 7L) |> ok
+                            let _, model = store.BeginModelStep(request, Instant 7L) |> ok
 
                             let native =
                                 { name = "goal_decide"
                                   providerCallId = "decision"
                                   arguments = exact decision }
 
-                            let bind _ _ =
-                                Ok(GoalTool.fingerprint, ReplayPolicy.Repeatable, None)
+                            let bind _ _ = Ok(None)
 
                             let _, calls, _ =
                                 store.CommitTurn(
@@ -366,15 +1543,13 @@ let tests =
                                 )
                                 |> ok
 
-                            let _, attempt =
-                                store.ClaimCall(limits, (List.exactlyOne calls).id, Instant 8L) |> ok
+                            let _, observation = store.StartTool((List.exactlyOne calls).id, Instant 8L) |> ok
 
-                            store.CompleteCall(
+                            store.CompleteTool(
                                 limits,
-                                attempt.id,
+                                observation.id,
                                 CallOutcome.Returned(ToolOutput.Content None),
-                                Instant 8L,
-                                goalBinding = bind
+                                Instant 8L
                             )
                             |> ok
                             |> ignore
@@ -382,33 +1557,17 @@ let tests =
                         turn ()
 
                         Expect.equal
-                            (store.AdvanceChildren(limits, Instant 6L, bind) |> ok)
+                            (store.AdvanceChildren(limits, Instant 6L) |> ok)
                             0
                             "natural stop cannot end a goal child"
 
-                        nativeDecision """{"action":"wait","reason":"Select an output format.","calls":[]}"""
+                        nativeDecision """{"action":"wait","reason":"Select an output format.","observations":[]}"""
 
                         Expect.equal
-                            (store.AdvanceChildren(limits, Instant 8L, bind) |> ok)
+                            (store.AdvanceChildren(limits, Instant 8L) |> ok)
                             0
                             "waiting does not end assignment"
 
-                        let question =
-                            store.ActiveCalls()
-                            |> ok
-                            |> List.find (fun (call, _) -> call.session = child)
-                            |> fst
-
-                        let questionBody =
-                            match question.target with
-                            | CallTarget.Reply(body, Some _) -> body
-                            | _ -> failtest "Expected waiting notice"
-
-                        let _, delivery = store.ClaimCall(limits, question.id, Instant 8L) |> ok
-
-                        store.CompleteChildReply(limits, delivery.id, questionBody, Instant 8L)
-                        |> ok
-                        |> ignore
 
                         Expect.isTrue
                             (store.PendingInputs parent
@@ -418,25 +1577,25 @@ let tests =
                                  && Content.preview input.content = "Select an output format."))
                             "waiting need reaches parent"
 
-                        store.ClaimCall(limits, calls[1].id, Instant 8L) |> ok |> ignore
-                        store.SteerChild(limits, calls[1].id, call.id, body "Use JSON.", None) |> ok
+                        store.StartTool(calls[1].id, Instant 8L) |> ok |> ignore
+
+                        store.SendDelegateMessage(limits, calls[1].id, child, body "Use JSON.", true, None)
+                        |> ok
+                        |> ignore
 
                         turn ()
 
                         nativeDecision
                             """{"action":"complete","reason":"Finished, without configured verification."}"""
 
-                        Expect.equal
-                            (store.AdvanceChildren(limits, Instant 9L, bind) |> ok)
-                            1
-                            "goal outcome ends assignment"
+                        Expect.equal (store.AdvanceChildren(limits, Instant 9L) |> ok) 1 "goal outcome ends assignment"
 
-                        Expect.equal (store.AdvanceChildren(limits, Instant 10L, bind) |> ok) 0 "one terminal report"
+                        Expect.equal (store.AdvanceChildren(limits, Instant 10L) |> ok) 0 "one terminal report"
 
                         let report =
                             store.PendingInputs parent
                             |> ok
-                            |> List.find (fun input -> input.kind = InputKind.DeferredResult)
+                            |> List.find (fun input -> input.kind = InputKind.Observation)
 
                         use json = System.Text.Json.JsonDocument.Parse(Content.preview report.content)
 
@@ -445,136 +1604,47 @@ let tests =
                             "completed"
                             "report carries structured outcome"
 
-                        Expect.equal (store.SessionState child |> ok) "ended" "child cannot run again")
-                testCase "ordinary child model failures report once after restart and release capacity"
+                        Expect.equal (store.SessionState child |> ok) "idle" "child awaits an authorized follow-up")
+                testCase "child model failures retain the assignment and require explicit resume"
                 <| fun () ->
                     for failure in [ CallOutcome.Failed; CallOutcome.Refused ] do
                         temporary (fun root ->
-                            let parent, child, calls, brief =
+                            let parent, child =
                                 use store = Store.openDirectory root |> ok
-                                store.ConfigureChecks(set [ "tests" ])
-                                let parent, calls = prepare store root 2
-
-                                store.Configure
-                                    { ExecutionLimits.defaults with
-                                        maxOutputTokens = 128L
-                                        maxSubagents = 1 }
-
-                                let _, started = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
-
-                                let brief: DelegationBrief =
-                                    { definition =
-                                        { objective = exact "Inspect the artifact"
-                                          requiredChecks = set [ "tests" ]
-                                          deadline = None }
-                                      inputs = body "Evidence"
-                                      binding = calls.Head.binding
-                                      goal = false }
-
-                                let child = store.StartChild(limits, calls.Head.id, brief) |> ok
-
-                                store.CompleteCall(
-                                    limits,
-                                    started.id,
-                                    CallOutcome.Returned(ToolOutput.Content None),
-                                    Instant 4L
-                                )
-                                |> ok
-                                |> ignore
-
-                                let model, attempt = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
+                                let parent, calls = prepare store root 1
+                                let child, _ = start store calls.Head
+                                let model, observation = store.BeginModelStep(request store child, Instant 5L) |> ok
 
                                 store.FailTurn(
-                                    attempt.id,
-                                    failure (Problem.create (body "Provider rejected the model request.")),
+                                    observation.id,
+                                    failure (Problem.create (body "Provider unavailable.")),
                                     Instant 6L
                                 )
                                 |> ok
                                 |> ignore
 
-                                Expect.equal (store.CallState model.id |> ok) "blocked" "failure is recorded"
+                                Expect.equal
+                                    (store.CallState model.id |> ok)
+                                    "settled"
+                                    "failed request is retained without replay"
 
-                                Expect.isTrue
-                                    (store.HasPendingChildReport(Instant 7L) |> ok)
-                                    "the scheduler wakes to deliver a failure without a deadline"
-
-                                store.ClaimCall(limits, calls[1].id, Instant 7L) |> ok |> ignore
-
-                                Expect.isError
-                                    (store.StartChild(limits, calls[1].id, brief))
-                                    "the unfinished child occupies the only child slot"
-
-                                parent, child, calls, brief
+                                Expect.isTrue (store.Controls child |> ok).paused "child is suspended"
+                                parent, child
 
                             use reopened = Store.openDirectory root |> ok
-                            reopened.ConfigureChecks(set [ "tests" ])
-
-                            reopened.Configure
-                                { ExecutionLimits.defaults with
-                                    maxOutputTokens = 128L
-                                    maxSubagents = 1 }
-
-                            Expect.equal
-                                (reopened.AdvanceChildren(
-                                    limits,
-                                    Instant 8L,
-                                    (fun _ _ -> failtest "failure reporting must not run missing checks")
-                                 )
-                                 |> ok)
-                                1
-                                "failure delivery survives restart"
-
-                            let report =
-                                reopened.PendingInputs parent
-                                |> ok
-                                |> List.find (fun input -> input.kind = InputKind.DeferredResult)
-
-                            let text =
-                                AgentContent.parts report.content
-                                |> List.choose (function
-                                    | ContentPart.Text text -> Some(ExactText.value text)
-                                    | _ -> None)
-                                |> List.exactlyOne
-
-                            use json = System.Text.Json.JsonDocument.Parse text
-
-                            Expect.equal
-                                (json.RootElement.GetProperty("status").GetString())
-                                "failed"
-                                "failure is explicit"
-
-                            Expect.stringContains
-                                (json.RootElement.GetProperty("reason").GetString()
-                                 |> Option.ofObj
-                                 |> Option.defaultValue "")
-                                "Provider rejected the model request."
-                                "the parent receives the failure reason"
-
-                            let check =
-                                json.RootElement.GetProperty("checks").EnumerateArray() |> Seq.exactlyOne
-
-                            Expect.equal
-                                (check.GetProperty("verdict").GetString())
-                                "unknown"
-                                "missing evidence cannot prevent failure delivery"
-
-                            Expect.equal (reopened.SessionState child |> ok) "ended" "the failed child cannot restart"
-
-                            Expect.equal
-                                (reopened.AdvanceChildren(limits, Instant 9L, (fun _ _ -> Error "No checks"))
-                                 |> ok)
-                                0
-                                "failure is delivered once"
+                            reopened.AbandonRunning(limits, Instant 7L) |> ok
 
                             Expect.isFalse
-                                (reopened.HasPendingChildReport(Instant 9L) |> ok)
-                                "the delivered failure does not keep the backend awake"
+                                (reopened.HasPendingChildReport() |> ok)
+                                "provider failure does not invent task failure"
 
-                            reopened.StartChild(limits, calls[1].id, brief) |> ok |> ignore)
-                testCase "ordinary children preserve retryable and unknown model outcomes"
+                            Expect.isFalse (reopened.Controls child |> ok).ended "assignment is still available"
+                            Expect.isTrue (reopened.Controls parent |> ok).paused "restart suspends the root"
+                            Expect.isNonEmpty (reopened.PendingInputs child |> ok) "child guidance remains available")
+                testCase "ordinary children preserve rejected and unknown model outcomes"
                 <| fun () ->
                     for outcome in
-                        [ CallOutcome.RetryAt(Instant 100L, Problem.create (body "Retry later."))
+                        [ CallOutcome.Refused(Problem.create (body "Retry later."))
                           CallOutcome.Indeterminate(Problem.interrupted (body "The response is unknown."))
                           CallOutcome.Refused(Problem.tooLarge (body "Context repair is needed.")) ] do
                         temporary (fun root ->
@@ -584,23 +1654,23 @@ let tests =
 
                             store.Configure
                                 { ExecutionLimits.defaults with
-                                    maxOutputTokens = 128L
-                                    maxAttempts = 1 }
+                                    maxOutputTokens = 128L }
 
-                            let model, attempt = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
-                            store.FailTurn(attempt.id, outcome, Instant 6L) |> ok |> ignore
+
+                            let model, observation = store.BeginModelStep(request store child, Instant 5L) |> ok
+                            store.FailTurn(observation.id, outcome, Instant 6L) |> ok |> ignore
 
                             Expect.equal
                                 (store.CallState model.id |> ok)
-                                "blocked"
-                                "the attempt limit stops automatic work"
+                                "settled"
+                                "failed requests are saved without replay"
 
                             Expect.isFalse
-                                (store.HasPendingChildReport(Instant 7L) |> ok)
+                                (store.HasPendingChildReport() |> ok)
                                 "an exhausted retry or unknown outcome is not a definitive failure"
 
                             Expect.equal
-                                (store.AdvanceChildren(limits, Instant 7L, (fun _ _ -> Error "No checks")) |> ok)
+                                (store.AdvanceChildren(limits, Instant 7L) |> ok)
                                 0
                                 "the assignment remains available for recovery"
 
@@ -609,532 +1679,8 @@ let tests =
                             Expect.isEmpty
                                 (store.PendingInputs parent
                                  |> ok
-                                 |> List.filter (fun input -> input.kind = InputKind.DeferredResult))
+                                 |> List.filter (fun input -> input.kind = InputKind.Observation))
                                 "no false failure reaches the parent")
-                testCase "ordinary verification cannot finish after parent guidance or cancellation"
-                <| fun () ->
-                    for cancelled in [ false; true ] do
-                        temporary (fun root ->
-                            let child, expected =
-                                use store = Store.openDirectory root |> ok
-                                store.ConfigureChecks(set [ "tests" ])
-                                let parent, calls = prepare store root 2
-                                let _, started = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
-
-                                let brief: DelegationBrief =
-                                    { definition =
-                                        { objective = exact "Inspect"
-                                          requiredChecks = set [ "tests" ]
-                                          deadline = None }
-                                      inputs = body "Context"
-                                      binding = calls.Head.binding
-                                      goal = false }
-
-                                let child = store.StartChild(limits, calls.Head.id, brief) |> ok
-
-                                store.CompleteCall(
-                                    limits,
-                                    started.id,
-                                    CallOutcome.Returned(ToolOutput.Content None),
-                                    Instant 4L
-                                )
-                                |> ok
-                                |> ignore
-
-                                let bind _ _ =
-                                    Ok("checker", ReplayPolicy.Repeatable, None)
-
-                                let _, model = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
-
-                                store.CommitTurn(limits, model.id, response [], bind, Instant 6L)
-                                |> ok
-                                |> ignore
-
-                                store.AdvanceChildren(limits, Instant 7L, bind) |> ok |> ignore
-                                let work = store.Work child |> ok |> Option.get
-
-                                Expect.equal
-                                    work.policy
-                                    WorkPolicy.ReturnWhenStopped
-                                    "ordinary work has an explicit policy"
-
-                                Expect.equal
-                                    work.state
-                                    WorkState.Verifying
-                                    "ordinary work shares the verification phase"
-
-                                let _, check =
-                                    store.ClaimCall(limits, List.exactlyOne work.verificationCalls, Instant 8L)
-                                    |> ok
-
-                                if cancelled then
-                                    store.ApplyControl(
-                                        limits,
-                                        parent,
-                                        "cancel",
-                                        owner,
-                                        SessionControl.Cancel,
-                                        Instant 9L
-                                    )
-                                    |> ok
-                                    |> ignore
-                                else
-                                    store.ClaimCall(limits, calls[1].id, Instant 9L) |> ok |> ignore
-
-                                    store.SteerChild(
-                                        limits,
-                                        calls[1].id,
-                                        calls.Head.id,
-                                        body "Inspect the revised artifact",
-                                        None
-                                    )
-                                    |> ok
-
-                                    Expect.equal
-                                        (store.Work child |> ok |> Option.get).phase
-                                        WorkPhase.Active
-                                        "parent guidance invalidates the proposal in its transaction"
-
-                                store.CompleteCall(
-                                    limits,
-                                    check.id,
-                                    CallOutcome.Returned(
-                                        ToolOutput.Check
-                                            { checkName = "tests"
-                                              verdict = CheckVerdict.Pass
-                                              details = body "Old checks passed" }
-                                    ),
-                                    Instant 10L
-                                )
-                                |> ok
-                                |> ignore
-                                // Settlement must enforce inherited revocation even without a child-report scan.
-                                store.SettleWorkVerifications(limits, Instant 11L) |> ok |> ignore
-                                child, if cancelled then WorkState.Cancelled else WorkState.Active
-
-                            use restored = Store.openDirectory root |> ok
-
-                            Expect.equal
-                                (restored.Work child |> ok |> Option.get).state
-                                expected
-                                "late results cannot restore a superseded or cancelled candidate after restart")
-                testCase "ordinary child reports a failed required check without an assessment"
-                <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        store.ConfigureChecks(set [ "tests" ])
-                        let parent, calls = prepare store root 3
-                        let call = calls.Head
-                        let _, started = store.ClaimCall(limits, call.id, Instant 3L) |> ok
-
-                        let brief: DelegationBrief =
-                            { definition =
-                                { objective = exact "Inspect the artifact"
-                                  requiredChecks = set [ "tests" ]
-                                  deadline = None }
-                              inputs = body "Evidence"
-                              binding = call.binding
-                              goal = false }
-
-                        let child = store.StartChild(limits, call.id, brief) |> ok
-
-                        store.CompleteCall(
-                            limits,
-                            started.id,
-                            CallOutcome.Returned(ToolOutput.Content None),
-                            Instant 4L
-                        )
-                        |> ok
-                        |> ignore
-
-                        let bind _ _ =
-                            Ok("checker", ReplayPolicy.Repeatable, None)
-
-                        store.ClaimCall(limits, calls[1].id, Instant 4L) |> ok |> ignore
-
-                        store.SteerChild(limits, calls[1].id, call.id, body "Accepted guidance", None)
-                        |> ok
-
-                        let _, attempt = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
-
-                        store.CommitTurn(limits, attempt.id, response [], bind, Instant 6L)
-                        |> ok
-                        |> ignore
-
-                        Expect.isTrue
-                            (store.HasPendingChildReport(Instant 10L) |> ok)
-                            "a final child can admit required checks before the first scheduler scan"
-
-                        Expect.equal
-                            (store.AdvanceChildren(limits, Instant 7L, bind) |> ok)
-                            0
-                            "check is admitted before reporting"
-
-                        let check =
-                            store.ActiveCalls()
-                            |> ok
-                            |> List.find (fun (call, _) -> call.session = child)
-                            |> fst
-
-                        let _, execution = store.ClaimCall(limits, check.id, Instant 8L) |> ok
-
-                        let reference =
-                            store.CaptureContent(limits, "text/plain", Utf8.encode "Failed test details")
-
-                        let details =
-                            AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok
-
-
-                        let result =
-                            { checkName = "tests"
-                              verdict = CheckVerdict.Fail
-                              details = details }
-
-                        store.CompleteCall(
-                            limits,
-                            execution.id,
-                            CallOutcome.Returned(ToolOutput.Check result),
-                            Instant 9L
-                        )
-                        |> ok
-                        |> ignore
-
-                        store.SettleWorkVerifications(limits, Instant 10L) |> ok |> ignore
-
-                        Expect.equal
-                            (store.Work child |> ok |> Option.get).state
-                            WorkState.Completed
-                            "work can finish before report delivery"
-
-                        Expect.isFalse (store.Controls child |> ok).ended "the Session still owes its final report"
-
-                        store.SteerChild(limits, calls[1].id, call.id, body "Accepted guidance", None)
-                        |> ok
-
-                        store.ClaimCall(limits, calls[2].id, Instant 10L) |> ok |> ignore
-
-                        Expect.isError
-                            (store.SteerChild(limits, calls[2].id, call.id, body "Too late", None))
-                            "new parent guidance is rejected before it can be silently retired"
-
-                        let childSession = store.Session child |> ok |> Option.get
-
-                        Expect.isError
-                            (store.AdmitMessage(
-                                limits,
-                                { requestId = "late-user"
-                                  selector = childSession.selector
-                                  requestedWorkdir = None
-                                  binding = childSession.binding
-                                  content = body "Too late" },
-                                target = child
-                            ))
-                            "new user guidance cannot enter terminal child work"
-
-                        Expect.equal
-                            (store.AdvanceChildren(limits, Instant 10L, bind) |> ok)
-                            1
-                            "failure accompanies ordinary partial result"
-
-                        Expect.isNone (store.Goal child |> ok) "no implicit goal"
-
-                        Expect.isTrue
-                            (store.CanReadContent(parent, ExactContentRef.digest reference) |> ok)
-                            "parent can read check log"
-
-                        let report =
-                            store.PendingInputs parent
-                            |> ok
-                            |> List.find (fun input -> input.kind = InputKind.DeferredResult)
-
-                        use json = System.Text.Json.JsonDocument.Parse(Content.preview report.content)
-
-                        let check =
-                            json.RootElement.GetProperty("checks").EnumerateArray() |> Seq.exactlyOne
-
-                        Expect.equal (check.GetProperty("verdict").GetString()) "fail" "failed check is explicit"
-
-                        Expect.equal
-                            (json.RootElement.GetProperty("status").GetString())
-                            "returned"
-                            "returned does not mean verified success")
-                testCase "brief revisions update goals and cannot remove assigned requirements"
-                <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        store.ConfigureChecks(set [ "tests" ])
-                        let _, calls = prepare store root 3
-                        let _, started = store.ClaimCall(limits, calls[0].id, Instant 3L) |> ok
-
-                        let brief: DelegationBrief =
-                            { definition =
-                                { objective = exact "Original task"
-                                  requiredChecks = set [ "tests" ]
-                                  deadline = Some(Instant 100L) }
-                              inputs = body "Evidence"
-                              binding = calls[0].binding
-                              goal = true }
-
-                        let child = store.StartChild(limits, calls[0].id, brief) |> ok
-
-                        store.CompleteCall(
-                            limits,
-                            started.id,
-                            CallOutcome.Returned(ToolOutput.Content None),
-                            Instant 4L
-                        )
-                        |> ok
-                        |> ignore
-
-                        store.ClaimCall(limits, calls[1].id, Instant 5L) |> ok |> ignore
-
-                        store.SteerChild(
-                            limits,
-                            calls[1].id,
-                            calls[0].id,
-                            body "New task",
-                            Some
-                                { noRevision with
-                                    objective = Some(exact "Revised task") }
-                        )
-                        |> ok
-
-                        let goal = store.Goal child |> ok |> Option.get
-                        Expect.equal goal.revision 2L "goal revision follows brief"
-
-                        Expect.equal
-                            (ExactText.value goal.definition.objective)
-                            "Revised task"
-                            "goal reads new objective"
-
-                        Expect.equal goal.definition.requiredChecks brief.definition.requiredChecks "checks persist"
-                        let epoch = store.PresentationEpoch child |> ok |> Option.get
-                        store.RecordPresentation(limits, child, epoch, None) |> ok
-
-                        let presented =
-                            store.PendingInputs child
-                            |> ok
-                            |> List.filter (fun input -> input.kind = InputKind.Presentation)
-                            |> List.map (fun input -> Content.preview input.content)
-                            |> String.concat "\n"
-
-                        Expect.equal
-                            (presented.Split("Revised task", StringSplitOptions.None).Length - 1)
-                            1
-                            "the shared brief and goal definition appears once"
-
-                        Expect.stringContains presented "Evidence" "selected child context is retained"
-                        store.ClaimCall(limits, calls[2].id, Instant 6L) |> ok |> ignore
-
-                        Expect.isError
-                            (store.SteerChild(
-                                limits,
-                                calls[2].id,
-                                calls[0].id,
-                                body "Skip tests",
-                                Some
-                                    { noRevision with
-                                        requiredChecks = Some Set.empty }
-                            ))
-                            "steering cannot weaken the assignment"
-
-                        Expect.equal (store.Goal child |> ok |> Option.get).revision 2L "rejected revision is atomic")
-                testCase "brief revisions are atomic durable and deduplicated across later revisions"
-                <| fun () ->
-                    temporary (fun root ->
-                        let child, finalEpoch =
-                            use store = Store.openDirectory root |> ok
-                            let _, calls = prepare store root 3
-                            let _, startAttempt = store.ClaimCall(limits, calls[0].id, Instant 3L) |> ok
-
-                            let original: DelegationBrief =
-                                { definition =
-                                    { objective = exact "Original"
-                                      requiredChecks = Set.empty
-                                      deadline = None }
-                                  inputs = body "Original context"
-                                  binding = calls[0].binding
-                                  goal = false }
-
-                            let child = store.StartChild(limits, calls[0].id, original) |> ok
-                            let originalEpoch = store.PresentationEpoch child |> ok |> Option.get
-                            store.RecordPresentation(limits, child, originalEpoch, None) |> ok
-                            let _, first = store.ClaimCall(limits, calls[1].id, Instant 4L) |> ok
-
-                            let firstRevision =
-                                Some
-                                    { noRevision with
-                                        objective = Some(exact "Revised")
-                                        inputs = Some(body "New evidence")
-                                        writeScope = Some []
-                                        deadline = Some(Instant 100L) }
-
-                            store.SteerChild(limits, calls[1].id, calls[0].id, body "Please revise.", firstRevision)
-                            |> ok
-
-                            let secondEpoch = store.PresentationEpoch child |> ok |> Option.get
-
-                            Expect.notEqual
-                                secondEpoch
-                                originalEpoch
-                                "brief revision refreshes the presentation without compaction"
-
-                            store.RecordPresentation(limits, child, secondEpoch, None) |> ok
-                            let _, second = store.ClaimCall(limits, calls[2].id, Instant 5L) |> ok
-
-                            store.SteerChild(
-                                limits,
-                                calls[2].id,
-                                calls[0].id,
-                                body "Final direction.",
-                                Some
-                                    { noRevision with
-                                        objective = Some(exact "Final objective")
-                                        deadline = Some(Instant 50L) }
-                            )
-                            |> ok
-
-                            store.SteerChild(limits, calls[1].id, calls[0].id, body "Please revise.", firstRevision)
-                            |> ok
-
-                            Expect.equal
-                                (store.StartChild(limits, calls[0].id, original) |> ok)
-                                child
-                                "start retry compares its original brief rather than the revised assignment"
-
-                            let current = store.Session child |> ok |> Option.get
-
-                            Expect.equal
-                                current.assignment.Value.revision
-                                3L
-                                "retry does not increment the revision or restore obsolete work"
-
-                            Expect.equal
-                                current.assignment.Value.grant.definition.objective
-                                (exact "Final objective")
-                                "latest objective survives an old retry"
-
-                            Expect.isEmpty current.binding.writeScope "access is narrowed"
-
-                            for attempt in [ startAttempt; first; second ] do
-                                store.CompleteCall(
-                                    limits,
-                                    attempt.id,
-                                    CallOutcome.Returned(ToolOutput.Content None),
-                                    Instant 6L
-                                )
-                                |> ok
-                                |> ignore
-
-                            child, store.PresentationEpoch child |> ok |> Option.get
-
-                        use restored = Store.openDirectory root |> ok
-
-                        Expect.equal
-                            (restored.PresentationEpoch child |> ok)
-                            (Some finalEpoch)
-                            "unpresented revision survives restart"
-
-                        let request = request restored child
-
-                        Expect.isTrue
-                            (let text =
-                                request.conversation
-                                |> List.choose (function
-                                    | TranscriptItem.Input(_, value) -> Some(Content.preview value)
-                                    | _ -> None)
-                                |> String.concat "\n"
-
-                             text.Contains("Final objective") && text.Contains("New evidence"))
-                            "next request includes the latest assignment and retained context"
-
-                        Expect.isNone (restored.PresentationEpoch child |> ok) "presentation records once")
-                testCase "invalid brief revisions and full child queues leave no partial update"
-                <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        let _, calls = prepare store root 3
-                        let child, original = start store calls[0]
-                        let _, _ = store.ClaimCall(limits, calls[1].id, Instant 5L) |> ok
-
-                        for revision in
-                            [ { noRevision with
-                                  tools = Some(set [ "forbidden" ]) }
-                              { noRevision with
-                                  readScope = Some [ Path.GetPathRoot root |> Option.ofObj |> Option.get ] }
-                              { noRevision with
-                                  objective = Some(exact "") } ] do
-                            Expect.isError
-                                (store.SteerChild(limits, calls[1].id, calls[0].id, body "change", Some revision))
-                                "invalid update refused"
-
-                            Expect.equal
-                                (store.Session child |> ok |> Option.get).assignment.Value.grant
-                                { definition = original.definition
-                                  inputs = original.inputs
-                                  binding = original.binding }
-                                "grant unchanged"
-
-                        store.Configure
-                            { ExecutionLimits.defaults with
-                                maxPendingInputs = 1 }
-
-                        Expect.isError
-                            (store.SteerChild(
-                                limits,
-                                calls[1].id,
-                                calls[0].id,
-                                body "change",
-                                Some
-                                    { noRevision with
-                                        objective = Some(exact "Changed") }
-                            ))
-                            "full queue rolls back both changes"
-
-                        Expect.equal
-                            (store.Session child |> ok |> Option.get).assignment.Value.revision
-                            1L
-                            "no partial revision"
-
-                        store.Configure ExecutionLimits.defaults
-
-                        let accepted =
-                            Some
-                                { noRevision with
-                                    deadline = Some(Instant 20L) }
-
-                        store.SteerChild(limits, calls[1].id, calls[0].id, body "change", accepted)
-                        |> ok
-
-                        Expect.isError
-                            (store.SteerChild(limits, calls[1].id, calls[0].id, body "different", accepted))
-                            "same identity cannot change meaning"
-
-                        store.ClaimCall(limits, calls[2].id, Instant 6L) |> ok |> ignore
-
-                        Expect.isError
-                            (store.SteerChild(
-                                limits,
-                                calls[2].id,
-                                calls[0].id,
-                                body "Extend",
-                                Some
-                                    { noRevision with
-                                        deadline = Some(Instant 21L) }
-                            ))
-                            "revision cannot extend the admitted deadline"
-
-                        store.ApplyControl(limits, child, "cancel-child", owner, SessionControl.Cancel, Instant 7L)
-                        |> ok
-                        |> ignore
-
-                        store.SteerChild(limits, calls[1].id, calls[0].id, body "change", accepted)
-                        |> ok
-
-                        Expect.equal
-                            (store.Session child |> ok |> Option.get).assignment.Value.revision
-                            2L
-                            "redelivery remains acknowledged after the child ends")
                 testCase "bounded child scans reach later reports and revisit earlier work"
                 <| fun () ->
                     temporary (fun root ->
@@ -1143,17 +1689,18 @@ let tests =
 
                         store.Configure
                             { ExecutionLimits.defaults with
-                                maxSubagents = 129
+                                maxSubagents = 130
+                                maxPendingInputs = 256
                                 maxOutputTokens = 128L }
 
                         let children = calls |> List.take 129 |> List.map (start store >> fst)
 
                         let finish child =
-                            let _, attempt = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
+                            let _, observation = store.BeginModelStep(request store child, Instant 5L) |> ok
 
                             store.CommitTurn(
                                 limits,
-                                attempt.id,
+                                observation.id,
                                 response [],
                                 (fun _ _ -> Error "No tools"),
                                 Instant 6L
@@ -1162,10 +1709,10 @@ let tests =
                             |> ignore
 
                         let advance () =
-                            store.AdvanceChildren(limits, Instant 10L, (fun _ _ -> Error "No checks")) |> ok
+                            store.AdvanceChildren(limits, Instant 10L) |> ok
 
                         finish (List.last children)
-                        Expect.isTrue (store.HasPendingChildReport(Instant 10L) |> ok) "later report is ready"
+                        Expect.isTrue (store.HasPendingChildReport() |> ok) "later report is ready"
                         Expect.equal (advance ()) 0 "the first batch inspects only the first 128 waiting children"
                         Expect.equal (advance ()) 1 "the next batch reaches the ready child beyond the limit"
 
@@ -1178,27 +1725,22 @@ let tests =
                         Expect.equal
                             (store.PendingInputs parent
                              |> ok
-                             |> List.filter (fun input -> input.kind = InputKind.DeferredResult)
+                             |> List.filter (fun input -> input.kind = InputKind.Observation)
                              |> List.length)
                             2
                             "each ready child reports once"
 
-                        Expect.isFalse
-                            (store.HasPendingChildReport(Instant 10L) |> ok)
-                            "waiting children owe no ready report")
+                        Expect.isFalse (store.HasPendingChildReport() |> ok) "waiting children owe no ready report")
                 testCase "child identity report and exact brief survive restart without finish"
                 <| fun () ->
                     temporary (fun root ->
                         let parent, child, handle =
                             use store = Store.openDirectory root |> ok
                             let parent, calls = prepare store root 1
-                            let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
+                            let _, observation = store.StartTool(calls.Head.id, Instant 3L) |> ok
 
                             let brief =
-                                { definition =
-                                    { objective = exact "Analyze the evidence."
-                                      requiredChecks = Set.empty
-                                      deadline = None }
+                                { definition = { objective = exact "Analyze the evidence." }
                                   inputs = body "Evidence A."
                                   binding = calls.Head.binding
                                   goal = false }
@@ -1221,9 +1763,9 @@ let tests =
                                 ))
                                 "same Call cannot change its brief"
 
-                            store.CompleteCall(
+                            store.CompleteTool(
                                 limits,
-                                attempt.id,
+                                observation.id,
                                 CallOutcome.Returned(ToolOutput.Content(Some(body "pending child"))),
                                 Instant 4L
                             )
@@ -1240,7 +1782,7 @@ let tests =
                                      | _ -> false))
                                 "authorized brief reaches the request"
 
-                            let _, turn = store.ClaimTurn(request, "model", Instant 5L) |> ok
+                            let _, turn = store.BeginModelStep(request, Instant 5L) |> ok
 
                             store.CommitTurn(limits, turn.id, response [], (fun _ _ -> Error "no tools"), Instant 6L)
                             |> ok
@@ -1251,31 +1793,26 @@ let tests =
                         use reopened = Store.openDirectory root |> ok
 
                         Expect.isTrue
-                            (reopened.HasPendingChildReport(Instant 10L) |> ok)
+                            (reopened.HasPendingChildReport() |> ok)
                             "a terminal child report is visible before the first scheduler scan"
 
                         Expect.equal
-                            (reopened.AdvanceChildren(limits, Instant 10L, (fun _ _ -> Error "No checks"))
-                             |> ok)
+                            (reopened.AdvanceChildren(limits, Instant 10L) |> ok)
                             1
                             "recovery recognizes the natural final turn"
 
-                        Expect.equal
-                            (reopened.AdvanceChildren(limits, Instant 11L, (fun _ _ -> Error "No checks"))
-                             |> ok)
-                            0
-                            "report is deduplicated"
+                        Expect.equal (reopened.AdvanceChildren(limits, Instant 11L) |> ok) 0 "report is deduplicated"
 
                         Expect.isFalse
-                            (reopened.HasPendingChildReport(Instant 10L) |> ok)
+                            (reopened.HasPendingChildReport() |> ok)
                             "delivered child report no longer keeps the host alive"
 
-                        Expect.equal (reopened.SessionState child |> ok) "ended" "child assignment ended"
+                        Expect.equal (reopened.SessionState child |> ok) "idle" "child execution finished"
 
                         let report =
                             reopened.PendingInputs parent
                             |> ok
-                            |> List.find (fun input -> input.kind = InputKind.DeferredResult)
+                            |> List.find (fun input -> input.kind = InputKind.Observation)
 
                         Expect.equal
                             report.source
@@ -1326,133 +1863,96 @@ let tests =
                             effective.tools
                             (set [ "delegate" ])
                             "removed tools cannot remain granted below the parent")
-                testCase "parent backpressure waits for messages but pending acknowledgements cannot deadlock delivery"
+                testCase "final notifications preserve independent parent pauses"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
                         let parent, calls = prepare store root 1
                         let child, _ = start store calls.Head
+                        let otherParent, otherCalls = prepareAt store root 1 None "other"
+                        let otherChild, _ = start store otherCalls.Head
 
-                        store.Configure
-                            { ExecutionLimits.defaults with
-                                maxPendingInputs = 1 }
+                        let output child texts =
+                            let _, model = store.BeginModelStep(request store child, Instant 5L) |> ok
 
-                        Expect.isTrue
-                            (store.CanDeliverReply child |> ok)
-                            "the native pending acknowledgement is exempt from capacity"
-
-                        let binding = (store.Session parent |> ok |> Option.get).binding
-
-                        store.AdmitMessage(
-                            limits,
-                            { requestId = "guidance"
-                              selector = "main"
-                              requestedWorkdir = None
-                              binding = binding
-                              content = body "new guidance" }
-                        )
-                        |> ok
-                        |> ignore
-
-                        Expect.isFalse
-                            (store.CanDeliverReply child |> ok)
-                            "a full message queue delays progress delivery"
-
-                        let _, turn = store.ClaimTurn(request store parent, "model", Instant 10L) |> ok
-
-                        store.CommitTurn(limits, turn.id, response [], (fun _ _ -> Error "no tools"), Instant 11L)
-                        |> ok
-                        |> ignore
-
-                        Expect.isTrue
-                            (store.CanDeliverReply child |> ok)
-                            "delivery resumes after the parent consumes its messages")
-                testCase "child reply receipt and parent input commit together and roll back together"
-                <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        let parent, calls = prepare store root 1
-                        let child, _ = start store calls.Head
-                        let _, turn = store.ClaimTurn(request store child, "model", Instant 5L) |> ok
-                        let text = body "A child result."
-
-                        let _, replies, _ =
                             store.CommitTurn(
-                                limits,
-                                turn.id,
-                                response [ ModelItem.Text text ],
+                                { limits with maxParts = 256 },
+                                model.id,
+                                response (texts |> List.map (body >> ModelItem.Text)),
                                 (fun _ _ -> Error "no tools"),
                                 Instant 6L
                             )
                             |> ok
+                            |> ignore
 
-                        let reply = replies.Head
-                        let _, delivery = store.ClaimCall(limits, reply.id, Instant 7L) |> ok
-
-                        store.Configure
-                            { ExecutionLimits.defaults with
-                                maxPendingInputs = 1 }
-
-                        let binding = (store.Session parent |> ok |> Option.get).binding
+                        output child (List.replicate 129 "held")
+                        output otherChild [ "ready" ]
 
                         store.AdmitMessage(
                             limits,
-                            { requestId = "guidance"
+                            { requestId = "fill"
                               selector = "main"
                               requestedWorkdir = None
-                              binding = binding
-                              content = body "new guidance" }
+                              binding = (store.Session parent |> ok |> Option.get).binding
+                              content = body "guidance" }
                         )
                         |> ok
                         |> ignore
 
-                        Expect.isError
-                            (store.CompleteChildReply(limits, delivery.id, text, Instant 8L))
-                            "capacity changed before delivery"
-
-                        Expect.equal
-                            (store.CallState reply.id |> ok)
-                            "running"
-                            "failed transaction did not commit a receipt"
-
-                        Expect.isFalse
-                            (store.PendingInputs parent
-                             |> ok
-                             |> List.exists (fun input -> input.source = InputSource.Session child))
-                            "failed transaction admitted no parent message"
-
-                        let _, consuming = store.ClaimTurn(request store parent, "model", Instant 9L) |> ok
-
-                        store.CommitTurn(limits, consuming.id, response [], (fun _ _ -> Error "no tools"), Instant 10L)
-                        |> ok
-                        |> ignore
-
-                        let completed =
-                            store.CompleteChildReply(limits, delivery.id, text, Instant 11L) |> ok
+                        for session in [ parent; otherParent ] do
+                            store.ApplyControl(
+                                limits,
+                                session,
+                                SessionId.toText session + "-pause",
+                                InputSource.User,
+                                SessionControl.Pause,
+                                Instant 7L
+                            )
+                            |> ok
+                            |> ignore
 
                         let delivered =
-                            store.PendingInputs parent
-                            |> ok
-                            |> List.find (fun input -> input.source = InputSource.Session child)
+                            System.Threading.Tasks.TaskCompletionSource<unit>(
+                                System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously
+                            )
 
-                        Expect.isLessThan completed.position delivered.position "receipt precedes its delivered input"
+                        use changes =
+                            store.Changed.Subscribe(fun () ->
+                                if
+                                    (store.PendingInputs otherParent |> ok)
+                                    |> List.exists (fun input -> input.source = InputSource.Session otherChild)
+                                then
+                                    delivered.TrySetResult() |> ignore)
 
-                        Expect.equal
-                            (store.CallState reply.id |> ok)
-                            "settled"
-                            "receipt and message are visible together"
+                        let execution =
+                            Execution(
+                                store,
+                                { context = ContextPolicy.defaults
+                                  contentLimits = limits
+                                  model =
+                                    fun _ -> { turn = fun _ _ _ -> failtest "Paused Sessions cannot invoke a model" }
+                                  tools = []
+                                  toolPublication = ToolPublicationPolicy.empty
+                                  prefix = fun _ -> body "instructions"
 
-                        Expect.isError
-                            (store.CompleteChildReply(limits, delivery.id, text, Instant 12L))
-                            "an already completed Attempt cannot redeliver"
+                                  notify = ignore
+                                  clock = fun () -> Instant 10L
+                                  operationTimeout = TimeSpan.FromSeconds 3.
+                                  inlineResultBytes = 4096L
+                                  limits =
+                                    { ExecutionLimits.defaults with
+                                        maxPendingInputs = 1 } }
+                            )
 
-                        Expect.equal
-                            (store.PendingInputs parent
-                             |> ok
-                             |> List.filter (fun input -> input.source = InputSource.Session child)
-                             |> List.length)
-                            1
-                            "exactly one parent message")
+                        use stop = new System.Threading.CancellationTokenSource()
+                        let running = execution.Run stop.Token
+
+                        try
+                            delivered.Task.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+                            Expect.isTrue (store.Controls otherParent |> ok).paused "local delivery preserves pause"
+                        finally
+                            stop.Cancel()
+                            running.GetAwaiter().GetResult())
                 testCase "children reserve tokens atomically from the same root budget"
                 <| fun () ->
                     temporary (fun root ->
@@ -1476,10 +1976,10 @@ let tests =
                         |> ok
                         |> ignore
 
-                        store.ClaimTurn(requestA, "model", Instant 11L) |> ok |> ignore
+                        store.BeginModelStep(requestA, Instant 11L) |> ok |> ignore
 
                         Expect.isError
-                            (store.ClaimTurn(requestB, "model", Instant 11L))
+                            (store.BeginModelStep(requestB, Instant 11L))
                             "a sibling cannot spend the same remaining tokens"
 
                         Expect.equal
@@ -1504,7 +2004,7 @@ let tests =
                         let parent, calls = prepare store root 2
                         let completed, _ = start store calls[0]
                         let pending, _ = start store calls[1]
-                        let _, turn = store.ClaimTurn(request store completed, "model", Instant 5L) |> ok
+                        let _, turn = store.BeginModelStep(request store completed, Instant 5L) |> ok
 
                         store.CommitTurn(limits, turn.id, response [], (fun _ _ -> Error "no tools"), Instant 6L)
                         |> ok
@@ -1518,16 +2018,11 @@ let tests =
                         Expect.isTrue (restored.Controls pending |> ok).paused "children inherit restored root pause"
 
                         Expect.equal
-                            (restored.AdvanceChildren(limits, Instant 7L, (fun _ _ -> Error "No checks"))
-                             |> ok)
+                            (restored.AdvanceChildren(limits, Instant 7L) |> ok)
                             1
                             "completed report survives snapshot"
 
-                        Expect.equal
-                            (restored.AdvanceChildren(limits, Instant 8L, (fun _ _ -> Error "No checks"))
-                             |> ok)
-                            0
-                            "report still deduplicates"
+                        Expect.equal (restored.AdvanceChildren(limits, Instant 8L) |> ok) 0 "report still deduplicates"
 
                         restored.ApplyControl(limits, parent, "resume", owner, SessionControl.Resume, Instant 9L)
                         |> ok
@@ -1537,86 +2032,17 @@ let tests =
                             (restored.Controls pending |> ok).paused
                             "root resume lifts the inherited restore pause"
 
-                        Expect.equal (restored.SessionState completed |> ok) "ended" "completed child stays ended")
-                testCase "restored child briefs follow notes paths and remain revisable"
-                <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory (Path.Combine(root, "source", "store")) |> ok
-                        let parent, calls = prepare store root 2
-                        let notes = Path.Combine(root, "source", "notes")
-                        Directory.CreateDirectory notes |> ignore
-                        let _, startAttempt = store.ClaimCall(limits, calls[0].id, Instant 3L) |> ok
-
-                        let original: DelegationBrief =
-                            { definition =
-                                { objective = exact "Review notes"
-                                  deadline = None
-                                  requiredChecks = Set.empty }
-                              inputs = body "context"
-                              goal = false
-                              binding =
-                                { calls[0].binding with
-                                    workingDirectory = notes
-                                    readScope = [ notes ]
-                                    writeScope = [ notes ] } }
-
-                        let child = store.StartChild(limits, calls[0].id, original) |> ok
-
-                        store.CompleteCall(
-                            limits,
-                            startAttempt.id,
-                            CallOutcome.Returned(ToolOutput.Content None),
-                            Instant 4L
-                        )
-                        |> ok
-                        |> ignore
-
-                        let archive = Path.Combine(root, "archive")
-                        Backup.create store notes archive |> ok
-                        let destination = Path.Combine(root, "restored")
-                        Backup.restore limits archive destination |> ok
-                        use restored = Store.openDirectory (Path.Combine(destination, "store")) |> ok
-                        let current = restored.Session child |> ok |> Option.get
-
-                        Expect.equal
-                            current.assignment.Value.grant.binding.workingDirectory
-                            (Path.Combine(destination, "notes"))
-                            "live brief follows restored notes"
-
-                        restored.ApplyControl(limits, parent, "resume", owner, SessionControl.Resume, Instant 5L)
-                        |> ok
-                        |> ignore
-
-                        restored.ClaimCall(limits, calls[1].id, Instant 6L) |> ok |> ignore
-
-                        restored.SteerChild(
-                            limits,
-                            calls[1].id,
-                            calls[0].id,
-                            body "Update",
-                            Some
-                                { noRevision with
-                                    objective = Some(exact "Review revised notes") }
-                        )
-                        |> ok
-
-                        Expect.equal
-                            (restored.Session child |> ok |> Option.get).assignment.Value.revision
-                            2L
-                            "restored assignment still accepts updates")
+                        Expect.equal (restored.SessionState completed |> ok) "idle" "completed child stays idle")
                 testCase "a brief cannot expand its parent's tool paths or selected content"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
                         let _, calls = prepare store root 1
-                        store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok |> ignore
+                        store.StartTool(calls.Head.id, Instant 3L) |> ok |> ignore
                         let original = calls.Head.binding
 
                         let brief binding =
-                            { definition =
-                                { objective = exact "Inspect."
-                                  requiredChecks = Set.empty
-                                  deadline = None }
+                            { definition = { objective = exact "Inspect." }
                               inputs = body "context"
                               binding = binding
                               goal = false }
@@ -1661,10 +2087,7 @@ let tests =
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
 
-                        let goal =
-                            { objective = exact "First objective"
-                              requiredChecks = Set.empty
-                              deadline = None }
+                        let goal = { objective = exact "First objective" }
 
                         let parent, calls = prepareWithGoal store root 1 (Some goal)
                         let child, _ = start store calls.Head
@@ -1691,7 +2114,7 @@ let tests =
                         |> ignore
 
                         Expect.isTrue
-                            (store.Controls child |> ok).ended
+                            (store.Controls child |> ok).stopped
                             "the cancelled delegation source stops child dispatch immediately"
 
                         Expect.equal
@@ -1700,7 +2123,7 @@ let tests =
                             "parent conversation remains open without a global cancellation boundary"
 
                         Expect.equal
-                            (store.AdvanceChildren(limits, Instant 7L, (fun _ _ -> Error "No checks")) |> ok)
+                            (store.AdvanceChildren(limits, Instant 7L) |> ok)
                             1
                             "child terminal report is committed"
 
@@ -1712,102 +2135,25 @@ let tests =
                              |> ok
                              |> List.exists (fun input -> input.source = InputSource.Session child))
                             "old child cannot wake the new objective")
-                testCase "revised parent deadlines constrain old children and clearing retains assignments"
-                <| fun () ->
-                    for expire in [ false; true ] do
-                        temporary (fun root ->
-                            use store = Store.openDirectory root |> ok
-
-                            let parent, calls =
-                                prepareWithGoal
-                                    store
-                                    root
-                                    1
-                                    (Some
-                                        { objective = exact "Original goal"
-                                          requiredChecks = Set.empty
-                                          deadline = Some(Instant 100L) })
-
-                            let _, attempt = store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok
-
-                            let brief =
-                                { definition =
-                                    { objective = exact "Child work"
-                                      requiredChecks = Set.empty
-                                      deadline = Some(Instant 90L) }
-                                  inputs = body "context"
-                                  binding = calls.Head.binding
-                                  goal = false }
-
-                            let child = store.StartChild(limits, calls.Head.id, brief) |> ok
-
-                            store.CompleteCall(
-                                limits,
-                                attempt.id,
-                                CallOutcome.Returned(ToolOutput.Content(Some(body "pending"))),
-                                Instant 4L
-                            )
-                            |> ok
-                            |> ignore
-
-                            let definition =
-                                if expire then
-                                    Some
-                                        { objective = exact "Revised goal"
-                                          requiredChecks = Set.empty
-                                          deadline = Some(Instant 50L) }
-                                else
-                                    None
-
-                            store.ApplyControl(
-                                limits,
-                                parent,
-                                "revise",
-                                owner,
-                                SessionControl.Goal(1L, definition),
-                                Instant 5L
-                            )
-                            |> ok
-                            |> ignore
-
-                            let childRequest = request store child
-
-                            Expect.isError
-                                (store.ClaimTurn(childRequest, "model", Instant(if expire then 50L else 90L)))
-                                "the inherited or assignment deadline rejects a new child turn"
-
-                            if expire then
-                                store.ExpireWork(parent, limits, Instant 50L) |> ok |> ignore
-
-                                Expect.isTrue
-                                    (store.Controls child |> ok).ended
-                                    "parent expiry retires a delegate from the earlier revision"
-                            else
-                                Expect.isOk
-                                    (store.ClaimTurn(childRequest, "model", Instant 89L))
-                                    "clearing the parent goal retains the independent assignment limit")
-                testCase "parent cancellation and child deadlines produce durable terminal reports"
+                testCase "parent cancellation produces durable terminal reports for all children"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
                         let parent, calls = prepare store root 2
                         let cancelled, _ = start store calls[0]
-                        let _, attempt = store.ClaimCall(limits, calls[1].id, Instant 3L) |> ok
+                        let _, observation = store.StartTool(calls[1].id, Instant 3L) |> ok
 
                         let brief =
-                            { definition =
-                                { objective = exact "Work before the deadline."
-                                  requiredChecks = Set.empty
-                                  deadline = Some(Instant 5L) }
+                            { definition = { objective = exact "Complete the assigned task." }
                               inputs = body "context"
                               binding = calls[1].binding
                               goal = false }
 
-                        let expired = store.StartChild(limits, calls[1].id, brief) |> ok
+                        let second = store.StartChild(limits, calls[1].id, brief) |> ok
 
-                        store.CompleteCall(
+                        store.CompleteTool(
                             limits,
-                            attempt.id,
+                            observation.id,
                             CallOutcome.Returned(ToolOutput.Content(Some(body "pending"))),
                             Instant 4L
                         )
@@ -1815,31 +2161,31 @@ let tests =
                         |> ignore
 
                         Expect.equal
-                            (store.AdvanceChildren(limits, Instant 5L, (fun _ _ -> Error "No checks")) |> ok)
-                            1
-                            "deadline ends only its child"
+                            (store.AdvanceChildren(limits, Instant 5L) |> ok)
+                            0
+                            "unfinished assignments remain open"
 
-                        Expect.equal (store.SessionState expired |> ok) "ended" "expired task ends"
+                        Expect.isFalse (store.Controls second |> ok).ended "ordinary child stays open"
 
                         store.ApplyControl(limits, parent, "cancel", owner, SessionControl.Cancel, Instant 6L)
                         |> ok
                         |> ignore
 
                         Expect.isTrue
-                            (store.Controls cancelled |> ok).ended
+                            (store.Controls cancelled |> ok).stopped
                             "cancel prevents further child dispatch immediately"
 
                         Expect.isTrue
-                            (store.HasPendingChildReport(Instant 10L) |> ok)
+                            (store.HasPendingChildReport() |> ok)
                             "cancelled child still owes a terminal report before the scan"
 
                         Expect.equal
-                            (store.AdvanceChildren(limits, Instant 7L, (fun _ _ -> Error "No checks")) |> ok)
-                            1
-                            "cancelled report commits"
+                            (store.AdvanceChildren(limits, Instant 7L) |> ok)
+                            2
+                            "both cancellation reports commit"
 
                         Expect.isFalse
                             (store.PendingInputs parent
                              |> ok
-                             |> List.exists (fun input -> input.kind = InputKind.DeferredResult))
+                             |> List.exists (fun input -> input.kind = InputKind.Observation))
                             "cancelled reports cannot wake the parent") ] ]

@@ -521,7 +521,7 @@ let tests =
                     Expect.equal selectedCode.SelectedText "\tX" "fenced copy retains the source tab once"
                 testCase "tool outcome badges preserve failures and uncertainty states"
                 <| fun _ ->
-                    let states = [ "failed"; "waiting"; "retry"; "unknown"; "refused"; "indeterminate" ]
+                    let states = [ "failed"; "waiting"; "unknown"; "refused"; "indeterminate" ]
 
                     for value in states do
                         let policy = TranscriptPresentation.statePolicy value

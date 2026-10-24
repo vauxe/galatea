@@ -18,10 +18,23 @@ let private send (writer: ClientConnectionFixture) notification cancellation =
 
 let private query writer kind id (json: string) cancellation =
     use document = JsonDocument.Parse json
-    send writer (Notification.Query(kind, id, document.RootElement)) cancellation
+
+    send
+        writer
+        ((if kind = "settings" && not (document.RootElement.TryGetProperty("entries") |> fst) then
+              Notification.Settings(id, SettingsFixtures.snapshot document.RootElement)
+          elif kind = "workspace" then
+              WorkspaceResponseFixtures.forRequest id None document.RootElement
+          else
+              (if kind = "history" then
+                   HistoryResponseFixtures.notification (id, document.RootElement)
+               else
+                   QueryResponseFixtures.notification (kind, id, document.RootElement))))
+        cancellation
 
 let private settings =
-    """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"}}"""
+    SettingsFixtures.json
+        """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"}}"""
 
 let private readMessage reader writer cancellation =
     let rec next () =
@@ -30,8 +43,8 @@ let private readMessage reader writer cancellation =
         | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
             query writer "settings" id settings cancellation
             next ()
-        | RecallRequest(id, _) ->
-            query writer "recall" id """{"entries":[],"cursor":null}""" cancellation
+        | HistoryRequest(id, _) ->
+            query writer "history" id """{"entries":[],"cursor":null}""" cancellation
             next ()
         | request -> failtestf "Expected a message, got %A" request
 
@@ -60,7 +73,7 @@ let private expectNoAutomaticMessage (connection: ClientConnectionFixture) reade
             match readRequest reader cancellation with
             | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
                 query writer "settings" id settings cancellation
-            | RecallRequest(id, _) -> query writer "recall" id """{"entries":[],"cursor":null}""" cancellation
+            | HistoryRequest(id, _) -> query writer "history" id """{"entries":[],"cursor":null}""" cancellation
             | Request.Message message -> failtestf "Message %s was replayed without user action." message.id
             | request -> failtestf "Unexpected reconnect request: %A" request
         else
@@ -181,6 +194,8 @@ let tests =
                                   balance = None
                                   instance = "fixture"
                                   revision = 0L
+                                  history_position = 0L
+                                  active_calls = []
                                   tokens_charged = 0L
                                   blocked_calls = []
                                   running_calls = 1
@@ -193,7 +208,7 @@ let tests =
 
                                 send
                                     writer
-                                    (Notification.Delta("shared-session", "turn-1", "attempt-1", false, "shared stream"))
+                                    (Notification.Delta("shared-session", "turn-1", false, "shared stream"))
                                     cancellation.Token
 
                             first.WaitFor("shared stream", cancellation.Token).GetAwaiter().GetResult()
@@ -210,8 +225,7 @@ let tests =
                                         "reply-call",
                                         2L,
                                         "confirmed reply",
-                                        Some "turn-1",
-                                        Some "attempt-1"
+                                        Some "turn-1"
                                     )
 
                                 send writer reply cancellation.Token

@@ -19,35 +19,47 @@ module internal Maintenance =
 
             let shells = Path.Combine(store.Directory, "shell-sessions")
 
-            let unresolvedShell =
-                store.ActiveCalls()
-                |> Failures.require
-                |> List.exists (fun (call, state) ->
-                    (state = "running" || state = "blocked")
-                    && (call.exclusionKey
-                        |> Option.exists (fun key -> key.StartsWith("shell:", StringComparison.Ordinal))))
+            // A stopped local writer permits evidence capture even when its external effect is unknown.
+            let held = ResizeArray<FileStream>()
 
-            if unresolvedShell then
-                invalidOp "Reconcile unresolved shell Calls before creating a portable backup."
+            use _release =
+                { new IDisposable with
+                    member _.Dispose() =
+                        for handle in held do
+                            handle.Dispose() }
 
             if Directory.Exists shells then
-                for path in Directory.EnumerateDirectories shells do
-                    ShellWorker.reconcileConsumption store path
-                    let state = ShellWorkerStore.readState path
+                if File.GetAttributes(shells).HasFlag FileAttributes.ReparsePoint then
+                    invalidOp "Shell evidence directory cannot be a link."
 
-                    if
-                        state.status = "running"
-                        || state.status = "starting"
-                        || not state.ownershipComplete
-                        || ShellWorkerStore.readConsumed path < state.capturedBytes
-                    then
-                        invalidOp
-                            "Finish shell commands, collect their output, and reconcile their effects before creating a portable backup."
+                for path in Directory.EnumerateDirectories shells do
+                    if File.GetAttributes(path).HasFlag FileAttributes.ReparsePoint then
+                        invalidOp "Shell evidence directory cannot be a link."
+
+                    try
+                        held.Add(
+                            new FileStream(
+                                Path.Combine(path, "worker.lock"),
+                                FileMode.OpenOrCreate,
+                                FileAccess.ReadWrite,
+                                FileShare.None
+                            )
+                        )
+                    with :? IOException ->
+                        invalidOp ("A local shell worker still owns evidence: " + Path.GetFileName path)
+                    // Refuse older workers without the lifetime lock while their stable process identity is live.
+                    let statePath = Path.Combine(path, ShellWorkerStore.stateFileName)
+
+                    if File.Exists statePath then
+                        let state = ShellWorkerStore.readState path
+
+                        if ShellWorkerProcess.workerAlive state then
+                            invalidOp ("A local shell worker is still running: " + Path.GetFileName path)
 
             let notes =
                 config.notesRoot |> Option.defaultValue (Path.Combine(directory, "notes"))
 
-            Backup.create store notes (Path.GetFullPath destination)
+            Backup.createWithEvidence store notes (Path.GetFullPath destination) [ "shell-sessions", shells ]
         with failure ->
             Error failure.Message
 

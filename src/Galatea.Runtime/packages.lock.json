@@ -72,9 +72,6 @@
           "SQLitePCLRaw.core": "3.0.5"
         }
       },
-      "galatea.core": {
-        "type": "Project"
-      },
       "FSharp.Core": {
         "type": "CentralTransitive",
         "requested": "[10.1.302, )",

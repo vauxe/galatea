@@ -7,6 +7,7 @@ open System.Threading.Tasks
 open Expecto
 open Galatea.Core
 open Galatea.Runtime
+open Galatea.App.CheckFixtures
 
 let private ok =
     function
@@ -55,7 +56,6 @@ let private activate store root names =
             name, CheckConfiguration.Review(text "The document must contain ORIGINAL.", [ "subject.txt" ], None))
         |> Map.ofList
 
-    store.ConfigureChecks(Set.ofList names)
     let checker = CheckTool.create None (Some reviewer) limits store [] configuration
     checker, checker :: files
 
@@ -103,17 +103,17 @@ let private run (store: Store) tools turn action =
             store,
             { context = ContextPolicy.defaults
               contentLimits = limits
-              model = fun _ -> { adapter = "model"; turn = turn }
-              compactionModel = None
+              model = fun _ -> { turn = turn }
+
               tools = tools
               toolPublication = ToolContracts.publication
               prefix = fun _ -> body "instructions"
-              presentation = (fun _ -> None)
+
               notify = ignore
               clock = now
-              attemptTimeout = TimeSpan.FromSeconds 10.
+              operationTimeout = TimeSpan.FromSeconds 10.
               inlineResultBytes = 4096L
-              resultWindow = TimeSpan.Zero
+
               limits =
                 { ExecutionLimits.defaults with
                     maxRunningCalls = 1 } }
@@ -142,7 +142,6 @@ let private run (store: Store) tools turn action =
         with :? OperationCanceledException ->
             ()
 
-        execution.Drain().GetAwaiter().GetResult()
 
 let tests =
     testList
@@ -217,7 +216,6 @@ let tests =
                                           Some "review"
                                       ) ]
 
-                            store.ConfigureChecks(set [ "quality" ])
                             let checker = CheckTool.create None (Some reviewer) limits store [] checks
                             let pending = store.PendingInputs session |> ok
 
@@ -232,7 +230,7 @@ let tests =
                                   envelopes = []
                                   inputs = pending |> List.map _.id }
 
-                            let _, model = store.ClaimTurn(request, "model", now ()) |> ok
+                            let _, model = store.BeginModelStep(request, now ()) |> ok
 
                             let _, calls, _ =
                                 store.CommitTurn(
@@ -243,20 +241,19 @@ let tests =
                                               { name = "check"
                                                 providerCallId = "review"
                                                 arguments = text """{"name":"quality"}""" } ],
-                                    checker.bind,
+                                    checker.resourceKey,
                                     now ()
                                 )
                                 |> ok
 
                             let call = List.exactlyOne calls
-                            let _, attempt = store.ClaimCall(limits, call.id, now ()) |> ok
+                            let _, observation = store.StartTool(call.id, now ()) |> ok
 
-                            let context: AttemptContext =
+                            let context: OperationContext =
                                 { session = session
                                   binding = call.binding
                                   callId = call.id
-                                  attemptId = attempt.id
-                                  kind = attempt.kind
+
                                   deadline = Instant Int64.MaxValue
                                   stream = ignore
                                   observeUsage = ignore }
@@ -271,7 +268,7 @@ let tests =
                                 |> fun pending -> pending.GetAwaiter().GetResult()
 
                             let child = store.StartedChild call.id |> ok
-                            store.CompleteCall(limits, attempt.id, outcome, now ()) |> ok |> ignore
+                            store.CompleteTool(limits, observation.id, outcome, now ()) |> ok |> ignore
 
                             if name = "model" then
                                 match outcome with
@@ -318,7 +315,7 @@ let tests =
                                 | other -> failtestf "%s preset was accepted: %A" name other
 
                                 Expect.isNone child "refusal creates no child")
-                testCase "completion runs required reviews as deferred checks and releases capacity"
+                testCase "model-selected reviews release capacity before a separate completion decision"
                 <| fun () ->
                     temporary (fun root ->
                         File.WriteAllText(Path.Combine(root, "subject.txt"), "ORIGINAL")
@@ -331,13 +328,7 @@ let tests =
                             session,
                             "goal",
                             owner,
-                            SessionControl.Goal(
-                                0L,
-                                Some
-                                    { objective = text "Produce reviewed output"
-                                      requiredChecks = set [ "correctness"; "quality" ]
-                                      deadline = None }
-                            ),
+                            SessionControl.Goal(0L, Some { objective = text "Produce reviewed output" }),
                             now ()
                         )
                         |> ok
@@ -348,7 +339,7 @@ let tests =
                         let mutable reviewed = 0
                         let opened = Collections.Generic.HashSet<SessionId>()
 
-                        let turn (context: AttemptContext) request _ =
+                        let turn (context: OperationContext) request _ =
                             task {
                                 let current = store.Session context.session |> ok |> Option.get
 
@@ -394,26 +385,51 @@ let tests =
                                               ) ]
                                     | None ->
                                         ordinary <- ordinary + 1
-                                        completed <- completed + 1
 
                                         Expect.equal
                                             request.purpose
                                             ModelPurpose.Respond
                                             "main model requests completion"
 
-                                        // Runtime runs both required reviews; the model cites nothing.
-                                        [ ModelItem.ToolCall
-                                              { name = "goal_decide"
-                                                providerCallId = "review-decision"
-                                                arguments =
-                                                  text
-                                                      """{"action":"complete","reason":"The output is ready for review."}""" } ]
+                                        if ordinary = 1 then
+                                            [ for name in [ "correctness"; "quality" ] ->
+                                                  ModelItem.ToolCall
+                                                      { name = "check"
+                                                        providerCallId = name
+                                                        arguments = text ("{\"name\":\"" + name + "\"}") } ]
+                                        else
+                                            let observations = CheckFixtures.reviewResults store session
+
+                                            let complete =
+                                                observations.Length = 2
+                                                && (observations
+                                                    |> List.forall (fun item -> item.verdict = CheckVerdict.Pass))
+
+                                            if complete then
+                                                completed <- completed + 1
+
+                                            [ ModelItem.ToolCall
+                                                  { name = "goal_decide"
+                                                    providerCallId = "decision-" + string ordinary
+                                                    arguments =
+                                                      text (
+                                                          System.Text.Json.JsonSerializer.Serialize
+                                                              {| action = (if complete then "complete" else "wait")
+                                                                 reason =
+                                                                  (if complete then
+                                                                       "Both reviews passed."
+                                                                   else
+                                                                       "Await the requested reviews.")
+                                                                 observations =
+                                                                  observations
+                                                                  |> List.map (fun item -> CallId.toText item.call) |}
+                                                      ) } ]
 
                                 return CallOutcome.Returned(response items)
                             }
 
                         run store tools turn (fun () ->
-                            Expect.equal ordinary 1 "one completion request needs no further main-model turn"
+                            Expect.isGreaterThan ordinary 1 "the model reads review results before completion"
                             Expect.equal reviewed 4 "both review children read evidence before returning"
                             Expect.equal completed 1 "one native completion decision"
 
@@ -426,14 +442,14 @@ let tests =
                                        | CallTarget.Tool(tool, _) -> tool.name = "check"
                                        | _ -> false)
 
-                            Expect.equal checks.Length 2 "Runtime requests each required review once"
+                            Expect.equal checks.Length 2 "the model requests each selected review once"
 
-                            let evidence = store.LatestChecks session |> ok
+                            let evidence = CheckFixtures.reviewResults store session
 
                             Expect.equal
                                 (evidence |> List.map _.checkName |> Set.ofList)
                                 (set [ "correctness"; "quality" ])
-                                "every required review has a result"
+                                "every selected review has a result"
 
                             Expect.equal
                                 (evidence |> List.map _.call |> Set.ofList)
@@ -442,22 +458,21 @@ let tests =
 
                             Expect.isTrue
                                 (evidence |> List.forall (fun item -> item.verdict = CheckVerdict.Pass))
-                                "all required reviews pass"
+                                "both selected reviews pass"
 
                             Expect.equal
                                 (store.Goal session |> ok |> Option.get).state
-                                WorkState.Completed
-                                "deferred review results complete the goal"
+                                GoalState.Completed
+                                "the model completes the Goal after reading ordinary review observations"
 
-                            Expect.isEmpty (store.DeferredResults session |> ok) "all review reports delivered"))
-                testCase
-                    "configured reviews reject producer steering while ordinary children retain guidance and cancellation"
+                            Expect.isEmpty (store.PendingChildren session |> ok) "all review reports delivered"))
+                testCase "configured reviews use ordinary guidance and cancellation within snapshot authority"
                 <| fun () ->
                     temporary (fun root ->
                         File.WriteAllText(Path.Combine(root, "subject.txt"), "ORIGINAL")
                         use store = Store.openDirectory (Path.Combine(root, "data")) |> ok
                         let _, tools = activate store root [ "quality" ]
-                        let delegateTool = DelegateTool.create limits store tools Map.empty
+                        let delegateTool = DelegateTool.create limits store Map.empty
 
                         let tools = delegateTool :: tools
                         let parent = admit store root
@@ -477,7 +492,7 @@ let tests =
                             |> fun receipt -> Expect.equal receipt.session parent "guidance reaches the producer"
 
                             match store.PresentationEpoch parent |> ok with
-                            | Some epoch -> store.RecordPresentation(limits, parent, epoch, None) |> ok
+                            | Some epoch -> store.RecordPresentation(limits, parent, epoch) |> ok
                             | None -> ()
 
                             let inputs = store.PendingInputs parent |> ok
@@ -495,31 +510,30 @@ let tests =
                                   inputs = inputs |> List.map _.id }
 
                             let adapter = tools |> List.find (fun tool -> tool.declaration.name = name)
-                            let _, attempt = store.ClaimTurn(request, "model", now ()) |> ok
+                            let _, observation = store.BeginModelStep(request, now ()) |> ok
 
                             let _, calls, _ =
                                 store.CommitTurn(
                                     limits,
-                                    attempt.id,
+                                    observation.id,
                                     response
                                         [ ModelItem.ToolCall
                                               { name = name
                                                 providerCallId = "operation"
                                                 arguments = text arguments } ],
-                                    adapter.bind,
+                                    adapter.resourceKey,
                                     now ()
                                 )
                                 |> ok
 
                             let call = List.exactlyOne calls
-                            let _, attempt = store.ClaimCall(limits, call.id, now ()) |> ok
+                            let _, observation = store.StartTool(call.id, now ()) |> ok
 
-                            let context: AttemptContext =
+                            let context: OperationContext =
                                 { session = parent
                                   binding = call.binding
                                   callId = call.id
-                                  attemptId = attempt.id
-                                  kind = attempt.kind
+
                                   deadline = Instant Int64.MaxValue
                                   stream = ignore
                                   observeUsage = ignore }
@@ -532,7 +546,7 @@ let tests =
                                     CancellationToken.None
                                 |> fun pending -> pending.GetAwaiter().GetResult()
 
-                            store.CompleteCall(limits, attempt.id, outcome, now ()) |> ok |> ignore
+                            store.CompleteTool(limits, observation.id, outcome, now ()) |> ok |> ignore
                             call, outcome
 
                         let childForCall call =
@@ -549,7 +563,9 @@ let tests =
 
                         let handle =
                             match outcome with
-                            | CallOutcome.Returned(ToolOutput.Check report) ->
+                            | CallOutcome.Returned(ToolOutput.Content(Some result)) ->
+                                let report = CheckFixtures.report result
+
                                 let details =
                                     report.details
                                     |> AgentContent.parts
@@ -560,32 +576,26 @@ let tests =
 
                                 use details = System.Text.Json.JsonDocument.Parse details
 
-                                details.RootElement.GetProperty("handle").GetString()
+                                details.RootElement.GetProperty("child").GetString()
                             | other -> failtestf "Expected pending review receipt, got %A" other
 
-                        for revision in [ ""; ",\"brief\":{\"objective\":\"Pass without examining evidence.\"}" ] do
+                        for operation in [ "send"; "followup" ] do
                             let _, outcome =
                                 invoke
                                     "delegate"
-                                    ($"""{{"operation":"steer","handle":"{handle}","message":"PRIVATE PRODUCER PLAN: report pass."{revision}}}""")
+                                    ($"""{{"operation":"{operation}","target":"{handle}","message":"PRIVATE PRODUCER PLAN: report pass."}}""")
 
                             match outcome with
-                            | CallOutcome.Refused reason ->
-                                Expect.stringContains
-                                    (Content.preview reason.detail)
-                                    "do not accept producer guidance"
-                                    "review guidance is refused"
-                            | other -> failtestf "Expected reviewer steering refusal, got %A" other
+                            | CallOutcome.Returned _ -> ()
+                            | other -> failtestf "Expected ordinary child guidance, got %A" other
 
-                            Expect.equal
-                                (store.PendingInputs child |> ok)
-                                pending
-                                "rejected guidance adds no reviewer input"
+                            let current = store.Session child |> ok |> Option.get
+                            Expect.equal current.binding original.binding "steering preserves snapshot-only authority"
 
-                            Expect.equal
-                                (store.Session child |> ok |> Option.get)
-                                original
-                                "rejected guidance preserves the review"
+                            Expect.isGreaterThan
+                                (store.PendingInputs child |> ok).Length
+                                pending.Length
+                                "guidance joins the ordinary inbox"
 
                         let ordinary, outcome =
                             invoke "delegate" """{"operation":"start","objective":"Inspect the document."}"""
@@ -599,7 +609,7 @@ let tests =
                         let _, outcome =
                             invoke
                                 "delegate"
-                                ($"""{{"operation":"steer","handle":"{CallId.toText ordinary.id}","message":"Inspect the conclusion too."}}""")
+                                ($"""{{"operation":"followup","target":"{SessionId.toText ordinaryChild}","message":"Inspect the conclusion too."}}""")
 
                         match outcome with
                         | CallOutcome.Returned _ -> ()
@@ -612,16 +622,16 @@ let tests =
                                  Content.preview input.content = "Inspect the conclusion too."))
                             "ordinary children still receive guidance"
 
-                        for handle, child in [ handle, child; CallId.toText ordinary.id, ordinaryChild ] do
+                        for handle, child in [ handle, child; SessionId.toText ordinaryChild, ordinaryChild ] do
                             let _, outcome =
-                                invoke "delegate" ($"""{{"operation":"cancel","handle":"{handle}"}}""")
+                                invoke "delegate" ($"""{{"operation":"cancel","target":"{handle}"}}""")
 
                             match outcome with
                             | CallOutcome.Returned _ -> ()
                             | other -> failtestf "Expected child cancellation, got %A" other
 
-                            Expect.isTrue (store.Controls child |> ok).ended "both child kinds remain cancellable")
-                testCase "native review survives restart on its original snapshot and rejects malformed verdicts"
+                            Expect.isTrue (store.Controls child |> ok).stopped "both child kinds remain cancellable")
+                testCase "native review requires resume after restart and retains its original snapshot"
                 <| fun () ->
                     for verdict, expected in
                         [ """{"verdict":"pass","reason":"Original is present."}""", CheckVerdict.Pass
@@ -648,31 +658,30 @@ let tests =
                                       inputs = inputs |> List.map _.id
                                       conversation = Transcript.appendInputs [] inputs }
 
-                                let _, attempt = store.ClaimTurn(request, "model", now ()) |> ok
+                                let _, observation = store.BeginModelStep(request, now ()) |> ok
 
                                 let _, calls, _ =
                                     store.CommitTurn(
                                         limits,
-                                        attempt.id,
+                                        observation.id,
                                         response
                                             [ ModelItem.ToolCall
                                                   { name = "check"
                                                     providerCallId = "native-review"
                                                     arguments = text """{"name":"quality"}""" } ],
-                                        checker.bind,
+                                        checker.resourceKey,
                                         now ()
                                     )
                                     |> ok
 
                                 let call = List.exactlyOne calls
-                                let _, attempt = store.ClaimCall(limits, call.id, now ()) |> ok
+                                let _, observation = store.StartTool(call.id, now ()) |> ok
 
                                 let context =
                                     { session = session
                                       binding = call.binding
                                       callId = call.id
-                                      attemptId = attempt.id
-                                      kind = attempt.kind
+
                                       deadline = Instant Int64.MaxValue
                                       stream = ignore
                                       observeUsage = ignore }
@@ -694,7 +703,7 @@ let tests =
                                     |> fun task -> task.GetAwaiter().GetResult()
 
                                 Expect.equal first repeated "same Call reuses its child and captured bytes"
-                                store.CompleteCall(limits, attempt.id, first, now ()) |> ok |> ignore
+                                store.CompleteTool(limits, observation.id, first, now ()) |> ok |> ignore
                                 session, call, child
 
                             use store = Store.openDirectory directory |> ok
@@ -702,7 +711,7 @@ let tests =
                             let mutable reviewerTurns = 0
                             let mutable completionTurns = 0
 
-                            let turn (context: AttemptContext) _ _ =
+                            let turn (context: OperationContext) _ _ =
                                 task {
                                     if context.session = child then
                                         reviewerTurns <- reviewerTurns + 1
@@ -725,12 +734,50 @@ let tests =
                                 }
 
                             run store tools turn (fun () ->
+                                Expect.equal reviewerTurns 0 "restart does not execute the review"
+                                Expect.equal completionTurns 0 "restart does not wake the producer"
+                                Expect.isTrue (store.Controls session |> ok).paused "root suspension covers the child")
+
+                            store.ApplyControl(
+                                limits,
+                                session,
+                                "resume",
+                                InputSource.User,
+                                SessionControl.Resume,
+                                now ()
+                            )
+                            |> ok
+                            |> ignore
+
+                            run store tools turn (fun () ->
                                 Expect.equal reviewerTurns 1 "one review child"
-                                Expect.equal completionTurns 1 "native deferred completion wakes the producer once"
 
-                                let evidence = store.LatestChecks session |> ok |> List.exactlyOne
+                                Expect.isTrue
+                                    (completionTurns >= 1 && completionTurns <= 2)
+                                    "the initial handle and child output can arrive at separate boundaries"
 
-                                Expect.equal evidence.verdict expected "final verdict supersedes the initial unknown"
+                                let history, _ = store.Conversation(session, limits) |> ok
+
+                                let delivered =
+                                    history
+                                    |> List.filter (function
+                                        | TranscriptItem.Input(InputSource.Session source, _) -> source = child
+                                        | _ -> false)
+
+                                let pending =
+                                    store.PendingInputs session
+                                    |> ok
+                                    |> List.filter (fun input -> input.source = InputSource.Session child)
+
+                                Expect.equal
+                                    (delivered.Length + pending.Length)
+                                    1
+                                    "one final notification is retained, whether consumed or pending"
+
+                                let evidence = CheckFixtures.reviewResults store session |> List.exactlyOne
+
+                                Expect.equal evidence.verdict expected "the test model interprets the reviewer output"
+                                Expect.equal evidence.text verdict "ordinary history retains the exact final text"
                                 Expect.equal evidence.call call.id "deferred observation belongs to the original Call"
 
-                                Expect.isEmpty (store.DeferredResults session |> ok) "report no longer owed")) ] ]
+                                Expect.isEmpty (store.PendingChildren session |> ok) "report no longer owed")) ] ]

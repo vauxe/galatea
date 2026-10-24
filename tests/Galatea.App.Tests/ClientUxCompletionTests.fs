@@ -32,10 +32,23 @@ let private send (writer: ClientConnectionFixture) notification cancellation =
 
 let private respond (writer: ClientConnectionFixture) kind id (json: string) cancellation =
     use document = JsonDocument.Parse json
-    send writer (Notification.Query(kind, id, document.RootElement)) cancellation
+
+    send
+        writer
+        ((if kind = "settings" && not (document.RootElement.TryGetProperty("entries") |> fst) then
+              Notification.Settings(id, SettingsFixtures.snapshot document.RootElement)
+          elif kind = "workspace" then
+              WorkspaceResponseFixtures.forRequest id None document.RootElement
+          else
+              (if kind = "history" then
+                   HistoryResponseFixtures.notification (id, document.RootElement)
+               else
+                   QueryResponseFixtures.notification (kind, id, document.RootElement))))
+        cancellation
 
 let private settings =
-    """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"},"model_choices":["echo"],"reasoning_choices":[],"local":{"saved_enabled":true}}"""
+    SettingsFixtures.json
+        """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"},"model_choices":["echo"],"reasoning_choices":[],"local":{"saved_enabled":true}}"""
 
 let private sessionNotice id selector title state runningCalls =
     Notification.Session
@@ -58,6 +71,8 @@ let private sessionNotice id selector title state runningCalls =
           balance = None
           instance = "fixture"
           revision = 0L
+          history_position = 0L
+          active_calls = []
           tokens_charged = 0L
           blocked_calls = []
           running_calls = runningCalls
@@ -71,8 +86,8 @@ let private nextUserRequest reader writer cancellation =
         | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
             respond writer "settings" id settings cancellation
             loop ()
-        | RecallRequest(id, _) ->
-            respond writer "recall" id """{"entries":[],"cursor":null}""" cancellation
+        | HistoryRequest(id, _) ->
+            respond writer "history" id """{"entries":[],"cursor":null}""" cancellation
             loop ()
         | request -> request
 
@@ -280,7 +295,7 @@ let tests =
                         | Request.Sessions(id, payload) ->
                             Expect.equal payload.attention_only true "attention is a backend filter"
 
-                            respond writer "sessions" id "{\"sessions\":[],\"cursor\":null}" cancellation
+                            respond writer "sessions" id "{\"entries\":[],\"cursor\":null}" cancellation
                         | request -> failtestf "Expected attention Sessions query, got %A" request
 
                         presentation.WaitFor("No matching Sessions.", cancellation) |> waitUnit
@@ -779,7 +794,7 @@ let tests =
 
                         send
                             writer
-                            (Notification.Reply("previous-session", "previous-call", 1L, "Earlier answer", None, None))
+                            (Notification.Reply("previous-session", "previous-call", 1L, "Earlier answer", None))
                             cancellation
 
                         presentation.WaitFor("Earlier answer", cancellation) |> waitUnit
@@ -884,7 +899,7 @@ let tests =
 
                         Expect.stringContains
                             presentation.Screen
-                            "Requirements"
+                            "Objective"
                             "explicit edit exposes the complete definition"
 
                         expectNoUserRequest reader writer cancellation)
@@ -911,6 +926,8 @@ let tests =
                               balance = None
                               instance = "fixture"
                               revision = 0L
+                              history_position = 0L
+                              active_calls = []
                               tokens_charged = 0L
                               blocked_calls = []
                               running_calls = 0
@@ -922,7 +939,7 @@ let tests =
 
                         send
                             writer
-                            (Notification.Reply("session-id", "call", 1L, "[open file](src/A.fs:42)", None, None))
+                            (Notification.Reply("session-id", "call", 1L, "[open file](src/A.fs:42)", None))
                             cancellation
 
                         presentation.WaitFor("open file", cancellation) |> waitUnit

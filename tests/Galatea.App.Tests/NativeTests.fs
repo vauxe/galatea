@@ -72,7 +72,83 @@ let tests =
         "native"
         [ testList
               "unit"
-              [ testCase "failed or prematurely stopped startup never accepts clients"
+              [ testCase "canceled mount adoption retains cleanup ownership"
+                <| fun () ->
+                    use cancellation = new CancellationTokenSource()
+                    let resources = ResizeArray<string * (unit -> unit)>()
+                    let mutable closed = 0
+
+                    let mount =
+                        { registrations = []
+                          close = fun () -> Interlocked.Increment(&closed) |> ignore }
+
+                    cancellation.Cancel()
+
+                    Expect.throwsT<OperationCanceledException>
+                        (fun () -> AgentHost.registerMount resources cancellation.Token "fixture" mount)
+                        "cancellation stops startup after adoption"
+
+                    let failures =
+                        ResourceCleanup.close (TimeSpan.FromSeconds 2.) (List.ofSeq resources)
+                        |> fun task -> task.GetAwaiter().GetResult()
+
+                    Expect.isEmpty failures "adopted mount closes successfully"
+                    Expect.equal closed 1 "successful acquisition has exactly one cleanup owner"
+                testCase "resource cleanup observations all owners and keeps primary failures"
+                <| fun () ->
+                    use release = new ManualResetEventSlim(false)
+                    use ended = new ManualResetEventSlim(false)
+                    use good = new ManualResetEventSlim(false)
+                    let mutable failedObservations = 0
+
+                    let resources =
+                        [ "failed",
+                          (fun () ->
+                              Interlocked.Increment(&failedObservations) |> ignore
+                              invalidOp "close failed")
+                          "waiting",
+                          (fun () ->
+                              try
+                                  release.Wait()
+                              finally
+                                  ended.Set())
+                          "good", (fun () -> good.Set()) ]
+
+                    try
+                        let failures =
+                            ResourceCleanup.close (TimeSpan.FromMilliseconds 300.) resources
+                            |> fun work -> work.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+
+                        Expect.isTrue
+                            (good.Wait(TimeSpan.FromSeconds 2.))
+                            "one failed or blocked closer does not skip another owner"
+
+                        Expect.equal failedObservations 1 "each owner is observationed once"
+
+                        Expect.isTrue
+                            (failures |> List.exists (fun text -> text.Contains("failed: close failed")))
+                            "cleanup failure retains its source"
+
+                        Expect.isTrue
+                            (failures
+                             |> List.exists (fun text -> text.Contains("waiting: cleanup did not finish")))
+                            "unfinished ownership remains explicit"
+
+                        let result = ResourceCleanup.combine (Error "startup failed") failures
+
+                        match result with
+                        | Error text ->
+                            Expect.isTrue (text.StartsWith("startup failed")) "primary failure stays first"
+
+                            Expect.stringContains
+                                text
+                                "failed: close failed"
+                                "cleanup does not replace the primary failure"
+                        | Ok() -> failtest "cleanup failure cannot become success"
+                    finally
+                        release.Set()
+                        Expect.isTrue (ended.Wait(TimeSpan.FromSeconds 3.)) "controlled closer exits"
+                testCase "failed or prematurely stopped startup never accepts clients"
                 <| fun () ->
                     for start in
                         [ (fun (_: CancellationToken) ->
@@ -303,6 +379,8 @@ let tests =
                           balance = None
                           instance = "fixture"
                           revision = 0L
+                          history_position = 0L
+                          active_calls = []
                           tokens_charged = 0L
                           blocked_calls = []
                           running_calls = 0
@@ -364,6 +442,24 @@ let tests =
                     Expect.isError
                         (Config.parse """{"model":{"kind":"stub"},"tools":{"inline_result_bytes":0}}""")
                         "positive bound"
+                testCase "configuration rejects the removed generic result window"
+                <| fun () ->
+                    match Config.parse """{"model":{"kind":"stub"},"tools":{"result_window_ms":1000}}""" with
+                    | Error reason ->
+                        Expect.stringContains reason "no longer supported" "obsolete settings fail explicitly"
+                        Expect.stringContains reason "adapter handle" "the error describes the replacement"
+                    | Ok _ -> failtest "removed result window must not be ignored"
+                testCase "configuration rejects the removed automatic observation limit"
+                <| fun () ->
+                    match Config.parse """{"model":{"kind":"stub"},"limits":{"max_attempts":3}}""" with
+                    | Error reason ->
+                        Expect.stringContains reason "no longer supported" "obsolete settings fail explicitly"
+
+                        Expect.stringContains
+                            reason
+                            "resume the Session explicitly"
+                            "the error describes the replacement"
+                    | Ok _ -> failtest "removed observation limit must not be ignored"
                 testCase "configuration rejects removed input adapter settings"
                 <| fun () ->
                     for inputs in
@@ -400,23 +496,25 @@ let tests =
                     Expect.isError (read () |> Option.get) "invalid UTF-8 is rejected"
                     Expect.equal (read ()) (Some(Ok "last")) "EOF completes a final frame"
                     Expect.isNone (read ()) "EOF is stable"
-                testCase "compaction settings validate bounds and allow retaining zero recent turns"
+                testCase "compaction bounds reserve output space and use the default headroom"
                 <| fun () ->
-                    let config =
-                        Config.parse
-                            """{"model":{"kind":"stub","context_window":20000,"max_tokens":1000},"compaction":{"threshold_tokens":12000,"keep_recent_turns":0,"max_summary_bytes":1024}}"""
-                        |> ok
+                    for output, expected in [ 1000, 15000L; 8000, 12000L ] do
+                        let config =
+                            Config.parse (
+                                $"""{{"model":{{"kind":"stub","context_window":20000,"max_tokens":{output}}}}}"""
+                            )
+                            |> ok
 
-                    Expect.equal config.context.keepRecentTurns 0 "zero permits full compaction"
-                    Expect.equal config.context.windowTokens 20000L "context window is consumed by Runtime"
+                        Expect.equal config.context.thresholdTokens expected "default threshold reserves output"
+                        Expect.equal config.context.summaryBytes 4096L "default UTF-8 summary bound"
 
-                    Expect.isError
-                        (Config.parse """{"model":{"kind":"stub"},"compaction":{"threshold_tokens":128000}}""")
-                        "threshold must leave space"
+                    for threshold, accepted in [ 19000, true; 19001, false ] do
+                        let result =
+                            Config.parse (
+                                $"""{{"model":{{"kind":"stub","context_window":20000,"max_tokens":1000}},"compaction":{{"threshold_tokens":{threshold}}}}}"""
+                            )
 
-                    Expect.isError
-                        (Config.parse """{"model":{"kind":"stub"},"compaction":{"keep_recent_turns":-1}}""")
-                        "negative retention is rejected"
+                        Expect.equal (Result.isOk result) accepted "threshold can reach the input allowance"
                 testCase "delegation presets accept named defaults and reject invalid authority configuration"
                 <| fun () ->
                     let config =
@@ -437,21 +535,17 @@ let tests =
                         Expect.isError
                             (Config.parse ("{\"model\":{\"kind\":\"stub\"},\"presets\":{\"review\":" + preset + "}}"))
                             "bad preset refused"
-                testCase "compaction can select another model on the configured provider"
+                testCase "obsolete compaction settings fail with a replacement instruction"
                 <| fun () ->
-                    let config =
-                        Config.parse
-                            """{"model":{"kind":"openai-responses","model":"task-model","key_env":"TEST_KEY"},"compaction":{"model":"summary-model","context_window":64000}}"""
-                        |> ok
-
-                    let summary = config.compactionModel |> Option.get
-                    Expect.equal summary.model "summary-model" "selected summary model"
-                    Expect.equal summary.contextWindow 64000L "independent fit window"
-                    Expect.equal summary.keyEnvironment config.model.keyEnvironment "same provider authority"
-
-                    Expect.isError
-                        (Config.parse """{"model":{"kind":"stub"},"compaction":{"context_window":64000}}""")
-                        "window without selected model is rejected"
+                    for field in
+                        [ "\"model\":\"summary-model\""
+                          "\"context_window\":64000"
+                          "\"keep_recent_turns\":0" ] do
+                        match Config.parse ("{\"model\":{\"kind\":\"stub\"},\"compaction\":{" + field + "}}") with
+                        | Ok _ -> failtest "obsolete settings must not be ignored"
+                        | Error reason ->
+                            Expect.stringContains reason "no longer supported" "migration is explicit"
+                            Expect.stringContains reason "Session model" "error explains the replacement"
                 testCase "protocol validates identity and fields"
                 <| fun () ->
                     Expect.isError
@@ -469,10 +563,10 @@ let tests =
                         "unknown fields are rejected" ]
           testList
               "integration"
-              [ testCase "raw recall pages fit the wire limit and preserve the snapshot"
+              [ testCase "conversation pages fit the wire limit and preserve the snapshot"
                 <| fun () ->
                     let directory =
-                        Path.Combine(Path.GetTempPath(), "galatea-recall-page-" + Guid.NewGuid().ToString("N"))
+                        Path.Combine(Path.GetTempPath(), "galatea-history-page-" + Guid.NewGuid().ToString("N"))
 
                     let limits =
                         { maxParts = 32
@@ -511,16 +605,21 @@ let tests =
                         while reading do
                             Expect.isLessThan pages 32 "each page advances"
 
-                            let request =
-                                JsonSerializer.SerializeToElement
-                                    {| id = "recall-page"
-                                       page_size = 32
-                                       max_bytes = 16384
-                                       record_kind = "input"
-                                       cursor = cursor |> Option.toObj |}
+                            let request: HistoryRead =
+                                { session = SessionId.toText receipts.Head.session
+                                  view =
+                                    HistoryReadView.Conversation
+                                        { query = None
+                                          around = None
+                                          record = None
+                                          cursor = cursor
+                                          after = None
+                                          through = None
+                                          pageSize = 32 } }
 
-                            let page = RecallTool.query store receipts.Head.session request |> ok
-                            let wire = Protocol.encode (Notification.Query("recall", "recall-page", page))
+                            let reply = ClientHistory.read store request
+                            let wire = Protocol.encode (Notification.History("history-page", reply))
+                            let page = HistoryReply.encode reply
 
                             Expect.isLessThanOrEqual
                                 (Utf8.byteCount wire)
@@ -548,7 +647,9 @@ let tests =
 
                         Expect.equal
                             (Seq.toList ids)
-                            (receipts |> List.map (fun receipt -> InputId.toText receipt.input))
+                            (receipts
+                             |> List.rev
+                             |> List.map (fun receipt -> "input:" + EntryId.toText receipt.entry))
                             "pages return each original record once"
                     finally
                         if Directory.Exists directory then
@@ -599,7 +700,7 @@ let tests =
 
                     try
                         let message =
-                            """{"kind":"message","id":"start","session":"main","text":"Work."}""" + "\n"
+                            """{"kind":"message","id":"start","session":"main","text":"Goal."}""" + "\n"
 
                         let session = SessionId.ofSelector "main" |> ok |> SessionId.toText
 
@@ -610,11 +711,18 @@ let tests =
                                    session = session
                                    control = "goal"
                                    expected_revision = 0L
-                                   objective = "Finish the task"
-                                   deadline = "2000-01-01T00:00:00Z" |}
+                                   objective = "Finish the task" |}
                             + "\n"
 
-                        let first = run directory (message + goal)
+                        let cancel =
+                            JsonSerializer.Serialize
+                                {| kind = "control"
+                                   id = "cancel"
+                                   session = session
+                                   control = "cancel" |}
+                            + "\n"
+
+                        let first = run directory (message + goal + cancel)
 
                         let outcomes notifications =
                             notifications
@@ -623,7 +731,7 @@ let tests =
                                     match item.TryGetProperty "goal" with
                                     | true, goal when
                                         goal.ValueKind = JsonValueKind.Object
-                                        && goal.GetProperty("state").GetString() = "failed"
+                                        && goal.GetProperty("state").GetString() = "cancelled"
                                         ->
                                         Some goal
                                     | _ -> None
@@ -631,7 +739,7 @@ let tests =
                                     None)
 
                         let ended = outcomes first
-                        Expect.isNonEmpty ended "Session snapshots publish the committed failure"
+                        Expect.isNonEmpty ended "Session snapshots publish the committed cancellation"
                         let outcome = Array.last ended
 
                         Expect.equal
@@ -639,7 +747,11 @@ let tests =
                             "Finish the task"
                             "structured authorized objective"
 
-                        Expect.equal (outcome.GetProperty("revision").GetInt64()) 1L "revision is explicit"
+                        Expect.equal
+                            (outcome.GetProperty("revision").GetInt64())
+                            2L
+                            "cancellation advances the goal revision"
+
                         let repeated = run directory goal
                         let restored = outcomes repeated
                         Expect.isNonEmpty restored "reconnection restores the terminal goal from its Session"
@@ -686,7 +798,7 @@ let tests =
                                 .GetProperty("goal")
                                 .GetProperty("state")
                                 .GetString())
-                            "failed"
+                            "cancelled"
                             "reconnection query includes recorded goal"
                     finally
                         Directory.Delete(directory, true)
@@ -730,7 +842,7 @@ let tests =
                             let session = store.Sessions() |> ok |> List.exactlyOne
 
                             (store.Calls() |> ok).Length,
-                            (store.Attempts() |> ok).Length,
+                            (store.Observations() |> ok).Length,
                             store.PendingInputs session.id
                             |> ok
                             |> List.map (fun (input: Input) -> input.id)
@@ -742,7 +854,19 @@ let tests =
                                 directory
                                 ("""{"kind":"sessions","id":"list"}"""
                                  + "\n"
-                                 + """{"kind":"recall","id":"history","session":"main","page_size":2}"""
+                                 + JsonSerializer.Serialize
+                                     {| kind = "history"
+                                        id = "history"
+                                        view = "conversation"
+                                        session_id = SessionId.ofSelector "main" |> ok |> SessionId.toText
+                                        page_size = 2 |}
+                                 + "\n"
+                                 + JsonSerializer.Serialize
+                                     {| kind = "settings"
+                                        id = "catalog"
+                                        operation = "capabilities"
+                                        session_id = SessionId.ofSelector "main" |> ok |> SessionId.toText
+                                        page_size = 100 |}
                                  + "\n")
 
                         let snapshot = replies |> Array.find (fun item -> kind item = "session")
@@ -760,14 +884,22 @@ let tests =
                             "list"
                             "query correlation survives reconnect"
 
-                        let recalled = replies |> Array.find (fun item -> kind item = "recall")
+                        let recalled = replies |> Array.find (fun item -> kind item = "history")
 
-                        Expect.equal
-                            (recalled.GetProperty("id").GetString())
-                            "history"
-                            "selector-based recall is correlated"
+                        Expect.equal (recalled.GetProperty("id").GetString()) "history" "history query is correlated"
 
-                        Expect.equal (records ()) before "queries do not write Inputs, Calls, or Attempts"
+                        let catalog = replies |> Array.find (fun item -> kind item = "settings")
+
+                        let tools =
+                            catalog.GetProperty("items").GetProperty("entries").EnumerateArray()
+                            |> Seq.map (fun item -> item.GetProperty("name").GetString())
+                            |> Set.ofSeq
+
+                        Expect.isTrue (tools.Contains "open") "ordinary content access remains registered"
+                        Expect.isTrue (tools.Contains "status") "current state inspection remains registered"
+                        Expect.isFalse (tools.Contains "recall") "the host does not register a recall tool"
+
+                        Expect.equal (records ()) before "queries do not write Inputs, Calls, or Observations"
 
                         Expect.isFalse
                             (replies |> Array.exists (fun item -> kind item = "reply" || kind item = "delta"))

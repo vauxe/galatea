@@ -71,10 +71,10 @@ let private compactionFixture (store: Store) path id historyText =
     let first =
         { template with
             session = receipt.session
-            inputs = [ receipt.input ]
+            inputs = [ receipt.entry ]
             conversation = store.PendingInputs receipt.session |> ok |> Transcript.appendInputs [] }
 
-    let _, firstAttempt = store.ClaimTurn(first, "scripted-v1", Instant 1L) |> ok
+    let _, firstObservation = store.BeginModelStep(first, Instant 1L) |> ok
 
     let response =
         { items = [ ModelItem.Text(body "Done.") ]
@@ -83,7 +83,7 @@ let private compactionFixture (store: Store) path id historyText =
           stopReason = StopReason.Natural
           usage = ModelUsage.unknown }
 
-    store.CommitTurn(limits, firstAttempt.id, response, (fun _ _ -> Error "no tools"), Instant 2L)
+    store.CommitTurn(limits, firstObservation.id, response, (fun _ _ -> Error "no tools"), Instant 2L)
     |> ok
     |> ignore
 
@@ -96,7 +96,7 @@ let private compactionFixture (store: Store) path id historyText =
             envelopes = envelopes }
 
     let compact =
-        store.CompactionRequest(ordinary, history.Length, 128_000L, 0, limits)
+        store.CompactionRequest(ordinary, history.Length, 128_000L, 4096L, limits)
         |> ok
         |> Option.get
 
@@ -138,8 +138,16 @@ let tests =
                                     if wanted && available then
                                         Expect.equal plan TurnPlan.Compact "an available cut is always used"
 
-                                    if (compactRequested || rejected) && not available then
-                                        Expect.equal plan TurnPlan.Refuse "forced compaction is never skipped silently"
+                                    if rejected && not available then
+                                        Expect.equal
+                                            plan
+                                            TurnPlan.Refuse
+                                            "a provider rejection requires a smaller request"
+                                    elif compactRequested && not available then
+                                        Expect.equal
+                                            plan
+                                            TurnPlan.Unchanged
+                                            "manual compaction reports an unchanged context"
 
                                     if not wanted then
                                         Expect.equal plan TurnPlan.Send "small requests send unchanged"
@@ -472,7 +480,7 @@ let tests =
                         let turn =
                             { template with
                                 session = receipt.session
-                                inputs = [ receipt.input ]
+                                inputs = [ receipt.entry ]
                                 conversation = store.PendingInputs receipt.session |> ok |> Transcript.appendInputs [] }
 
                         let reservation = Context.estimate turn + ExecutionLimits.defaults.maxOutputTokens
@@ -498,7 +506,7 @@ let tests =
                         |> ok
                         |> ignore
 
-                        let _, attempt = store.ClaimTurn(turn, "scripted-v1", Instant 2L) |> ok
+                        let _, observation = store.BeginModelStep(turn, Instant 2L) |> ok
 
                         Expect.equal
                             (store.BudgetUsage receipt.session |> ok)
@@ -507,7 +515,7 @@ let tests =
 
                         store.CommitTurn(
                             limits,
-                            attempt.id,
+                            observation.id,
                             { items = []
                               envelope = None
                               visibleReasoning = None
@@ -538,14 +546,14 @@ let tests =
                             | _ -> failtest "expected compaction"
 
                         let summary = String.replicate 3000 "a"
-                        let call, attempt = store.ClaimCompaction(compact, "scripted-v1", Instant 3L) |> ok
+                        let call, observation = store.BeginCompaction(compact, Instant 3L) |> ok
 
                         let header =
-                            $"Conversation summary through position %d{cut.position}. Kept %d{cut.retainedTurns} recent turns. Earlier records remain available through recall; this summary may omit details.\n"
+                            $"Conversation summary through position %d{cut.position}. This summary may omit details. Read available files and retained content when necessary.\n"
 
                         let rebuilt =
                             TranscriptItem.Input((InputSource.Call call.id), body (header + summary))
-                            :: cut.retained
+                            :: (store.Conversation(session, limits) |> ok |> fst |> List.skip cut.itemCount)
 
                         Expect.isLessThan
                             (int64 (Serialization.encode rebuilt).LongLength)
@@ -563,7 +571,7 @@ let tests =
                         store.CompleteCompaction(
                             limits,
                             4096L,
-                            attempt.id,
+                            observation.id,
                             CallOutcome.Returned(
                                 { response with
                                     items = [ ModelItem.Text(body summary) ] }
@@ -573,7 +581,8 @@ let tests =
                         |> ok
                         |> ignore
 
-                        Expect.equal (store.CallState call.id |> ok) "blocked" "compaction refuses growth"
+                        Expect.equal (store.CallState call.id |> ok) "settled" "summary failure is recorded"
+                        Expect.isTrue (store.Controls session |> ok).paused "compaction refuses growth"
                         Expect.equal (store.Conversation(session, limits) |> ok |> fst) history "history remains")
                 testCase "compaction commits a summary that reduces the model request"
                 <| fun () ->
@@ -581,12 +590,12 @@ let tests =
                         let session, _, response, compact =
                             compactionFixture store path "long-history" (String.replicate 2000 "a")
 
-                        let call, attempt = store.ClaimCompaction(compact, "scripted-v1", Instant 3L) |> ok
+                        let call, observation = store.BeginCompaction(compact, Instant 3L) |> ok
 
                         store.CompleteCompaction(
                             limits,
                             4096L,
-                            attempt.id,
+                            observation.id,
                             CallOutcome.Returned(
                                 { response with
                                     items = [ ModelItem.Text(body "Brief summary.") ] }

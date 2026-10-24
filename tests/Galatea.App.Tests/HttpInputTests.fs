@@ -12,6 +12,7 @@ open System.Threading.Tasks
 open Expecto
 open Galatea.Protocol
 open Galatea.Runtime
+open Galatea.Tui
 
 let private ok =
     function
@@ -34,7 +35,7 @@ let private ready directory (server: Task<Result<'a, string>>) =
     BackendDiscovery.read directory
     |> Option.defaultWith (fun () -> failtest "backend did not publish discovery")
 
-let private withBackend maximum idle action =
+let private withBackend maximum action =
     let root =
         Path.Combine(Path.GetTempPath(), "galatea-http-" + Guid.NewGuid().ToString("N"))
 
@@ -52,7 +53,7 @@ let private withBackend maximum idle action =
     configuration["limits"] <- JsonSerializer.SerializeToNode {| max_clients = maximum |}
     File.WriteAllText(configPath, configuration.ToJsonString())
     use stop = new CancellationTokenSource()
-    let server = AgentHost.start directory idle stop.Token
+    let server = AgentHost.start directory stop.Token
 
     try
         action root directory (ready directory server) server stop
@@ -138,6 +139,7 @@ let tests =
                                     else
                                         raise fault)
                               failed = ignore
+                              waitForCompletion = fun _ _ -> Task.FromResult(Ok())
                               snapshots = fun () -> [] }
 
                         let scheduler token =
@@ -154,7 +156,7 @@ let tests =
                         let server =
                             AgentHost.runLifecycle
                                 scheduler
-                                (fun failed token -> transport.Run({ handlers with failed = failed }, None, token))
+                                (fun failed token -> transport.Run({ handlers with failed = failed }, token))
                                 (fun () -> false)
                                 ignore
                                 stop.Token
@@ -196,9 +198,202 @@ let tests =
                         stop.Cancel()
                         Directory.Delete(directory, true)
 
+                testCase "authorized quit stops the shared host and preserves unfinished Goals"
+                <| fun () ->
+                    withBackend 2 (fun root directory endpoint server _ ->
+                        use unauthorized = client endpoint "unknown"
+                        let denied, _ = post unauthorized """{"kind":"quit_agent","id":"denied"}"""
+
+                        Expect.equal
+                            denied
+                            HttpStatusCode.Unauthorized
+                            "host shutdown requires existing client authority"
+
+                        Expect.isFalse server.IsCompleted "unauthorized request cannot stop the host"
+                        use caller = client endpoint endpoint.accessKey
+
+                        let _, admitted =
+                            post
+                                caller
+                                (JsonSerializer.Serialize
+                                    {| kind = "message"
+                                       id = "first"
+                                       session = "main"
+                                       workdir = root
+                                       text = "hello" |})
+
+                        Expect.equal (kind admitted) "accepted" "Session exists"
+
+                        let session =
+                            admitted.GetProperty("session").GetString()
+                            |> Option.ofObj
+                            |> Option.get
+                            |> Galatea.Core.SessionId.tryParse
+                            |> ok
+
+                        let _, goal =
+                            post
+                                caller
+                                """{"kind":"control","id":"goal","session":"main","control":"goal","expected_revision":0,"objective":"Finish later"}"""
+
+                        Expect.equal (kind goal) "accepted" "Goal accepted"
+
+                        try
+                            use body =
+                                new StringContent(
+                                    """{"kind":"quit_agent","id":"quit"}""",
+                                    Encoding.UTF8,
+                                    "application/json"
+                                )
+
+                            use response = caller.PostAsync("request", body).GetAwaiter().GetResult()
+                            response.EnsureSuccessStatusCode() |> ignore
+
+                            let quitting =
+                                response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                                |> ClientProtocol.decode ClientLimits.maxObjectUtf8Bytes
+                                |> Result.defaultWith (fun detail -> raise (InvalidDataException detail))
+
+                            Expect.equal
+                                quitting
+                                (Notification.Quitting "quit")
+                                "receipt confirms requested shutdown only"
+                        with
+                        | :? HttpRequestException -> () // Shutdown may close HTTP before its receipt.
+                        | :? IOException
+                        | :? InvalidDataException -> ()
+
+                        Expect.isTrue
+                            (server.WaitAsync(TimeSpan.FromSeconds 8.).GetAwaiter().GetResult() |> ok)
+                            "shared host exits without external cancellation"
+
+                        Expect.isNone (BackendDiscovery.read directory) "discovery removed after shutdown"
+                        use store = Store.openDirectory (Path.Combine(directory, "store")) |> ok
+                        let saved = store.Goal session |> ok |> Option.get
+                        Expect.equal saved.state Galatea.Core.GoalState.Active "quit does not decide the Goal"
+                        Expect.isTrue (store.Controls session |> ok).paused "unfinished work remains suspended")
+
+                testCase "shared client repairs another windows messages after a multi-page disconnect gap"
+                <| fun () ->
+                    withBackend 2 (fun root directory endpoint _ _ ->
+                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 12.)
+                        use writer = client endpoint endpoint.accessKey
+
+                        let mutable connection =
+                            Connection.Attach(directory, deadline.Token).GetAwaiter().GetResult()
+
+                        let mutable state = ClientState.create root "main"
+                        let queries = ResizeArray<ConversationQuery>()
+
+                        let apply event =
+                            let next, effects = ClientState.update event state
+                            state <- next
+
+                            for effect in effects do
+                                match effect with
+                                | ClientEffect.Send request ->
+                                    match request with
+                                    | Request.ReadHistory(_, { view = HistoryReadView.Conversation query }) ->
+                                        queries.Add query
+                                    | _ -> ()
+
+                                    connection.Send(request, deadline.Token).GetAwaiter().GetResult() |> ok
+                                | _ -> ()
+
+                        let readUntil predicate =
+                            while not (predicate ()) do
+                                let packet =
+                                    connection.Read(deadline.Token).GetAwaiter().GetResult()
+                                    |> Option.defaultWith (fun () -> failtest "subscription ended")
+                                    |> ok
+
+                                apply (ClientEvent.Received packet)
+
+                        let hasMessage message =
+                            (ClientState.conversation state).items
+                            |> Map.exists (fun _ item -> item.kind = "user" && item.text = message)
+
+                        let submit id text =
+                            let _, receipt =
+                                post
+                                    writer
+                                    (JsonSerializer.Serialize
+                                        {| kind = "message"
+                                           id = id
+                                           session = "main"
+                                           workdir = (if id = "first" then Some root else None)
+                                           text = text |})
+
+                            Expect.equal
+                                (kind receipt)
+                                "accepted"
+                                ("writer admission succeeds: " + receipt.GetRawText())
+
+                            receipt.GetProperty("sequence").GetInt64()
+
+                        try
+                            submit "first" "message from another window" |> ignore
+                            readUntil (fun () -> hasMessage "message from another window")
+
+                            apply (
+                                ClientEvent.Act(
+                                    ClientAction.SetEditor(
+                                        "main:message",
+                                        Galatea.Terminal.TextEditor("local unsent draft")
+                                    )
+                                )
+                            )
+
+                            apply (ClientEvent.Disconnected "test gap")
+                            connection.Close().GetAwaiter().GetResult()
+
+                            let _, paused =
+                                post
+                                    writer
+                                    """{"kind":"control","id":"pause-gap","session":"main","control":"pause"}"""
+
+                            Expect.equal (kind paused) "accepted" "execution paused while messages accumulate"
+                            let mutable lastPosition = 0L
+
+                            for index in 1..45 do
+                                lastPosition <- submit ("gap-" + string index) ("gap message " + string index)
+
+                            queries.Clear()
+                            connection <- Connection.Attach(directory, deadline.Token).GetAwaiter().GetResult()
+                            apply ClientEvent.Reconnected
+
+                            readUntil (fun () ->
+                                [ 1..45 ]
+                                |> List.forall (fun index -> hasMessage ("gap message " + string index)))
+
+                            readUntil (fun () ->
+                                (ClientState.conversation state).historyThrough
+                                |> Option.exists (fun position -> position >= lastPosition))
+
+                            Expect.isTrue
+                                (queries |> Seq.exists (fun query -> query.after.IsSome && query.cursor.IsSome))
+                                "reconnect reads all missing pages, not only the newest page"
+
+                            Expect.equal
+                                state.interaction.editors["main:message"].Text
+                                "local unsent draft"
+                                "another client's input preserves this window's draft"
+
+                            for index in 1..45 do
+                                let count =
+                                    (ClientState.conversation state).items
+                                    |> Map.toList
+                                    |> List.filter (fun (_, item) ->
+                                        item.kind = "user" && item.text = "gap message " + string index)
+                                    |> List.length
+
+                                Expect.equal count 1 "each missing message appears once"
+                        finally
+                            connection.Close().GetAwaiter().GetResult())
+
                 testCase "Unicode requests within the HTTP byte limit reach the handler intact"
                 <| fun () ->
-                    withBackend 2 false (fun root _ endpoint _ _ ->
+                    withBackend 2 (fun root _ endpoint _ _ ->
                         use caller = client endpoint endpoint.accessKey
                         let text = String.replicate 180_000 "汉"
 
@@ -230,7 +425,7 @@ let tests =
 
                 testCase "local clients share identity and durable receipts through long streams and restart"
                 <| fun () ->
-                    withBackend 2 false (fun root directory endpoint server stop ->
+                    withBackend 2 (fun root directory endpoint server stop ->
                         Expect.equal (Uri endpoint.endpoint).Host "127.0.0.1" "listener is loopback only"
                         use first = client endpoint endpoint.accessKey
                         use second = client endpoint endpoint.accessKey
@@ -271,6 +466,18 @@ let tests =
                             "all local clients share durable identity"
 
                         let notices = receive readerA (fun item -> kind item = "reply")
+                        let host = notices |> List.find (fun item -> kind item = "host")
+
+                        Expect.equal
+                            (host.GetProperty("mode").GetString())
+                            "shared"
+                            "HTTP clients attach to a shared host"
+
+                        Expect.equal
+                            (host.GetProperty("instance").GetString())
+                            endpoint.instance
+                            "mode and snapshots identify the same host"
+
                         let initial = notices |> List.find (fun item -> kind item = "session")
                         let _, sessions = post second """{"kind":"sessions","id":"list"}"""
                         let entries = sessions.GetProperty("items").GetProperty("entries")
@@ -369,7 +576,7 @@ let tests =
 
                         Expect.isNone (BackendDiscovery.read directory) "shutdown removes only its discovery record"
                         use restartStop = new CancellationTokenSource()
-                        let restarted = AgentHost.start directory false restartStop.Token
+                        let restarted = AgentHost.start directory restartStop.Token
 
                         try
                             let renewed = ready directory restarted
@@ -407,7 +614,7 @@ let tests =
 
                 testCase "slow POST bodies cannot consume event subscription capacity"
                 <| fun () ->
-                    withBackend 1 false (fun _ _ endpoint _ _ ->
+                    withBackend 1 (fun _ _ endpoint _ _ ->
                         use caller = client endpoint endpoint.accessKey
                         use slow = new TcpClient()
                         slow.Connect(IPAddress.Loopback, (Uri endpoint.endpoint).Port)
@@ -456,6 +663,7 @@ let tests =
 
                         let handler =
                             { failed = ignore
+                              waitForCompletion = fun _ _ -> Task.FromResult(Ok())
                               snapshots = fun () -> []
                               request =
                                 fun _ _ ->
@@ -464,13 +672,13 @@ let tests =
                                     if not (release.Wait(TimeSpan.FromSeconds 5.)) then
                                         failtest "request was not released"
 
-                                    Notification.Query(
+                                    QueryResponseFixtures.notification (
                                         "sessions",
                                         "blocked",
                                         JsonSerializer.SerializeToElement {| entries = [||] |}
                                     ) }
 
-                        let running = transport.Run(handler, None, stop.Token)
+                        let running = transport.Run(handler, stop.Token)
 
                         try
                             let endpoint = BackendDiscovery.read directory |> Option.get
@@ -515,18 +723,22 @@ let tests =
                     finally
                         Directory.Delete(directory, true)
 
-                testCase "idle exit ignores pooled connections and removes discovery"
+                testCase "explicit shutdown closes pooled connections and removes discovery"
                 <| fun () ->
-                    withBackend 1 true (fun _ directory endpoint server _ ->
+                    withBackend 1 (fun _ directory endpoint server stop ->
                         use caller = client endpoint endpoint.accessKey
                         let status, _ = post caller """{"kind":"sessions","id":"ready"}"""
                         Expect.equal status HttpStatusCode.OK "readiness is an ordinary read-only request"
 
+                        Thread.Sleep 1200
+                        Expect.isFalse server.IsCompleted "idle owner stays available"
+                        stop.Cancel()
+
                         let result =
                             server.WaitAsync(TimeSpan.FromSeconds 4.).GetAwaiter().GetResult() |> ok
 
-                        Expect.isTrue result "the owner exits after its idle grace period"
+                        Expect.isTrue result "the owner exits after explicit shutdown"
 
                         Expect.isNone
                             (BackendDiscovery.read directory)
-                            "idle pooled HTTP connections do not retain the host") ] ]
+                            "pooled HTTP connections do not prevent explicit shutdown") ] ]

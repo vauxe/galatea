@@ -1,347 +1,144 @@
 namespace Galatea.Runtime
 
-open System
 open Galatea.Core
 open StoreRecords
 
 [<AutoOpen>]
 module RecoveryStore =
-    let private reconciliationAttempts transaction id =
-        query
-            transaction
-            "SELECT payload FROM attempts WHERE call_id = @id ORDER BY number DESC;"
-            [ "@id", box (CallId.toText id) ]
-            (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
-        |> fun prior ->
-            if
-                prior
-                |> List.tryHead
-                |> Option.exists (fun attempt ->
-                    attempt.kind = AttemptKind.Reconcile
-                    && attempt.completedAt.IsSome
-                    && (match attempt.outcome with
-                        | Some(CallOutcome.Indeterminate problem) when problem.kind = ProblemKind.Interrupted -> false
-                        | _ -> true))
-            then
-                Error "Reconciliation already returned an unknown result; new evidence is required."
-            elif
-                prior
-                |> List.takeWhile (fun attempt -> attempt.kind = AttemptKind.Reconcile)
-                |> List.length
-                >= transaction.limits.maxAttempts
-            then
-                Error "Reconciliation was repeatedly interrupted; new evidence is required."
-            else
-                Ok prior
-
     type Store with
+        /// Suspend unfinished roots without changing their Goal decisions.
+        member internal this.SuspendExecution(contentLimits, now) =
+            this.Transact(fun transaction ->
+                let roots = unfinishedRootsIn transaction
+
+                for root in roots do
+                    let controls = controlsIn transaction root
+
+                    if not controls.ended then
+                        let position = nextPosition transaction
+
+                        saveControls
+                            transaction
+                            root
+                            { controls with
+                                paused = true
+                                compactRequested = false }
+
+                        let sessions =
+                            query
+                                transaction
+                                "SELECT id FROM sessions WHERE root_id = @root;"
+                                [ "@root", box (SessionId.toText root) ]
+                                (fun reader -> SessionId.tryParse (reader.GetString 0) |> Database.require)
+
+                        for session in sessions do
+                            execute
+                                transaction
+                                "UPDATE calls SET cancelled = 2 WHERE session_id = @session AND cancelled = 0 AND state IN ('running', 'admitted');"
+                                [ "@session", box (SessionId.toText session) ]
+                            |> ignore
+
+                            settleCancelledCalls transaction contentLimits session now
+
+                        appendInput
+                            transaction
+                            { id =
+                                EntryId.derive [ "shutdown"; SessionId.toText root; string position ]
+                                |> Database.require
+                              session = root
+                              position = position
+                              source = InputSource.Runtime "shutdown"
+                              kind = InputKind.Notice
+                              content =
+                                content
+                                    contentLimits
+                                    "The host is stopping. Execution is suspended and pending guidance is retained. Resume explicitly after restart. Old operations will not be replayed; external effects can remain unknown." }
+                            "shutdown")
+
         member this.AbandonRunning(contentLimits, now) =
             this.Transact(fun transaction ->
-                let attempts =
+                let unfinished =
                     query
                         transaction
-                        "SELECT payload FROM attempts WHERE completed = 0 ORDER BY position;"
-                        []
-                        (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
+                        "SELECT payload, state FROM calls WHERE state = 'running' OR (state = 'admitted' AND position < @startup) ORDER BY position;"
+                        [ "@startup", box this.StartupPosition ]
+                        (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
 
-                for attempt in attempts do
-                    let call, _ = callIn transaction attempt.call
+                let interruptedRoots =
+                    unfinished |> List.map (fun (call, _) -> rootSessionIn transaction call.session)
 
-                    let cancelled = callCancelled transaction call
+                let roots = this.StartupRoots @ interruptedRoots |> List.distinct
 
-                    let state =
-                        if cancelled && call.target = CallTarget.Model then
-                            "settled"
+                for call, state in unfinished do
+                    let detail =
+                        content
+                            contentLimits
+                            (if state = "running" then
+                                 "Execution was interrupted before its outcome was saved. External effects are unknown. This operation will not be replayed."
+                             else
+                                 "The host stopped before this operation started. Execution was refused; resume uses a fresh model request.")
+
+                    let outcome =
+                        if state = "running" then
+                            CallOutcome.Indeterminate(Problem.interrupted detail)
                         else
-                            "blocked"
+                            CallOutcome.Refused(Problem.create detail)
 
-                    completeIn
-                        transaction
-                        attempt.id
-                        (CallOutcome.Indeterminate(
-                            Problem.interrupted (
-                                content contentLimits "Process stopped before the outcome was committed."
-                            )
-                        ))
-                        state
-                        now
-                    |> ignore)
-
-        member this.ReconciliationCalls(?session: SessionId) =
-            this.Transact(fun transaction ->
-                query
-                    transaction
-                    ("SELECT payload FROM calls WHERE state = 'blocked' AND kind = 'tool'"
-                     + (if session.IsSome then " AND session_id = @session" else "")
-                     + " ORDER BY position;")
-                    (session
-                     |> Option.map (fun id -> [ "@session", box (SessionId.toText id) ])
-                     |> Option.defaultValue [])
-                    (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0))
-                |> List.filter (fun call -> reconciliationAttempts transaction call.id |> Result.isOk))
-
-        member this.ClaimReconciliation(id, fingerprint, now) =
-            this.Transact(fun transaction ->
-                let call, state = callIn transaction id
-
-                if state <> "blocked" || call.adapterFingerprint <> fingerprint then
-                    Dispatch.reject "Call cannot be reconciled with this binding."
-
-                let prior =
-                    reconciliationAttempts transaction id |> Result.defaultWith Dispatch.reject
-
-                let number =
-                    prior
-                    |> List.tryHead
-                    |> Option.map (fun attempt -> attempt.number + 1L)
-                    |> Option.defaultValue 1L
-
-                let attempt =
-                    { id =
-                        AttemptId.derive [ CallId.toText id; string (number: int64) ]
-                        |> Database.require
-                      call = id
-                      number = number
-                      position = nextPosition transaction
-                      kind = AttemptKind.Reconcile
-                      startedAt = now
-                      completedAt = None
-                      request = None
-                      outcome = None
-                      usage = ModelUsage.unknown }
-
-                execute
-                    transaction
-                    "INSERT INTO attempts(id, call_id, number, position, completed, metadata, payload) VALUES (@id, @call, @number, @position, 0, @metadata, @payload);"
-                    [ "@id", box (AttemptId.toText attempt.id)
-                      "@call", box (CallId.toText id)
-                      "@number", box number
-                      "@position", box attempt.position
-                      "@metadata", attemptMetadata transaction attempt
-                      "@payload", encodeAttempt transaction attempt ]
-                |> ignore
-
-                recordAttemptEvidence transaction attempt
-
-                execute
-                    transaction
-                    "UPDATE calls SET state = 'running' WHERE id = @id;"
-                    [ "@id", box (CallId.toText id) ]
-                |> ignore
-
-                call, attempt)
-
-        member this.Resolve(contentLimits, id, requestId, source: InputSource, resolution, now) =
-            this.Transact(fun transaction ->
-                let sessionId =
-                    query
-                        transaction
-                        "SELECT session_id FROM calls WHERE id = @id;"
-                        [ "@id", box (CallId.toText id) ]
-                        (fun reader -> SessionId.tryParse (reader.GetString 0) |> Database.require)
-                    |> List.tryHead
-                    |> Option.defaultWith (fun () -> Dispatch.reject "Call not found.")
-
-                if (sessionIn transaction sessionId).IsNone then
-                    Dispatch.reject "Session not found."
-
-                // Resolution supplies evidence about an external effect; only the user provides it.
-                if source <> InputSource.User then
-                    Dispatch.reject "Source cannot resolve this Call."
-
-                let inputId = InputSource.request source requestId |> Database.require
-
-                let meaning =
-                    Serialization.encode (id, source, resolution)
-                    |> ContentDigest.compute
-                    |> ContentDigest.toText
-
-                match
-                    MessageReceipt.duplicateIn
-                        transaction
-                        inputId
-                        meaning
-                        None
-                        "Request identity was reused for different evidence."
-                with
-                | Some receipt -> receipt
-                | None ->
-                    let call, state = callIn transaction id
-
-                    if state <> "blocked" then
-                        Dispatch.reject "Only a blocked Call accepts resolution."
-
-                    let evidence =
-                        match resolution with
-                        | BlockedCallResolution.Retry problem
-                        | BlockedCallResolution.Failed problem -> problem.detail
-                        | BlockedCallResolution.Returned(ToolOutput.Content value) ->
-                            value
-                            |> Option.defaultWith (fun () -> Dispatch.reject "Resolution requires result evidence.")
-                        | BlockedCallResolution.Returned(ToolOutput.Check report) ->
-                            CheckResults.content (Some call.id) report
-
-                    Admission.message contentLimits source (AgentContent.parts evidence)
-                    |> Dispatch.require
-                    |> ignore
-
-                    if
-                        AgentContent.parts evidence
-                        |> List.forall (function
-                            | ContentPart.Text text -> System.String.IsNullOrWhiteSpace(ExactText.value text)
-                            | _ -> false)
-                    then
-                        Dispatch.reject "Resolution requires nonempty evidence."
-
-                    if call.target = CallTarget.Model then
-                        match resolution with
-                        | BlockedCallResolution.Returned _ ->
-                            Dispatch.reject "A model Call cannot be resolved as Returned."
-                        | _ -> ()
-
-                    let prior =
-                        query
-                            transaction
-                            "SELECT payload FROM attempts WHERE call_id = @id ORDER BY number DESC;"
-                            [ "@id", box (CallId.toText id) ]
-                            (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
-
-                    let number =
-                        prior
-                        |> List.tryHead
-                        |> Option.map (fun attempt -> attempt.number + 1L)
-                        |> Option.defaultValue 1L
-
-                    let input =
-                        { id = inputId
-                          session = call.session
-                          position = nextPosition transaction
-                          source = source
-                          kind = InputKind.Control
-                          content = evidence }
-
-                    appendInput transaction input meaning
-
-                    let outcome, state =
-                        match resolution with
-                        | BlockedCallResolution.Retry reason -> CallOutcome.RetryAt(now, reason), "admitted"
-                        | BlockedCallResolution.Returned value ->
-                            CallOutcome.Returned(AttemptOutput.Tool value), "settled"
-                        | BlockedCallResolution.Failed reason -> CallOutcome.Failed reason, "settled"
-
-                    let attempt =
-                        { id =
-                            AttemptId.derive [ CallId.toText id; string (number: int64) ]
-                            |> Database.require
-                          call = id
-                          number = number
-                          position = nextPosition transaction
-                          kind = AttemptKind.Reconcile
-                          startedAt = now
-                          completedAt = Some now
-                          request = None
-                          outcome = Some outcome
-                          usage = ModelUsage.unknown }
-
-                    execute
-                        transaction
-                        "INSERT INTO attempts(id, call_id, number, position, completed, metadata, payload) VALUES (@id, @call, @number, @position, 1, @metadata, @payload);"
-                        [ "@id", box (AttemptId.toText attempt.id)
-                          "@call", box (CallId.toText id)
-                          "@number", box number
-                          "@position", box attempt.position
-                          "@metadata", attemptMetadata transaction attempt
-                          "@payload", encodeAttempt transaction attempt ]
-                    |> ignore
-
-                    recordAttemptEvidence transaction attempt
-
-                    execute
-                        transaction
-                        "UPDATE calls SET state = @state, eligible_at = 0 WHERE id = @id;"
-                        [ "@id", box (CallId.toText id); "@state", box state ]
-                    |> ignore
-
-                    if state = "settled" then
+                    let recordedState =
                         match call.target with
-                        | CallTarget.Model ->
-                            for request in prior |> List.choose _.request do
-                                for input in request.inputs do
-                                    execute
-                                        transaction
-                                        "UPDATE inputs SET consumed_by = CASE WHEN kind IN ('result', 'pending', 'presentation') THEN NULL ELSE @call END, useful = 0 WHERE id = @id AND consumed_by IS NULL;"
-                                        [ "@call", box (CallId.toText id); "@id", box (InputId.toText input) ]
-                                    |> ignore
+                        | CallTarget.Tool _ when state = "running" -> "blocked"
+                        | _ -> "settled"
 
-                            derivedInput
+                    if state = "running" then
+                        let observation =
+                            query
                                 transaction
-                                call.session
-                                id
-                                ("resolution:" + string (number: int64))
-                                InputKind.Continuation
-                                evidence
-                            |> ignore
-                        | CallTarget.Tool _ ->
-                            deliverToolResult
-                                transaction
-                                call
-                                outcome
-                                ("resolution:" + string (number: int64))
-                                (match outcome with
-                                 | CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report)) ->
-                                     CheckResults.content (Some call.id) report
-                                 | _ -> evidence)
-                            |> ignore
-                        | CallTarget.Reply _ -> ()
+                                "SELECT payload FROM observations WHERE id = @call AND completed = 0;"
+                                [ "@call", box (CallId.toText call.id) ]
+                                (fun reader -> decodeObservation transaction (reader.GetFieldValue<byte[]> 0))
+                            |> List.exactlyOne
 
-                    { input = input.id
-                      session = input.session
-                      position = input.position
-                      duplicate = false })
-
-        member this.ReopenRepeatable(id, fingerprint) =
-            this.Transact(fun transaction ->
-                let call, state = callIn transaction id
-
-                let controls = dispatchControlsIn transaction call.session
-
-                if
-                    not controls.ended
-                    && not (callCancelled transaction call)
-                    && state = "blocked"
-                    && call.replayPolicy = ReplayPolicy.Repeatable
-                    && call.adapterFingerprint = fingerprint
-                then
-                    let attempts =
-                        scalar
-                            transaction
-                            "SELECT COUNT(*) FROM attempts WHERE call_id = @id;"
-                            [ "@id", box (CallId.toText id) ]
-                        |> unbox<int64>
-
-                    let latest =
-                        query
-                            transaction
-                            "SELECT payload FROM attempts WHERE call_id = @id ORDER BY number DESC LIMIT 1;"
-                            [ "@id", box (CallId.toText id) ]
-                            (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
-                        |> List.tryHead
-
-                    let unknown =
-                        latest
-                        |> Option.exists (fun attempt ->
-                            match attempt.outcome with
-                            | Some(CallOutcome.Indeterminate _)
-                            | Some(CallOutcome.RetryAt _) -> true
-                            | _ -> false)
-
-                    if
-                        unknown
-                        && attempts > 0L
-                        && executionCount transaction id < transaction.limits.maxAttempts
-                    then
+                        completeIn transaction observation.id outcome recordedState now |> ignore
+                    else
                         execute
                             transaction
-                            "UPDATE calls SET state = 'admitted' WHERE id = @id;"
-                            [ "@id", box (CallId.toText id) ]
-                        |> ignore)
+                            "UPDATE calls SET state = 'settled' WHERE id = @call;"
+                            [ "@call", box (CallId.toText call.id) ]
+                        |> ignore
+
+                    deliverToolResult transaction call "interrupted" detail |> ignore
+
+                for session in roots do
+                    execute
+                        transaction
+                        "UPDATE sessions SET presentation_epoch = NULL WHERE root_id = @root;"
+                        [ "@root", box (SessionId.toText session) ]
+                    |> ignore
+
+                    let controls = controlsIn transaction session
+
+                    if not controls.ended then
+                        saveControls
+                            transaction
+                            session
+                            { controls with
+                                paused = true
+                                compactRequested = false }
+
+                        let position = nextPosition transaction
+
+                        let notice =
+                            { id =
+                                EntryId.derive [ "restart"; SessionId.toText session; string (position: int64) ]
+                                |> Database.require
+                              session = session
+                              position = position
+                              source = InputSource.Runtime "recovery"
+                              kind = InputKind.Notice
+                              content =
+                                content
+                                    contentLimits
+                                    "Execution is suspended after host restart. Retained input and observations remain available. Resume explicitly to continue; interrupted external operations will not be replayed." }
+
+                        appendInput transaction notice "restart")
+            |> Result.map (fun () -> this.CompleteStartupRecovery())

@@ -7,26 +7,25 @@ open Galatea.Runtime
 open Galatea.Protocol
 
 module ClientPresentation =
-    let control (input: Input) =
+    let notice (input: Input) =
         Notification.Control(
             SessionId.toText input.session,
-            InputId.toText input.id,
+            EntryId.toText input.id,
             input.position,
             Content.preview input.content
         )
 
-    let replies session (attempt: Attempt) bodies =
-        let turn = CallId.toText attempt.call
+    let replies session (observation: CallObservation) bodies =
+        let turn = CallId.toText observation.id
 
         bodies
         |> List.mapi (fun index body ->
             Notification.Reply(
                 SessionId.toText session,
                 sprintf "%s:reply:%010d" turn index,
-                attempt.position,
+                observation.position,
                 Content.preview body,
-                Some turn,
-                Some(AttemptId.toText attempt.id)
+                Some turn
             ))
 
     let private parts body =
@@ -68,7 +67,7 @@ module ClientPresentation =
               state = None
               call = None
               turn = None
-              attempt = None
+
               source = None
               parts = contentParts
               part_count = contentParts.Length
@@ -78,10 +77,22 @@ module ClientPresentation =
 
         match record.payload with
         | ConversationPayload.Unavailable -> baseItem record.kind record.kind None
+        | ConversationPayload.Control control ->
+            { baseItem "control" "Control" None with
+                id = "input:" + record.id
+                source = Some(InputSource.key control.source)
+                text = Some(sprintf "%A" control.operation)
+                metadata =
+                    match control.operation with
+                    | SessionControl.WithdrawInput input ->
+                        Some(JsonSerializer.SerializeToElement {| withdrawn_input = EntryId.toText input |})
+                    | _ -> None
+                availability = "exact" }
         | ConversationPayload.Input input ->
             let kind, metadata =
                 match input.kind with
-                | InputKind.Message -> "user", None
+                | InputKind.Message when input.source = InputSource.User -> "user", None
+                | InputKind.Message -> "message", None
                 | InputKind.ContextOnly value ->
                     let parsed =
                         try
@@ -92,32 +103,27 @@ module ClientPresentation =
 
                     "context", parsed
                 | InputKind.ToolResult _ -> "tool_result", None
-                | InputKind.PendingResult _ -> "pending_result", None
-                | InputKind.Control -> "control", None
+                | InputKind.Notice -> "control", None
                 | _ -> "input", None
 
             let label =
                 if kind = "user" && input.source = InputSource.User then
                     "You"
-                elif kind = "user" then
-                    "User"
+                elif kind = "message" then
+                    "Agent message"
                 else
                     kind
 
             { baseItem kind label (Some input.content) with
                 id = "input:" + record.id
                 source = Some(InputSource.key input.source)
-                metadata = metadata }
+                metadata = metadata
+                state = if kind = "user" then record.inputState else None }
         | ConversationPayload.Call(call, state) ->
             let kind, label, body, arguments =
                 match call.target with
                 | CallTarget.Model -> "model", "Model", None, None
                 | CallTarget.Tool(tool, _) -> "tool", tool.name, None, Some(ExactText.value tool.arguments)
-                | CallTarget.Reply(body, goal) ->
-                    if goal.IsSome then
-                        "goal", "Goal update", Some body, None
-                    else
-                        "reply", "Assistant", Some body, None
 
             { baseItem kind label body with
                 id = "call:" + record.id
@@ -125,19 +131,26 @@ module ClientPresentation =
                 call = Some(CallId.toText call.id)
                 turn = call.parent |> Option.map CallId.toText
                 arguments = arguments
+                metadata =
+                    if call.target = CallTarget.Model then
+                        Some(
+                            JsonSerializer.SerializeToElement
+                                {| included_inputs = record.includedInputs |> List.map EntryId.toText |}
+                        )
+                    else
+                        None
                 availability =
                     if body.IsSome || kind <> "reply" then
                         "exact"
                     else
                         "unavailable" }
-        | ConversationPayload.Attempt attempt ->
+        | ConversationPayload.CallObservation observation ->
             let kind, body, state =
-                match attempt.outcome with
-                | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Content body))) -> "attempt", body, "returned"
-                | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report))) ->
-                    "attempt", Some(CheckResults.content (Some attempt.call) report), "returned"
-                | Some(CallOutcome.Returned(AttemptOutput.Model response)) when
-                    (attempt.request
+                match observation.outcome with
+                | Some(CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content body))) ->
+                    "observation", body, "returned"
+                | Some(CallOutcome.Returned(InvocationOutput.Model response)) when
+                    (observation.request
                      |> Option.exists (fun request -> request.purpose = ModelPurpose.Respond))
                     && (response.items
                         |> List.exists (function
@@ -145,16 +158,15 @@ module ClientPresentation =
                             | _ -> false))
                     ->
                     "assistant", None, "complete"
-                | Some(CallOutcome.Returned(AttemptOutput.Model _)) -> "attempt", None, "returned"
-                | Some(CallOutcome.Failed problem) -> "attempt", Some problem.detail, "failed"
-                | Some(CallOutcome.Refused problem) -> "attempt", Some problem.detail, "refused"
-                | Some(CallOutcome.Indeterminate problem) -> "attempt", Some problem.detail, "indeterminate"
-                | Some(CallOutcome.RetryAt(_, problem)) -> "attempt", Some problem.detail, "retry"
-                | None -> "attempt", None, "running"
+                | Some(CallOutcome.Returned(InvocationOutput.Model _)) -> "observation", None, "returned"
+                | Some(CallOutcome.Failed problem) -> "observation", Some problem.detail, "failed"
+                | Some(CallOutcome.Refused problem) -> "observation", Some problem.detail, "refused"
+                | Some(CallOutcome.Indeterminate problem) -> "observation", Some problem.detail, "indeterminate"
+                | None -> "observation", None, "running"
 
             let modelText, modelParts =
-                match attempt.outcome with
-                | Some(CallOutcome.Returned(AttemptOutput.Model response)) when kind = "assistant" ->
+                match observation.outcome with
+                | Some(CallOutcome.Returned(InvocationOutput.Model response)) when kind = "assistant" ->
                     let values =
                         response.items
                         |> List.choose (function
@@ -164,15 +176,14 @@ module ClientPresentation =
                     Some(values |> List.map Content.preview |> String.concat ""), values |> List.collect parts
                 | _ -> None, []
 
-            let item =
-                baseItem kind (if kind = "assistant" then "Assistant" else "Attempt") body
+            let item = baseItem kind (if kind = "assistant" then "Assistant" else "Result") body
 
             { item with
                 id =
                     if kind = "assistant" then
-                        "stream:" + CallId.toText attempt.call + ":" + AttemptId.toText attempt.id
+                        "stream:" + CallId.toText observation.id
                     else
-                        "attempt:" + record.id
+                        "observation:" + record.id
                 text = modelText |> Option.orElse item.text
                 parts = if kind = "assistant" then modelParts else item.parts
                 part_count =
@@ -181,9 +192,13 @@ module ClientPresentation =
                     else
                         item.part_count
                 state = Some state
-                call = Some(CallId.toText attempt.call)
-                turn = Some(CallId.toText attempt.call)
-                attempt = Some(AttemptId.toText attempt.id)
+                call = Some(CallId.toText observation.id)
+                turn = Some(CallId.toText observation.id)
+                metadata =
+                    observation.request
+                    |> Option.map (fun request ->
+                        JsonSerializer.SerializeToElement
+                            {| included_inputs = request.inputs |> List.map EntryId.toText |})
                 availability =
                     if kind = "assistant" || body.IsSome then
                         "exact"
@@ -192,19 +207,19 @@ module ClientPresentation =
 
     let private projectEntries detail record (entry: HistoryItem) =
         match record.payload, record.call with
-        | ConversationPayload.Attempt attempt, Some { target = CallTarget.Tool(tool, _) } when not detail ->
+        | ConversationPayload.CallObservation observation, Some { target = CallTarget.Tool(tool, _) } when not detail ->
             [ { entry with
-                  id = "call:" + CallId.toText attempt.call
+                  id = "call:" + CallId.toText observation.id
                   kind = "tool"
                   label = tool.name
                   arguments = Some(ExactText.value tool.arguments)
                   state = entry.state
-                  call = Some(CallId.toText attempt.call)
+                  call = Some(CallId.toText observation.id)
                   availability = if entry.text.IsSome then "exact" else entry.availability } ]
-        | ConversationPayload.Attempt attempt, _ ->
-            match attempt.outcome with
-            | Some(CallOutcome.Returned(AttemptOutput.Model response)) when
-                attempt.request
+        | ConversationPayload.CallObservation observation, _ ->
+            match observation.outcome with
+            | Some(CallOutcome.Returned(InvocationOutput.Model response)) when
+                observation.request
                 |> Option.exists (fun request -> request.purpose = ModelPurpose.Respond)
                 ->
                 match response.visibleReasoning with
@@ -213,9 +228,8 @@ module ClientPresentation =
                       { entry with
                           id =
                               "stream:"
-                              + CallId.toText attempt.call
-                              + ":"
-                              + AttemptId.toText attempt.id
+                              + CallId.toText observation.id
+
                               + ":reasoning"
                           kind = "reasoning"
                           label = "Reasoning"
@@ -362,7 +376,47 @@ module ClientPresentation =
           complete = offset + int64 ending = total
           text = text.Value }
 
-    let session window (status: SessionStatus) =
+    let call limits (call: Call) (observation: CallObservation option) state =
+        let preview body =
+            Content.preview body |> ContentPreview.text limits.maxPreviewUtf8Bytes
+
+        let target =
+            match call.target with
+            | CallTarget.Model ->
+                match observation |> Option.bind _.request |> Option.map _.purpose with
+                | Some(ModelPurpose.Compact _) -> "compact"
+                | _ -> "model"
+            | CallTarget.Tool(tool, _) -> tool.name
+
+        let result, problem =
+            match observation |> Option.bind _.outcome with
+            | Some(CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content body))) ->
+                body |> Option.map preview, None
+            | Some(CallOutcome.Refused detail)
+            | Some(CallOutcome.Failed detail)
+            | Some(CallOutcome.Indeterminate detail) -> None, Some(preview (detail.detail))
+            | _ -> None, None
+
+        { session = SessionId.toText call.session
+          call = CallId.toText call.id
+          target = target
+          state =
+            match state with
+            | CallState.Admitted -> "admitted"
+            | CallState.Running -> "running"
+            | CallState.Settled -> "settled"
+            | CallState.Blocked -> "blocked"
+          sequence = observation |> Option.map _.position |> Option.defaultValue call.position
+
+          arguments =
+            match call.target with
+            | CallTarget.Tool(tool, _) ->
+                Some(ExactText.value tool.arguments |> ContentPreview.text limits.maxPreviewUtf8Bytes)
+            | _ -> None
+          result = result
+          problem = problem }
+
+    let session limits window (status: SessionStatus) =
         let session = status.session
 
         { session = SessionId.toText session.id
@@ -388,55 +442,13 @@ module ClientPresentation =
             |> Option.map (fun budget -> max 0L (budget - status.tokensCharged))
           instance = ""
           revision = 0L
+          active_calls =
+            status.activeCalls
+            |> List.map (fun (operation, observation, state) -> call limits operation observation state)
+          history_position = status.historyPosition
           tokens_charged = status.tokensCharged
           blocked_calls = status.blockedCalls |> List.map CallId.toText
           running_calls = status.runningCalls
           context =
             { estimated_tokens = None
               window_tokens = window } }
-
-    let call limits (call: Call) (attempt: Attempt option) state =
-        let preview body =
-            Content.preview body |> ContentPreview.text limits.maxPreviewUtf8Bytes
-
-        let target =
-            match call.target with
-            | CallTarget.Model ->
-                match attempt |> Option.bind _.request |> Option.map _.purpose with
-                | Some(ModelPurpose.Compact _) -> "compact"
-                | _ -> "model"
-            | CallTarget.Reply _ -> "reply"
-            | CallTarget.Tool(tool, _) -> tool.name
-
-        let result, problem, retry =
-            match attempt |> Option.bind _.outcome with
-            | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Content body))) ->
-                body |> Option.map preview, None, None
-            | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report))) ->
-                Some(CheckResults.content (Some call.id) report |> preview), None, None
-            | Some(CallOutcome.Refused detail)
-            | Some(CallOutcome.Failed detail)
-            | Some(CallOutcome.Indeterminate detail) -> None, Some(preview (detail.detail)), None
-            | Some(CallOutcome.RetryAt(Instant due, detail)) ->
-                None, Some(preview (detail.detail)), Some(DateTimeOffset.FromUnixTimeMilliseconds(due).ToString("O"))
-            | _ -> None, None, None
-
-        { session = SessionId.toText call.session
-          call = CallId.toText call.id
-          target = target
-          state =
-            match state with
-            | CallState.Admitted -> "admitted"
-            | CallState.Running -> "running"
-            | CallState.Settled -> "settled"
-            | CallState.Blocked -> "blocked"
-          sequence = attempt |> Option.map _.position |> Option.defaultValue call.position
-          attempt = attempt |> Option.map (fun value -> AttemptId.toText value.id)
-          arguments =
-            match call.target with
-            | CallTarget.Tool(tool, _) ->
-                Some(ExactText.value tool.arguments |> ContentPreview.text limits.maxPreviewUtf8Bytes)
-            | _ -> None
-          result = result
-          problem = problem
-          retry_at = retry }

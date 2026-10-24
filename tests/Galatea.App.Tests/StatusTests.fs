@@ -46,8 +46,8 @@ let tests =
                         let writer =
                             { declaration = ToolContracts.declaration "writer" "Writer" "{}"
                               isAvailable = fun session -> ToolAdapter.writable session.binding
-                              bind = ToolAdapter.binding "writer" ReplayPolicy.AtMostOnce (fun _ _ -> Ok None)
-                              reconcile = None
+                              resourceKey = (fun _ _ -> Ok None)
+
                               execute = fun _ _ _ -> failtest "read-only session cannot execute writer" }
 
                         catalog <- StatusTool.create limits store (fun () -> catalog) @ [ writer ]
@@ -85,8 +85,7 @@ let tests =
                         let mutable observed = None
 
                         let adapter =
-                            { adapter = "fixture"
-                              turn =
+                            { turn =
                                 fun _ request _ ->
                                     turns <- turns + 1
 
@@ -126,16 +125,16 @@ let tests =
                             { context = ContextPolicy.defaults
                               contentLimits = limits
                               model = fun _ -> adapter
-                              compactionModel = None
+
                               tools = catalog
                               toolPublication = ToolContracts.publication
                               prefix = fun _ -> body "Instructions."
-                              presentation = fun _ -> None
+
                               notify = ignore
                               clock = now
-                              attemptTimeout = TimeSpan.FromSeconds 5.
+                              operationTimeout = TimeSpan.FromSeconds 5.
                               inlineResultBytes = 16384L
-                              resultWindow = TimeSpan.Zero
+
                               limits = ExecutionLimits.defaults }
 
                         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)

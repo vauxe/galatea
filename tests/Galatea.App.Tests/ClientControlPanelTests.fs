@@ -14,11 +14,9 @@ let private goal =
     { revision = 7L
       state = "waiting"
       objective = "Ship the report"
-      requirements = [ "Check citations"; "Review figures" ]
-      deadline = Some "2026-10-01T12:00:00Z"
+
       reason = "Waiting for approval"
-      evidence = [ "report-record" ]
-      waiting_for = [ "approval-call" ] }
+      evidence = [ "report-record" ] }
 
 let private session id parent =
     { session = id
@@ -40,6 +38,8 @@ let private session id parent =
       balance = Some 400L
       instance = "fixture"
       revision = 0L
+      history_position = 0L
+      active_calls = []
       tokens_charged = 600L
       blocked_calls = []
       running_calls = 0
@@ -53,11 +53,10 @@ let private call state =
       target = "check"
       state = state
       sequence = 10L
-      attempt = None
+
       arguments = None
       result = None
-      problem = Some "Requires operator result"
-      retry_at = None }
+      problem = Some "Requires operator result" }
 
 let private initial panelName =
     let created = ClientState.create "/report" "draft"
@@ -156,7 +155,23 @@ let tests =
         "client control panels"
         [ testList
               "unit"
-              [ testCase "Preferences key editor stages changes without altering the composer"
+              [ testCase "a stopped Session keeps Resume available"
+                <| fun _ ->
+                    let state = initial "resume"
+
+                    let stopped =
+                        { state.sessions["root"] with
+                            state = "stopped"
+                            goal = None }
+
+                    let state =
+                        { state with
+                            sessions = state.sessions.Add("root", stopped) }
+
+                    Expect.isNone
+                        (CommandAvailability.reason state (ClientAction.OpenPanel "resume"))
+                        "stopping differs from idle"
+                testCase "Preferences key editor stages changes without altering the composer"
                 <| fun _ ->
                     let initialState = initial "preferences"
                     let composer = TextEditor "unsent draft"
@@ -273,19 +288,21 @@ let tests =
                                last_activity = 1
                                binding = {| workdir = "/report" |} |}
 
-                    let row = SessionListPresentation.rows state [ entry ] Set.empty |> List.head
+                    let row =
+                        SessionListPresentation.rows state [ QueryResponseFixtures.entry entry ] Set.empty
+                        |> List.head
+
                     Expect.stringContains row.label "Goal waiting" "recorded waiting state outranks idle"
 
                 testCase "Goal shows recorded definition and preserves a prefilled edit"
                 <| fun _ ->
                     inspect (initial "goal") (fun presentation token act _ _ ->
                         shown presentation token "Ship the report"
-                        shown presentation token "Check citations"
+                        shown presentation token "Observations"
                         shown presentation token "Waiting for approval"
                         shown presentation token "Open evidence"
                         act ClientAction.BeginGoalEdit
-                        shown presentation token "Requirements"
-                        shown presentation token "Deadline")
+                        shown presentation token "Objective")
 
                 testCase "Goal apply submits the complete definition and reviews a changed revision"
                 <| fun _ ->
@@ -295,9 +312,9 @@ let tests =
                     let model = ClientState.panelModel editing
 
                     Expect.equal
-                        model.fieldDrafts[("draft", "goal", "", "Requirements")]
-                        "Check citations\nReview figures"
-                        "the edit begins with every required check"
+                        model.fieldDrafts[("draft", "goal", "", "Objective")]
+                        goal.objective
+                        "the edit begins with the current objective"
 
                     let changedGoal =
                         { goal with
@@ -336,12 +353,7 @@ let tests =
 
                     Expect.equal (ClientJson.text "objective" payload) goal.objective "draft objective survives review"
 
-                    Expect.equal
-                        (ClientJson.array "requirements" payload |> List.map _.GetString())
-                        goal.requirements
-                        "all requirements are retained"
-
-                    Expect.equal (ClientJson.text "deadline" payload) goal.deadline.Value "deadline is retained"
+                    Expect.isFalse (fst (payload.TryGetProperty "deadline")) "no Goal deadline"
 
                 testCase "child Budget names the shared owner and has no child mutation"
                 <| fun _ ->
@@ -598,7 +610,7 @@ let tests =
                                 Map.ofList
                                     [ "draft",
                                       { TerminalPanelModel.empty with
-                                          sessionRows = Map.ofList [ "root", row ]
+                                          sessionRows = Map.ofList [ "root", QueryResponseFixtures.entry row ]
                                           focusedSessionId = Some "root" } ] }
 
                     inspect state (fun presentation token _ _ snapshot ->
@@ -616,98 +628,8 @@ let tests =
                                  | _ -> false))
                             "the retained Session metadata is loaded")
 
-                testCase "check recovery sends structured evidence from the rendered controls"
-                <| fun () ->
-                    let state = initial "call"
 
-                    let model =
-                        { TerminalPanelModel.empty with
-                            selectedCall = "approval-call"
-                            fieldDrafts =
-                                Map.ofList
-                                    [ ("draft", "call", "approval-call", "Check name"), "tests"
-                                      ("draft", "call", "approval-call", "Resolution evidence"),
-                                      "Observed passing tests." ] }
-
-                    let state =
-                        { state with
-                            calls = Map.ofList [ "approval-call", call "blocked" ]
-                            panelModels = Map.ofList [ "draft", model ] }
-
-                    let retained: ClientItem =
-                        { id = "call:approval-call"
-                          kind = "tool"
-                          label = "check"
-                          textContent = ClientText.ofString ""
-                          source = ClientItemSource.Record 10L
-                          state = "blocked"
-                          call = Some "approval-call"
-                          turn = None
-                          attempt = None
-                          record = Some "approval-call"
-                          arguments = Some "{\"name\":\"tests\"}"
-                          parts = []
-                          availability = Some "exact"
-                          partCount = Some 0L
-                          fullText = Map.empty
-                          contentSlices = Map.empty
-                          metadata = None }
-
-                    let recovered =
-                        { state with
-                            calls = Map.empty
-                            sessions =
-                                state.sessions.Add(
-                                    "root",
-                                    { state.sessions["root"] with
-                                        blocked_calls = [ "approval-call" ] }
-                                )
-                            conversations =
-                                state.conversations.Add(
-                                    "draft",
-                                    { state.conversations["draft"] with
-                                        toolDetails = Map.ofList [ "approval-call", [ retained ] ] }
-                                ) }
-
-                    for current in [ state; recovered ] do
-                        inspect current (fun presentation token _ _ snapshot ->
-                            shown presentation token "Record pass"
-                            click presentation "call:button:Record pass"
-
-                            Expect.isTrue
-                                (SpinWait.SpinUntil(
-                                    (fun () ->
-                                        let _, effects = snapshot ()
-
-                                        effects
-                                        |> List.exists (function
-                                            | ClientEffect.Send _ -> true
-                                            | _ -> false)),
-                                    TimeSpan.FromSeconds 2.
-                                ))
-                                "the button submits its result"
-
-                            let _, effects = snapshot ()
-
-                            let request =
-                                effects
-                                |> List.pick (function
-                                    | ClientEffect.Send request -> Some request
-                                    | _ -> None)
-
-                            match request |> ClientProtocol.encode |> Protocol.decode 4096 with
-                            | Ok(Request.Control(_, ControlRequest.Resolve(target, Resolution.Check check))) ->
-                                Expect.equal target "approval-call" "the selected Call owns the result"
-                                Expect.equal check.requirement "tests" "the configured requirement is explicit"
-                                Expect.equal check.verdict "pass" "the activated verdict is sent"
-
-                                Expect.equal
-                                    check.details
-                                    "Observed passing tests."
-                                    "details are separate from metadata"
-                            | other -> failtestf "Expected structured check recovery, got %A" other)
-
-                testCase "Call resolution controls disappear after a concurrent resolution"
+                testCase "unknown outcomes remain inspectable without result replacement controls"
                 <| fun _ ->
                     let state = initial "call"
 
@@ -721,8 +643,8 @@ let tests =
                             panelModels = Map.ofList [ "draft", model ] }
 
                     inspect state (fun presentation token _ replace _ ->
-                        shown presentation token "Resolution evidence"
-                        shown presentation token "Mark failed"
+                        absent presentation token "Resolution evidence"
+                        absent presentation token "Mark failed"
 
                         replace
                             { state with
@@ -751,5 +673,5 @@ let tests =
 
                     inspect state (fun presentation token _ _ _ ->
                         shown presentation token "blocked (Session snapshot)"
-                        shown presentation token "Resolution evidence"
-                        shown presentation token "Mark failed") ] ]
+                        absent presentation token "Resolution evidence"
+                        absent presentation token "Mark failed") ] ]

@@ -1,16 +1,13 @@
 namespace Galatea.Runtime
 
 open System
-open System.Text.Json
-open System.Text.Json.Nodes
 open Microsoft.Data.Sqlite
 open Galatea.Core
 
 [<RequireQualifiedAccess>]
-type internal CallReadiness =
+type internal ToolReadiness =
     | Ready
     | Running
-    | Scheduled of Instant
     | Blocked of string
     | Settled
 
@@ -58,10 +55,14 @@ module internal Database =
 type internal StoreTransaction =
     { connection: SqliteConnection
       transaction: SqliteTransaction
-      checks: Set<string>
-      limits: ExecutionLimits }
+      limits: ExecutionLimits
+      stopping: bool }
 
 module internal StoreRecords =
+    let requireAdmission transaction =
+        if transaction.stopping then
+            Dispatch.reject "The host is stopping. New work is refused."
+
     let execute (transaction: StoreTransaction) sql parameters =
         Database.execute transaction.connection transaction.transaction sql parameters
 
@@ -71,124 +72,10 @@ module internal StoreRecords =
     let query (transaction: StoreTransaction) sql parameters read =
         Database.query transaction.connection transaction.transaction sql parameters read
 
-    // A list node shares its immutable prefix with later requests.
-    let private saveContext transaction parent (value: JsonNode) =
-        let bytes = Utf8.encode (value.ToJsonString())
+    let encodeObservation _transaction (observation: CallObservation) = Serialization.encode observation |> box
 
-        let id =
-            Serialization.encode (parent, bytes)
-            |> ContentDigest.compute
-            |> ContentDigest.toText
-
-        execute
-            transaction
-            "INSERT INTO request_context(id, parent, payload) VALUES (@id, @parent, @payload) ON CONFLICT(id) DO NOTHING;"
-            [ "@id", box id
-              "@parent", Database.optionalText parent
-              "@payload", box bytes ]
-        |> ignore
-
-        id
-
-    let private contextFields = [ "prefix"; "tools"; "conversation"; "envelopes" ]
-
-    let private saveRequest transaction (node: JsonObject) =
-        for field in [ "prefix"; "tools" ] do
-            node[field] <- JsonValue.Create(saveContext transaction None (node[field] |> nonNull))
-
-        for field in [ "conversation"; "envelopes" ] do
-            let mutable tail = None
-
-            for item in (node[field] |> nonNull).AsArray() do
-                tail <- Some(saveContext transaction tail (item |> nonNull))
-
-            node[field] <- tail |> Option.map JsonValue.Create |> Option.toObj
-
-    let private restoreRequest transaction (node: JsonObject) =
-        let roots =
-            contextFields
-            |> List.choose (fun field ->
-                node[field]
-                |> Option.ofObj
-                |> Option.map (fun value -> value.GetValue<string>()))
-
-        // Fetch the shared ancestry once, rather than issuing a query per item.
-        let nodes =
-            query
-                transaction
-                """WITH RECURSIVE needed(id) AS (
-                       SELECT value FROM json_each(@roots)
-                       UNION
-                       SELECT c.parent FROM request_context c JOIN needed n ON c.id = n.id WHERE c.parent IS NOT NULL
-                   )
-                   SELECT c.id, c.parent, c.payload FROM request_context c JOIN needed n ON c.id = n.id;"""
-                [ "@roots", box (Utf8.decode (Serialization.encode roots)) ]
-                (fun reader ->
-                    let id = reader.GetString 0
-                    let parent = if reader.IsDBNull 1 then None else Some(reader.GetString 1)
-                    let bytes = reader.GetFieldValue<byte[]> 2
-
-                    let digest =
-                        Serialization.encode (parent, bytes)
-                        |> ContentDigest.compute
-                        |> ContentDigest.toText
-
-                    if digest <> id then
-                        raise (JsonException "Stored request context digest does not match.")
-
-                    id, (parent, bytes))
-            |> Map.ofList
-
-        let read id =
-            match nodes.TryFind id with
-            | Some(parent, bytes) -> parent, JsonNode.Parse(Utf8.decode bytes) |> nonNull
-            | None -> raise (JsonException "Stored request context is missing.")
-
-        for field in [ "prefix"; "tools" ] do
-            node[field] <- read ((node[field] |> nonNull).GetValue<string>()) |> snd
-
-        for field in [ "conversation"; "envelopes" ] do
-            let mutable tail =
-                node[field]
-                |> Option.ofObj
-                |> Option.map (fun value -> value.GetValue<string>())
-
-            let mutable items = []
-
-            while tail.IsSome do
-                let parent, item = read tail.Value
-                items <- item :: items
-                tail <- parent
-
-            let array = JsonArray()
-
-            for item in items do
-                array.Add item
-
-            node[field] <- array
-
-    let encodeAttempt transaction (attempt: Attempt) =
-        let node = JsonNode.Parse(Utf8.decode (Serialization.encode attempt)) |> nonNull
-
-        node["request"]
-        |> Option.ofObj
-        |> Option.iter (fun request -> saveRequest transaction (request.AsObject()))
-
-        Utf8.encode (node.ToJsonString()) |> box
-
-    let decodeAttempt transaction (bytes: byte[]) =
-        try
-            let node = JsonNode.Parse(Utf8.decode bytes) |> nonNull
-
-            node["request"]
-            |> Option.ofObj
-            |> Option.iter (fun request -> restoreRequest transaction (request.AsObject()))
-
-            Serialization.decode<Attempt> (Utf8.encode (node.ToJsonString()))
-        with
-        | :? InvalidOperationException as failure -> raise (JsonException("Invalid stored Attempt.", failure))
-        | :? DispatchException as failure -> raise (JsonException("Invalid stored Attempt.", failure))
-        | :? ArgumentException as failure -> raise (JsonException("Invalid stored Attempt.", failure))
+    let decodeObservation _transaction (bytes: byte[]) =
+        Serialization.decode<CallObservation> bytes
 
     let nextPosition transaction =
         scalar
@@ -204,6 +91,16 @@ module internal StoreRecords =
             [ "@id", box (SessionId.toText id) ]
             (fun reader -> Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0))
         |> List.tryHead
+
+    let unfinishedRootsIn transaction =
+        query transaction """
+            SELECT DISTINCT s.root_id FROM sessions s WHERE (s.execution_call IS NOT NULL AND s.report_input IS NULL) OR (s.ended = 0 AND (
+                EXISTS(SELECT 1 FROM calls c WHERE c.session_id = s.id AND c.state <> 'settled')
+                OR EXISTS(SELECT 1 FROM entries i WHERE i.session_id = s.id AND i.consumed_by IS NULL AND i.retired = 0 AND i.useful = 1)
+                OR json_extract(s.controls, '$.compactRequested') = 1
+                OR EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id AND g.state IN ('active', 'waiting'))
+            ));
+            """ [] (fun reader -> SessionId.tryParse (reader.GetString 0) |> Database.require)
 
     let controlsIn transaction id =
         query
@@ -243,7 +140,7 @@ module internal StoreRecords =
     let budgetUsageIn transaction session =
         scalar
             transaction
-            "SELECT COALESCE(SUM(a.charge), 0) FROM attempts a JOIN calls c ON c.id = a.call_id JOIN sessions s ON s.id = c.session_id WHERE s.root_id = @session;"
+            "SELECT COALESCE(SUM(a.charge), 0) FROM observations a JOIN calls c ON c.id = a.id JOIN sessions s ON s.id = c.session_id WHERE s.root_id = @session;"
             [ "@session", box (SessionId.toText (rootSessionIn transaction session)) ]
         |> unbox<int64>
 
@@ -258,17 +155,22 @@ module internal StoreRecords =
             let admitted, cancelled =
                 query
                     transaction
-                    "SELECT position, cancelled FROM calls WHERE id = @id;"
-                    [ "@id", box (CallId.toText assignment.call) ]
-                    (fun reader -> reader.GetInt64 0, reader.GetInt64 1 <> 0L)
+                    "SELECT c.position, c.cancelled FROM calls c JOIN sessions s ON s.execution_call = c.id WHERE s.id = @id;"
+                    [ "@id", box (SessionId.toText id) ]
+                    (fun reader -> reader.GetInt64 0, reader.GetInt64 1 = 1L)
                 |> List.exactlyOne
 
             { own with
+                stopped = own.stopped || parent.stopped || cancelled || admitted < parent.cancelPosition
                 paused = own.paused || parent.paused
                 budgetPaused = own.budgetPaused || parent.budgetPaused
                 budget = parent.budget
-                ended = own.ended || parent.ended || cancelled || admitted < parent.cancelPosition
-                cancelPosition = max own.cancelPosition parent.cancelPosition }
+                ended = own.ended || parent.ended
+                cancelPosition =
+                    if cancelled || admitted < parent.cancelPosition then
+                        Int64.MaxValue
+                    else
+                        max own.cancelPosition parent.cancelPosition }
 
     let callIn transaction id =
         query
@@ -283,51 +185,39 @@ module internal StoreRecords =
         |> List.tryHead
         |> Option.defaultWith (fun () -> Dispatch.reject "Call not found.")
 
-    let isGoalNotice (call: Call) =
-        match call.target with
-        | CallTarget.Reply(_, Some _) -> true
-        | _ -> false
-
-    let callCancelled transaction (call: Call) =
+    // 1 revokes authority. 2 fences an interrupted invocation without cancelling its saved child task.
+    let callAuthorityCancelled transaction (call: Call) =
         let controls = dispatchControlsIn transaction call.session
 
-        (controls.ended && not (isGoalNotice call))
+        controls.ended
         || call.position < controls.cancelPosition
         || (scalar transaction "SELECT cancelled FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
-            |> unbox<int64>
-            <> 0L)
+            |> unbox<int64> = 1L)
 
-    let attemptIn transaction id =
+    let callCancelled transaction (call: Call) =
+        transaction.stopping
+        || callAuthorityCancelled transaction call
+        || (scalar transaction "SELECT cancelled FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
+            |> unbox<int64> = 2L)
+
+    let observationIn transaction id =
         query
             transaction
-            "SELECT payload FROM attempts WHERE id = @id;"
-            [ "@id", box (AttemptId.toText id) ]
+            "SELECT payload FROM observations WHERE id = @id;"
+            [ "@id", box (CallId.toText id) ]
             (fun reader ->
                 if reader.IsDBNull 0 then
-                    Dispatch.reject "Attempt detail is unavailable after retention."
+                    Dispatch.reject "Invocation outcome detail is unavailable after retention."
 
-                decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
+                decodeObservation transaction (reader.GetFieldValue<byte[]> 0))
         |> List.tryHead
-        |> Option.defaultWith (fun () -> Dispatch.reject "Attempt not found.")
-
-    let executionCount transaction id =
-        let attempts =
-            query
-                transaction
-                "SELECT payload FROM attempts WHERE call_id = @id ORDER BY number DESC;"
-                [ "@id", box (CallId.toText id) ]
-                (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
-
-        attempts
-        |> List.takeWhile (fun attempt -> attempt.kind <> AttemptKind.Reconcile)
-        |> List.length
+        |> Option.defaultWith (fun () -> Dispatch.reject "Invocation outcome not found.")
 
     let outcomeName outcome =
         match outcome with
         | CallOutcome.Returned _ -> "returned"
         | CallOutcome.Refused _ -> "refused"
         | CallOutcome.Failed _ -> "failed"
-        | CallOutcome.RetryAt _ -> "retry"
         | CallOutcome.Indeterminate _ -> "indeterminate"
 
     let recordMetadata transaction session value name source parent outcome usage started completed covered =
@@ -376,25 +266,24 @@ module internal StoreRecords =
         let name =
             match call.target with
             | CallTarget.Model -> "model"
-            | CallTarget.Reply _ -> "reply"
             | CallTarget.Tool(tool, _) -> tool.name
 
         recordMetadata transaction call.session call name None call.parent None None None None None
 
-    let attemptMetadata transaction (attempt: Attempt) =
-        let call, _ = callIn transaction attempt.call
+    let observationMetadata transaction (observation: CallObservation) =
+        let call, _ = callIn transaction observation.id
 
         recordMetadata
             transaction
             call.session
-            attempt
-            (sprintf "%A" attempt.kind)
+            observation
+            "execution"
             None
             (Some call.id)
-            (attempt.outcome |> Option.map outcomeName)
-            (Some attempt.usage)
-            (Some attempt.startedAt)
-            attempt.completedAt
+            (observation.outcome |> Option.map outcomeName)
+            (Some observation.usage)
+            observation.startedAt
+            observation.completedAt
             None
 
     let rememberContent transaction kind identity contents =
@@ -423,102 +312,41 @@ module internal StoreRecords =
                   "@digest", box (ContentDigest.toText (ExactContentRef.digest reference)) ]
             |> ignore
 
-    let recordAttemptEvidence transaction (attempt: Attempt) =
-        let transcript =
-            List.choose (function
-                | TranscriptItem.Input(_, body)
-                | TranscriptItem.AssistantText body
-                | TranscriptItem.ToolResult(_, body) -> Some body
-                | _ -> None)
-
-        let request =
-            attempt.request
-            |> Option.toList
-            |> List.collect (fun request ->
-                let retained =
-                    match request.purpose with
-                    | ModelPurpose.Compact cut -> transcript cut.retained
-                    | _ -> []
-
-                request.prefix :: (transcript request.conversation @ retained))
+    let recordObservationEvidence transaction (observation: CallObservation) =
+        let request = observation.request |> Option.toList |> List.map _.prefix
 
         let outcome =
-            match attempt.outcome with
-            | Some(CallOutcome.Returned(AttemptOutput.Model response)) ->
+            match observation.outcome with
+            | Some(CallOutcome.Returned(InvocationOutput.Model response)) ->
                 response.items
                 |> List.choose (function
                     | ModelItem.Text body -> Some body
                     | _ -> None)
-            | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Content body))) -> Option.toList body
-            | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report))) -> [ report.details ]
+            | Some(CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content body))) -> Option.toList body
             | Some(CallOutcome.Refused problem)
             | Some(CallOutcome.Failed problem)
-            | Some(CallOutcome.RetryAt(_, problem))
             | Some(CallOutcome.Indeterminate problem) -> [ problem.detail ]
             | None -> []
 
-        rememberContent transaction "attempt" (AttemptId.toText attempt.id) (request @ outcome)
+        rememberContent transaction "observation" (CallId.toText observation.id) (request @ outcome)
 
-        if attempt.outcome.IsSome then
-            let call, _ = callIn transaction attempt.call
+        if observation.outcome.IsSome then
+            let call, _ = callIn transaction observation.id
 
             match call.target with
             | CallTarget.Tool(_, None) ->
                 for body in outcome do
-                    grantContent transaction call.session attempt.position body
-            | _ -> ()
-
-            match call.target with
-            | CallTarget.Tool(tool, _) when tool.name = "check" ->
-                let name =
-                    try
-                        use arguments = System.Text.Json.JsonDocument.Parse(ExactText.value tool.arguments)
-
-                        match arguments.RootElement.TryGetProperty "name" with
-                        | true, value -> value.GetString() |> Option.ofObj
-                        | _ -> None
-                    with _ ->
-                        None
-
-                let result =
-                    match attempt.outcome with
-                    | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check report))) ->
-                        let checkName, verdict = report.checkName, report.verdict
-
-                        if name <> Some checkName || not (Set.contains checkName transaction.checks) then
-                            Dispatch.reject "The result does not match a configured check requested by this Call."
-
-                        Some(checkName, verdict)
-                    | Some(CallOutcome.Returned _) -> Dispatch.reject "A check must return its observed verdict."
-                    | Some(CallOutcome.Refused _ | CallOutcome.Failed _ | CallOutcome.Indeterminate _) ->
-                        name |> Option.map (fun name -> name, CheckVerdict.Unknown)
-                    | _ -> None
-
-                for checkName, verdict in Option.toList result do
-                    execute
-                        transaction
-                        "INSERT INTO check_results(attempt_id, check_name, verdict, adapter) VALUES (@attempt, @check_name, @verdict, @adapter);"
-                        [ "@attempt", box (AttemptId.toText attempt.id)
-                          "@check_name", box checkName
-                          "@verdict", box (CheckResults.verdict verdict)
-                          "@adapter", box call.adapterFingerprint ]
-                    |> ignore
-            | _ when
-                (match attempt.outcome with
-                 | Some(CallOutcome.Returned(AttemptOutput.Tool(ToolOutput.Check _))) -> true
-                 | _ -> false)
-                ->
-                Dispatch.reject "Only a named check can return check evidence."
+                    grantContent transaction call.session observation.position body
             | _ -> ()
 
     let appendInput transaction (input: Input) meaning =
         grantContent transaction input.session input.position input.content
-        rememberContent transaction "input" (InputId.toText input.id) [ input.content ]
+        rememberContent transaction "input" (EntryId.toText input.id) [ input.content ]
 
         execute
             transaction
-            "INSERT INTO inputs(id, session_id, position, kind, meaning_digest, metadata, payload, useful) VALUES (@id, @session, @position, @kind, @meaning, @metadata, @payload, @useful);"
-            [ "@id", box (InputId.toText input.id)
+            "INSERT INTO entries(id, session_id, position, kind, meaning_digest, metadata, payload, useful) VALUES (@id, @session, @position, @kind, @meaning, @metadata, @payload, @useful);"
+            [ "@id", box (EntryId.toText input.id)
               "@session", box (SessionId.toText input.session)
               "@position", box input.position
               "@kind",
@@ -526,57 +354,75 @@ module internal StoreRecords =
                   match input.kind with
                   | InputKind.Summary _ -> "summary"
                   | InputKind.Presentation -> "presentation"
-                  | InputKind.Control -> "control"
+                  | InputKind.Notice -> "notice"
                   | InputKind.Message -> "message"
                   | InputKind.ContextOnly _ -> "context_only"
                   | InputKind.ToolResult _ -> "result"
-                  | InputKind.PendingResult _ -> "pending"
-                  | InputKind.DeferredResult -> "completion"
+
+                  | InputKind.Observation -> "observation"
                   | InputKind.Continuation -> "continuation"
               )
               "@meaning", box meaning
               "@useful",
               box (
                   match input.kind with
-                  | InputKind.PendingResult _
                   | InputKind.Presentation
                   | InputKind.ContextOnly _
-                  | InputKind.Control -> 0
+                  | InputKind.Notice -> 0
                   | _ -> 1
               )
               "@metadata", inputMetadata transaction input
               "@payload", Database.blob input ]
         |> ignore
 
-    let appendCall transaction (call: Call) =
-        match call.target with
-        | CallTarget.Reply(content, _) ->
-            grantContent transaction call.session call.position content
-            rememberContent transaction "call" (CallId.toText call.id) [ content ]
-        | _ -> ()
+    let appendControl transaction (record: ControlRecord) meaning =
+        let metadata =
+            recordMetadata
+                transaction
+                record.session
+                record
+                (SessionControl.name record.operation)
+                (Some record.source)
+                None
+                None
+                None
+                None
+                None
+                None
 
+        execute
+            transaction
+            "INSERT INTO entries(id, session_id, position, kind, meaning_digest, metadata, payload, useful, retired) VALUES (@id, @session, @position, 'control', @meaning, @metadata, @payload, 0, 1);"
+            [ "@id", box (EntryId.toText record.id)
+              "@session", box (SessionId.toText record.session)
+              "@position", box record.position
+              "@meaning", box meaning
+              "@metadata", metadata
+              "@payload", Database.blob record ]
+        |> ignore
+
+    let private recordCall transaction (call: Call) =
         let kind =
             match call.target with
             | CallTarget.Model -> "model"
             | CallTarget.Tool _ -> "tool"
-            | CallTarget.Reply _ -> "reply"
 
         let revision =
             match call.parent with
             | Some parent ->
                 scalar
                     transaction
-                    "SELECT work_revision FROM calls WHERE id = @id;"
+                    "SELECT goal_revision FROM calls WHERE id = @id;"
                     [ "@id", box (CallId.toText parent) ]
             | None ->
                 scalar
                     transaction
-                    "SELECT revision FROM work WHERE session_id = @session AND state IN ('active', 'waiting', 'verifying');"
+                    "SELECT revision FROM goals WHERE session_id = @session AND state IN ('active', 'waiting');"
                     [ "@session", box (SessionId.toText call.session) ]
 
         execute
             transaction
-            "INSERT INTO calls(id, session_id, position, parent_id, work_revision, exclusion_key, kind, state, initial_result, metadata, payload) VALUES (@id, @session, @position, @parent, @revision, @key, @kind, 'admitted', @initial, @metadata, @payload);"
+            "INSERT INTO calls(id, session_id, position, parent_id, goal_revision, exclusion_key, kind, state, initial_result, metadata, payload) VALUES (@id, @session, @position, @parent, @revision, @key, @kind, @state, @initial, @metadata, @payload);"
             [ "@id", box (CallId.toText call.id)
               "@session", box (SessionId.toText call.session)
               "@position", box call.position
@@ -584,6 +430,7 @@ module internal StoreRecords =
               "@revision", if isNull revision then box DBNull.Value else revision
               "@key", Database.optionalText call.exclusionKey
               "@kind", box kind
+              "@state", box (if kind = "model" then "running" else "admitted")
               "@initial",
               box (
                   match call.target with
@@ -603,7 +450,7 @@ module internal StoreRecords =
         let summary =
             query
                 transaction
-                "SELECT id FROM inputs WHERE session_id = @session AND kind = 'summary' AND retired = 0 ORDER BY position DESC LIMIT 1;"
+                "SELECT id FROM entries WHERE session_id = @session AND kind = 'summary' AND retired = 0 ORDER BY position DESC LIMIT 1;"
                 [ "@session", box (SessionId.toText session) ]
                 (fun reader -> reader.GetString 0)
             |> List.tryHead
@@ -612,7 +459,7 @@ module internal StoreRecords =
         let restored =
             query
                 transaction
-                "SELECT id FROM inputs WHERE session_id = @session AND kind = 'control' AND meaning_digest = 'restore' ORDER BY position DESC LIMIT 1;"
+                "SELECT id FROM entries WHERE session_id = @session AND kind = 'notice' AND meaning_digest = 'restore' ORDER BY position DESC LIMIT 1;"
                 [ "@session", box (SessionId.toText session) ]
                 (fun reader -> reader.GetString 0)
             |> List.tryHead
@@ -621,29 +468,36 @@ module internal StoreRecords =
             restored
             |> Option.map (fun id -> summary + ":restore:" + id)
             |> Option.defaultValue summary
-            |> fun epoch -> epoch + ":binding:" + bindingDigest
+            |> fun epoch ->
+                epoch
+                + ":binding:"
+                + bindingDigest
+                + ":stop:"
+                + string ((dispatchControlsIn transaction session).cancelPosition)
 
         let epoch =
             match sessionIn transaction session |> Option.bind _.assignment with
             | None -> epoch
-            | Some assignment -> epoch + ":brief:" + string assignment.revision
+            | Some assignment -> epoch + ":assignment:" + CallId.toText assignment.call
 
         match
             query
                 transaction
-                "SELECT payload FROM work WHERE session_id = @session;"
+                "SELECT payload FROM goals WHERE session_id = @session AND payload IS NOT NULL;"
                 [ "@session", box (SessionId.toText session) ]
-                (fun reader -> Serialization.decode<Work> (reader.GetFieldValue<byte[]> 0))
+                (fun reader -> Serialization.decode<Goal> (reader.GetFieldValue<byte[]> 0))
             |> List.tryHead
         with
         | None -> epoch
-        | Some goal -> epoch + ":goal:" + string goal.revision + ":" + string (Work.isOpen goal)
+        | Some goal -> epoch + ":goal:" + string goal.revision + ":" + string (Goal.isOpen goal)
 
     let validateBinding transaction session binding =
         if (effectiveSessionIn transaction session |> Option.get).binding <> binding then
             raise (DispatchException DispatchError.StaleRequest)
 
     let validateCancellation transaction session expected =
+        requireAdmission transaction
+
         expected
         |> Option.iter (fun position ->
             if (dispatchControlsIn transaction session).cancelPosition <> position then
@@ -662,7 +516,20 @@ module internal StoreRecords =
         then
             raise (DispatchException DispatchError.StaleRequest)
 
+    let unobservedToolStates transaction session =
+        query transaction """
+            SELECT c.state FROM calls c JOIN calls parent ON parent.id = c.parent_id
+            WHERE c.session_id = @session AND c.kind = 'tool' AND c.initial_result = 0
+              AND parent.kind = 'model';
+            """ [ "@session", box (SessionId.toText session) ] (fun reader -> reader.GetString 0)
+
+    let hasUnobservedToolResults transaction session =
+        not (unobservedToolStates transaction session).IsEmpty
+
     let validateTurnInputs transaction (request: TurnRequest) =
+        if hasUnobservedToolResults transaction request.session then
+            Dispatch.reject "The previous model response still has tools without an initial result."
+
         validatePresentation transaction request.session
 
         if
@@ -676,8 +543,8 @@ module internal StoreRecords =
             |> List.map (fun id ->
                 query
                     transaction
-                    "SELECT payload FROM inputs WHERE id = @id AND session_id = @session AND consumed_by IS NULL AND retired = 0;"
-                    [ "@id", box (InputId.toText id)
+                    "SELECT payload FROM entries WHERE id = @id AND session_id = @session AND consumed_by IS NULL AND retired = 0;"
+                    [ "@id", box (EntryId.toText id)
                       "@session", box (SessionId.toText request.session) ]
                     (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
                 |> List.tryHead
@@ -692,104 +559,146 @@ module internal StoreRecords =
         then
             Dispatch.reject "Request must end with its exact ready Inputs, with native results first."
 
-    let rec callDeadlineIn transaction (call: Call) =
-        if isGoalNotice call then
-            None
-        else
-            let assignment = sessionIn transaction call.session |> Option.bind _.assignment
+    let enqueueTool transaction (call: Call) =
+        match call.target with
+        | CallTarget.Tool _ -> recordCall transaction call
+        | _ -> Dispatch.reject "Only tool invocations can be queued."
 
-            let goal =
-                query
-                    transaction
-                    "SELECT payload FROM work WHERE session_id = @session AND state IN ('active', 'waiting', 'verifying');"
-                    [ "@session", box (SessionId.toText call.session) ]
-                    (fun reader -> Serialization.decode<Work> (reader.GetFieldValue<byte[]> 0))
-                |> List.tryHead
-                |> Option.bind (fun goal -> goal.definition.deadline)
+    let toolReadinessIn transaction (call: Call) =
+        match call.target with
+        | CallTarget.Model -> ToolReadiness.Blocked "Model requests do not use the tool queue."
+        | CallTarget.Tool _ ->
+            let _, state = callIn transaction call.id
 
-            [ goal
-              assignment |> Option.bind (fun value -> value.grant.definition.deadline)
-              assignment
-              |> Option.bind (fun value -> callIn transaction value.call |> fst |> callDeadlineIn transaction) ]
-            |> List.choose id
-            |> List.sort
-            |> List.tryHead
+            match state with
+            | "running" -> ToolReadiness.Running
+            | "settled" -> ToolReadiness.Settled
+            | "admitted" ->
+                let controls = dispatchControlsIn transaction call.session
 
-    let canDeliverReplyIn transaction sessionId =
-        match sessionIn transaction sessionId |> Option.bind _.assignment with
-        | None -> true
-        | Some assignment when assignment.review.IsSome -> true
-        | Some assignment ->
-            scalar
-                transaction
-                "SELECT COUNT(*) FROM inputs WHERE session_id = @parent AND kind = 'message' AND consumed_by IS NULL AND retired = 0;"
-                [ "@parent", box (SessionId.toText assignment.parent) ]
-            |> unbox<int64>
-            |> fun pending -> pending < int64 transaction.limits.maxPendingInputs
+                if
+                    callCancelled transaction call
+                    || controls.paused
+                    || controls.stopped
+                    || controls.budgetPaused
+                then
+                    ToolReadiness.Blocked "Session does not permit dispatch."
+                else
+                    ToolReadiness.Ready
+            | _ -> ToolReadiness.Blocked "Tool is not eligible to start."
 
-    let callReadinessIn transaction (call: Call) (Instant now) =
-        let state, contextWait, due =
-            query
-                transaction
-                "SELECT state, context_wait, eligible_at FROM calls WHERE id = @id;"
-                [ "@id", box (CallId.toText call.id) ]
-                (fun reader -> reader.GetString 0, reader.GetInt64 1 <> 0L, reader.GetInt64 2)
-            |> List.exactlyOne
+    let private checkOperationCapacity transaction target =
+        if InvocationCapacity.consumesSlot target then
+            let count =
+                query transaction "SELECT payload FROM calls WHERE state = 'running';" [] (fun reader ->
+                    Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0))
+                |> List.filter (fun call -> InvocationCapacity.consumesSlot call.target)
+                |> List.length
 
-        if state = "running" then
-            CallReadiness.Running
-        elif state = "settled" then
-            CallReadiness.Settled
-        elif state <> "admitted" then
-            CallReadiness.Blocked "Call is not eligible to start."
-        else
-            let controls = dispatchControlsIn transaction call.session
+            if count >= transaction.limits.maxRunningCalls then
+                Dispatch.reject "Running operation capacity is full."
 
-            if
-                callDeadlineIn transaction call
-                |> Option.exists (fun (Instant deadline) -> now >= deadline)
-            then
-                CallReadiness.Blocked "The task deadline has expired."
-            elif
-                callCancelled transaction call
-                || ((controls.paused || controls.budgetPaused) && not (isGoalNotice call))
-            then
-                CallReadiness.Blocked "Session does not permit dispatch."
-            elif contextWait then
-                CallReadiness.Blocked "Call is waiting for a smaller context."
-            elif due > now then
-                CallReadiness.Scheduled(Instant due)
-            elif
-                (match call.target with
-                 | CallTarget.Reply _ -> not (canDeliverReplyIn transaction call.session)
-                 | _ -> false)
-            then
-                CallReadiness.Blocked "Reply destination has no capacity."
-            else
-                CallReadiness.Ready
+    // This is one observation record per invocation, not a retry or scheduling entity.
+    let private recordStart transaction (call: Call) request reservation now =
+        let observation =
+            { id = call.id
+              position = nextPosition transaction
+              startedAt = Some now
+              completedAt = None
+              request = request
+              outcome = None
+              usage = ModelUsage.unknown }
 
-    let claimIn transaction (call: Call) request now =
+        execute
+            transaction
+            "INSERT INTO observations(id, position, request_position, completed, charge, purpose, metadata, payload) VALUES (@id, @position, @request_position, 0, @charge, @purpose, @metadata, @payload);"
+            [ "@id", box (CallId.toText observation.id)
+              "@call", box (CallId.toText call.id)
+              "@position", box observation.position
+              "@request_position",
+              (if request.IsSome then
+                   box observation.position
+               else
+                   box System.DBNull.Value)
+              "@charge", box reservation
+              "@purpose",
+              request
+              |> Option.map (fun value ->
+                  match value.purpose with
+                  | ModelPurpose.Respond -> "respond"
+                  | ModelPurpose.Compact _ -> "compact")
+              |> Database.optionalText
+              "@metadata", observationMetadata transaction observation
+              "@payload", encodeObservation transaction observation ]
+        |> ignore
+
+        recordObservationEvidence transaction observation
+        observation
+
+    let modelInFlightIn transaction session =
+        scalar
+            transaction
+            "SELECT COUNT(*) FROM calls WHERE session_id = @session AND kind = 'model' AND state = 'running';"
+            [ "@session", box (SessionId.toText session) ]
+        |> unbox<int64> > 0L
+
+    let beginModelIn transaction (call: Call) (request: TurnRequest) now =
+        if call.target <> CallTarget.Model then
+            Dispatch.reject "Expected a model step."
+
         let controls = dispatchControlsIn transaction call.session
 
-        match callReadinessIn transaction call now with
-        | CallReadiness.Ready -> ()
-        | CallReadiness.Scheduled _ -> Dispatch.reject "Call retry is not due."
-        | CallReadiness.Blocked reason -> Dispatch.reject reason
-        | _ -> Dispatch.reject "Call is not eligible to start."
+        if controls.ended || controls.paused || controls.stopped || controls.budgetPaused then
+            Dispatch.reject "Session does not permit model execution."
 
-        let count =
-            scalar transaction "SELECT COUNT(*) FROM calls WHERE state = 'running';" []
+        if modelInFlightIn transaction call.session then
+            Dispatch.reject "Session already has a model request in flight."
+
+        checkOperationCapacity transaction call.target
+
+        let providerRunning =
+            scalar transaction "SELECT COUNT(*) FROM calls WHERE kind = 'model' AND state = 'running';" []
             |> unbox<int64>
 
-        if count >= int64 transaction.limits.maxRunningCalls then
-            Dispatch.reject "Running Call capacity is full."
+        if providerRunning >= int64 transaction.limits.maxProviderTurns then
+            Dispatch.reject "Provider capacity is full."
+
+        let estimate = Context.estimate request + transaction.limits.maxOutputTokens
+        let charged = budgetUsageIn transaction call.session
+
+        if
+            controls.budget
+            |> Option.exists (fun budget -> estimate > budget - min budget charged)
+        then
+            raise (DispatchException DispatchError.BudgetInsufficient)
+
+        recordCall transaction call
+
+        for input in request.inputs do
+            execute
+                transaction
+                "UPDATE entries SET dispatched_by = COALESCE(dispatched_by, @call) WHERE id = @input;"
+                [ "@call", box (CallId.toText call.id); "@input", box (EntryId.toText input) ]
+            |> ignore
+
+        recordStart transaction call (Some(ModelRequestRecord.ofRequest request)) estimate now
+
+    let startToolIn transaction (call: Call) now =
+        requireAdmission transaction
+
+        match toolReadinessIn transaction call with
+        | ToolReadiness.Ready -> ()
+        | ToolReadiness.Blocked reason -> Dispatch.reject reason
+        | _ -> Dispatch.reject "Tool is not eligible to start."
+
+        checkOperationCapacity transaction call.target
 
         match call.exclusionKey with
         | Some key ->
             let preceding =
                 scalar
                     transaction
-                    "SELECT COUNT(*) FROM calls WHERE exclusion_key = @key AND id <> @id AND (state = 'running' OR (state IN ('admitted', 'blocked') AND context_wait = 0 AND position < @position));"
+                    "SELECT COUNT(*) FROM calls WHERE exclusion_key = @key AND id <> @id AND (state = 'running' OR (state = 'admitted' AND position < @position));"
                     [ "@key", box key
                       "@id", box (CallId.toText call.id)
                       "@position", box call.position ]
@@ -799,140 +708,90 @@ module internal StoreRecords =
                 Dispatch.reject "Exclusion key is occupied."
         | None -> ()
 
-        let reservation =
-            match request with
-            | None -> 0L
-            | Some(request: TurnRequest) ->
-                let providerRunning =
-                    scalar transaction "SELECT COUNT(*) FROM calls WHERE kind = 'model' AND state = 'running';" []
-                    |> unbox<int64>
-
-                if providerRunning >= int64 transaction.limits.maxProviderTurns then
-                    Dispatch.reject "Provider capacity is full."
-                // Conservative UTF-8 estimate, including declarations and the actual conversation.
-                let estimate = Context.estimate request + transaction.limits.maxOutputTokens
-
-                let charged =
-                    scalar
-                        transaction
-                        "SELECT COALESCE(SUM(a.charge), 0) FROM attempts a JOIN calls c ON c.id = a.call_id JOIN sessions s ON s.id = c.session_id WHERE s.root_id = @session;"
-                        [ "@session", box (SessionId.toText (rootSessionIn transaction call.session)) ]
-                    |> unbox<int64>
-
-                if
-                    controls.budget
-                    |> Option.exists (fun budget -> estimate > budget - min budget charged)
-                then
-                    raise (DispatchException DispatchError.BudgetInsufficient)
-
-                estimate
-
         let changed =
             execute
                 transaction
-                "UPDATE calls SET state = 'running' WHERE id = @id AND state = 'admitted';"
+                "UPDATE calls SET state = 'running' WHERE id = @id AND kind = 'tool' AND state = 'admitted';"
                 [ "@id", box (CallId.toText call.id) ]
 
         if changed <> 1 then
-            Dispatch.reject "Call is not eligible to start."
+            Dispatch.reject "Tool is not eligible to start."
 
-        let number =
-            scalar
+        recordStart transaction call None 0L now
+
+    let observeUsageIn transaction observationId (reported: ModelUsage) =
+        let observation = observationIn transaction observationId
+
+        if observation.completedAt.IsNone && observation.request.IsSome then
+            let usage = ModelUsage.merge observation.usage reported
+
+            let input = usage.inputTokens |> Option.defaultValue 0L
+            let output = usage.outputTokens |> Option.defaultValue 0L
+
+            let lowerBound =
+                if input > Int64.MaxValue - output then
+                    Int64.MaxValue
+                else
+                    input + output
+
+            execute
                 transaction
-                "SELECT COALESCE(MAX(number), 0) + 1 FROM attempts WHERE call_id = @id;"
-                [ "@id", box (CallId.toText call.id) ]
-            |> unbox<int64>
+                "UPDATE observations SET metadata = @metadata, payload = @payload, charge = MAX(charge, @observed) WHERE id = @id AND completed = 0;"
+                [ "@id", box (CallId.toText observationId)
+                  "@metadata", observationMetadata transaction { observation with usage = usage }
+                  "@payload", encodeObservation transaction { observation with usage = usage }
+                  "@observed", box lowerBound ]
+            |> ignore
 
-        let attempt =
-            { id =
-                AttemptId.derive [ CallId.toText call.id; string (number: int64) ]
-                |> Database.require
-              call = call.id
-              number = number
-              position = nextPosition transaction
-              kind = AttemptKind.Execute
-              startedAt = now
-              completedAt = None
-              request = request
-              outcome = None
-              usage = ModelUsage.unknown }
+    let completeIn transaction observationId outcome state now =
+        let observation = observationIn transaction observationId
 
-        execute
-            transaction
-            "INSERT INTO attempts(id, call_id, number, position, request_position, completed, charge, purpose, metadata, payload) VALUES (@id, @call, @number, @position, @request_position, 0, @charge, @purpose, @metadata, @payload);"
-            [ "@id", box (AttemptId.toText attempt.id)
-              "@call", box (CallId.toText call.id)
-              "@number", box number
-              "@position", box attempt.position
-              "@request_position",
-              (if request.IsSome then
-                   box attempt.position
-               else
-                   box DBNull.Value)
-              "@charge", box reservation
-              "@purpose",
-              request
-              |> Option.map (fun value ->
-                  match value.purpose with
-                  | ModelPurpose.Respond -> "respond"
-                  | ModelPurpose.Compact _ -> "compact")
-              |> Database.optionalText
-              "@metadata", attemptMetadata transaction attempt
-              "@payload", encodeAttempt transaction attempt ]
-        |> ignore
+        if observation.completedAt.IsSome then
+            Dispatch.reject "CallObservation already completed."
 
-        recordAttemptEvidence transaction attempt
-        attempt
-
-    let completeIn transaction attemptId outcome state now =
-        let attempt = attemptIn transaction attemptId
-
-        if attempt.completedAt.IsSome then
-            Dispatch.reject "Attempt already completed."
-
-        let call, current = callIn transaction attempt.call
+        let call, current = callIn transaction observation.id
 
         if current <> "running" then
             Dispatch.reject "Call is no longer running."
 
         let completed =
-            { attempt with
+            { observation with
                 position = nextPosition transaction
                 completedAt = Some now
                 outcome = Some outcome
                 usage =
                     (match outcome with
-                     | CallOutcome.Returned(AttemptOutput.Model response) ->
-                         ModelUsage.merge attempt.usage response.usage
-                     | _ -> attempt.usage) }
+                     | CallOutcome.Returned(InvocationOutput.Model response) ->
+                         ModelUsage.merge observation.usage response.usage
+                     | _ -> observation.usage) }
 
         let changed =
             execute
                 transaction
-                "UPDATE attempts SET position = @position, completed = 1, recorded_at = CAST(unixepoch('subsec') * 1000 AS INTEGER), metadata = @metadata, payload = @payload WHERE id = @id AND completed = 0;"
+                "UPDATE observations SET position = @position, completed = 1, recorded_at = CAST(unixepoch('subsec') * 1000 AS INTEGER), metadata = @metadata, payload = @payload WHERE id = @id AND completed = 0;"
                 [ "@position", box completed.position
-                  "@metadata", attemptMetadata transaction completed
-                  "@payload", encodeAttempt transaction completed
-                  "@id", box (AttemptId.toText completed.id) ]
+                  "@metadata", observationMetadata transaction completed
+                  "@payload", encodeObservation transaction completed
+                  "@id", box (CallId.toText completed.id) ]
 
         if changed <> 1 then
-            invalidOp "Attempt changed during completion."
+            invalidOp "CallObservation changed during completion."
 
         match outcome with
-        | CallOutcome.Returned(AttemptOutput.Model _) ->
+        | CallOutcome.Returned(InvocationOutput.Model _) ->
             match completed.usage.inputTokens, completed.usage.outputTokens with
             | Some input, Some output when input >= 0L && output >= 0L && input <= System.Int64.MaxValue - output ->
                 execute
                     transaction
-                    "UPDATE attempts SET charge = @charge WHERE id = @id;"
-                    [ "@id", box (AttemptId.toText completed.id); "@charge", box (input + output) ]
+                    "UPDATE observations SET charge = @charge WHERE id = @id;"
+                    [ "@id", box (CallId.toText completed.id); "@charge", box (input + output) ]
                 |> ignore
             | _ -> ()
-        | CallOutcome.Refused _ ->
+        | CallOutcome.Refused _ when completed.usage = ModelUsage.unknown ->
             execute
                 transaction
-                "UPDATE attempts SET charge = 0 WHERE id = @id;"
-                [ "@id", box (AttemptId.toText completed.id) ]
+                "UPDATE observations SET charge = 0 WHERE id = @id;"
+                [ "@id", box (CallId.toText completed.id) ]
             |> ignore
         | _ -> ()
 
@@ -942,7 +801,7 @@ module internal StoreRecords =
             [ "@state", box state; "@id", box (CallId.toText call.id) ]
         |> ignore
 
-        recordAttemptEvidence transaction completed
+        recordObservationEvidence transaction completed
         call, completed
 
     let content limits text =
@@ -953,12 +812,30 @@ module internal StoreRecords =
         |> AgentContent.tryCreate limits
         |> Database.require
 
+    let boundedModelOutcomeIn transaction limits observationId outcome =
+        match outcome with
+        | CallOutcome.Returned response ->
+            match Admission.response limits response with
+            | Ok() -> outcome
+            | Error reason ->
+                observeUsageIn transaction observationId response.usage
+
+                let detail =
+                    "Model output was not admitted or retained. "
+                    + reason
+                    + " Pending input remains available. Resume after correcting the cause."
+
+                CallOutcome.Failed(
+                    Problem.tooLarge (content limits (ContentPreview.text limits.maxInlineUtf8Bytes detail))
+                )
+        | _ -> outcome
+
     let derivedInput transaction session sourceCall suffix kind body =
         if (sessionIn transaction session).IsNone then
             Dispatch.reject "Session not found."
 
         let input =
-            { id = InputId.derive [ CallId.toText sourceCall; suffix ] |> Database.require
+            { id = EntryId.derive [ CallId.toText sourceCall; suffix ] |> Database.require
               session = session
               position = nextPosition transaction
               source = InputSource.Call sourceCall
@@ -970,18 +847,17 @@ module internal StoreRecords =
         let controls = dispatchControlsIn transaction session
         let call, _ = callIn transaction sourceCall
 
-        if callCancelled transaction call then
+        if callAuthorityCancelled transaction call then
             let sql =
                 match kind with
-                | InputKind.ToolResult _
-                | InputKind.PendingResult _ when not controls.ended -> "UPDATE inputs SET useful = 0 WHERE id = @id;"
-                | _ -> "UPDATE inputs SET retired = 1 WHERE id = @id;"
+                | InputKind.ToolResult _ when not controls.ended -> "UPDATE entries SET useful = 0 WHERE id = @id;"
+                | _ -> "UPDATE entries SET retired = 1 WHERE id = @id;"
 
-            execute transaction sql [ "@id", box (InputId.toText input.id) ] |> ignore
+            execute transaction sql [ "@id", box (EntryId.toText input.id) ] |> ignore
 
         input
 
-    let deliverToolResult transaction (call: Call) (outcome: CallOutcome<AttemptOutput>) completionSuffix body =
+    let deliverToolResult transaction (call: Call) completionSuffix body =
         match call.target with
         | CallTarget.Tool(_, Some providerCallId) ->
             let initial =
@@ -991,29 +867,13 @@ module internal StoreRecords =
                     [ "@id", box (CallId.toText call.id) ]
                 |> unbox<int64>
 
-            let deferred =
-                match outcome with
-                | CallOutcome.Returned _ ->
-                    scalar
-                        transaction
-                        "SELECT COUNT(*) FROM deferred_results WHERE call_id = @call;"
-                        [ "@call", box (CallId.toText call.id) ]
-                    |> unbox<int64> > 0L
-                | _ -> false
-
-            let input =
-                if deferred && initial <> 0L then
-                    None
+            let kind, suffix =
+                if initial = 0L then
+                    InputKind.ToolResult providerCallId, "initial"
                 else
-                    let kind, suffix =
-                        if deferred then
-                            InputKind.PendingResult providerCallId, "initial"
-                        elif initial = 0L then
-                            InputKind.ToolResult providerCallId, "initial"
-                        else
-                            InputKind.DeferredResult, completionSuffix
+                    InputKind.Observation, completionSuffix
 
-                    Some(derivedInput transaction call.session call.id suffix kind body)
+            let input = Some(derivedInput transaction call.session call.id suffix kind body)
 
             execute
                 transaction
@@ -1024,73 +884,27 @@ module internal StoreRecords =
             input
         | _ -> None
 
-    let cancelCalls transaction contentLimits sessionId now (revision: int64 option) =
+    let settleCancelledCalls transaction contentLimits sessionId now =
         execute
             transaction
-            "UPDATE calls SET cancelled = 1 WHERE session_id = @session AND (@revision IS NULL OR work_revision = @revision);"
-            [ "@session", box (SessionId.toText sessionId)
-              "@revision", revision |> Option.map box |> Option.defaultValue (box DBNull.Value) ]
-        |> ignore
-
-        execute
-            transaction
-            "UPDATE deferred_results SET state = 'cancelled', payload = NULL WHERE call_id IN (SELECT id FROM calls WHERE session_id = @session AND cancelled = 1) AND state = 'pending';"
+            "UPDATE entries SET useful = 0, retired = CASE WHEN kind IN ('result', 'presentation') THEN retired ELSE 1 END WHERE session_id = @session AND consumed_by IS NULL AND json_extract(metadata, '$.parent') IN (SELECT id FROM calls WHERE cancelled = 1);"
             [ "@session", box (SessionId.toText sessionId) ]
         |> ignore
-
-        execute
-            transaction
-            "DELETE FROM record_content WHERE record_kind = 'deferred' AND record_id IN (SELECT call_id FROM deferred_results WHERE session_id = @session AND state = 'cancelled');"
-            [ "@session", box (SessionId.toText sessionId) ]
-        |> ignore
-
-        execute
-            transaction
-            "UPDATE inputs SET useful = 0, retired = CASE WHEN kind IN ('result', 'pending', 'presentation') THEN retired ELSE 1 END WHERE session_id = @session AND consumed_by IS NULL AND json_extract(metadata, '$.parent') IN (SELECT id FROM calls WHERE cancelled = 1);"
-            [ "@session", box (SessionId.toText sessionId) ]
-        |> ignore
-
-        let requests =
-            query
-                transaction
-                "SELECT a.payload FROM attempts a JOIN calls c ON c.id = a.call_id WHERE c.session_id = @session AND c.cancelled = 1 AND c.kind = 'model' AND c.state <> 'settled' AND a.purpose IS NOT NULL;"
-                [ "@session", box (SessionId.toText sessionId) ]
-                (fun reader -> decodeAttempt transaction (reader.GetFieldValue<byte[]> 0))
-            |> List.choose _.request
-
-        for request in requests do
-            for input in request.inputs do
-                execute
-                    transaction
-                    "UPDATE inputs SET useful = 0 WHERE id = @id AND consumed_by IS NULL;"
-                    [ "@id", box (InputId.toText input) ]
-                |> ignore
 
         let unstarted =
             query
                 transaction
-                "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled = 1 AND state IN ('admitted', 'blocked');"
+                "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled <> 0 AND state IN ('admitted', 'blocked');"
                 [ "@session", box (SessionId.toText sessionId) ]
                 (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
 
         for call, state in unstarted do
             if state = "admitted" then
-                let number =
-                    scalar
-                        transaction
-                        "SELECT COALESCE(MAX(number), 0) + 1 FROM attempts WHERE call_id = @id;"
-                        [ "@id", box (CallId.toText call.id) ]
-                    |> unbox<int64>
-
-                let attempt =
-                    { id =
-                        AttemptId.derive [ CallId.toText call.id; string (number: int64) ]
-                        |> Database.require
-                      call = call.id
-                      number = number
+                let observation =
+                    { id = call.id
                       position = nextPosition transaction
-                      kind = AttemptKind.Execute
-                      startedAt = now
+
+                      startedAt = None
                       completedAt = Some now
                       request = None
                       usage = ModelUsage.unknown
@@ -1099,16 +913,15 @@ module internal StoreRecords =
 
                 execute
                     transaction
-                    "INSERT INTO attempts(id, call_id, number, position, completed, metadata, payload) VALUES (@id, @call, @number, @position, 1, @metadata, @payload);"
-                    [ "@id", box (AttemptId.toText attempt.id)
+                    "INSERT INTO observations(id, position, completed, metadata, payload) VALUES (@id, @position, 1, @metadata, @payload);"
+                    [ "@id", box (CallId.toText observation.id)
                       "@call", box (CallId.toText call.id)
-                      "@number", box number
-                      "@position", box attempt.position
-                      "@metadata", attemptMetadata transaction attempt
-                      "@payload", encodeAttempt transaction attempt ]
+                      "@position", box observation.position
+                      "@metadata", observationMetadata transaction observation
+                      "@payload", encodeObservation transaction observation ]
                 |> ignore
 
-                recordAttemptEvidence transaction attempt
+                recordObservationEvidence transaction observation
 
             if state <> "blocked" || call.target = CallTarget.Model then
                 execute
@@ -1120,7 +933,7 @@ module internal StoreRecords =
         let unpaired =
             query
                 transaction
-                "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled = 1 AND kind = 'tool' AND initial_result = 0;"
+                "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled <> 0 AND kind = 'tool' AND initial_result = 0;"
                 [ "@session", box (SessionId.toText sessionId) ]
                 (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
 
@@ -1131,8 +944,8 @@ module internal StoreRecords =
                     if state = "settled" then
                         InputKind.ToolResult providerCallId, "Cancelled before dispatch."
                     else
-                        InputKind.PendingResult providerCallId,
-                        "Task cancelled. Existing effects remain subject to observation or reconciliation."
+                        InputKind.ToolResult providerCallId,
+                        "Execution was interrupted. Existing effects remain unknown until observed; no automatic replay will occur."
 
                 derivedInput
                     transaction
@@ -1150,10 +963,20 @@ module internal StoreRecords =
                 |> ignore
             | _ -> ()
 
+    let cancelCalls transaction contentLimits sessionId now (revision: int64 option) =
+        execute
+            transaction
+            "UPDATE calls SET cancelled = 1 WHERE session_id = @session AND (@revision IS NULL OR goal_revision = @revision);"
+            [ "@session", box (SessionId.toText sessionId)
+              "@revision", revision |> Option.map box |> Option.defaultValue (box DBNull.Value) ]
+        |> ignore
+
+        settleCancelledCalls transaction contentLimits sessionId now
+
     let cancelSessionWork transaction contentLimits sessionId now =
         execute
             transaction
-            "UPDATE inputs SET retired = CASE WHEN @ended = 0 AND kind IN ('result', 'pending', 'presentation') THEN retired ELSE 1 END, useful = 0 WHERE session_id = @session AND consumed_by IS NULL;"
+            "UPDATE entries SET retired = CASE WHEN @ended = 0 AND kind IN ('result', 'presentation', 'notice', 'message', 'context_only') THEN retired ELSE 1 END, useful = CASE WHEN @ended = 0 AND kind = 'message' THEN useful ELSE 0 END WHERE session_id = @session AND consumed_by IS NULL;"
             [ "@session", box (SessionId.toText sessionId)
               "@ended",
               box (

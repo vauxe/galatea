@@ -28,10 +28,55 @@ let tests =
                             use store = Store.openDirectory (Path.Combine(source, "store")) |> ok
                             ()
 
+                        let evidence = Path.Combine(source, "store", "shell-sessions", "lost-command")
+                        Directory.CreateDirectory evidence |> ignore
+
+                        ShellWorkerStore.writeState
+                            evidence
+                            { ShellWorkerStore.initialState () with
+                                status = "lost"
+                                ownershipComplete = false
+                                capturedBytes = 5L }
+
+                        File.WriteAllText(Path.Combine(evidence, "unread-output.txt"), "bytes")
                         let archive = Path.Combine(root, "archive")
+
+                        do
+                            use writer =
+                                new FileStream(
+                                    Path.Combine(evidence, "worker.lock"),
+                                    FileMode.OpenOrCreate,
+                                    FileAccess.ReadWrite,
+                                    FileShare.None
+                                )
+
+                            Expect.isError
+                                (Maintenance.backup source archive)
+                                "live evidence writer prevents inconsistent snapshot"
+
+                            writer.Flush()
+
                         Maintenance.backup source archive |> ok
                         let target = Path.Combine(root, "target")
                         Maintenance.restore target archive |> ok
+
+                        Expect.equal
+                            (File.ReadAllText(
+                                Path.Combine(
+                                    target,
+                                    "store",
+                                    "evidence",
+                                    "shell-sessions",
+                                    "lost-command",
+                                    "unread-output.txt"
+                                )
+                            ))
+                            "bytes"
+                            "unread evidence survives restore"
+
+                        Expect.isFalse
+                            (Directory.Exists(Path.Combine(target, "store", "shell-sessions")))
+                            "restored evidence cannot become a live shell handle"
 
                         Expect.equal
                             (Config.load target |> ok).model.kind

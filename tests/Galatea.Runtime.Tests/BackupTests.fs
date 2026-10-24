@@ -68,11 +68,10 @@ let private temporary action =
 let private settings notifications =
     { context = ContextPolicy.defaults
       contentLimits = limits
-      compactionModel = None
+
       model =
         fun _ ->
-            { adapter = "model"
-              turn =
+            { turn =
                 fun _ _ _ ->
                     notifications ()
 
@@ -87,12 +86,12 @@ let private settings notifications =
       tools = []
       toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "instructions"
-      presentation = fun _ -> None
+
       notify = ignore
       clock = fun () -> Instant 10L
-      attemptTimeout = TimeSpan.FromSeconds 3.
+      operationTimeout = TimeSpan.FromSeconds 3.
       inlineResultBytes = 4096L
-      resultWindow = TimeSpan.Zero
+
       limits = ExecutionLimits.defaults }
 
 let tests =
@@ -105,13 +104,7 @@ let tests =
                     temporary (fun root notes store receipt reference ->
                         let originalEpoch = store.PresentationEpoch receipt.session |> ok |> Option.get
 
-                        store.RecordPresentation(
-                            limits,
-                            receipt.session,
-                            originalEpoch,
-                            Some(body "Original notes presentation")
-                        )
-                        |> ok
+                        store.RecordPresentation(limits, receipt.session, originalEpoch) |> ok
 
                         let archive = Path.Combine(root, "backup")
                         Backup.create store notes archive |> ok
@@ -150,13 +143,7 @@ let tests =
                             originalEpoch
                             "restore starts a new presentation even before another summary"
 
-                        restored.RecordPresentation(
-                            limits,
-                            receipt.session,
-                            restoredEpoch,
-                            Some(body "Restored notes presentation")
-                        )
-                        |> ok
+                        restored.RecordPresentation(limits, receipt.session, restoredEpoch) |> ok
 
                         Expect.isNone
                             (restored.PresentationEpoch receipt.session |> ok)
@@ -167,12 +154,7 @@ let tests =
                             |> ok
                             |> List.filter (fun input -> input.kind = InputKind.Presentation)
 
-                        Expect.equal ready.Length 1 "old unconsumed presentation is retired"
-
-                        Expect.equal
-                            (Content.preview ready.Head.content)
-                            "Restored notes presentation"
-                            "new location can be presented"
+                        Expect.isEmpty ready "restoration does not inject note files into context"
 
                         let mutable invoked = false
                         let execution = Execution(restored, settings (fun () -> invoked <- true))
@@ -184,7 +166,7 @@ let tests =
                         Expect.isTrue
                             (restored.PendingInputs receipt.session
                              |> ok
-                             |> List.exists (fun input -> input.id = receipt.input))
+                             |> List.exists (fun input -> input.id = receipt.entry))
                             "pending input survives unchanged")
                 testCase "restored unknown tool work can be observed but never blindly replayed"
                 <| fun () ->
@@ -224,7 +206,7 @@ let tests =
                               envelopes = []
                               inputs = inputs |> List.map _.id }
 
-                        let _, model = store.ClaimTurn(request, "model", Instant 1L) |> ok
+                        let _, model = store.BeginModelStep(request, Instant 1L) |> ok
 
                         let tool =
                             { providerCallId = "external"
@@ -239,32 +221,25 @@ let tests =
                               usage = ModelUsage.unknown }
 
                         let _, calls, _ =
-                            store.CommitTurn(
-                                limits,
-                                model.id,
-                                response,
-                                (fun _ _ -> Ok("tool", ReplayPolicy.AtMostOnce, None)),
-                                Instant 2L
-                            )
+                            store.CommitTurn(limits, model.id, response, (fun _ _ -> Ok(None)), Instant 2L)
                             |> ok
 
-                        store.ClaimCall(limits, calls.Head.id, Instant 3L) |> ok |> ignore
+                        store.StartTool(calls.Head.id, Instant 3L) |> ok |> ignore
                         let archive = Path.Combine(root, "backup")
                         Backup.create store notes archive |> ok
                         let destination = Path.Combine(root, "restored")
                         Backup.restore limits archive destination |> ok
                         use restored = Store.openDirectory (Path.Combine(destination, "store")) |> ok
-                        let mutable reconciled = false
+                        let mutable executed = false
 
                         let adapter =
                             { declaration = declaration
                               isAvailable = fun _ -> true
-                              bind = ToolAdapter.binding ("tool") ReplayPolicy.AtMostOnce (fun _ _ -> Ok None)
-                              execute = fun _ _ _ -> failwith "unexpected execution"
-                              reconcile =
-                                Some(fun _ _ _ ->
-                                    reconciled <- true
-                                    Task.FromResult(CallOutcome.Indeterminate(Problem.create (body "unknown")))) }
+                              resourceKey = (fun _ _ -> Ok None)
+                              execute =
+                                fun _ _ _ ->
+                                    executed <- true
+                                    Task.FromResult(CallOutcome.Indeterminate(Problem.create (body "unknown"))) }
 
                         let execution =
                             Execution(
@@ -281,7 +256,7 @@ let tests =
                             "blocked"
                             "interrupted external work remains unknown"
 
-                        Expect.isTrue reconciled "pause permits observing an existing effect")
+                        Expect.isFalse executed "restart does not execute an interrupted operation")
                 testCase "corrupt bytes and existing destinations fail without publishing partial data"
                 <| fun () ->
                     temporary (fun root notes store _ _ ->

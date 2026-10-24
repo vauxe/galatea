@@ -102,7 +102,7 @@ let tests =
                             )
                             |> ok
 
-                        Expect.equal duplicate.input receipt.input "restart preserves receipt"
+                        Expect.equal duplicate.entry receipt.entry "restart preserves receipt"
 
                         Expect.equal
                             (reopened.ReadContent(reference, 0L, 100, 100) |> ok |> Utf8.decode)

@@ -37,11 +37,11 @@ let private native =
 
 let private call = ToolRequest.ofNative native
 
-let private checker write policy execute =
+let private checker write execute =
     { declaration = ToolContracts.declaration "verify" "Configured checker" "{}"
       isAvailable = fun session -> not write || ToolAdapter.writable session.binding
-      bind = ToolAdapter.binding "checker:v1" policy (fun _ _ -> Ok(Some "fixture"))
-      reconcile = None
+      resourceKey = (fun _ _ -> Ok(Some "fixture"))
+
       execute = execute }
 
 let private fixture action =
@@ -50,7 +50,6 @@ let private fixture action =
 
     try
         use store = Store.openDirectory root |> ok
-        store.ConfigureChecks(set [ "tests" ])
 
         let binding =
             { model = "test"
@@ -78,8 +77,8 @@ let private fixture action =
             { session = admitted.session
               binding = binding
               callId = CallId.derive [ "check-fixture" ] |> ok
-              attemptId = AttemptId.derive [ "check-attempt" ] |> ok
-              kind = AttemptKind.Execute
+
+
               deadline = Instant Int64.MaxValue
               stream = ignore
               observeUsage = ignore }
@@ -91,7 +90,7 @@ let private fixture action =
 
 let private decodeResult =
     function
-    | CallOutcome.Returned(ToolOutput.Check report) -> report
+    | CallOutcome.Returned(ToolOutput.Content body) -> body
     | outcome -> failtestf "Expected returned check content, got %A" outcome
 
 let private result tool context =
@@ -128,137 +127,47 @@ let tests =
                             "invalid check refused" ]
           testList
               "integration"
-              [ testCase "operator check recovery crosses the wire and admission boundary with typed evidence"
+              [ testCase "configured checks select their resource and refuse argument replacement"
                 <| fun () ->
                     fixture (fun store _ context ->
-                        let inputs = store.PendingInputs context.session |> ok
+                        let firstCheck = checker false (fun _ _ _ -> failtest "binding does not execute")
 
-                        let request: TurnRequest =
-                            { session = context.session
-                              purpose = ModelPurpose.Respond
-                              binding = context.binding
-                              prefix = body "instructions"
-                              prefixDigest = "prefix"
-                              tools = [ ToolContracts.declaration "check" "Run a check" "{}" ]
-                              conversation = Transcript.appendInputs [] inputs
-                              envelopes = []
-                              inputs = inputs |> List.map _.id }
-
-                        let bind =
-                            ToolAdapter.binding "checker" ReplayPolicy.AtMostOnce (fun _ _ -> Ok None)
-
-                        let _, model = store.ClaimTurn(request, "model", Instant 1L) |> ok
-
-                        let response: TurnResponse =
-                            { items =
-                                [ ModelItem.ToolCall
-                                      { name = "check"
-                                        providerCallId = "check"
-                                        arguments = text """{"name":"tests"}""" } ]
-                              envelope = None
-                              visibleReasoning = None
-                              stopReason = StopReason.ToolUse
-                              usage = ModelUsage.unknown }
-
-                        let _, calls, _ =
-                            store.CommitTurn(limits, model.id, response, bind, Instant 2L) |> ok
-
-                        let call = List.exactlyOne calls
-                        store.ClaimCall(limits, call.id, Instant 3L) |> ok |> ignore
-                        store.AbandonRunning(limits, Instant 4L) |> ok |> ignore
-
-                        let resolve requirement =
-                            let check: CheckResultRequest =
-                                { requirement = requirement
-                                  verdict = "pass"
-                                  details = "Observed passing tests." }
-
-                            let wire =
-                                Request.Control(
-                                    "resolution",
-                                    ControlRequest.Resolve(CallId.toText call.id, Resolution.Check check)
-                                )
-                                |> ClientProtocol.encode
-
-                            match Protocol.decode 4096 wire |> ok with
-                            | Request.Control(id, request) -> ClientControl.admit limits store Ok id request
-                            | _ -> failtest "Expected a typed control"
-
-                        Expect.isError (resolve "other") "mismatched evidence is refused"
-                        Expect.equal (store.CallState call.id |> ok) "blocked" "refusal rolls back recovery"
-                        let accepted = resolve "tests" |> ok
-                        let duplicate = resolve "tests" |> ok
-                        Expect.equal duplicate.input accepted.input "redelivery retains the receipt"
-                        Expect.isTrue duplicate.duplicate "redelivery does not add evidence"
-
-                        let evidence = store.LatestChecks context.session |> ok |> List.exactlyOne
-                        Expect.equal evidence.verdict CheckVerdict.Pass "typed check evidence is recorded"
-                        Expect.equal (store.CallState call.id |> ok) "settled" "recovery completes the blocked Call")
-
-                testCase "selection freezes each checker policy and refuses argument replacement"
-                <| fun () ->
-                    fixture (fun store _ context ->
-                        let repeatable =
-                            checker false ReplayPolicy.Repeatable (fun _ _ _ -> failtest "binding does not execute")
-
-                        let oneShot =
-                            { repeatable with
+                        let otherCheck =
+                            { firstCheck with
                                 declaration = ToolContracts.declaration "publish-test" "test" "{}"
-                                bind =
-                                    ToolAdapter.binding "other" ReplayPolicy.AtMostOnce (fun _ _ ->
-                                        Ok(Some "other-resource")) }
+                                resourceKey = (fun _ _ -> Ok(Some "other-resource")) }
 
                         let config =
                             configuration
                             |> Map.add "other" (CheckConfiguration.Tool("publish-test", text "{}"))
 
-                        let tool = CheckTool.create None None limits store [ repeatable; oneShot ] config
-                        let _, policy, key = tool.bind context.callId call |> ok
+                        let tool = CheckTool.create None None limits store [ firstCheck; otherCheck ] config
+                        let key = tool.resourceKey context.callId call |> ok
 
-                        Expect.equal
-                            (policy, key)
-                            (ReplayPolicy.Repeatable, Some "fixture")
-                            "selected policy and resource"
+                        Expect.equal key (Some "fixture") "selected resource"
 
-                        let _, policy, key =
-                            tool.bind
+                        let key =
+                            tool.resourceKey
                                 context.callId
                                 { call with
                                     arguments = text """{"name":"other"}""" }
                             |> ok
 
-                        Expect.equal
-                            (policy, key)
-                            (ReplayPolicy.AtMostOnce, Some "other-resource")
-                            "other check has independent conditions"
+                        Expect.equal key (Some "other-resource") "other check has independent conditions"
 
                         Expect.isError
-                            (tool.bind
+                            (tool.resourceKey
                                 context.callId
                                 { call with
                                     arguments = text """{"name":"tests","arguments":{}}""" })
                             "caller cannot alter configured command"
 
                         Expect.isError
-                            (tool.bind
+                            (tool.resourceKey
                                 context.callId
                                 { call with
                                     arguments = text """{"name":"missing"}""" })
-                            "unknown requirement refused"
-
-                        let changed =
-                            CheckTool.create
-                                None
-                                None
-                                limits
-                                store
-                                [ repeatable ]
-                                (configuration |> Map.add "tests" (CheckConfiguration.Tool("verify", text "{}")))
-
-                        Expect.notEqual
-                            (changed.bind context.callId call)
-                            (tool.bind context.callId call)
-                            "configuration change invalidates old binding")
+                            "unknown requirement refused")
                 testCase "invalid missing and ambiguous receipts remain unknown"
                 <| fun () ->
                     fixture (fun store _ context ->
@@ -275,27 +184,13 @@ let tests =
                               Some multiple
                               Some(body """{"verdict":"pass","verdict":"fail"}""") ] do
                             let adapter =
-                                checker false ReplayPolicy.Repeatable (fun _ _ _ ->
+                                checker false (fun _ _ _ ->
                                     Task.FromResult(CallOutcome.Returned(ToolOutput.Content returned)))
 
-                            let report =
+                            let observed =
                                 result (CheckTool.create None None limits store [ adapter ] configuration) context
 
-                            Expect.equal report.verdict CheckVerdict.Unknown "no invented pass")
-                testCase "equivalent MCP text and structured receipts describe one observation"
-                <| fun () ->
-                    fixture (fun store _ context ->
-                        let parts = AgentContent.parts (receipt "pass")
-                        let returned = AgentContent.tryCreate limits (parts @ parts) |> ok
-
-                        let adapter =
-                            checker false ReplayPolicy.Repeatable (fun _ _ _ ->
-                                Task.FromResult(CallOutcome.Returned(ToolOutput.Content(Some returned))))
-
-                        let report =
-                            result (CheckTool.create None None limits store [ adapter ] configuration) context
-
-                        Expect.equal report.verdict CheckVerdict.Pass "equivalent representations are unambiguous")
+                            Expect.equal observed returned "configured aliases preserve the underlying observation")
                 testCase "large check details retain exact bytes and referenced evidence"
                 <| fun () ->
                     fixture (fun store _ context ->
@@ -314,28 +209,25 @@ let tests =
                             |> ok
 
                         let adapter =
-                            checker false ReplayPolicy.Repeatable (fun _ _ _ ->
+                            checker false (fun _ _ _ ->
                                 Task.FromResult(CallOutcome.Returned(ToolOutput.Content(Some returned))))
 
                         let report =
                             result (CheckTool.create None None limits store [ adapter ] configuration) context
 
-                        Expect.equal report.verdict CheckVerdict.Pass "large details do not erase a valid check"
 
                         Expect.isTrue
-                            (AgentContent.references report.details |> List.contains reference)
+                            (AgentContent.references report.Value |> List.contains reference)
                             "original evidence remains protected by the receipt"
 
                         Expect.equal
-                            report.details
+                            report.Value
                             returned
                             "the adapter preserves exact details for Runtime presentation")
                 testCase "a check cannot bypass current or admitted tool and write authority"
                 <| fun () ->
                     fixture (fun store source context ->
-                        let adapter =
-                            checker true ReplayPolicy.AtMostOnce (fun _ _ _ ->
-                                failtest "unauthorized checker executed")
+                        let adapter = checker true (fun _ _ _ -> failtest "unauthorized checker executed")
 
                         let tool = CheckTool.create None None limits store [ adapter ] configuration
 
@@ -370,46 +262,14 @@ let tests =
 
                         match outcome with
                         | CallOutcome.Refused _ -> ()
-                        | _ -> failtest "current authority ignored")
-                testCase "reconciliation preserves the original check identity and does not repeat execution"
-                <| fun () ->
-                    fixture (fun store _ context ->
-                        let adapter =
-                            { checker false ReplayPolicy.AtMostOnce (fun _ _ _ -> failtest "action executed again") with
-                                reconcile =
-                                    Some(fun actual request _ ->
-                                        Expect.equal actual.callId context.callId "same action identity"
-                                        Expect.equal request.name "verify" "selected checker"
-
-                                        Expect.equal
-                                            request.arguments
-                                            (text """{"suite":"fixed"}""")
-                                            "same configured arguments"
-
-                                        Task.FromResult(
-                                            CallOutcome.Returned(ToolOutput.Content(Some(receipt "pass")))
-                                        )) }
-
-                        let tool = CheckTool.create None None limits store [ adapter ] configuration
-                        let reconcile = tool.reconcile |> Option.get
-
-                        let result =
-                            reconcile
-                                { context with
-                                    kind = AttemptKind.Reconcile }
-                                call
-                                CancellationToken.None
-                            |> fun task -> task.GetAwaiter().GetResult()
-                            |> decodeResult
-
-                        Expect.equal result.verdict CheckVerdict.Pass "confirmed result") ]
+                        | _ -> failtest "current authority ignored") ]
           testList
               "e2e"
               [ testCase "a native check commits its exact evidence and returns to the model"
                 <| fun () ->
                     fixture (fun store _ context ->
                         let adapter =
-                            checker false ReplayPolicy.Repeatable (fun actual request _ ->
+                            checker false (fun actual request _ ->
                                 Expect.equal request.arguments (text """{"suite":"fixed"}""") "fixed arguments"
 
                                 Expect.isTrue
@@ -425,8 +285,7 @@ let tests =
                         let mutable turns = 0
 
                         let model =
-                            { adapter = "test"
-                              turn =
+                            { turn =
                                 fun _ request _ ->
                                     turns <- turns + 1
 
@@ -470,16 +329,16 @@ let tests =
                                 { context = ContextPolicy.defaults
                                   contentLimits = limits
                                   model = fun _ -> model
-                                  compactionModel = None
+
                                   tools = [ tool; adapter ]
                                   toolPublication = ToolContracts.publication
                                   prefix = fun _ -> body "instructions"
-                                  presentation = fun _ -> None
+
                                   notify = ignore
                                   clock = fun () -> Instant 1000L
-                                  attemptTimeout = TimeSpan.FromSeconds 3.
+                                  operationTimeout = TimeSpan.FromSeconds 3.
                                   inlineResultBytes = 4096L
-                                  resultWindow = TimeSpan.Zero
+
                                   limits = ExecutionLimits.defaults }
                             )
 
@@ -492,6 +351,12 @@ let tests =
                             |> List.map fst
                             |> List.find (fun recorded -> recorded.target = CallTarget.nativeTool native)
 
-                        let evidence = store.LatestChecks context.session |> ok |> List.exactlyOne
-                        Expect.equal evidence.call recorded.id "evidence belongs to the committed check"
-                        Expect.equal evidence.verdict CheckVerdict.Pass "the checker records its verdict") ] ]
+                        let saved =
+                            store.Observations()
+                            |> ok
+                            |> List.find (fun observation -> observation.id = recorded.id)
+
+                        match saved.outcome with
+                        | Some(CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content(Some body)))) ->
+                            Expect.equal body (receipt "pass") "ordinary stored content retains the check receipt"
+                        | other -> failtestf "Missing check content: %A" other) ] ]

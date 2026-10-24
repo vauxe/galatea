@@ -9,18 +9,18 @@ open Galatea.Core
 type StoreFailure(cause: exn) =
     inherit Exception("Store operation failed: " + cause.Message, cause)
 
-type MessageReceipt =
-    { input: InputId
+type EntryReceipt =
+    { entry: EntryId
       session: SessionId
       position: int64
       duplicate: bool }
 
-module MessageReceipt =
+module EntryReceipt =
     let internal duplicateIn transaction inputId meaning expectedSession mismatch =
         StoreRecords.query
             transaction
-            "SELECT session_id, position, meaning_digest FROM inputs WHERE id = @id;"
-            [ "@id", box (InputId.toText inputId) ]
+            "SELECT session_id, position, meaning_digest FROM entries WHERE id = @id;"
+            [ "@id", box (EntryId.toText inputId) ]
             (fun reader ->
                 let session = SessionId.tryParse (reader.GetString 0) |> Database.require
 
@@ -30,7 +30,7 @@ module MessageReceipt =
                 then
                     Dispatch.reject mismatch
 
-                { input = inputId
+                { entry = inputId
                   session = session
                   position = reader.GetInt64 1
                   duplicate = true })
@@ -46,6 +46,7 @@ type MessageAdmission =
 type Store internal (connection: SqliteConnection, ownership: FileStream) =
     let gate = obj ()
     let changed = Event<unit>()
+    let mutable stopping = false
 
     let contentGate = obj ()
 
@@ -53,11 +54,37 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
         None
 
     let mutable executionLimits = ExecutionLimits.defaults
-    let mutable checks = Set.empty
     let mutable childReportCursor = 0L, 0L
 
     let mutable contentFiles: System.Collections.Generic.IEnumerator<string> option =
         None
+
+    let startupPosition =
+        use command = connection.CreateCommand()
+        command.CommandText <- "SELECT next_position FROM metadata WHERE id = 1;"
+        command.ExecuteScalar() :?> int64
+
+    // Capture only unfinished work that predates this store owner.
+    let mutable startupRoots =
+        use snapshot = connection.BeginTransaction(deferred = true)
+
+        StoreRecords.unfinishedRootsIn
+            { connection = connection
+              transaction = snapshot
+              limits = executionLimits
+              stopping = false }
+
+    /// Close admission for this host. Observation and cleanup writes remain available.
+    member _.StopAdmission() = lock gate (fun () -> stopping <- true)
+
+    member _.IsStopping = lock gate (fun () -> stopping)
+
+    member internal _.StartupPosition = startupPosition
+
+    member internal _.StartupRoots = lock gate (fun () -> startupRoots)
+
+    member internal _.CompleteStartupRecovery() =
+        lock gate (fun () -> startupRoots <- [])
 
     member internal _.Changed = changed.Publish
 
@@ -111,8 +138,8 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
                     body
                         { connection = connection
                           transaction = transaction
-                          checks = checks
-                          limits = executionLimits }
+                          limits = executionLimits
+                          stopping = stopping }
 
                 transaction.Commit()
 
@@ -138,7 +165,6 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
         if
             value.maxRunningCalls < 1
             || value.maxProviderTurns < 1
-            || value.maxAttempts < 1
             || value.maxPendingInputs < 1
             || value.maxRootSessions < 1
             || value.maxSubagents < 1
@@ -149,15 +175,6 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
             invalidArg "value" "Execution limits must be positive."
 
         executionLimits <- value
-
-    member _.ConfigureChecks(names: Set<string>) =
-        if
-            names
-            |> Set.exists (fun name -> String.IsNullOrWhiteSpace name || name.Length > 256)
-        then
-            invalidArg "names" "Check names must be nonempty and bounded."
-
-        lock gate (fun () -> checks <- names)
 
     interface IDisposable with
         member _.Dispose() =
@@ -170,8 +187,8 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
                     ownership.Dispose()))
 
 module Store =
-    /// Observe a Call owner's effective end state without acquiring executor ownership.
-    let callOwnerEnded directory callId : Result<bool, string> =
+    /// Observe persistent cancellation without acquiring executor ownership.
+    let callOwnerStopped directory callId : Result<bool, string> =
         try
             use connection =
                 new SqliteConnection(
@@ -190,19 +207,23 @@ module Store =
             let transaction =
                 { connection = connection
                   transaction = snapshot
-                  checks = Set.empty
-                  limits = ExecutionLimits.defaults }
+                  limits = ExecutionLimits.defaults
+                  stopping = false }
 
-            let owner =
+            let owner, position, cancelled =
                 StoreRecords.query
                     transaction
-                    "SELECT session_id FROM calls WHERE id = @id;"
+                    "SELECT session_id, position, cancelled FROM calls WHERE id = @id;"
                     [ "@id", box (CallId.toText callId) ]
-                    (fun reader -> SessionId.tryParse (reader.GetString 0) |> Database.require)
+                    (fun reader ->
+                        (SessionId.tryParse (reader.GetString 0) |> Database.require),
+                        reader.GetInt64 1,
+                        reader.GetInt64 2 <> 0L)
                 |> List.tryHead
                 |> Option.defaultWith (fun () -> invalidOp "Call owner is unavailable: Call not found.")
 
-            Ok((StoreRecords.dispatchControlsIn transaction owner).ended)
+            let controls = StoreRecords.dispatchControlsIn transaction owner
+            Ok(controls.ended || cancelled || position < controls.cancelPosition)
         with failure ->
             Error failure.Message
 

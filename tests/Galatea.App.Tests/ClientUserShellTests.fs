@@ -147,7 +147,7 @@ let tests =
               let request =
                   effects
                   |> List.pick (function
-                      | ClientEffect.Send(RecallRequest(id, _)) -> Some id
+                      | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
                       | _ -> None)
 
               let entries =
@@ -163,8 +163,7 @@ let tests =
               let loaded, _ =
                   ClientState.update
                       (ClientEvent.Received(
-                          Notification.Query(
-                              "recall",
+                          HistoryResponseFixtures.notification (
                               request,
                               ClientJson.objectValue [ "entries", JsonSerializer.SerializeToElement entries ]
                           )

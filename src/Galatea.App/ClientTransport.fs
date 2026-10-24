@@ -14,6 +14,7 @@ open Galatea.Core
 type internal ClientHandlers =
     { request: Request -> CancellationToken -> Notification
       failed: exn -> unit
+      waitForCompletion: string list -> CancellationToken -> Task<Result<unit, string>>
       snapshots: unit -> Notification list }
 
 module internal ClientHandlers =
@@ -31,9 +32,10 @@ module internal ClientHandlers =
 type internal ClientTransport =
     inherit IDisposable
     abstract Instance: string
+    abstract Mode: HostMode
     abstract PublicationGate: obj
     abstract Publish: Notification -> unit
-    abstract Run: ClientHandlers * (unit -> bool) option * CancellationToken -> Task<unit>
+    abstract Run: ClientHandlers * CancellationToken -> Task<unit>
     abstract Complete: unit -> Task<unit>
 
 module internal NotificationLine =
@@ -47,7 +49,12 @@ module internal NotificationLine =
         else
             let id =
                 match notification with
-                | Notification.Query(_, id, _)
+                | Notification.Workspace(id, _)
+                | Notification.Settings(id, _)
+                | Notification.History(id, _)
+                | Notification.Sessions(id, _)
+                | Notification.Capabilities(id, _)
+                | Notification.Renamed(id, _)
                 | Notification.Accepted(id, _, _, _) -> Some id
                 | _ -> None
 

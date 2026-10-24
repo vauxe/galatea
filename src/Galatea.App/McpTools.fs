@@ -159,40 +159,79 @@ module McpTools =
     // One live client per mount. When its transport has closed, the next call connects again and repeats the
     // initialize handshake. The catalog discovered at startup stays frozen, as for an expired HTTP session.
     type private Connection(options: McpMountOptions, connect: unit -> McpClient, first: McpClient) =
+        let own (client: McpClient) =
+            let release = lazy (client.dispose ())
+
+            { client with
+                dispose = fun () -> release.Value }
+
         let gate = new SemaphoreSlim(1, 1)
-        let mutable current = first
-        let mutable closed = false
+        let mutable current = own first
+        let mutable closed = 0
+
+        let cleanup =
+            lazy
+                (let failures = ResizeArray<exn>()
+
+                 let dispose client =
+                     try
+                         client.dispose ()
+                     with failure ->
+                         failures.Add failure
+
+                 let before = Volatile.Read(&current)
+                 // Interrupt a replacement handshake before waiting for its gate.
+                 dispose before
+                 gate.Wait()
+
+                 try
+                     if not (obj.ReferenceEquals(before, current)) then
+                         dispose current
+                 finally
+                     gate.Release() |> ignore
+
+                 if failures.Count > 0 then
+                     raise (AggregateException(failures)))
+
+        let requireOpen () =
+            if Volatile.Read(&closed) <> 0 then
+                raise (ObjectDisposedException "MCP mount")
 
         member _.Client(cancellation: CancellationToken) =
             task {
-                if not (current.isClosed ()) then
-                    return current
+                cancellation.ThrowIfCancellationRequested()
+                requireOpen ()
+
+                if not ((Volatile.Read(&current)).isClosed ()) then
+                    return Volatile.Read(&current)
                 else
                     do! gate.WaitAsync cancellation
 
                     try
-                        if closed then
-                            raise (ObjectDisposedException "MCP mount")
+                        requireOpen ()
 
                         if current.isClosed () then
-                            let next = connect ()
-                            do! McpDiscovery.initialize options.discoveryTimeout next
-                            current <- next
+                            current.dispose ()
+                            cancellation.ThrowIfCancellationRequested()
+                            requireOpen ()
+                            let next = connect () |> own
+                            Volatile.Write(&current, next)
+                            // Publishing before initialize gives Close ownership of the new client.
+                            if Volatile.Read(&closed) <> 0 then
+                                next.dispose ()
+                                requireOpen ()
 
+                            do! McpDiscovery.initialize options.discoveryTimeout next cancellation
+
+                        requireOpen ()
                         return current
                     finally
                         gate.Release() |> ignore
             }
 
         member _.Close() =
-            gate.Wait()
-
-            try
-                if not closed then
-                    closed <- true
-                    current.dispose ()
-            finally
-                gate.Release() |> ignore
+            Interlocked.Exchange(&closed, 1) |> ignore
+            cleanup.Value
 
     let private handler
         (limits: ContentLimits)
@@ -211,17 +250,8 @@ module McpTools =
 
         { declaration = definition
           isAvailable = available
-          bind =
-            ToolAdapter.binding
-                (ToolContracts.fingerprint (
-                    "mcp-root-service"
-                    :: definition.contractKey
-                    :: declaration.serverName
-                    :: mountIdentity options
-                ))
-                ReplayPolicy.AtMostOnce
-                (fun _ _ -> Ok None)
-          reconcile = None
+          resourceKey = (fun _ _ -> Ok None)
+
           execute =
             fun _ call cancellation ->
                 task {
@@ -243,6 +273,8 @@ module McpTools =
                                     {| name = declaration.serverName
                                        arguments = arguments |}
                                     cancellation
+
+                            cancellation.ThrowIfCancellationRequested()
 
                             match resultParts limits.maxReferencedBytes response with
                             | Error reason -> return CallOutcome.Indeterminate(diagnostic limits reason)
@@ -303,10 +335,18 @@ module McpTools =
                             return CallOutcome.Refused(diagnostic limits failure.Message)
                 } }
 
-    let internal mountClient limits store workspaceWritable (options: McpMountOptions) (connect: unit -> McpClient) =
+    let internal mountClient
+        limits
+        store
+        workspaceWritable
+        (options: McpMountOptions)
+        (connect: unit -> McpClient)
+        (cancellation: CancellationToken)
+        =
         task {
+            cancellation.ThrowIfCancellationRequested()
             let first = connect ()
-            let! declarations = McpDiscovery.discoverClient options.prefix options.discoveryTimeout first
+            let! declarations = McpDiscovery.discoverClient options.prefix options.discoveryTimeout first cancellation
             let connection = Connection(options, connect, first)
 
             return
@@ -332,11 +372,21 @@ module McpTools =
                     | McpAuth.File path ->
                         BoundedIO.readFile 16_384 "MCP credential file" path |> Utf8.decode |> _.Trim()))
 
-    let mount limits store workspaceWritable (options: McpMountOptions) : Task<Result<MountedTools, string>> =
+    let mount
+        limits
+        store
+        workspaceWritable
+        (options: McpMountOptions)
+        (cancellation: CancellationToken)
+        : Task<Result<MountedTools, string>> =
         task {
             try
-                let! mounted = mountClient limits store workspaceWritable options (connect options)
+                let! mounted = mountClient limits store workspaceWritable options (connect options) cancellation
                 return Ok mounted
-            with failure ->
-                return Error failure.Message
+            with
+            | :? OperationCanceledException as failure when
+                cancellation.IsCancellationRequested && failure.CancellationToken = cancellation
+                ->
+                return raise failure
+            | failure -> return Error failure.Message
         }

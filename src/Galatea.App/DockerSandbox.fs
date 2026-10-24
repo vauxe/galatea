@@ -50,8 +50,7 @@ type DockerSandboxBinding =
           nameValue: string
           workspaceValue: string
           runnerValue: DockerSandboxRunner
-          policyDigestValue: ContentDigest
-          fingerprintValue: string }
+          policyDigestValue: ContentDigest }
 
 module DockerSandbox =
 
@@ -295,7 +294,7 @@ module DockerSandbox =
                 Error DockerSandboxFailure.AgentDirectoryOverlap
             else
                 run runner cli "sbx version" [ "version" ]
-                |> Result.bind (fun version ->
+                |> Result.bind (fun _ ->
                     run runner cli "sbx ls --json" [ "ls"; "--json" ]
                     |> Result.bind sandboxRows
                     |> Result.bind (fun rows ->
@@ -312,16 +311,7 @@ module DockerSandbox =
                                   nameValue = config.name
                                   workspaceValue = workspace
                                   runnerValue = runner
-                                  policyDigestValue = policyDigest
-                                  fingerprintValue =
-                                    ToolContracts.fingerprint
-                                        [ "docker-sandbox"
-                                          "cli=" + cli
-                                          "version=" + version.Trim()
-                                          "name=" + config.name
-                                          "agent=shell"
-                                          "workspace=" + workspace
-                                          "policy=" + ContentDigest.toText policyDigest ] })
+                                  policyDigestValue = policyDigest })
                         | [ _ ] -> Error DockerSandboxFailure.BindingMismatch
                         | _ -> Error(DockerSandboxFailure.InvalidOutput "sbx ls --json")))
         | None, _, _
@@ -334,7 +324,6 @@ module DockerSandbox =
     let cli binding = binding.cliValue
     let name binding = binding.nameValue
     let workspace binding = binding.workspaceValue
-    let fingerprint binding = binding.fingerprintValue
 
     let validatePolicy binding =
         run binding.runnerValue binding.cliValue "sbx policy ls --json" [ "policy"; "ls"; binding.nameValue; "--json" ]

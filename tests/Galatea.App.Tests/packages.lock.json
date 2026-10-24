@@ -54,41 +54,19 @@
       "galatea.app": {
         "type": "Project",
         "dependencies": {
-          "Galatea.Core": "[1.0.0, )",
-          "Galatea.Protocol": "[1.0.0, )",
           "Galatea.Runtime": "[1.0.0, )",
-          "Galatea.Tui": "[1.0.0, )",
+          "Markdig": "[1.4.0, )",
+          "Wcwidth": "[4.0.1, )",
           "YamlDotNet": "[18.1.0, )",
           "ZstdSharp.Port": "[0.8.8, )"
         }
-      },
-      "galatea.core": {
-        "type": "Project"
-      },
-      "galatea.protocol": {
-        "type": "Project"
       },
       "galatea.runtime": {
         "type": "Project",
         "dependencies": {
           "FSharp.SystemTextJson": "[1.4.36, )",
-          "Galatea.Core": "[1.0.0, )",
           "Microsoft.Data.Sqlite": "[10.0.12, )",
           "SQLitePCLRaw.bundle_e_sqlite3": "[3.0.5, )"
-        }
-      },
-      "galatea.terminal": {
-        "type": "Project",
-        "dependencies": {
-          "Wcwidth": "[4.0.1, )"
-        }
-      },
-      "galatea.tui": {
-        "type": "Project",
-        "dependencies": {
-          "Galatea.Protocol": "[1.0.0, )",
-          "Galatea.Terminal": "[1.0.0, )",
-          "Markdig": "[1.4.0, )"
         }
       },
       "FSharp.Core": {

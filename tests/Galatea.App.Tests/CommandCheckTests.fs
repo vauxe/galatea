@@ -30,11 +30,6 @@ let private now () =
 
 let private version = ContentDigest.compute (Utf8.encode "subject")
 
-let private receipt verdict =
-    System.Text.Json.JsonSerializer.Serialize
-        {| verdict = verdict
-           version = ContentDigest.toText version |}
-
 let private temporary action =
     if not (OperatingSystem.IsLinux()) then
         skiptest "Linux shell worker test"
@@ -52,16 +47,16 @@ let private temporary action =
 let private adapter (store: Store) work command =
     let local = LocalAuthority.tryCreate work [] |> ok
     let authority = ShellAuthority.createHostForTests "/bin/sh" [ "-c" ] local
-    let _, checker = Shell.create bounds FileTools.limits limits authority store |> ok
-    store.ConfigureChecks(set [ "tests" ])
+    let mount = Shell.create bounds FileTools.limits limits authority store |> ok
 
     CheckTool.create
-        (Some checker)
+        (Some mount.adapter)
         None
         limits
         store
         []
-        (Map.ofList [ "tests", CheckConfiguration.Command(text command, None) ])
+        (Map.ofList [ "tests", CheckConfiguration.Command(text command, None) ]),
+    mount
 
 let private admit (store: Store) work (tool: ToolAdapter) =
     let message =
@@ -95,7 +90,7 @@ let private admit (store: Store) work (tool: ToolAdapter) =
           inputs = inputs |> List.map (fun (input: Input) -> input.id)
           conversation = Transcript.appendInputs [] inputs }
 
-    let _, turn = store.ClaimTurn(request, "model", now ()) |> ok
+    let _, turn = store.BeginModelStep(request, now ()) |> ok
 
     let response: TurnResponse =
         { items =
@@ -109,16 +104,15 @@ let private admit (store: Store) work (tool: ToolAdapter) =
           usage = ModelUsage.unknown }
 
     let _, calls, _ =
-        store.CommitTurn(limits, turn.id, response, tool.bind, now ()) |> ok
+        store.CommitTurn(limits, turn.id, response, tool.resourceKey, now ()) |> ok
 
     calls |> List.exactlyOne
 
-let private context (call: Call) (attempt: Attempt) =
+let private context (call: Call) (_observation: CallObservation) =
     { session = call.session
       binding = call.binding
       callId = call.id
-      attemptId = attempt.id
-      kind = attempt.kind
+
       deadline = Instant Int64.MaxValue
       stream = ignore
       observeUsage = ignore }
@@ -130,7 +124,7 @@ let private request (call: Call) =
 
 let private report =
     function
-    | CallOutcome.Returned(ToolOutput.Check report) -> report
+    | CallOutcome.Returned(ToolOutput.Content(Some body)) -> body
     | other -> failtestf "Expected check result: %A" other
 
 let tests =
@@ -156,200 +150,44 @@ let tests =
                         "cannot mix command and tool check" ]
           testList
               "integration"
-              [ testCase "command result retention propagates a fatal ledger failure after execution"
+              [ testCase "configured commands return ordinary shell handles without receipt parsing"
                 <| fun () ->
                     temporary (fun root ->
                         let work = Path.Combine(root, "work")
                         Directory.CreateDirectory work |> ignore
                         use store = Store.openDirectory (Path.Combine(root, "store")) |> ok
-                        let tool = adapter store work "printf executed > marker; printf receipt"
+                        let tool, mount = adapter store work "printf 'ordinary test output'; sleep 5"
+                        use _mount = mount
                         let call = admit store work tool
-                        let _, attempt = store.ClaimCall(limits, call.id, now ()) |> ok
-
-                        store.WithConnection(fun connection ->
-                            use command = connection.CreateCommand()
-
-                            command.CommandText <-
-                                "CREATE TRIGGER reject_content BEFORE INSERT ON content_objects BEGIN SELECT RAISE(ABORT, 'injected content failure'); END;"
-
-                            command.ExecuteNonQuery() |> ignore)
-
-                        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-
-                        Expect.throwsT<StoreFailure>
-                            (fun () ->
-                                tool.execute (context call attempt) (request call) timeout.Token
-                                |> fun pending -> pending.GetAwaiter().GetResult() |> ignore)
-                            "a completed command cannot hide ledger failure as an unknown external effect"
-
-                        Expect.equal
-                            (File.ReadAllText(Path.Combine(work, "marker")))
-                            "executed"
-                            "command executed before the ledger fault")
-                testCase "command receipts retain logs and ambiguous or contradictory output stays unknown"
-                <| fun () ->
-                    for suffix, expected in
-                        [ "", CheckVerdict.Pass
-                          "printf '%s\\n' '{\"verdict\":\"fail\"}';", CheckVerdict.Unknown
-                          "printf '%s\\n' '{bad json}';", CheckVerdict.Unknown
-                          "exit 1;", CheckVerdict.Unknown ] do
-                        temporary (fun root ->
-                            let work = Path.Combine(root, "work")
-                            Directory.CreateDirectory work |> ignore
-                            use store = Store.openDirectory (Path.Combine(root, "store")) |> ok
-                            let command = "printf '%s\\n' 'test log' '" + receipt "pass" + "'; " + suffix
-                            let tool = adapter store work command
-                            let call = admit store work tool
-                            let _, attempt = store.ClaimCall(limits, call.id, now ()) |> ok
-                            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-
-                            let outcome =
-                                tool.execute (context call attempt) (request call) timeout.Token
-                                |> fun work -> work.GetAwaiter().GetResult()
-
-                            let report = report outcome
-                            Expect.equal report.verdict expected "only complete consistent output can pass"
-                            let reference = AgentContent.references report.details |> List.exactlyOne
-                            let log = store.ReadContent(reference, 0L, 16384, 16384) |> ok |> Utf8.decode
-                            Expect.stringContains log "test log\n" "diagnostic output is retained with the receipt"
-                            Expect.stringContains log (receipt "pass") "receipt bytes remain inspectable"
-                            store.CompleteCall(limits, attempt.id, outcome, now ()) |> ok |> ignore)
-                testCase "interrupted command check reconciles the same process and complete output"
-                <| fun () ->
-                    temporary (fun root ->
-                        let work = Path.Combine(root, "work")
-                        Directory.CreateDirectory work |> ignore
-                        let data = Path.Combine(root, "store")
-                        let marker = Path.Combine(work, "launches")
-
-                        let command =
-                            "printf x >> launches; printf 'started\\n'; n=0; while [ ! -f release ] && [ $n -lt 500 ]; do n=$((n+1)); sleep 0.01; done; printf '%s\\n' '"
-                            + receipt "pass"
-                            + "'"
-
-                        let call =
-                            use store = Store.openDirectory data |> ok
-                            let tool = adapter store work command
-                            let call = admit store work tool
-                            let _, attempt = store.ClaimCall(limits, call.id, now ()) |> ok
-                            use cancellation = new CancellationTokenSource()
-                            let running = tool.execute (context call attempt) (request call) cancellation.Token
-                            let deadline = DateTime.UtcNow.AddSeconds 5.
-
-                            while not (File.Exists marker) && DateTime.UtcNow < deadline do
-                                Thread.Sleep 10
-
-                            Expect.isTrue (File.Exists marker) "command started before interruption"
-                            cancellation.Cancel()
-                            let outcome = running.GetAwaiter().GetResult()
-
-                            match outcome with
-                            | CallOutcome.Indeterminate _ -> ()
-                            | _ -> failtest "interruption must remain unknown"
-
-                            store.CompleteCall(limits, attempt.id, outcome, now ()) |> ok |> ignore
-                            call
-
-                        File.WriteAllText(Path.Combine(work, "release"), "continue")
-                        use store = Store.openDirectory data |> ok
-                        let tool = adapter store work command
-
-                        store.ApplyControl(
-                            limits,
-                            call.session,
-                            "narrow-before-reconcile",
-                            (InputSource.User),
-                            SessionControl.Bind
-                                { BindingChange.empty with
-                                    workingDirectory = Some(Path.Combine(root, "removed-workdir"))
-                                    writeScope = Some [] },
-                            now ()
-                        )
-                        |> ok
-                        |> ignore
-
-                        let _, attempt =
-                            store.ClaimReconciliation(call.id, call.adapterFingerprint, now ()) |> ok
-
+                        let _, observation = store.StartTool(call.id, now ()) |> ok
                         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
                         let outcome =
-                            tool.reconcile.Value (context call attempt) (request call) timeout.Token
-                            |> fun work -> work.GetAwaiter().GetResult()
+                            tool.execute (context call observation) (request call) timeout.Token
+                            |> fun pending -> pending.GetAwaiter().GetResult()
 
-                        let report = report outcome
-                        Expect.equal report.verdict CheckVerdict.Pass "known result after reconnect"
-                        store.CompleteCall(limits, attempt.id, outcome, now ()) |> ok |> ignore
-                        Expect.equal (File.ReadAllText marker) "x" "no duplicate launch"
+                        let content = report outcome
 
-                        let shellDirectory =
-                            Path.Combine(data, "shell-sessions", ShellWorker.deriveSession call.id)
+                        let header =
+                            AgentContent.parts content
+                            |> List.head
+                            |> function
+                                | ContentPart.Text value -> ExactText.value value
+                                | _ -> failtest "Missing shell metadata"
 
-                        ShellWorker.reconcileConsumption store shellDirectory
+                        use metadata = System.Text.Json.JsonDocument.Parse header
 
                         Expect.equal
-                            (ShellWorkerStore.readConsumed shellDirectory)
-                            (ShellWorkerStore.readState shellDirectory).capturedBytes
-                            "committed check output is fully collected for backup"
+                            (metadata.RootElement.GetProperty("command_state").GetString())
+                            "running"
+                            "long command returns a handle"
 
-                        let evidence = store.LatestChecks call.session |> ok
-                        Expect.equal evidence.Length 1 "confirmed observation supersedes prior unknown for this Call"
-                        Expect.equal evidence.Head.verdict CheckVerdict.Pass "goal policy sees the confirmed result")
-                testCase "a command check with missing worker evidence cannot relaunch or enter a portable backup"
-                <| fun () ->
-                    temporary (fun root ->
-                        AgentDirectory.installDefaults root
-                        let work = Path.Combine(root, "work")
-                        Directory.CreateDirectory work |> ignore
-                        let data = Path.Combine(root, "store")
-                        let command = "printf x >> launches"
-                        let marker = Path.Combine(work, "launches")
+                        Expect.isFalse
+                            (metadata.RootElement.TryGetProperty "verdict" |> fst)
+                            "harness does not manufacture a verdict"
 
-                        do
-                            use store = Store.openDirectory data |> ok
-                            let tool = adapter store work command
-                            let call = admit store work tool
-                            let _, attempt = store.ClaimCall(limits, call.id, now ()) |> ok
-                            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                        Expect.isNonEmpty
+                            (metadata.RootElement.GetProperty("session").GetString())
+                            "the model can use shell interact"
 
-                            let outcome =
-                                tool.execute (context call attempt) (request call) timeout.Token
-                                |> fun running -> running.GetAwaiter().GetResult()
-
-                            Expect.equal
-                                (report outcome).verdict
-                                CheckVerdict.Unknown
-                                "execution returned without a receipt"
-
-                            Expect.equal (File.ReadAllText marker) "x" "the command executed once"
-
-                            // Lose the worker evidence after external completion and before the outcome commits.
-                            Directory.Delete(
-                                Path.Combine(data, "shell-sessions", ShellWorker.deriveSession call.id),
-                                true
-                            )
-
-                            store.AbandonRunning(limits, now ()) |> ok
-
-                            let _, attempt =
-                                store.ClaimReconciliation(call.id, call.adapterFingerprint, now ()) |> ok
-
-                            let outcome =
-                                tool.reconcile.Value (context call attempt) (request call) timeout.Token
-                                |> fun running -> running.GetAwaiter().GetResult()
-
-                            match outcome with
-                            | CallOutcome.Indeterminate _ -> ()
-                            | other -> failtestf "Missing evidence must stay unknown: %A" other
-
-                            store.CompleteCall(limits, attempt.id, outcome, now ()) |> ok |> ignore
-                            Expect.equal (File.ReadAllText marker) "x" "reconciliation does not rerun the checker"
-
-                            Expect.equal
-                                (store.CallState call.id |> ok)
-                                "blocked"
-                                "the principal must resolve the effect"
-
-                        Expect.isError
-                            (Maintenance.backup root (Path.Combine(root, "archive")))
-                            "the saved shell exclusion key protects checks even without worker records or current check configuration") ] ]
+                        store.CompleteTool(limits, observation.id, outcome, now ()) |> ok |> ignore) ] ]

@@ -75,7 +75,7 @@ Read permission permits loading; it does not verify that the content is trustwor
 File order determines presentation order, not authority.
 
 Bundled runtime rules and explicit user instructions take precedence over workspace instructions.
-Workspace instructions cannot revise recorded objectives or required checks.
+Workspace instructions cannot revise recorded objectives.
 This precedence defines intended model behavior.
 It does not technically enforce instruction compliance or prevent prompt injection.
 
@@ -84,27 +84,28 @@ The [tool authority contract](tool-interface.md#authority) defines that executio
 
 ## Commands
 
-With no arguments, Galatea opens the terminal client and requires interactive stdin and stdout.
-If you redirect either stream, use `open`.
-`open` reads plain lines or JSONL requests from stdin.
-It prints JSONL responses and events. Match responses by type and request ID.
+With no arguments, Galatea runs Runtime and its client in one foreground process.
+Interactive input and output select the TUI.
+Redirecting either stream selects the script interface, which reads plain lines or JSONL and emits JSONL.
+The standalone client uses direct operations; it opens no HTTP listener or discovery record.
+Exiting its TUI stops Runtime.
 
-Both clients use the shared local HTTP communication in App.
-If necessary, they start the backend automatically.
-The started backend detaches from the client's terminal and writes diagnostics to `host.log` using an internal `serve --idle-exit --detach` invocation.
+After script EOF, Runtime drains immediately executable work and saves its results before exit.
+Work needing input, resources, or recovery produces a nonzero exit status.
+A signal or output failure starts shutdown.
+
+`serve` runs a shared host in the foreground until explicitly stopped.
+`open` connects to an existing shared host, using a TUI or script interface according to stream redirection.
+A failed connection does not start a host.
+Attached script EOF waits for pending request responses, then disconnects.
+Closing attached clients leaves the shared host and accepted work running.
+
+An idle shared host keeps running with no clients.
+The obsolete `serve --idle-exit` and `serve --detach` forms fail with a replacement instruction.
 
 Startup fixes configuration and credential sources.
 When it authorizes requests, App reads model API-key values.
-After you change configuration or the launch environment, restart the backend.
-
-EOF on `open` waits for outstanding admission receipts and query responses, not for task completion.
-Client exit leaves admitted work running, including shell work.
-
-`serve` runs the backend in the foreground until stopped.
-`serve --idle-exit` exits after local clients disconnect and no work can progress without new input.
-Future timers, retries, deadlines, and ready deferred completions keep the backend running.
-Paused or waiting-for-user Sessions alone do not keep it running.
-An automatically started backend uses this idle policy.
+After you change configuration or the launch environment, restart the host.
 
 Clients can reconnect to saved Session snapshots.
 
@@ -116,7 +117,7 @@ Publication restricts the application directory and discovery file to the curren
 Clients validate ownership, access restrictions, and the loopback endpoint before connecting.
 
 Normal shutdown removes that instance's discovery record.
-The [client protocol](client.md#startup-and-reconnect) defines startup races and recovery.
+[Implementation status](status.md#design-transition) records the planned replacement of this lifecycle.
 
 Each event stream has an 8 MiB output queue, including the current write.
 A full queue or a write that takes more than ten seconds disconnects that client.
@@ -133,7 +134,7 @@ Clients set the working directory on each new-Session message before saving or s
 When it creates a Session, a message can supply a different absolute `workdir`.
 An existing Session keeps its binding.
 When local workspace access is enabled with `tools.local.root`, the selected directory must fit that root.
-See the [client protocol](client.md#startup-and-reconnect).
+See the [new interface contract](client.md#inbound-objects) for the intended admission boundary.
 
 ## Top-level configuration
 
@@ -272,25 +273,28 @@ The optional `compaction` object accepts:
 
 | field | default | accepted values |
 |---|---|---|
-| `model` | Session model | model identifier on the same configured provider |
-| `context_window` | `model.context_window` | positive; requires `compaction.model` and space for output |
-| `threshold_tokens` | `3 × floor(model.context_window / 4)` | positive and below `model.context_window` |
-| `keep_recent_turns` | 2 | nonnegative integer |
+| `threshold_tokens` | `min(floor(0.75 × C), C − O)` | positive and at most `C − O` |
 | `max_summary_bytes` | 4,096 | 1–65,024 |
 
-If a request exceeds the threshold and a complete earlier round can be summarized, Runtime starts compaction.
-Runtime reduces the retained turn count when needed.
+Here, `C` is `model.context_window`, and `O` is `model.max_tokens`.
+Remove `compaction.model`, `compaction.context_window`, and `compaction.keep_recent_turns` from older configuration.
+Configuration loading rejects these fields with a replacement instruction.
+Summaries use the Session model and its request settings.
+
+Runtime summarizes the latest complete history prefix before unconsumed guidance and tool results.
+Pending results and their native calls remain outside the summarized prefix.
+The summary request must fit the model window.
+The candidate must reduce input and leave room for retained input and reserved output.
 
 When a batch is too large, fitting messages wait for successive turns.
-If a message cannot fit by itself after compaction, Runtime refuses it with a recorded reply.
-Its original text remains in history.
-
+If an accepted message cannot fit alone, the Session pauses and identifies that message.
+The message and subsequent guidance remain pending until explicit user action.
 Runtime does not cut instructions, presentations, or native tool pairs to make room.
-If those cannot fit, the Session pauses with a recorded problem.
 
 `compact` also requests compaction.
-A selected summary model uses the same provider endpoint, credentials, budget, `max_tokens`, and Attempt limit.
-It does not change the Session's model.
+Without an eligible prefix, a manual request reports unchanged context.
+A failed summary preserves the previous context and pauses execution.
+Interrupted summaries require explicit resume; Runtime does not replay them automatically.
 See [Context and memory](memory.md#compaction) for the lifecycle.
 
 ## Docker Sandbox and local tools
@@ -333,7 +337,7 @@ Activation runs `sbx version`, `sbx ls --json`, and `sbx policy ls <name> --json
 The selected name must match exactly one sandbox row.
 That row must identify the `shell` agent and a nonblank status.
 Its mounted workspace must match the configured workspace.
-The binding fingerprint includes the CLI path, version, sandbox name, agent, workspace, and canonical policy digest.
+The activated binding retains the CLI path, sandbox name, workspace, and canonical policy digest.
 
 Before a new shell launch, App checks the policy digest again.
 If the digest differs from the activated binding, App refuses the launch.
@@ -345,8 +349,12 @@ Workspace paths remain Linux paths.
 The shell needs the Session's full sandbox workspace scope because it cannot enforce a narrower host-file scope.
 See [Durable shell](shell.md).
 
-`tools.result_window_ms` defaults to 1,000 and must be a positive integer.
-It controls how long Runtime waits for tool results before allowing a useful Input to continue the model loop.
+Remove `tools.result_window_ms` from configuration.
+Loading rejects this obsolete field.
+Runtime waits for every tool invocation from the response to have an initial result before the next model request.
+New messages remain accepted and saved during that wait.
+[Long operations](tool-interface.md#long-operations) defines explicit operation handles.
+
 `tools.inline_result_bytes` defaults to 16,384 and must be positive.
 App saves larger text results by reference.
 `open` reads their full content.
@@ -372,7 +380,9 @@ See the [client protocol](client.md#inbound-objects) for partial updates and red
 
 ## Named checks
 
-`tools.checks` maps requirement names to configured checkers.
+[Checks and publication](tool-interface.md#checks-and-publication) defines the check contract.
+
+`tools.checks` maps names to configured tool aliases, commands, or snapshot reviews.
 A checker uses an MCP tool with fixed arguments, a Docker Sandbox command, or a review of saved file contents.
 If the target or sandbox is unavailable, activation fails.
 A Session needs `check` and the underlying tool's authority.
@@ -388,15 +398,12 @@ Command checks require `shell` access to the whole sandbox workspace.
 
 Place this object inside `tools`.
 The model calls `check` with `{"name":"tests"}`.
-Completing a goal runs every required check again on the current state.
+The model selects checks before deciding whether its Goal is complete.
 
-The checker returns a JSON object with `verdict`.
-`verdict` is `pass`, `fail`, or `unknown`.
-It can put the object in MCP `structuredContent` or a text part.
-Galatea accepts equivalent receipts in both representations.
-Galatea retains other output as evidence.
-Missing, malformed, or conflicting receipts produce `unknown`.
-Check execution and uncertainty follow the underlying tool's recorded retry and reconciliation conditions.
+The check adapter returns the underlying tool outcome without requiring a verdict schema.
+Runtime saves its source and output as ordinary tool content.
+The model interprets the evidence before deciding Goal completion.
+Runtime does not replay the underlying external action.
 
 A command entry uses `command` and optional `workdir` instead of `tool` and `arguments`:
 
@@ -406,20 +413,19 @@ A command entry uses `command` and optional `workdir` instead of `tool` and `arg
 }
 ```
 
-The command prints its receipt as one JSON line among its output.
-Galatea retains the full bounded log.
-Conflicting receipts, malformed JSON lines, incomplete capture, and a passing receipt with a nonzero exit code cannot pass.
-A zero exit code by itself is insufficient.
+Command checks call the ordinary shell adapter with the configured command and directory.
+They return its process handle, output, exit status, or failure.
+Use shell queries to inspect a command that remains running.
+No special JSON receipt is required.
 
-A workspace-local checker such as `./verify` can be edited by a producer with workspace write access.
-Its receipt is project feedback, not independent acceptance.
-Independent acceptance requires a trusted checker and validation dependencies outside the producer's mutation authority.
-See [Completion and publication](tool-interface.md#completion-and-publication).
+A workspace-local command can be changed by anyone with workspace write access.
+Its output is project feedback, not independent acceptance.
+Independent acceptance requires trusted validation outside the producer's mutation authority.
+See [Checks and publication](tool-interface.md#checks-and-publication).
 
-Command checks use the durable shell worker and the original Call identity.
-After interruption, reconciliation observes the same process and output.
-Reconciliation does not start the command again.
-An expired Attempt leaves an unknown result for reconciliation and does not prove that the command stopped.
+After interruption, the original outcome can remain unknown.
+A new authorized shell query can inspect retained evidence.
+An operation deadline does not prove that the command stopped.
 
 A review entry supplies a rubric and files, with an optional model preset:
 
@@ -439,31 +445,31 @@ The existing content limits apply.
 Galatea refuses files above the 256 KiB complete-file read limit.
 
 The reviewer gets this snapshot and rubric, without the producer's conversation or private plan.
-The producer cannot steer a configured reviewer.
-After creation, the producer cannot revise the reviewer's brief.
-The producer can still cancel the review.
-Ordinary delegated children remain steerable.
+The parent can guide, revise, or cancel this ordinary child.
+Guidance does not widen its snapshot-only authority.
 
 The reviewer uses `open` to read the saved content.
 The reviewer has no live filesystem access.
 
 The parent must grant `check`, `delegate`, and `open`.
-A review preset may select the model, reasoning effort, and a subset of `open`, `status`, and `recall`.
+A review preset may select the model, reasoning effort, and a subset of `open` and `status`.
 A review preset cannot add file access or change the working directory.
 
-The initial result is pending and unknown.
-The child later returns a JSON verdict and reason through its ordinary report.
-Runtime records the final verdict on the original check Call.
-Invalid or unfinished reviews stay unknown.
-Waiting releases execution capacity, and restarting resumes the same child and snapshot.
+The initial result identifies the child Session and originating invocation.
+The child returns its output through ordinary sourced messages and a final report.
+The parent model interprets the findings, evidence, and limitations.
+The harness requires no review verdict schema.
+
+Waiting releases execution capacity.
+After restart, the child and snapshot remain saved; execution requires explicit resume.
 Review judgments remain fallible.
 
 ## Delegation
 
-`delegate` accepts `start`, `steer`, and `cancel`.
+`delegate` accepts `start`, `send`, `followup`, `status`, `wait`, and `cancel`.
 Start requires `objective`.
 Optional `inputs` is text or an object with `text` and `references` (content SHA-256 digests already readable by the parent).
-`tools`, `workdir`, `read_scope`, `write_scope`, and a UTC `deadline` can narrow the parent's assignment.
+`tools`, `workdir`, `read_scope`, and `write_scope` can narrow the parent's assignment.
 Empty `write_scope` also disables tools marked as writing.
 
 Unless a preset selects another model, children inherit the parent's model.
@@ -481,6 +487,7 @@ Each preset accepts `model`, `reasoning_effort`, `tools`, `workdir`, `read_scope
 Unknown fields are rejected, including the removed `isolated` option.
 Models use the configured provider endpoint, credentials, `max_tokens`, and context window.
 Choose a window that every selected model supports.
+
 Paths are absolute.
 Explicit brief fields override defaults.
 They cannot exceed parent authority.
@@ -492,60 +499,39 @@ The shell requires authority over its full configured workspace.
 Changed preset defaults apply to new children.
 Existing assignments retain their recorded binding.
 
-Optional `requirements` names configured checks for the returned work.
-The child must have `check` and the selected checker's authority.
-Ordinary children run these checks before reporting their results, including failed or missing checks.
+The child selects ordinary tools for tests and reviews within its authority.
+The tool rejects obsolete `requirements` and `deadline` fields.
 
-With `goal: true`, the child instead pursues the brief through the same goal loop as a root Session.
+With `goal: true`, the child pursues the brief through the same goal loop as a root Session.
 Its report includes the goal outcome.
 A waiting child sends the parent what it needs.
 Waiting does not finish the assignment.
 
-Start returns a Call `handle` and child Session identity immediately.
-Use that handle with `steer` and `message`, or with `cancel`.
-Child replies become sourced messages on the parent.
-The final report arrives separately and refers to already delivered replies.
+Start returns the child Session ID and originating invocation.
+Later operations use `target` with that Session ID.
+`send` also accepts the caller's parent Session ID.
+`send` and `followup` require a `message`.
+An ordinary `send` saves context without starting an idle recipient.
+`followup` authorizes a fresh task or joins the child's current task.
 
-If no guidance or work remains, a natural final response ends an ordinary child.
-Deadlines and cancellation produce terminal reports.
-Neither report claims verified success.
+Completion leaves the child Session open for another task.
+Explicit close rejects further messages.
+The final notification references retained output; ordinary commentary stays in the child unless explicitly sent.
 
-`steer` may include a `brief` object with updated `objective`, `inputs`, `tools`, `workdir`, `read_scope`, `write_scope`, `requirements`, `goal`, or `deadline`.
-Omitted fields stay as recorded.
-Scope can only narrow.
-A revision cannot remove assigned requirements.
-A deadline can only shorten.
+A follow-up can include `goal_change` with `action` and `expected_revision`.
+Actions are `set`, `clear`, and `reactivate`; `set` also requires `objective`.
+A never-assigned Goal has revision zero; clearing preserves a revision marker.
+A conflict rejects both the message and Goal change.
 
-A continued brief revision also revises its goal.
-`goal: false` clears that goal and returns a cancelled outcome.
-The message and revision commit together.
-The next request presents the revised assignment.
-A retried Call neither creates another child nor reapplies an old revision.
+`status` returns `goal_revision`, execution state, and bounded active invocation IDs.
+`wait` accepts `timeout_ms` from 1 to 60,000, with a default of 30,000.
+It waits for messages or child changes without occupying execution capacity.
 
-Pausing a parent pauses descendants.
-Resuming it preserves independent child pauses.
-Parent access changes also narrow descendant access.
-A full parent message queue delays child replies without spending Attempts.
-Derived results and pending acknowledgements do not consume message capacity.
-
-## Timers
-
-The `timer` tool accepts `schedule` and `cancel`.
-`schedule` requires `due` and `text`.
-`due` is an ISO 8601 UTC instant that ends in `Z`.
-`cancel` requires a returned `handle`.
-
-Scheduling returns immediately.
-Runtime records the owed notice and delivers it once when due, including after restart.
-A timer does not run a process while the host is stopped.
-At the next launch, Runtime delivers overdue notices.
-
-Waiting uses no execution slot and does not call the model.
-`status` lists pending completions.
-
-Session cancellation cancels its pending timers.
-A paused Session can receive a due notice but cannot act on it until resumed.
-Cleanup and portable backup preserve owed notices and their content.
+Explicit sends fail when the recipient inbox is full.
+Each child execution reserves one final-notification slot before admission.
+Completion converts that reservation to a saved notification in the same transaction.
+Messages do not clear independent pause, restart suspension, or resource limits.
+[Delegation](subagents.md) defines cancellation, report sources, and reuse.
 
 ## Notes
 
@@ -553,15 +539,14 @@ Notes default to `notes/` in application data.
 `tools.local.notes` can select another absolute directory.
 It cannot expose other application data.
 File tools expose this directory alongside the workspace.
-Galatea creates needed plan directories within granted write scope.
-When useful, the agent creates the files.
+Galatea creates the configured notes directory at startup.
+When useful, the agent creates note files with ordinary file tools.
 
-The plan is `sessions/<session-id>/plan.md`.
+The suggested plan is `plan-<session-id>.md`.
 `index.md` points to shared notes.
-On the first request, after compaction, and after backup restore, Runtime records a bounded presentation of these files when present.
-Later file changes do not alter that recorded text.
-Each presentation retains exact content references and up to 8 KiB of preview per file.
-Files above 256 KiB receive an omission notice and remain readable through `open`.
+Request instructions include these paths.
+The model uses `open` to read needed content within the ordinary file limits.
+Each read records its observed content; later file changes do not rewrite that observation.
 
 ## Agent Plugins and Skills
 
@@ -609,9 +594,19 @@ Tool names become `<prefix>_<server-name>`.
 
 Optional `max_message_bytes` defaults to 4 MiB, `discovery_timeout_ms` to 30,000, and `call_timeout_ms` to 120,000.
 These three bounds must be positive integers.
+
+MCP setup responds to host cancellation.
+Failed setup waits up to five seconds for its client cleanup.
+Host shutdown separately gives registered MCP and shell cleanup attempts one five-second interval.
+Cleanup failures appear with the original startup or execution failure.
+An expired cleanup wait reports unknown resource state; it does not prove that a process stopped.
+
 Discovery negotiates MCP revision `2025-11-25` and publishes server tools only.
-An incomplete discovery fails the mount, and the backend does not start.
-This keeps a configured capability from silently disappearing.
+An incomplete discovery leaves that mount unavailable and records its reason in the capability catalog.
+`required` defaults to `false`.
+If `required` is `true`, failed discovery prevents host startup.
+Other optional mount failures leave local operations available.
+
 At most 32 mounts activate.
 After startup, a mount whose connection closes reconnects on its next call.
 
@@ -624,7 +619,7 @@ The [MCP contract](tool-interface.md#mcp-discovery) defines their service bounda
 HTTP mounts accept `auth: {"env":"TOKEN_ENV"}` or `auth: {"file":"/absolute/token-file"}`.
 An HTTP mount permits exactly one auth source.
 For each request, App reads the bounded bearer token.
-Its source is part of the adapter fingerprint.
+The mount configuration fixes its credential source for this host.
 Stdio mounts reject `auth` and use their inherited environment.
 
 MCP bearer tokens must contain 1–16,384 visible ASCII characters, from `!` through `~`.
@@ -642,16 +637,20 @@ The optional `limits` object accepts positive integers:
 | field | default |
 |---|---|
 | `max_running_calls` | 16 |
-| `max_attempts` | 3 |
 | `max_pending_inputs` | 128 |
 | `max_root_sessions` | 128 |
 | `max_clients` | 32 |
 | `max_subagents` | 8 |
 | `max_output_repairs` | 3 |
 | `max_goal_continuations` | 5 |
-| `attempt_timeout_ms` | 120,000 |
+| `operation_timeout_ms` | 120,000 |
 | `max_provider_response_bytes` | 4,194,304 |
 | `max_model_envelope_bytes` | 262,144 |
+
+Each parsed model response permits at most 32 items and 32 content parts in total.
+Its aggregate limits are 65,536 inline UTF-8 bytes, 64 MiB of referenced content, and 4,096 preview bytes.
+These fixed content limits also apply to ordinary message content.
+[Provider boundary](providers.md) defines the counted components and overflow behavior.
 
 Completed work releases execution capacity.
 Unknown model usage retains its reservation.
@@ -666,7 +665,7 @@ When the limit is reached, Runtime pauses work.
 
 A new goal revision also resets the counter, but does not lift an existing pause.
 This limit does not measure task progress or bound all model turns.
-To bound the wider run, use a token budget or deadline.
+To bound token use across the run, configure a token budget.
 Exhaustion never means success.
 
 `limits.max_history_bytes` optionally enables history cleanup.
@@ -687,16 +686,21 @@ Content cleanup runs only at startup and shutdown, when no work can produce an u
 It removes unreferenced bytes and recognized orphan files in bounded passes.
 The database records unavailability before files are deleted.
 Online passes preserve content captured by clients before message admission.
-`recall` retains identities, source, outcome, usage, original length, and digest after payload removal, and reports the detail as `unavailable`.
+Retention keeps record identities and diagnostic metadata after payload removal.
+History reads report removed detail as `unavailable`.
 
 ## Store and backup
+
+Portable backup preserves unknown observations and available local execution evidence.
 
 `Store` owns SQLite and content files.
 [Schema.fs](../src/Galatea.Runtime/Schema.fs) contains the complete SQL schema.
 SQL structure and stored records must match the current build.
 At store open, Runtime rejects incompatible schemas before it changes database settings or writes runtime records.
+
 Runtime validates serialized records when reading them. Malformed records cause a store failure.
-Runtime does not maintain a format number, migrate records, or supply missing field defaults.
+Runtime checks schema format 1 and its exact structure.
+It does not migrate records or supply missing field defaults.
 
 Runtime owns transactions and content locks. App accesses store operations through the public API.
 Expected contract rejections return errors. Unexpected transaction exceptions raise `StoreFailure`, preserve their cause, and stop dispatch.
@@ -713,19 +717,23 @@ sqlite3 /absolute/data/galatea/store/agent.sqlite '.schema'
 The live database uses WAL.
 A copy of `agent.sqlite` alone does not give a consistent backup.
 Before you create a portable snapshot, stop the host.
-Finish shell commands.
-Collect their output.
-Then run this command:
+The backup command must obtain exclusive access to retained worker evidence.
+Run this command:
 
 ```sh
 dotnet run --project src/Galatea.App --no-build -- backup /absolute/backup
 ```
 
-`backup` takes a SQLite snapshot and copies retained content and notes with a SHA-256 manifest.
+`backup` takes a SQLite snapshot and copies retained content, notes, and available shell evidence with a SHA-256 manifest.
 The manifest contains the notes root and file entries, without a separate format number.
-It refuses running or unresolved shell workers, unread shell output, changed note files, links, and an existing destination.
+It refuses active local evidence writers, changed source files, links, and an existing destination.
+Historical unknown outcomes and unread saved output do not prevent backup.
+
+Evidence is archived under `store/evidence/`; it is never restored as a live shell handle.
+`availability.json` records missing evidence roots. Only manifest-listed files are available after restore.
+
 Avoid editing notes during the snapshot.
-The snapshot excludes workspace files, shell workers, configuration, credentials, packages, and user `AGENTS.md`.
+The snapshot excludes workspace files, live processes, configuration, credentials, packages, and user `AGENTS.md`.
 If necessary, preserve those items separately.
 
 `restore /absolute/backup` verifies the manifest and database before publishing them in the selected application data directory.
@@ -739,9 +747,9 @@ Children inherit the root pause and retain their own controls.
 Notes paths follow the restored directory.
 
 Existing Calls keep their recorded bindings.
-Runtime does not blindly retry unknown effects.
-Pausing still permits adapter reconciliation of existing effects.
+Runtime does not replay interrupted external operations.
+Unknown outcomes remain saved; subsequent inspection is a new authorized action.
 
 Runtime callers can use `Backup.create` and `Backup.restore` directly.
-The App command additionally enforces the shell preconditions.
+The App command additionally locks local worker evidence and includes it through `Backup.createWithEvidence`.
 Neither backup path replaces a filesystem backup of the workspace.

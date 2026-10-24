@@ -8,7 +8,8 @@ open System.Threading.Tasks
 open Galatea.Protocol
 
 module internal LocalClient =
-    let relay
+    let private relayCore
+        (finishInput: (CancellationToken -> Task<Result<unit, string>>) option)
         workdir
         (connection: IClientConnection)
         (input: Stream)
@@ -22,6 +23,8 @@ module internal LocalClient =
             let pending = Dictionary<string, ResizeArray<string>>()
             let selector = Guid.NewGuid().ToString("N")
             let mutable plainSessionCreated = false
+            let mutable quitRequested = false
+            let mutable quitConfirmed = false
             let mutable plainReceipt: (string * TaskCompletionSource<bool>) option = None
 
             let addPending request =
@@ -90,6 +93,10 @@ module internal LocalClient =
                         | Some(Ok notification) ->
                             do! emit notification
 
+                            match notification with
+                            | Notification.Quitting _ -> lock pendingGate (fun () -> quitConfirmed <- true)
+                            | _ -> ()
+
                             match Response.key notification with
                             | Some(id, kind) -> acknowledge id kind
                             | None -> ()
@@ -149,13 +156,20 @@ module internal LocalClient =
                             if plain then
                                 lock pendingGate (fun () -> plainReceipt <- Some(id, receipt))
 
+                            match request with
+                            | Request.QuitAgent _ ->
+                                quitRequested <- true
+                                reading <- false
+                            | _ -> ()
+
                             addPending request
                             let sending = connection.Send(request, stop.Token)
                             let! _ = Task.WhenAny(sending :> Task, receive :> Task)
 
                             if receive.IsCompleted then
                                 // A failed consumer cannot drain a backpressured send.
-                                stop.Cancel()
+                                if not (lock pendingGate (fun () -> quitConfirmed)) then
+                                    stop.Cancel()
 
                                 try
                                     let! _ = sending
@@ -164,7 +178,16 @@ module internal LocalClient =
                                     ()
 
                                 do! receive
-                                raise (IOException "Backend disconnected.")
+
+                                if not (lock pendingGate (fun () -> quitConfirmed)) then
+                                    raise (
+                                        IOException(
+                                            if quitRequested then
+                                                "Backend disconnected before confirming agent shutdown."
+                                            else
+                                                "Backend disconnected."
+                                        )
+                                    )
 
                             let! sent = sending
 
@@ -185,7 +208,7 @@ module internal LocalClient =
 
                             if plain then
                                 lock pendingGate (fun () -> plainReceipt <- None)
-                // EOF closes this client after its receipts, not after the agent's task.
+                // Both launch modes finish receipts before applying their EOF policy.
                 let acknowledged =
                     task {
                         while hasPending () do
@@ -197,6 +220,30 @@ module internal LocalClient =
 
                 do! acknowledged.WaitAsync(TimeSpan.FromSeconds 15., stop.Token)
 
+                match (if quitRequested then None else finishInput) with
+                | Some finish ->
+                    let finishing = finish stop.Token
+                    let! _ = Task.WhenAny(finishing :> Task, receive :> Task)
+
+                    if receive.IsFaulted || receive.IsCanceled then
+                        stop.Cancel()
+
+                        try
+                            let! _ = finishing
+                            ()
+                        with :? OperationCanceledException ->
+                            ()
+
+                        do! receive
+
+                    let! outcome = finishing
+                    do! receive
+
+                    match outcome with
+                    | Ok() -> ()
+                    | Error detail -> invalidOp detail
+                | None -> ()
+
                 if receive.IsCompleted then
                     do! receive
             finally
@@ -207,3 +254,9 @@ module internal LocalClient =
             with :? OperationCanceledException ->
                 ()
         }
+
+    let relay workdir connection input output cancellation =
+        relayCore None workdir connection input output cancellation
+
+    let relayAndDrain finishInput workdir connection input output cancellation =
+        relayCore (Some finishInput) workdir connection input output cancellation

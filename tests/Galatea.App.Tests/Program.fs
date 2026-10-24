@@ -56,13 +56,13 @@ let main argv =
                   ConnectionTests.tests
                   TerminalPtyTests.tests
                   ClientTransportTests.tests
+                  InProcessTransportTests.tests
                   HttpInputTests.tests
                   BindingTests.tests
                   ReviewTests.tests
                   CheckTests.tests
                   CommandCheckTests.tests
                   DelegateTests.tests
-                  TimerTests.tests
                   MaintenanceTests.tests
                   AgentContextTests.tests
                   NativeTests.tests
@@ -72,6 +72,7 @@ let main argv =
                   ProviderTests.tests
                   CodexTransportTests.tests
                   FileAdapterTests.tests
+                  OwnedProcessTests.tests
                   McpTests.tests
                   DockerSandboxTests.tests
                   ShellTests.tests

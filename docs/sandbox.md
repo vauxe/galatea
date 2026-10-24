@@ -15,32 +15,31 @@ App initializes missing data.
 App validates configuration.
 Runtime validates the exact [store schema](layout-and-config.md#store-and-backup).
 If the schema differs, Runtime refuses the store before it writes runtime records.
-After successful validation, Runtime records abandoned running Attempts as indeterminate.
+After successful validation, Runtime records abandoned running invocations as indeterminate.
 
 The backend fixes configuration and credential sources at startup.
 When it authorizes requests, App reads model API-key values.
 It activates the provider, selected Skills and plugins, MCP mounts, and any configured sandbox.
 
-Recovery compares adapter fingerprints before reopening or reconciling Calls.
+Restart suspends unfinished Sessions and Goals until explicit resume.
 A failed activation does not reset stored work.
 
 ## Local clients
 
-The terminal client and `open` use the same loopback HTTP backend.
-If necessary, they start that backend.
-`serve` runs it in the foreground.
-An automatically started backend detaches from its client and records diagnostics in `host.log`.
-
-Disconnecting the last client does not cancel admitted work.
-The idle policy requires no connected client and no work that can progress without new input.
+Default launch runs Runtime and its client in one foreground process, with direct operations and no HTTP listener.
+Exiting the standalone client stops its Runtime.
+`serve` explicitly starts a shared foreground host.
+`open` attaches to that host through loopback HTTP; it cannot start a host.
+Disconnecting the last attached client leaves the shared host and accepted work running.
+Explicit host termination initiates shutdown.
 
 All local clients act for the same user.
 The private discovery record supplies a per-instance access key for all Session controls.
 The backend records all client input with the `user` source.
 Only the store owner publishes or removes discovery.
-The [startup contract](client.md#startup-and-reconnect) defines its access restrictions and lifecycle.
+[Implementation status](status.md#design-transition) records remaining lifecycle and recovery gaps.
 
-Clients have bounded output queues and do not own scheduler lifetime.
+Shared clients have bounded output queues and do not own scheduler lifetime.
 Slow or disconnected clients cannot block other clients or task work.
 
 ## Docker Sandbox shell
@@ -49,7 +48,7 @@ The production shell uses a pre-created Docker Sandbox.
 The binding, workspace, and policy checks are specified in [configuration](layout-and-config.md#docker-sandbox-and-local-tools).
 
 Docker supplies filesystem, process, and network isolation.
-Galatea supplies stable Call identities, durable pipe capture, result retention, deadlines, and reconciliation.
+Galatea supplies command handles, durable pipe capture, result retention, and bounded waits.
 The host worker owns the local `sbx exec` client.
 Killing that client does not prove that its sandbox command stopped.
 Such termination remains indeterminate.
@@ -77,16 +76,26 @@ A multi-file patch can report a partial outcome.
 Selecting a stdio MCP command authorizes that process and its inherited environment.
 MCP mounts are root-only capabilities; their services enforce resource access independently of local file scopes.
 Plugin manifests do not activate MCP servers or grant credentials.
-Every general MCP action uses `ReplayPolicy.AtMostOnce`.
-The current MCP adapter has no reconciliation function.
-If interruption leaves an unknown effect, Runtime requires an authorized resolution.
+Interrupted MCP effects remain unknown.
+A new authorized query can collect evidence without replacing the original outcome.
+
+Linux stdio MCP and local user commands share a dedicated process owner with stable handles and adopted-child cleanup.
+The owner creates its own operating system session and uses a private control pipe restricted to the same user.
+Standard streams carry only command data.
+Command exit, owner closure, or host loss starts cleanup.
+
+This owner requires Linux 5.4 or later on x64 or arm64, with pidfd support and matching procfs namespace access.
+It checks these capabilities before starting the command.
+Startup and parent closure each allow five seconds of task waiting; the owner attempts cleanup for four seconds.
+These intervals do not bound operating system I/O.
+Owner loss or incomplete cleanup remains a failure, even when the command has exited.
 
 ## External outcomes
 
-A Call and running Attempt commit before external I/O.
-Repeatable reads can run again after interruption.
-If their effect is unknown, at-most-once actions need external evidence or an authorized resolution.
-Shell reconciliation uses the same command and control identities instead of sending new actions.
+An invocation and its start observation commit before external I/O.
+Interrupted external operations are not replayed.
+After explicit resume, the model receives retained guidance and tool results.
+Further inspection or action requires a new authorized invocation.
 
 Deadlines bound the current wait.
 They do not bound an external process's lifetime.

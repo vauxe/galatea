@@ -160,7 +160,7 @@ let private fallbackRecovery secondHttpStatus =
         Expect.equal
             (requests |> Seq.map fst |> Seq.toList)
             [ "GET"; "POST"; "GET"; "POST" ]
-            "each attempt uses fallback"
+            "each observation uses fallback"
 
         Expect.equal
             (requests |> Seq.map snd |> Seq.toList)
@@ -390,7 +390,7 @@ let tests =
                             "failed refresh preserves the rejection"
 
                         Expect.equal sends 1 "failed refresh does not resend"
-                        Expect.equal refreshes 1 "failed refresh is attempted once"
+                        Expect.equal refreshes 1 "failed refresh is observationed once"
                     finally
                         File.Delete authPath
 
@@ -471,7 +471,6 @@ let tests =
                                 incoming.Response.Close()
                             }
 
-                        let started = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
 
                         let pending =
                             ProviderHttp.captureOutcome limits deadline.Token (fun () ->
@@ -504,8 +503,11 @@ let tests =
                                 "definitive refusal is not uncertain transport"
                         | 413, CallOutcome.Refused problem ->
                             Expect.equal problem.kind ProblemKind.TooLarge "handshake size rejection is typed"
-                        | (408 | 425 | 429 | 500 | 503), CallOutcome.RetryAt(Instant due, _) ->
-                            Expect.isGreaterThanOrEqual due (started + 2000L) "handshake honors Retry-After"
+                        | (408 | 425 | 429 | 500 | 503), CallOutcome.Refused problem ->
+                            Expect.stringContains
+                                (Content.preview problem.detail)
+                                "Suggested retry delay: 2 seconds."
+                                "handshake preserves Retry-After without scheduling work"
                         | _, other -> failtestf "Handshake HTTP %d returned %A" status other
                 testCase "Codex sends one response.create and reads bounded native frames"
                 <| fun () ->
@@ -677,18 +679,18 @@ let tests =
                                   envelopes = []
                                   inputs = [] }
 
-                            let attempt =
+                            let observation =
                                 { session = session
                                   binding = binding
                                   callId = CallId.derive [ "codex-lite"; SessionId.toText session ] |> ok
-                                  attemptId = AttemptId.derive [ "codex-lite"; SessionId.toText session ] |> ok
-                                  kind = AttemptKind.Execute
+
+
                                   deadline = Instant Int64.MaxValue
                                   stream = ignore
                                   observeUsage = ignore }
 
                             match
-                                model.turn attempt request deadline.Token
+                                model.turn observation request deadline.Token
                                 |> fun work -> work.GetAwaiter().GetResult()
                             with
                             | CallOutcome.Returned _ -> ()
@@ -821,12 +823,12 @@ let tests =
                               envelopes = []
                               inputs = [] }
 
-                        let attempt =
+                        let observation =
                             { session = session
                               binding = first.binding
                               callId = CallId.derive [ "codex" ] |> ok
-                              attemptId = AttemptId.derive [ "codex" ] |> ok
-                              kind = AttemptKind.Execute
+
+
                               deadline = Instant Int64.MaxValue
                               stream = ignore
                               observeUsage = ignore }
@@ -838,7 +840,7 @@ let tests =
 
                         let result turn =
                             match
-                                model.turn attempt turn deadline.Token
+                                model.turn observation turn deadline.Token
                                 |> fun work -> work.GetAwaiter().GetResult()
                             with
                             | CallOutcome.Returned value -> value
@@ -994,12 +996,12 @@ let tests =
                               envelopes = []
                               inputs = [] }
 
-                        let attempt =
+                        let observation =
                             { session = session
                               binding = turn.binding
                               callId = CallId.derive [ "codex-fallback" ] |> ok
-                              attemptId = AttemptId.derive [ "codex-fallback" ] |> ok
-                              kind = AttemptKind.Execute
+
+
                               deadline = Instant Int64.MaxValue
                               stream = ignore
                               observeUsage = ignore }
@@ -1010,7 +1012,7 @@ let tests =
                         let model = ProviderFactory.create limits resolve config
 
                         match
-                            model.turn attempt turn deadline.Token
+                            model.turn observation turn deadline.Token
                             |> fun work -> work.GetAwaiter().GetResult()
                         with
                         | CallOutcome.Returned response ->
@@ -1061,7 +1063,7 @@ let tests =
                     try
                         let server =
                             task {
-                                for attempt in 1..2 do
+                                for observation in 1..2 do
                                     let! incoming = listener.GetContextAsync().WaitAsync deadline.Token
 
                                     let header (name: string) =
@@ -1075,7 +1077,7 @@ let tests =
                                         header "x-openai-internal-codex-responses-lite"
                                     )
 
-                                    if attempt = 1 then
+                                    if observation = 1 then
                                         incoming.Response.StatusCode <- 401
                                         incoming.Response.Close()
                                     else
