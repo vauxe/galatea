@@ -12,7 +12,7 @@ type WorkspaceText =
       rangeStart: int64
       rangeEnd: int64
       totalBytes: int64
-      comparison: string option
+      comparison: DiffComparison option
       mediaType: string option
       lineStart: int64 option }
 
@@ -99,14 +99,11 @@ module WorkspaceText =
 
                     Some line
 
-            let comparison = if diff then Some(required "comparison") else None
-
-            if
-                comparison
-                |> Option.exists (fun value ->
-                    not (List.contains value [ "HEAD to index"; "index to working tree"; "empty to working tree" ]))
-            then
-                invalidOp "Unknown diff comparison."
+            let comparison =
+                if diff then
+                    Some(DiffComparison.ofKey (required "comparison"))
+                else
+                    None
 
             Ok
                 { path = required "path"

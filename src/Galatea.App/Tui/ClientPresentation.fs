@@ -1,6 +1,9 @@
 namespace Galatea.Tui
 
+open Galatea.Protocol
+
 open System
+open System.Text.Json
 open Galatea.Terminal
 
 /// Pure transcript projection and layout preparation, separate from host resources.
@@ -46,7 +49,7 @@ module ClientPresentation =
         |> Option.defaultValue []
 
     let private toolOutput target text (item: ClientItem) =
-        let exactText = item.fullText.TryFind "text"
+        let exactText = item.fullText.TryFind RecordField.Text
 
         let body =
             if not item.parts.IsEmpty then
@@ -66,9 +69,10 @@ module ClientPresentation =
 
         let availability =
             match item.availability with
-            | Some "chunked" when exactText.IsNone -> [ "Partial output · retained text is longer than this preview." ]
-            | Some "provisional" -> [ "Received text · verifying retained content." ]
-            | Some "unavailable" -> [ "Retained content is unavailable." ]
+            | Some ContentAvailability.Chunked when exactText.IsNone ->
+                [ "Partial output · retained text is longer than this preview." ]
+            | Some ContentAvailability.Provisional -> [ "Received text · verifying retained content." ]
+            | Some ContentAvailability.Unavailable -> [ "Retained content is unavailable." ]
             | _ -> []
 
         body :: availability
@@ -101,7 +105,7 @@ module ClientPresentation =
 
         let latestObservation =
             projection.records
-            |> List.filter (fun record -> record.kind = "observation")
+            |> List.filter (fun record -> record.kind = ItemKind.Observation)
             |> List.tryLast
 
         let resultItem =
@@ -117,10 +121,10 @@ module ClientPresentation =
             |> Option.map _.state
             |> Option.orElseWith (fun () ->
                 if
-                    item.state = ""
-                    || item.state = "complete"
-                    || item.state = "returned"
-                    || item.state = "settled"
+                    item.state = ItemState.None
+                    || item.state = ItemState.Complete
+                    || item.state = ItemState.Returned
+                    || item.state = ItemState.Settled
                 then
                     None
                 else
@@ -129,10 +133,15 @@ module ClientPresentation =
         let result =
             let noOutput =
                 match resultState with
-                | Some state when state = "running" || state = "streaming" -> "No output is available yet."
-                | Some state when state = "failed" || state = "blocked" ->
+                | Some state when state = ItemState.Running || state = ItemState.Streaming ->
+                    "No output is available yet."
+                | Some state when state = ItemState.Failed || state = ItemState.Blocked ->
                     "The observation failed without retained output."
-                | Some state when state = "waiting" || state = "unknown" || state = "indeterminate" ->
+                | Some state when
+                    state = ItemState.Waiting
+                    || state = ItemState.Unknown
+                    || state = ItemState.Indeterminate
+                    ->
                     "No output is available yet; the outcome remains unresolved."
                 | _ -> "No output was retained."
 
@@ -147,7 +156,7 @@ module ClientPresentation =
         let resultText =
             resultItem
             |> Option.map (fun source ->
-                source.fullText.TryFind "text"
+                source.fullText.TryFind RecordField.Text
                 |> Option.defaultValue (if source.id = item.id then itemText else source.text))
 
         let failure =
@@ -173,14 +182,14 @@ module ClientPresentation =
             let firstText (entry: ClientItem) =
                 entry.parts
                 |> List.tryPick (fun part ->
-                    if part.kind = "text" then
+                    if part.kind = ContentPartKind.Text then
                         Some(part.text |> Option.defaultValue "")
                     else
                         None)
 
             let retainedResult =
                 toolRecords calls conversation item
-                |> List.filter (fun record -> record.kind = "observation")
+                |> List.filter (fun record -> record.kind = ItemKind.Observation)
                 |> List.sortByDescending (fun record -> record.recordPosition |> Option.defaultValue 0L)
                 |> List.tryHead
                 |> Option.bind firstText
@@ -189,32 +198,78 @@ module ClientPresentation =
             match item.call |> Option.bind calls.TryFind with
             | Some call ->
                 TranscriptPresentation.toolLabel
-                    call.target
+                    call.target.name
                     call.arguments
                     (retainedResult |> Option.orElse call.result)
                     call.problem
                     item.state,
-                Some call.target
+                Some call.target.name
             | None ->
-                TranscriptPresentation.toolLabel item.label item.arguments retainedResult None item.state,
-                Some item.label
+                match item.tool with
+                | Some tool ->
+                    TranscriptPresentation.toolLabel tool item.arguments retainedResult None item.state, Some tool
+                | None -> TranscriptPresentation.label item.label item.state, None
         elif kind = TranscriptKind.Shell then
-            (item.label :: shellWarnings item) |> String.concat " · ", None
-        elif item.kind = "user" || item.kind = "assistant" || item.kind = "reply" then
-            "", None
+            let command = item.metadata |> Option.bind (ClientJson.optionalText "command")
+
+            let outcome =
+                item.metadata
+                |> Option.bind (fun metadata ->
+                    ClientJson.optionalText "problem" metadata
+                    |> Option.orElseWith (fun () ->
+                        if ClientJson.flag "interrupted" metadata then
+                            Some "Interrupted"
+                        else
+                            ClientJson.field "exit_code" metadata
+                            |> Option.bind (fun value ->
+                                if value.ValueKind = JsonValueKind.Number then
+                                    match value.TryGetInt32() with
+                                    | true, code -> Some(sprintf "Exit %d" code)
+                                    | _ -> None
+                                else
+                                    None)))
+
+            let delivery =
+                match item.state with
+                | ItemState.Sharing -> Some "sharing"
+                | ItemState.Unconfirmed -> Some "share unconfirmed"
+                | ItemState.Shared -> Some "shared"
+                | ItemState.LocalOnly -> Some "local only"
+                | ItemState.NotShared -> Some "not shared"
+                | _ -> None
+
+            { parts =
+                [ match TranscriptPresentation.summaryBadge item.state with
+                  | Some badge -> yield StatusPart, badge
+                  | None -> ()
+                  yield ActionPart, "User shell"
+                  match command with
+                  | Some text -> yield SubjectPart, text
+                  | None -> ()
+                  let outcomes = Option.toList outcome @ Option.toList delivery @ shellWarnings item
+
+                  if not outcomes.IsEmpty then
+                      yield OutcomePart, String.concat " · " outcomes ] },
+            None
+        elif
+            item.kind = ItemKind.User
+            || item.kind = ItemKind.Assistant
+            || item.kind = ItemKind.Reply
+        then
+            TranscriptSummary.plain "", None
         else
             TranscriptPresentation.label item.label item.state, None
 
     let private projectKind (item: ClientItem) =
         match item.kind with
-        | "tool" -> TranscriptKind.Tool
-        | "shell" -> TranscriptKind.Shell
-        | "context" when ClientItem.isShell item -> TranscriptKind.Shell
-        | "reasoning" -> TranscriptKind.Reasoning
-        | "notice" -> TranscriptKind.Notice
-        | "user" -> TranscriptKind.UserMessage
-        | "assistant"
-        | "reply" -> TranscriptKind.AssistantMessage
+        | ItemKind.Tool -> TranscriptKind.Tool
+        | ItemKind.Shell -> TranscriptKind.Shell
+        | ItemKind.Context when ClientItem.isShell item -> TranscriptKind.Shell
+        | ItemKind.Reasoning -> TranscriptKind.Reasoning
+        | ItemKind.Notice -> TranscriptKind.Notice
+        | ItemKind.User -> TranscriptKind.UserMessage
+        | ItemKind.Assistant
+        | ItemKind.Reply -> TranscriptKind.AssistantMessage
         | _ -> TranscriptKind.Message
 
     let private projectEntry
@@ -234,35 +289,46 @@ module ClientPresentation =
 
         { id = item.id
           kind = kind
-          label = safe label
+          summary = label.mapText safe
           text =
             let body =
                 if kind = TranscriptKind.Tool then
-                    toolText calls conversation item itemText (target |> Option.defaultValue item.label) problem
+                    toolText calls conversation item itemText (target |> Option.defaultValue "") problem
                 elif kind = TranscriptKind.Shell then
                     shellOutput item
                 elif not item.parts.IsEmpty then
                     ToolPresentation.readableParts (fun _ value -> value) item
                 else
-                    item.fullText.TryFind "text" |> Option.defaultValue itemText
+                    item.fullText.TryFind RecordField.Text |> Option.defaultValue itemText
 
             if kind = TranscriptKind.Tool then
                 body
             else
                 match item.availability with
-                | Some "provisional" -> body + "\n\nReceived text · verifying retained content."
-                | Some "chunked" when not (item.fullText.ContainsKey "text") ->
+                | Some ContentAvailability.Provisional -> body + "\n\nReceived text · verifying retained content."
+                | Some ContentAvailability.Chunked when not (item.fullText.ContainsKey RecordField.Text) ->
                     body + "\n\nPreview · View retained content."
-                | Some "unavailable" -> body + "\n\nRetained content is unavailable."
+                | Some ContentAvailability.Unavailable -> body + "\n\nRetained content is unavailable."
                 | _ -> body
           state = item.state
           target = target
           complete =
             if kind = TranscriptKind.Shell then
-                item.state <> "running"
+                item.state <> ItemState.Running
             else
                 not outcome.active
           expanded = conversation.expanded.Contains item.id }
+
+    let private revealEntry (conversation: Conversation) =
+        conversation.reveal
+        |> Option.bind (fun target ->
+            conversation.items
+            |> Map.toSeq
+            |> Seq.map snd
+            |> Seq.tryFind (fun item ->
+                item.record = Some target.record
+                && (target.entry |> Option.forall ((=) item.id)))
+            |> Option.map _.id)
 
     let private orderedItems conversation = ConversationItems.ordered conversation
 
@@ -274,7 +340,7 @@ module ClientPresentation =
 
             { id = item.id
               kind = kind
-              label = safe label
+              summary = label.mapText safe
               text = ""
               state = item.state
               target = target
@@ -284,7 +350,7 @@ module ClientPresentation =
     let private projectEntries calls conversation =
         orderedItems conversation |> List.map (projectEntry calls conversation)
 
-    let private projectEntryById calls conversation id =
+    let private projectEntryById calls (conversation: Conversation) id =
         conversation.items.TryFind id |> Option.map (projectEntry calls conversation)
 
     let private cursorIsValid
@@ -302,12 +368,14 @@ module ClientPresentation =
             let length =
                 match conversation.items.TryFind source.entryId with
                 | Some item when
-                    (item.kind = "user" || item.kind = "assistant" || item.kind = "reply")
+                    (item.kind = ItemKind.User
+                     || item.kind = ItemKind.Assistant
+                     || item.kind = ItemKind.Reply)
                     && item.parts.IsEmpty
                     && item.fullText.IsEmpty
-                    && item.availability <> Some "provisional"
-                    && item.availability <> Some "chunked"
-                    && item.availability <> Some "unavailable"
+                    && item.availability <> Some ContentAvailability.Provisional
+                    && item.availability <> Some ContentAvailability.Chunked
+                    && item.availability <> Some ContentAvailability.Unavailable
                     ->
                     Some(ClientText.length item.textContent)
                 | _ -> lookup source.entryId |> Option.map (fun entry -> entry.text.Length)
@@ -328,7 +396,7 @@ module ClientPresentation =
             || (conversation.readerVisible
                 && layout.reader = ReaderLayout.Single
                 && state.interaction.lastReadingRegion.TryFind state.selected
-                   <> Some "conversation")
+                   <> Some FocusRegion.Conversation)
 
         let sameContent =
             previous
@@ -372,7 +440,7 @@ module ClientPresentation =
 
                 changedCalls.Value |> Seq.exists referenced.Contains
 
-        let sourceChanged target conversation =
+        let sourceChanged target (conversation: Conversation) =
             let hasSource =
                 not conversation.items.IsEmpty || not conversation.toolDetails.IsEmpty
 
@@ -398,7 +466,7 @@ module ClientPresentation =
                 ((state.interaction.readers, state.interaction.unreadConversations), state.conversations |> Map.toList)
                 ||> List.fold (fun (readers, unread) (target, conversation) ->
                     let before =
-                        readers.TryFind target
+                        readers.TryFind(ReaderKey.Conversation target)
                         |> Option.defaultWith (fun () -> TranscriptState())
                         |> fun reader -> reader.SetSimpleSymbols(preferences.simpleSymbols)
 
@@ -453,7 +521,7 @@ module ClientPresentation =
                         match previousItem, conversation.items.TryFind id with
                         | Some before, Some after when
                             before.kind = after.kind
-                            && (after.kind = "user" || after.kind = "assistant")
+                            && (after.kind = ItemKind.User || after.kind = ItemKind.Assistant)
                             && before.parts.IsEmpty
                             && after.parts.IsEmpty
                             && before.availability = after.availability
@@ -486,7 +554,7 @@ module ClientPresentation =
                             )
 
                     let next =
-                        match conversation.reveal with
+                        match revealEntry conversation with
                         | Some id when
                             conversation.historyRequest.IsNone
                             && next.Entries |> List.exists (fun entry -> entry.id = id)
@@ -495,9 +563,12 @@ module ClientPresentation =
                         | _ -> next
 
                     let next =
-                        match conversation.reveal, state.interaction.searchReturn with
+                        match revealEntry conversation, state.interaction.searchReturn with
                         | Some id, Some(owner, panel, _, _) when
-                            owner = target && owner = state.selected && panel.name = "search"
+                            owner = target
+                            && owner = state.selected
+                            && (state.panels.TryFind panel
+                                |> Option.exists (fun panel -> panel.name = PanelKind.Search))
                             ->
                             let query =
                                 state.panelModels.TryFind owner
@@ -524,16 +595,16 @@ module ClientPresentation =
                             | None -> next
                         | _ -> next
 
-                    readers.Add(target, next), unread)
+                    readers.Add(ReaderKey.Conversation target, next), unread)
 
         let sendHint =
-            ClientPreferences.bindingsFor preferences "composer.send"
+            ClientPreferences.bindingsFor preferences KeyActionId.ComposerSend
             |> List.tryHead
             |> Option.map (fun key -> key + " to send.")
             |> Option.defaultValue ""
 
         let welcome =
-            readers.TryFind "welcome"
+            readers.TryFind ReaderKey.Welcome
             |> Option.defaultWith (fun () -> TranscriptState())
             |> fun reader -> reader.SetSimpleSymbols(preferences.simpleSymbols)
 
@@ -541,9 +612,9 @@ module ClientPresentation =
             welcome.SetEntries
                 [ { id = "welcome"
                     kind = TranscriptKind.Notice
-                    label = ""
+                    summary = TranscriptSummary.plain ""
                     text = "# Galatea\n\nDescribe what you want to do.\n" + sendHint + " / for commands."
-                    state = "complete"
+                    state = ItemState.Complete
                     target = None
                     complete = true
                     expanded = true } ]
@@ -554,7 +625,7 @@ module ClientPresentation =
             else
                 state.conversations
                 |> Map.map (fun target conversation ->
-                    match conversation.reveal, readers.TryFind target with
+                    match revealEntry conversation, readers.TryFind(ReaderKey.Conversation target) with
                     | Some id, Some reader when
                         conversation.historyRequest.IsNone
                         && reader.Entries |> List.exists (fun entry -> entry.id = id)
@@ -567,7 +638,7 @@ module ClientPresentation =
                 conversations = conversations
                 interaction =
                     { state.interaction with
-                        readers = readers.Add("welcome", welcome)
+                        readers = readers.Add(ReaderKey.Welcome, welcome)
                         unreadConversations = unread } }
 
         if
@@ -594,8 +665,12 @@ module ClientPresentation =
             && conversation.items.IsEmpty
             && not conversation.shellMode
 
-        let conversationKey = if welcoming then "welcome" else state.selected
-        let prefix = state.selected + ":"
+        let conversationKey =
+            if welcoming then
+                ReaderKey.Welcome
+            else
+                ReaderKey.Conversation state.selected
+
         let simpleSymbols = state.interaction.preferences.simpleSymbols
 
         let readers =
@@ -604,10 +679,15 @@ module ClientPresentation =
                 let canvas =
                     if key = conversationKey then
                         Some "conversation"
-                    elif key.StartsWith(prefix, StringComparison.Ordinal) then
-                        Some(key.Substring(prefix.Length) + ":display")
                     else
-                        None
+                        match key with
+                        | ReaderKey.Panel(owner, panel, slot) when owner = state.selected ->
+                            Some(
+                                panel.key
+                                + (slot |> Option.map (fun slot -> ":" + slot.key) |> Option.defaultValue "")
+                                + ":display"
+                            )
+                        | _ -> None
 
                 match canvas |> Option.bind bounds with
                 | Some viewport ->

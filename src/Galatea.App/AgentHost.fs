@@ -43,12 +43,14 @@ module internal AgentHost =
 
         statuses
         |> List.exists (fun status ->
+            let state = SessionRunState.ofKey status.state
+
             belongs status.session
-            && (status.state = "paused"
-                || status.state = "stopped"
-                || status.state = "blocked"
+            && (state = SessionRunState.Paused
+                || state = SessionRunState.Stopped
+                || state = SessionRunState.Blocked
                 || (status.goal |> Option.exists Goal.isOpen)
-                || (status.session.assignment.IsSome && status.state <> "ended")))
+                || (status.session.assignment.IsSome && state <> SessionRunState.Ended)))
 
     let private historyLimit (report: RetentionReport option) =
         Notification.HistoryLimit(report |> Option.map _.retainedBytes)
@@ -71,7 +73,7 @@ module internal AgentHost =
                     match presented.TryGetValue id with
                     | true, prior when { prior with revision = 0L } = { current with revision = 0L } -> ()
                     | _ ->
-                        if current.state = "ended" then
+                        if current.state = SessionRunState.Ended then
                             presented.Remove id |> ignore
                         else
                             presented[id] <- current

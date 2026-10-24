@@ -7,7 +7,7 @@ open System.Text.Json
 /// Validated retained-text response. Request ownership remains a client concern.
 type RecordTextSlice =
     { entry: string
-      field: string
+      field: RecordField
       range_start: int64
       range_end: int64
       total_bytes: int64
@@ -86,7 +86,7 @@ module RecordTextSlice =
                     invalidOp "Text does not match its byte range."
 
                 { entry = SliceJson.text "entry" root
-                  field = SliceJson.text "field" root
+                  field = RecordField.ofKey (SliceJson.text "field" root)
                   range_start = start
                   range_end = finish
                   total_bytes = total

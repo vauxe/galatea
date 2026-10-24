@@ -2,6 +2,7 @@ namespace Galatea.Protocol
 
 open System
 open System.Text.Json
+open System.Text.Json.Serialization
 
 [<RequireQualifiedAccess>]
 type HostMode =
@@ -12,10 +13,10 @@ type HostSnapshot = { instance: string; mode: HostMode }
 
 type GoalSnapshot =
     { revision: int64
-      state: string
+      state: GoalRunState
       objective: string
       reason: string
-      evidence: string list }
+      evidence: RecordId list }
 
 type BindingSnapshot =
     { model: string
@@ -29,16 +30,65 @@ type ContextSnapshot =
     { estimated_tokens: int64 option
       window_tokens: int64 }
 
+[<JsonConverter(typeof<CallSnapshotConverter>)>]
 type CallSnapshot =
     { session: string
       call: string
-      target: string
-      state: string
+      target: CallTargetView
+      state: CallRunState
       sequence: int64
 
       arguments: string option
       result: string option
       problem: string option }
+
+and CallSnapshotConverter() =
+    inherit JsonConverter<CallSnapshot>()
+
+    override _.Read(reader: byref<Utf8JsonReader>, _, _options) =
+        use document = JsonDocument.ParseValue(&reader)
+        let root = document.RootElement
+        let text = WireJson.text root
+        let name = text "target"
+
+        let target =
+            match WireJson.optionalText root "target_kind" with
+            | Some "model" when name = "model" -> CallTargetView.Model
+            | Some "compaction" when name = "compact" -> CallTargetView.Compaction
+            | Some "tool" -> CallTargetView.Tool name
+            | None -> CallTargetView.Unclassified name
+            | _ -> raise (JsonException "Invalid Call target category.")
+
+        { session = text "session"
+          call = text "call"
+          target = target
+          state = CallRunState.ofKey (text "state")
+          sequence = root.GetProperty("sequence").GetInt64()
+          arguments = WireJson.optionalText root "arguments"
+          result = WireJson.optionalText root "result"
+          problem = WireJson.optionalText root "problem" }
+
+    override _.Write(writer, value, options) =
+        let kind =
+            match value.target with
+            | CallTargetView.Model -> Some "model"
+            | CallTargetView.Compaction -> Some "compaction"
+            | CallTargetView.Tool _ -> Some "tool"
+            | CallTargetView.Unclassified _ -> None
+
+        JsonSerializer.Serialize(
+            writer,
+            {| session = value.session
+               call = value.call
+               target = value.target.name
+               target_kind = kind
+               state = value.state
+               sequence = value.sequence
+               arguments = value.arguments
+               result = value.result
+               problem = value.problem |},
+            options
+        )
 
 type SessionSnapshot =
     { instance: string
@@ -48,7 +98,7 @@ type SessionSnapshot =
       title: string option
       preview: string
       parent: string option
-      state: string
+      state: SessionRunState
       goal: GoalSnapshot option
       binding: BindingSnapshot
       budget_owner: string
@@ -140,7 +190,9 @@ module SessionSnapshot =
                     || call.session <> snapshot.session
                     || call.sequence < 0L
                     || call.sequence > position
-                    || not (List.contains call.state [ "admitted"; "running"; "blocked" ]))
+                    || not (
+                        List.contains call.state [ CallRunState.Admitted; CallRunState.Running; CallRunState.Blocked ]
+                    ))
             then
                 invalidOp "Active Call does not match its Session snapshot."
 

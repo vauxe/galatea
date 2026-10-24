@@ -99,7 +99,8 @@ The verification section records test scope; outstanding acceptance remains expl
 
 - History, settings, workspace results, Session lists, and capability pages use shared typed records.
   Protocol decoding validates replies before client state changes; rename receipts match their requested Session.
-- Panel names remain local routing keys.
+- Page identities route replies through one page table. Navigation retains identities and focus, without response copies.
+  Dismissed pages are released; reopening cannot accept their earlier replies.
 - Typed requests replace the generic JSON request-construction path.
   Default settings and connection setup share versioned drafts; refreshes preserve their reviewed version, and save receipts preserve newer edits.
   Connection setup reads current settings on each open. Current and covered panels receive correlated read results through the same path.
@@ -108,7 +109,35 @@ The verification section records test scope; outstanding acceptance remains expl
   Successful writes update every retained configuration view and retire outstanding editor reads, preventing stale values and obsolete refresh errors.
   Failed writes preserve independent reads and report their own failure.
   Default and Session field selections have separate owners.
-  Other panel interaction state still combines drafts and selection maps.
+  Each field editor owns its text, cursor, and undo history. Configuration drafts identify edited fields without copying their text.
+  Cursor movement stages no save. Refresh replaces untouched values and preserves edited fields.
+  Other panel interaction state still combines browser caches and selection maps.
+- Callers pass typed request purposes directly. Response handlers match those purposes and protocol request types.
+  Request supersession and feedback ownership use typed operation keys, including distinct history and workspace search cases.
+  Pending directory reads supply page ownership and normalized-path supersession without a second request index.
+- Page kinds, settings scopes, and setting fields use closed types. Form fields use direct keys instead of string-based scope combinations.
+  Capability loading and recovered-message admission also use closed states. Workspace ownership uses a conversation-directory pair.
+- Reader and editor ownership use structured keys. Key actions, focus regions, and status-field selections use explicit types.
+  Snapshot states, item states, content availability, and retained-text selectors use shared protocol types.
+  JSON retains existing strings. Unknown response values preserve their text; invalid retained-text selectors fail during decoding.
+  Status priority uses field identity, independent of displayed text.
+- List selection keys contain the page and list slot. Composer focus behavior uses explicit control identities.
+  Capability kinds and activation states retain typed values, including unknown wire values.
+- History navigation carries separate record and display coordinates. Record reads never substitute a display ID for missing provenance.
+  Legacy request identity decoding occurs only at the JSON boundary. Tool formatters use explicit tool names, independent of labels.
+  Record identities use `RecordId` across history contracts, Goal evidence, and client state; JSON values remain strings.
+  Reads, chunk progress, and deferred copies share a retained-entry value. Automatic reply completion uses the same read admission path.
+  History results without provenance remain visible; reading and navigation require a retained identity.
+- Call snapshots include an explicit target category; legacy snapshots without it remain unclassified.
+  Tools named `model`, `compact`, or `reply` retain their tool identity.
+- Pending and queued messages retain their composer or shell origin. Shell delivery labels derive from state.
+  Admission receipts preserve newer history, and input actions require the retained input identity.
+- Transcript summaries retain semantic parts before formatting. Layout no longer parses labels to recover their fields.
+  Session filters, capture kinds, diff comparisons, file-search kinds, and provider kinds also use explicit cases.
+- Directory, Session, and Git browser entries retain their cursor and metadata in one accepted page value.
+  Accepted replies update browser state in their response handler, without a later event-reconciliation pass.
+- Hosts and interaction tests use `ClientTransition.update`; internal reducers do not repeat validation and navigation.
+- The host queues synchronous effect results until the current event's effects have been scheduled.
 - Protocol errors carry text and correlation identities, without stable machine-readable error codes.
 - Direct and HTTP clients share operations. The TUI remains part of App; separately packaged clients and generated cross-language contracts are unimplemented.
 - No framework replacement benchmark or language migration has been completed. Separate packaging and framework replacement remain conditional design options.
@@ -144,12 +173,20 @@ This table records current limits within that scope.
 
 ## Verification
 
-On 2026-10-25, the final `check` run passed: 1,099 tests passed, one was ignored, and none failed or errored.
+On 2026-10-25, the final `check` run passed: 1,126 tests passed, one was ignored, and none failed or errored.
 The run included locked restore, dependency audit, formatting, analyzers, build, unit, integration, and e2e checks.
 
 Resource regressions cover stored subscriptions, full execution capacity, and configured tool aliases.
 Alias regressions cover all delegation operations, captured and current grants, cancellation, and original Call identity.
 Storage-failure regressions verify fatal propagation and transaction rollback across sibling tool admissions.
+
+Client identity regressions cover opaque request IDs, queued shell origins, and exact withdrawal identities.
+Call category regressions cover same-name tools, legacy snapshots, and both wire payload shapes.
+Summary regressions preserve literal separators, source selection, and role-based styling.
+Client-boundary regressions cover renamed tool labels, missing record identities, independent navigation coordinates, and legacy request decoding.
+Record-identity regressions preserve JSON strings, reject empty identities, and prevent search jumps without provenance.
+Automatic completion reads retain their record and display coordinates while sharing deferred-copy requests.
+Capability round trips preserve known and future kind and activation values.
 
 Client regressions cover typed capture validation, preserved drafts, and bounded file-link line numbers.
 Configuration regressions cover concurrent edits, explicit clearing, in-flight draft changes, originating-conversation ownership, and both settings forms.
@@ -160,6 +197,12 @@ Save admission tests cover other conversations, newer drafts, failures, and disc
 Save-confirmation tests cover returning editors, overlapping refresh failures, both response orders, and subsequent explicit refresh.
 They also verify preserved drafts across conversations and independent reads of running defaults.
 Successful save confirmation resolves earlier editor-read errors even after their panels close.
+Field regressions cover cursor movement without staged writes, shared setup/default editors, and preserved undo after refresh or save.
+Page regressions cover dismissal, late replies, loading cleanup after disconnect, and model choices after changing settings scope.
+Feedback keys distinguish separators within names. Event-order tests cover synchronous effect results and shutdown.
+Directory tests cover equivalent paths, both reply orders, independent covered pages, and retirement after dismissal.
+Search regressions verify independent history and workspace requests, failures, and retries.
+Reader-action regressions verify that byte-offset drafts belong to the displayed file.
 
 Fresh reviews without conversation history compared Runtime and App paths with local Codex and Pi sources.
 Reported defects received fixes and regression coverage, including MCP startup cancellation, diagnostic ownership, clipboard completion, and reader selection.

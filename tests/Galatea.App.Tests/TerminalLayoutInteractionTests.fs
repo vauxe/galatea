@@ -164,8 +164,8 @@ let tests =
                             { defaults with
                                 bindings =
                                     defaults.bindings
-                                        .Add("panel.next-control", [ "Right" ])
-                                        .Add("application.help", [ chord ]) }
+                                        .Add(KeyActionId.PanelNextControl, [ "Right" ])
+                                        .Add(KeyActionId.ApplicationHelp, [ chord ]) }
 
                         ClientPreferences.save path preferences |> Result.defaultWith failtest
                         use peer = new ClientConnectionFixture()

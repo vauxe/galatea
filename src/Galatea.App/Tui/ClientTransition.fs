@@ -13,15 +13,14 @@ module ClientTransition =
                 let view = ClientState.conversation snapshot
                 snapshot.selected, view.session, view.workdir
 
-            let changed, effects = ClientState.updatePrepared event state
+            let changed, effects = ClientState.reduce event state
             let navigated = ClientNavigation.afterPrepared state event changed
 
             let next, effects =
                 if gitTarget state = gitTarget navigated then
                     navigated, effects
                 else
-                    let refreshed, gitEffects =
-                        ClientState.update (ClientEvent.Act ClientAction.RefreshGitBranch) navigated
+                    let refreshed, gitEffects = ClientState.refreshGitBranch navigated
 
                     refreshed, effects @ gitEffects
 

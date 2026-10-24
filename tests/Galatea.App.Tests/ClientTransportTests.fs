@@ -195,7 +195,271 @@ let tests =
         "client transports"
         [ testList
               "unit"
-              [ testCase "client errors preserve fatal store failures and correlate expected refusals"
+              [ testCase "legacy history identities normalize only at the wire boundary"
+                <| fun () ->
+                    let packet view record =
+                        JsonSerializer.Serialize
+                            {| kind = "history"
+                               id = "read"
+                               session_id = "main"
+                               view = view
+                               record = record |}
+
+                    for legacy, expected in
+                        [ "stream:model:reasoning", "observation:model"
+                          "reply:model", "observation:model"
+                          "native:opaque", "native:opaque" ] do
+                        match Protocol.decode 4096 (packet "record_text" legacy) |> ok with
+                        | Request.ReadHistory(_, { view = HistoryReadView.RecordText(record, _, _, _) }) ->
+                            Expect.equal
+                                record
+                                (RecordId.create expected)
+                                "legacy decoding is explicit and preserves opaque IDs"
+                        | _ -> failtest "expected record read"
+
+                    for malformed in [ "stream"; "stream:"; "reply"; "reply:" ] do
+                        Expect.isError
+                            (Protocol.decode 4096 (packet "record_text" malformed))
+                            "malformed legacy IDs produce a protocol error"
+
+                    for legacy, expected in
+                        [ "stream:model:reasoning", "model"
+                          "call:model", "model"
+                          "native:opaque", "native:opaque" ] do
+                        match Protocol.decode 4096 (packet "conversation" legacy) |> ok with
+                        | Request.ReadHistory(_, { view = HistoryReadView.Conversation query }) ->
+                            Expect.equal
+                                query.record
+                                (Some(RecordId.create expected))
+                                "conversation lookup preserves canonical coordinates"
+                        | _ -> failtest "expected conversation read"
+                testCase "record identities keep their wire shape and reject empty values"
+                <| fun () ->
+                    let identity = RecordId.create "native:opaque:尾"
+                    let encoded = JsonSerializer.Serialize identity
+                    use wire = JsonDocument.Parse encoded
+                    Expect.equal (wire.RootElement.GetString()) identity.value "identity remains a JSON string"
+
+                    Expect.equal
+                        (JsonSerializer.Deserialize(encoded, typeof<RecordId>) |> unbox<RecordId>)
+                        identity
+                        "opaque material survives"
+
+                    for view in
+                        [ HistoryReadView.RecordText(
+                              identity,
+                              Some "unrelated:display",
+                              RecordField.Text,
+                              { offset = 0L; maximumBytes = 32 }
+                          )
+                          HistoryReadView.Conversation
+                              { ConversationQuery.empty with
+                                  around = Some identity
+                                  record = Some identity } ] do
+                        let request = Request.ReadHistory("read", { session = "main"; view = view })
+
+                        Expect.equal
+                            (Protocol.decode 4096 (ClientProtocol.encode request) |> ok)
+                            request
+                            "typed requests preserve their source"
+
+                    for value in [ ""; "   " ] do
+                        Expect.throwsT<InvalidOperationException>
+                            (fun () -> RecordId.create value |> ignore)
+                            "empty identity is invalid"
+
+                        let packet =
+                            JsonSerializer.Serialize
+                                {| kind = "history"
+                                   id = "read"
+                                   session_id = "main"
+                                   view = "record_text"
+                                   record = value |}
+
+                        Expect.isError (Protocol.decode 4096 packet) "invalid source cannot enter backend handling"
+
+                        let page =
+                            JsonSerializer.SerializeToElement {| entries = [| {| id = "display"; record = value |} |] |}
+
+                        Expect.isError
+                            (HistoryReply.decode "conversation" page)
+                            "invalid source cannot enter client state"
+
+                    for fields in [ ""; ",\"record\":null" ] do
+                        use page = JsonDocument.Parse("{\"entries\":[{\"id\":\"display\"" + fields + "}]}")
+
+                        match HistoryReply.decode "conversation" page.RootElement |> ok with
+                        | HistoryReply.Conversation page ->
+                            Expect.isNone page.entries.Head.record "missing provenance stays unavailable"
+                        | _ -> failtest "expected conversation page"
+
+                testCase "capability kinds and activation states retain their wire values"
+                <| fun () ->
+                    for kind, activation in
+                        [ CapabilityKind.Tool, None
+                          CapabilityKind.Skill, Some ActivationState.Activated
+                          CapabilityKind.Mcp, Some ActivationState.Unavailable
+                          CapabilityKind.Other "future", Some(ActivationState.Other "future-state") ] do
+                        let entry: CapabilityEntry =
+                            { id = "opaque"
+                              kind = kind
+                              name = "name"
+                              description = "description"
+                              source = None
+                              contract_key = None
+                              selected = None
+                              available = None
+                              activation = activation
+                              reason = None
+                              shortened = false }
+
+                        let page =
+                            { QueryResponseFixtures.capabilities "main" with
+                                entries = [ entry ] }
+
+                        let json = JsonSerializer.SerializeToElement page
+
+                        Expect.equal
+                            ((json.GetProperty("entries")[0]).GetProperty("kind").GetString())
+                            kind.key
+                            "wire still uses strings"
+
+                        Expect.equal
+                            (CapabilityPage.decode json |> ok)
+                            page
+                            "known and future response values survive decoding"
+                testCase "Call categories roundtrip without interpreting tool names"
+                <| fun () ->
+                    for target in
+                        [ CallTargetView.Model
+                          CallTargetView.Compaction
+                          CallTargetView.Tool "model"
+                          CallTargetView.Tool "compact"
+                          CallTargetView.Tool "reply"
+                          CallTargetView.Unclassified "model" ] do
+                        let call: CallSnapshot =
+                            { session = "main"
+                              call = "call"
+                              target = target
+                              state = CallRunState.Running
+                              sequence = 1L
+                              arguments = None
+                              result = None
+                              problem = None }
+
+                        let json = JsonSerializer.SerializeToElement call
+
+                        Expect.equal
+                            (json.GetProperty("target").GetString())
+                            target.name
+                            "legacy target remains a string"
+
+                        Expect.equal
+                            (JsonSerializer.Deserialize<CallSnapshot>(json) |> nonNull)
+                            call
+                            "direct notification payload roundtrips"
+
+                        let snapshot =
+                            { QueryResponseFixtures.snapshot "main" with
+                                history_position = 1L
+                                active_calls = [ call ] }
+
+                        Expect.equal
+                            (SessionSnapshot.decode (JsonSerializer.SerializeToElement snapshot) |> ok)
+                            snapshot
+                            "nested snapshot uses the same contract"
+
+                    let legacy =
+                        JsonSerializer.Deserialize<CallSnapshot>(
+                            """{"session":"main","call":"call","target":"model","state":"running","sequence":1}"""
+                        )
+                        |> nonNull
+
+                    Expect.equal legacy.target (CallTargetView.Unclassified "model") "missing category remains unknown"
+
+                    Expect.throwsT<JsonException>
+                        (fun () ->
+                            JsonSerializer.Deserialize<CallSnapshot>(
+                                """{"session":"main","call":"call","target":"shell","target_kind":"model","state":"running","sequence":1}"""
+                            )
+                            |> ignore)
+                        "inconsistent category is rejected"
+                testCase "snapshot state types preserve wire strings and future values"
+                <| fun () ->
+                    for runState in [ SessionRunState.Running; SessionRunState.Other "future-state" ] do
+                        let snapshot =
+                            { QueryResponseFixtures.snapshot "main" with
+                                state = runState
+                                goal =
+                                    Some
+                                        { revision = 1L
+                                          state = GoalRunState.Waiting
+                                          objective = "work"
+                                          reason = "input"
+                                          evidence = [] }
+                                active_calls =
+                                    [ { session = "main"
+                                        call = "call"
+                                        target = (CallTargetView.Tool "shell")
+                                        state = CallRunState.Running
+                                        sequence = 0L
+                                        arguments = None
+                                        result = None
+                                        problem = None } ] }
+
+                        let json = JsonSerializer.SerializeToElement snapshot
+                        Expect.equal (json.GetProperty("state").GetString()) runState.key "wire remains text"
+
+                        Expect.equal
+                            (json.GetProperty("goal").GetProperty("state").GetString())
+                            "waiting"
+                            "goal state remains text"
+
+                        Expect.equal (SessionSnapshot.decode json |> ok) snapshot "decoder retains state identity"
+
+                testCase "history part selectors round trip and reject invalid fields"
+                <| fun () ->
+                    for field in
+                        [ RecordField.Text
+                          RecordField.Arguments
+                          RecordField.Part 0
+                          RecordField.Part 27 ] do
+                        let request =
+                            Request.ReadHistory(
+                                "read",
+                                { session = "main"
+                                  view =
+                                    HistoryReadView.RecordText(
+                                        RecordId.create "record",
+                                        Some "entry",
+                                        field,
+                                        { offset = 0L; maximumBytes = 128 }
+                                    ) }
+                            )
+
+                        let wire = ClientProtocol.encode request
+                        use json = JsonDocument.Parse wire
+
+                        Expect.equal
+                            (json.RootElement.GetProperty("field").GetString())
+                            field.key
+                            "stable selector encoding"
+
+                        Expect.equal (Protocol.decode 4096 wire |> ok) request "selector identity survives decoding"
+
+                    for field in [ "output"; "part:-1"; "part:no"; "unknown" ] do
+                        let wire =
+                            JsonSerializer.Serialize
+                                {| kind = "history"
+                                   id = "read"
+                                   session_id = "main"
+                                   view = "record_text"
+                                   record = "record"
+                                   field = field |}
+
+                        Expect.isError (Protocol.decode 4096 wire) "invalid selector rejected at boundary"
+
+                testCase "client errors preserve fatal store failures and correlate expected refusals"
                 <| fun () ->
                     let request = Request.Control("request", ControlRequest.Pause "main")
                     let failure = StoreFailure(InvalidOperationException "ledger unavailable")
@@ -400,7 +664,10 @@ let tests =
                             [ EntryId.toText first.entry ]
                             "running model exposes the exact dispatched prefix"
 
-                        Expect.equal item.kind "model" "the live call supplies incremental evidence before completion")
+                        Expect.equal
+                            item.kind
+                            ItemKind.Model
+                            "the live call supplies incremental evidence before completion")
                 testCase "typed control history remains visible without becoming message content"
                 <| fun () ->
                     let session = SessionId.derive [ "control" ] |> ok
@@ -425,9 +692,9 @@ let tests =
                               call = None
                               payload = ConversationPayload.Control record }
 
-                    Expect.equal item.kind "control" "history uses a distinct control item"
+                    Expect.equal item.kind ItemKind.Control "history uses a distinct control item"
                     Expect.equal item.text (Some "Pause") "the operation is readable"
-                    Expect.equal item.availability "exact" "structured history is available"
+                    Expect.equal item.availability ContentAvailability.Exact "structured history is available"
                     Expect.isEmpty item.parts "the command is not message content"
                 testCase "context refusals stay in their Session across delivery and history reload"
                 <| fun () ->
@@ -453,7 +720,7 @@ let tests =
                     Expect.equal wire notification "wire retains Session and durable input identity"
 
                     let receive event state =
-                        ClientState.update (ClientEvent.Received event) state |> fst
+                        (ClientTransition.update 120 40) (ClientEvent.Received event) state |> fst
 
                     let initial =
                         { ClientState.create "/project" "other" with
@@ -488,8 +755,13 @@ let tests =
                         delivered.conversations["other"].items
                         "notice does not leak into the selected conversation"
 
-                    Expect.equal entry.kind "control" "administrative text is not an assistant reply"
-                    Expect.equal entry.record (Some(EntryId.toText notice.id)) "actions address the retained input"
+                    Expect.equal entry.kind ItemKind.Control "administrative text is not an assistant reply"
+
+                    Expect.equal
+                        entry.record
+                        (Some(RecordId.create (EntryId.toText notice.id)))
+                        "actions address the retained input"
+
                     Expect.equal entry.recordPosition (Some notice.position) "live ordering uses the retained position"
 
                     Expect.equal
@@ -512,7 +784,7 @@ let tests =
                     let command =
                         { retained with
                             id = "input:pause"
-                            record = "pause"
+                            record = Some(RecordId.create "pause")
                             source = Some "principal"
                             text = Some "pause" }
 
@@ -524,7 +796,7 @@ let tests =
                     // Exercise both a live client and a fresh client that missed the event.
                     for state in [ delivered; ready ] do
                         let loading, effects =
-                            ClientState.update
+                            (ClientTransition.update 120 40)
                                 (ClientEvent.Act(ClientAction.LoadHistory(None, None)))
                                 { state with selected = sessionId }
 
@@ -543,7 +815,11 @@ let tests =
                             loaded.conversations[sessionId].items |> Map.toList |> List.exactlyOne |> snd
 
                         Expect.equal entry.id retained.id "live and retained notices share one display identity"
-                        Expect.equal entry.availability (Some "exact") "late events cannot downgrade retained content"
+
+                        Expect.equal
+                            entry.availability
+                            (Some ContentAvailability.Exact)
+                            "late events cannot downgrade retained content"
 
                         Expect.equal
                             entry.text
@@ -582,7 +858,8 @@ let tests =
                         (ClientState.create "/project" (SessionId.toText session),
                          List.rev notifications @ notifications)
                         ||> List.fold (fun state notification ->
-                            ClientState.update (ClientEvent.Received notification) state |> fst)
+                            (ClientTransition.update 120 40) (ClientEvent.Received notification) state
+                            |> fst)
 
                     let entry =
                         (ClientState.conversation state).items |> Map.toList |> List.exactlyOne |> snd
@@ -700,7 +977,7 @@ let tests =
                     let directory = Path.GetFullPath "."
 
                     let source =
-                        { kind = "text"
+                        { kind = CaptureKind.Text
                           id = "selection"
                           version = None
                           path = None
@@ -1293,7 +1570,9 @@ let tests =
 
                                 let _, effects =
                                     ClientState.create root "draft"
-                                    |> ClientState.update (ClientEvent.Act(ClientAction.OpenPanel "sessions"))
+                                    |> (ClientTransition.update 120 40) (
+                                        ClientEvent.Act(ClientAction.OpenPanel PanelKind.Sessions)
+                                    )
 
                                 let listing =
                                     effects

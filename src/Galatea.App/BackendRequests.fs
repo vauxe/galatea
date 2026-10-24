@@ -194,7 +194,7 @@ module internal BackendRequests =
                 request.include_ended,
                 request.query,
                 request.directory,
-                request.state,
+                (request.state |> Option.map _.key),
                 request.cursor,
                 defaultArg request.page_size 30,
                 attentionOnly = request.attention_only,

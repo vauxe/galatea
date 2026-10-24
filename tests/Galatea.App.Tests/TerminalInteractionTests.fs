@@ -427,9 +427,9 @@ let private completionTests =
                   { ClientPreferences.defaults with
                       bindings =
                           ClientPreferences.defaults.bindings
-                          |> Map.add "composer.send" [ "Ctrl+S" ]
-                          |> Map.add "composer.interrupt" [ "Ctrl+X" ]
-                          |> Map.add "panel.next-control" [ "Ctrl+N" ] }
+                          |> Map.add KeyActionId.ComposerSend [ "Ctrl+S" ]
+                          |> Map.add KeyActionId.ComposerInterrupt [ "Ctrl+X" ]
+                          |> Map.add KeyActionId.PanelNextControl [ "Ctrl+N" ] }
 
               let help = TerminalHelp.content preferences
               Expect.stringContains help "Send or execute: Ctrl+S" "send uses the configured chord"
@@ -1763,7 +1763,7 @@ let tests =
                                   title = None
                                   preview = ""
                                   parent = None
-                                  state = "idle"
+                                  state = SessionRunState.Idle
                                   goal = None
                                   binding =
                                     { model = "echo"
@@ -1826,7 +1826,7 @@ let tests =
                                 writer
                                 (Notification.Session
                                     { session with
-                                        state = "running"
+                                        state = SessionRunState.Running
                                         running_calls = 1 })
                                 cancellation.Token
                             |> fun task -> task.GetAwaiter().GetResult()
@@ -2601,7 +2601,7 @@ let tests =
                                   title = None
                                   preview = ""
                                   parent = None
-                                  state = "idle"
+                                  state = SessionRunState.Idle
                                   goal = None
                                   binding =
                                     { model = "review-model"
@@ -3028,8 +3028,8 @@ let tests =
                             let call =
                                 { session = "child-id"
                                   call = "tool-call"
-                                  target = "demo.inspect"
-                                  state = "running"
+                                  target = (CallTargetView.Tool "demo.inspect")
+                                  state = CallRunState.Running
                                   sequence = 4L
 
                                   arguments = Some "inspection argument marker"

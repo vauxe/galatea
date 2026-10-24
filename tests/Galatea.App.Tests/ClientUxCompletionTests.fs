@@ -254,7 +254,12 @@ let tests =
                         clickText presentation "Hide notice"
                         presentation.Push("\u001b")
                         presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
-                        send writer (sessionNotice "ended" "main" (Some "Finished work") "ended" 0) cancellation
+
+                        send
+                            writer
+                            (sessionNotice "ended" "main" (Some "Finished work") SessionRunState.Ended 0)
+                            cancellation
+
                         presentation.Push("retained draft")
                         presentation.WaitFor("Cannot send:", cancellation) |> waitUnit
                         presentation.TabToMetric("footer.status", cancellation)
@@ -276,11 +281,15 @@ let tests =
                         clickText presentation "Hide notice"
                         presentation.Push("\u001b")
                         presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
-                        send writer (sessionNotice "active" "main" (Some "Current work") "running" 1) cancellation
 
                         send
                             writer
-                            (sessionNotice "waiting" "waiting" (Some "Needs attention") "paused" 0)
+                            (sessionNotice "active" "main" (Some "Current work") SessionRunState.Running 1)
+                            cancellation
+
+                        send
+                            writer
+                            (sessionNotice "waiting" "waiting" (Some "Needs attention") SessionRunState.Paused 0)
                             cancellation
 
                         presentation.Push("keep this draft")
@@ -789,7 +798,7 @@ let tests =
                     withClient (fun presentation reader writer _ _ cancellation ->
                         send
                             writer
-                            (sessionNotice "previous-session" "main" (Some "Previous task") "running" 1)
+                            (sessionNotice "previous-session" "main" (Some "Previous task") SessionRunState.Running 1)
                             cancellation
 
                         send
@@ -880,7 +889,7 @@ let tests =
 
                         send
                             writer
-                            (sessionNotice "created-session" "main" (Some "Created task") "idle" 0)
+                            (sessionNotice "created-session" "main" (Some "Created task") SessionRunState.Idle 0)
                             cancellation
 
                         presentation.WaitFor("Created task", cancellation) |> waitUnit
@@ -912,7 +921,7 @@ let tests =
                               title = None
                               preview = ""
                               parent = None
-                              state = "idle"
+                              state = SessionRunState.Idle
                               goal = None
                               binding =
                                 { model = "echo"

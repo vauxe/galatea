@@ -6,9 +6,9 @@ open Galatea.Tui
 let private entry id text =
     { id = id
       kind = Message
-      label = ""
+      summary = TranscriptSummary.plain ""
       text = text
-      state = "complete"
+      state = Galatea.Protocol.ItemState.Complete
       target = None
       complete = true
       expanded = true }
@@ -26,7 +26,44 @@ let tests =
         "transcript"
         [ testList
               "unit"
-              [ testCase "shared glyph eviction preserves an older reading snapshot"
+              [ testCase "summary punctuation stays inside its semantic part"
+                <| fun () ->
+                    let summary =
+                        TranscriptPresentation.toolLabel
+                            "shell"
+                            (Some """{"command":"printf 'a · b'"}""")
+                            None
+                            (Some "failed · retry later")
+                            Galatea.Protocol.ItemState.Failed
+
+                    Expect.equal
+                        summary.parts
+                        [ StatusPart, "failed"
+                          ActionPart, "Run"
+                          SubjectPart, "printf 'a · b'"
+                          OutcomePart, "failed · retry later" ]
+                        "display punctuation cannot create fields"
+
+                    let item =
+                        { entry "tool" "output" with
+                            kind = Tool
+                            summary = summary
+                            state = Galatea.Protocol.ItemState.Failed }
+
+                    let view = state 120 4 [ item ]
+
+                    let selected =
+                        view
+                            .BeginSelectionAt(TranscriptPosition.Summary(position "tool" 0))
+                            .ExtendSelectionAt(TranscriptPosition.Summary(position "tool" summary.text.Length))
+
+                    Expect.equal selected.SelectedText summary.text "copy keeps literal separators and exact offsets"
+
+                    Expect.equal
+                        (selected.Layout(40, 4)).SelectedText
+                        summary.text
+                        "resize preserves the captured source"
+                testCase "shared glyph eviction preserves an older reading snapshot"
                 <| fun _ ->
                     let source id text = { entry id text with kind = Source }
                     let body = String.replicate 6 (String.replicate 2000 "x" + "\n")
@@ -111,7 +148,7 @@ let tests =
                     let tool =
                         { entry "tool" "**a**b" with
                             kind = Tool
-                            label = "Run"
+                            summary = { parts = [ ActionPart, "Run" ] }
                             target = Some "shell" }
 
                     let header = (state 20 3 [ tool ]).MoveToStart()
@@ -429,7 +466,7 @@ let tests =
                               ("| A | B |\n| --- | --- |\n| left | right |\n\n"
                                + ([ 1..21 ] |> List.map (sprintf "line%02d") |> String.concat "\n")) with
                             kind = Tool
-                            label = "LongCommand · status"
+                            summary = { parts = [ ActionPart, "LongCommand"; SubjectPart, "status" ] }
                             expanded = true }
 
                     let original = state 24 8 [ item ]
@@ -524,45 +561,55 @@ let tests =
                     let states = [ "failed"; "waiting"; "unknown"; "refused"; "indeterminate" ]
 
                     for value in states do
-                        let policy = TranscriptPresentation.statePolicy value
+                        let policy =
+                            TranscriptPresentation.statePolicy (Galatea.Protocol.ItemState.ofKey value)
+
                         Expect.equal policy.badge (Some value) (value + " stays visible")
                         Expect.isTrue policy.needsAttention (value + " needs attention")
 
                     Expect.equal
-                        (TranscriptPresentation.label "open · access denied" "refused")
+                        (TranscriptPresentation.label "open · access denied" Galatea.Protocol.ItemState.Refused).text
                         "open · access denied · refused"
                         "refused state is shown beside tool detail"
 
                     Expect.equal
-                        (TranscriptPresentation.label "open · outcome unclear" "indeterminate")
+                        (TranscriptPresentation.label "open · outcome unclear" Galatea.Protocol.ItemState.Indeterminate)
+                            .text
                         "open · outcome unclear · indeterminate"
                         "indeterminate state is shown beside tool detail"
 
-                    let unfamiliar = TranscriptPresentation.statePolicy "future-state"
+                    let unfamiliar =
+                        TranscriptPresentation.statePolicy (Galatea.Protocol.ItemState.Other "future-state")
+
                     Expect.equal unfamiliar.badge (Some "future-state") "unrecognized states stay visible"
                     Expect.isTrue unfamiliar.needsAttention "unrecognized states need attention"
                 testCase "local delivery labels do not duplicate their status"
                 <| fun _ ->
                     Expect.equal
-                        (TranscriptPresentation.label "You · sending" "sending")
+                        (TranscriptPresentation.label "You · sending" Galatea.Protocol.ItemState.Sending).text
                         "You · sending"
                         "one sending indicator"
 
                     Expect.equal
-                        (TranscriptPresentation.label "User shell · sharing" "sharing")
+                        (TranscriptPresentation.label "User shell · sharing" Galatea.Protocol.ItemState.Sharing).text
                         "User shell · sharing"
                         "one sharing indicator"
 
-                    Expect.isTrue (TranscriptPresentation.statePolicy "sending").active "admission remains provisional"
-                    Expect.isTrue (TranscriptPresentation.statePolicy "streaming").active "streaming remains active"
+                    Expect.isTrue
+                        (TranscriptPresentation.statePolicy Galatea.Protocol.ItemState.Sending).active
+                        "admission remains provisional"
+
+                    Expect.isTrue
+                        (TranscriptPresentation.statePolicy Galatea.Protocol.ItemState.Streaming).active
+                        "streaming remains active"
 
                     Expect.equal
-                        (TranscriptPresentation.label "Reasoning" "streaming")
+                        (TranscriptPresentation.label "Reasoning" Galatea.Protocol.ItemState.Streaming).text
                         "Reasoning"
                         "growing output needs no streaming badge"
 
                     Expect.isNone
-                        (TranscriptPresentation.summaryBadge "streaming")
+                        (TranscriptPresentation.summaryBadge Galatea.Protocol.ItemState.Streaming)
                         "tool summaries also omit the internal streaming status"
                 testCase "tool headers use recorded arguments and structured results"
                 <| fun _ ->
@@ -572,7 +619,8 @@ let tests =
                             (Some """{"path":"src/Auth.fs","offset":0}""")
                             (Some """{"offset":0,"byte_length":128,"file_byte_length":256}""")
                             None
-                            "returned")
+                            Galatea.Protocol.ItemState.Returned)
+                            .text
                         "Read · src/Auth.fs"
                         "read header names the file without technical range metadata"
 
@@ -582,7 +630,8 @@ let tests =
                             (Some """{"path":"src","query":"restoreSession"}""")
                             (Some """{"hits":[{},{}],"complete":false}""")
                             None
-                            "returned")
+                            Galatea.Protocol.ItemState.Returned)
+                            .text
                         "Search · restoreSession in src · 2 matches, more available"
                         "search header reports the observed page and continuation"
 
@@ -592,7 +641,8 @@ let tests =
                             (Some """{"changes":[{"path":"src/Auth.fs"}]}""")
                             (Some """{"confirmed":["src/Auth.fs"],"unresolved":[]}""")
                             None
-                            "returned")
+                            Galatea.Protocol.ItemState.Returned)
+                            .text
                         "Edit · src/Auth.fs · 1 changed"
                         "edit header reports confirmed changes"
                 testCase "tool headers keep failure and uncertainty visible with inline output"
@@ -603,7 +653,7 @@ let tests =
                             (Some """{"path":"secret.txt"}""")
                             None
                             (Some "outside permitted scope")
-                            "refused"
+                            Galatea.Protocol.ItemState.Refused
 
                     let waiting =
                         TranscriptPresentation.toolLabel
@@ -611,32 +661,37 @@ let tests =
                             (Some """{"command":"dotnet test"}""")
                             None
                             (Some "approval required")
-                            "waiting"
+                            Galatea.Protocol.ItemState.Waiting
 
                     let unknown =
-                        TranscriptPresentation.toolLabel "shell" None (Some "first line\nsecond line") None "unknown"
+                        TranscriptPresentation.toolLabel
+                            "shell"
+                            None
+                            (Some "first line\nsecond line")
+                            None
+                            Galatea.Protocol.ItemState.Unknown
 
                     Expect.equal
-                        failed
+                        failed.text
                         "refused · Read · secret.txt · outside permitted scope"
                         "failure state leads the summary"
 
                     Expect.equal
-                        waiting
+                        waiting.text
                         "waiting · Run · dotnet test · approval required"
                         "waiting state leads the summary"
 
-                    Expect.equal unknown "unknown · Run · first line second line" "unknown state leads the summary"
+                    Expect.equal unknown.text "unknown · Run · first line second line" "unknown state leads the summary"
 
                     let item =
                         { entry "tool" "full retained output" with
                             kind = Tool
-                            label = failed
-                            state = "refused"
+                            summary = failed
+                            state = Galatea.Protocol.ItemState.Refused
                             expanded = false }
 
                     let view = state 100 2 [ item ]
-                    Expect.equal view.Rows[0].text ("  " + failed) "header retains the failure"
+                    Expect.equal view.Rows[0].text ("  " + failed.text) "header retains the failure"
                     Expect.equal view.Rows[1].text "  └ full retained output" "short result is visible"
                     Expect.equal (view.HitDisclosure(0, 0)) None "short output needs no disclosure"
                 testCase "tool summaries keep state and useful fields visible at narrow widths"
@@ -652,13 +707,18 @@ let tests =
                     for width in [ 40; 80 ] do
                         for toolState, problem, result, narrowOutcome, wideOutcome in cases do
                             let label =
-                                TranscriptPresentation.toolLabel "open" arguments result problem toolState
+                                TranscriptPresentation.toolLabel
+                                    "open"
+                                    arguments
+                                    result
+                                    problem
+                                    (Galatea.Protocol.ItemState.ofKey toolState)
 
                             let item =
                                 { entry "tool" "raw retained response with source anchors" with
                                     kind = Tool
-                                    label = label
-                                    state = toolState
+                                    summary = label
+                                    state = Galatea.Protocol.ItemState.ofKey toolState
                                     target = Some "open"
                                     expanded = false }
 
@@ -916,12 +976,12 @@ let tests =
                     let reason =
                         { entry "reason" "check one" with
                             kind = Reasoning
-                            label = "Thinking" }
+                            summary = TranscriptSummary.plain "Thinking" }
 
                     let tool =
                         { entry "tool" "first result\nsecond result" with
                             kind = Tool
-                            label = "Read source" }
+                            summary = TranscriptSummary.plain "Read source" }
 
                     let answer =
                         { entry "answer" "Answer ready" with
@@ -991,7 +1051,7 @@ let tests =
                     let tool =
                         { entry "tool" "abcdef" with
                             kind = Tool
-                            label = "Run" }
+                            summary = { parts = [ ActionPart, "Run" ] } }
 
                     let simple = (state 40 8 [ tool; answer ]).SetSimpleSymbols(true).Layout(40, 8)
                     Expect.equal simple.Rows[0].text "  Run" "simple symbols retain the tool inset"
@@ -1008,23 +1068,23 @@ let tests =
                 <| fun _ ->
                     let user =
                         { entry "user" "alpha" with
-                            label = "You" }
+                            summary = TranscriptSummary.plain "You" }
 
                     let read =
                         { entry "read" "hidden" with
                             kind = Tool
-                            label = "Read source"
+                            summary = TranscriptSummary.plain "Read source"
                             expanded = false }
 
                     let run =
                         { entry "run" "unshown" with
                             kind = Tool
-                            label = "Run tests"
+                            summary = TranscriptSummary.plain "Run tests"
                             expanded = false }
 
                     let assistant =
                         { entry "assistant" "omega" with
-                            label = "Assistant" }
+                            summary = TranscriptSummary.plain "Assistant" }
 
                     let mutable view =
                         state 30 12 [ entry "plain" "preface"; user; read; run; assistant ]
@@ -1359,7 +1419,7 @@ let tests =
                     let first =
                         { entry "stream" initial with
                             complete = false
-                            label = "Assistant" }
+                            summary = TranscriptSummary.plain "Assistant" }
 
                     let mutable incremental = state 32 4 [ first ]
                     let opener = incremental.Rows[0]
@@ -1418,7 +1478,7 @@ let tests =
                     let initial =
                         { entry "stream" ("```text\n" + String.replicate 1024 "x") with
                             complete = false
-                            label = "Assistant" }
+                            summary = TranscriptSummary.plain "Assistant" }
 
                     let original = state 40 6 [ initial ]
 
@@ -1699,7 +1759,7 @@ let tests =
                     let item =
                         { entry "reason" "hidden" with
                             kind = Reasoning
-                            label = "Reasoning"
+                            summary = TranscriptSummary.plain "Reasoning"
                             expanded = false }
 
                     let mutable view = state 30 5 [ item ]
@@ -1733,7 +1793,7 @@ let tests =
                         let item =
                             { entry "detail" (lines 20) with
                                 kind = kind
-                                label = label
+                                summary = TranscriptSummary.plain label
                                 expanded = false }
 
                         let finalBodyRow = "    line20"
@@ -1785,7 +1845,7 @@ let tests =
                     let item =
                         { entry "tool" (lines 10) with
                             kind = Tool
-                            label = "Run"
+                            summary = { parts = [ ActionPart, "Run" ] }
                             complete = false
                             expanded = false }
 
@@ -1838,7 +1898,7 @@ let tests =
                     let item =
                         { entry "reason" ([ 1..21 ] |> List.map (sprintf "line%d") |> String.concat "\n") with
                             kind = Reasoning
-                            label = "Reasoning"
+                            summary = TranscriptSummary.plain "Reasoning"
                             expanded = false }
 
                     let view = (state 90 5 [ item ]).MoveToStart()
@@ -1855,7 +1915,7 @@ let tests =
                     let item =
                         { entry "tool" "hidden body" with
                             kind = Tool
-                            label = "Read source"
+                            summary = TranscriptSummary.plain "Read source"
                             expanded = false }
 
                     let view = state 40 5 [ item ]
@@ -1868,7 +1928,10 @@ let tests =
                     Expect.equal selected.SelectedMarkdown "Read" "summary copy does not read hidden source"
 
                     Expect.isNone
-                        (selected.SetEntries [ { item with label = "Search source" } ]).Selection
+                        (selected.SetEntries
+                            [ { item with
+                                  summary = TranscriptSummary.plain "Search source" } ])
+                            .Selection
                         "changed selected summary clears"
 
                     let expanded = { item with expanded = true }
@@ -1880,7 +1943,7 @@ let tests =
                     let relabelled =
                         body.SetEntries
                             [ { expanded with
-                                  label = "Search source" } ]
+                                  summary = TranscriptSummary.plain "Search source" } ]
 
                     Expect.equal relabelled.SelectedText "hidden" "body selection survives an unrelated header change"
                 testCase "fitted summary copies only visible glyphs and keeps its range on resize"
@@ -1891,13 +1954,13 @@ let tests =
                             (Some "{\"path\":\"src/sandboxed/workspaces/security/private/A.fs\"}")
                             None
                             (Some "outside permitted scope")
-                            "refused"
+                            Galatea.Protocol.ItemState.Refused
 
                     let item =
                         { entry "tool" "retained private result" with
                             kind = Tool
-                            label = label
-                            state = "refused"
+                            summary = label
+                            state = Galatea.Protocol.ItemState.Refused
                             expanded = false }
 
                     let narrow = state 40 4 [ item ]
@@ -1929,13 +1992,13 @@ let tests =
                     let reason =
                         { entry "reason" (lines "reason") with
                             kind = Reasoning
-                            label = "Reasoning"
+                            summary = TranscriptSummary.plain "Reasoning"
                             expanded = false }
 
                     let tool =
                         { entry "tool" (lines "result") with
                             kind = Tool
-                            label = "Read source"
+                            summary = TranscriptSummary.plain "Read source"
                             expanded = false }
 
                     let reply = entry "reply" "answer"
@@ -2025,7 +2088,7 @@ let tests =
                     let shell =
                         { entry "shell" output with
                             kind = Shell
-                            label = "User shell · printf"
+                            summary = TranscriptSummary.plain "User shell · printf"
                             expanded = false }
 
                     let preview = state 80 12 [ shell ]
@@ -2042,7 +2105,7 @@ let tests =
                         { shell with
                             text = [ 1..8 ] |> List.map (fun _ -> "abcdefgh") |> String.concat "\n"
                             complete = false
-                            state = "running" }
+                            state = Galatea.Protocol.ItemState.Running }
 
                     let narrow = state 6 12 [ running ]
                     let previewRows = narrow.Rows |> Array.filter (fun row -> row.style <> DetailHeader)
@@ -2060,9 +2123,9 @@ let tests =
                             30
                             8
                             [ { entry "first" "alpha" with
-                                  label = "You" }
+                                  summary = TranscriptSummary.plain "You" }
                               { entry "second" "omega" with
-                                  label = "Assistant" } ]
+                                  summary = TranscriptSummary.plain "Assistant" } ]
 
                     Expect.equal view.Rows[2].text "" "two labelled messages have a spacer"
                     Expect.equal (view.HitTest(0, 2)) None "clicking the spacer reaches blank-click behavior"
@@ -2078,7 +2141,7 @@ let tests =
                     let folded =
                         { entry "tool" output with
                             kind = Tool
-                            label = "Read · src/Auth.fs · 21 lines"
+                            summary = TranscriptSummary.plain "Read · src/Auth.fs · 21 lines"
                             expanded = false }
 
                     let mutable view =

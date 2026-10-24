@@ -543,7 +543,7 @@ let tests =
                       "diff requires both comparison sides"
 
                   let invalidSource =
-                      { kind = "diff"
+                      { kind = CaptureKind.Diff
                         id = "one"
                         version = Some "v"
                         path = None

@@ -781,7 +781,11 @@ module internal ClientWorkspace =
                         LocalSearchPage.hits page
                         |> List.map (fun hit ->
                             { path = LocalSearchHit.path hit
-                              kind = sprintf "%A" (LocalSearchHit.kind hit)
+                              kind =
+                                match LocalSearchHit.kind hit with
+                                | LocalSearchHitKind.File -> SearchHitKind.File
+                                | LocalSearchHitKind.Directory -> SearchHitKind.Directory
+                                | LocalSearchHitKind.Text -> SearchHitKind.Text
                               line = LocalSearchHit.line hit |> Option.map int64
                               column = LocalSearchHit.byteColumn hit
                               preview = LocalSearchHit.preview hit
@@ -928,7 +932,7 @@ module internal ClientWorkspace =
                                 [ 0; 1 ]
                                 root
                                 [ "diff"; "--no-index"; "--no-ext-diff"; "--no-textconv"; "--"; empty; full ],
-                            "empty to working tree"
+                            DiffComparison.EmptyToWorkingTree
                         else
                             let args =
                                 if staged then
@@ -947,7 +951,11 @@ module internal ClientWorkspace =
                                       "--"
                                       literalPathspec relative ]
 
-                            git cancellation root args, (if staged then "HEAD to index" else "index to working tree")
+                            git cancellation root args,
+                            (if staged then
+                                 DiffComparison.HeadToIndex
+                             else
+                                 DiffComparison.IndexToWorkingTree)
 
                     let bytes = Utf8.encode diff
                     let version = ContentDigest.compute bytes |> ContentDigest.toText

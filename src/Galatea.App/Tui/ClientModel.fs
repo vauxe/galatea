@@ -16,14 +16,16 @@ module ClientJson =
         else
             None
 
-    let text name value =
+    let optionalText name value =
         field name value
         |> Option.bind (fun item ->
             if item.ValueKind = JsonValueKind.String then
                 Option.ofObj (item.GetString())
             else
                 None)
-        |> Option.defaultValue ""
+
+    let text name value =
+        optionalText name value |> Option.defaultValue ""
 
     let number name value =
         field name value
@@ -144,26 +146,33 @@ type ClientItemSource =
     | Reply of Map<string, int64 * string>
     | Record of int64
 
+/// A displayed entry and the retained record that supplies its content.
+type RetainedEntry = { record: RecordId; entry: string }
+
 type ClientItem =
     { id: string
-      kind: string
+      kind: ItemKind
       label: string
+      tool: string option
       textContent: ClientText
       source: ClientItemSource
-      state: string
+      state: ItemState
       call: string option
       turn: string option
 
-      record: string option
+      record: RecordId option
       arguments: string option
       parts: HistoryPart list
-      availability: string option
+      availability: ContentAvailability option
       partCount: int64 option
-      fullText: Map<string, string>
+      fullText: Map<RecordField, string>
       contentSlices: Map<int, ContentSlice>
       metadata: JsonElement option }
 
     member this.text = ClientText.materialize this.textContent
+
+    member this.retained =
+        this.record |> Option.map (fun record -> { record = record; entry = this.id })
 
     member this.recordPosition =
         match this.source with
@@ -172,14 +181,14 @@ type ClientItem =
 
 module ClientItem =
     let isShell (item: ClientItem) =
-        item.kind = "shell"
-        || (item.kind = "context"
+        item.kind = ItemKind.Shell
+        || (item.kind = ItemKind.Context
             && item.metadata
                |> Option.exists (fun metadata -> ClientJson.field "output_offset" metadata |> Option.isSome))
 
     /// Output coordinates count UTF-16 characters in the complete sourced message.
     let outputText (item: ClientItem) (text: string) =
-        if item.kind = "shell" then
+        if item.kind = ItemKind.Shell then
             Ok text
         else
             let number name =
@@ -204,7 +213,7 @@ module ClientItem =
             | _ -> Error "The complete command output is unavailable."
 
     let displayText unavailable (item: ClientItem) =
-        let text = item.fullText.TryFind "text" |> Option.defaultValue item.text
+        let text = item.fullText.TryFind RecordField.Text |> Option.defaultValue item.text
 
         if isShell item then
             outputText item text |> Result.defaultValue unavailable
@@ -257,7 +266,7 @@ module ClientPanelData =
         | None -> ClientPanelData.Workspace reply
 
 type ClientReader =
-    { kind: string
+    { kind: PanelKind
       path: string
       request: string option
       data: ClientPanelData option
@@ -291,6 +300,14 @@ type BindingChoice =
     member this.choose value =
         value |> Option.map BindingChoice.Explicit |> Option.defaultValue this
 
+/// Storage identity and optional display entry are separate coordinates.
+type HistoryTarget =
+    { record: RecordId
+      entry: string option }
+
+    static member recordOnly record = { record = record; entry = None }
+    static member displayed record entry = { record = record; entry = Some entry }
+
 type Conversation =
     { session: string option
       workdir: string
@@ -305,9 +322,9 @@ type Conversation =
       cursor: string option
       historyLoaded: bool
       historyThrough: int64 option
-      historyRequest: (string * string option) option
-      desiredHistoryTarget: string option
-      reveal: string option
+      historyRequest: (string * HistoryTarget option) option
+      desiredHistoryTarget: HistoryTarget option
+      reveal: HistoryTarget option
       expanded: Set<string>
       shellMode: bool
       shareShell: bool
@@ -323,7 +340,7 @@ type Conversation =
 /// Record revisions determine freshness; first presentation determines live order.
 module ConversationItems =
     let private key (item: ClientItem) =
-        item.recordPosition.IsNone, item.recordPosition, (if item.kind = "reasoning" then 0 else 1), item.id
+        item.recordPosition.IsNone, item.recordPosition, (if item.kind = ItemKind.Reasoning then 0 else 1), item.id
 
     let private merge existing incoming =
         let rec collect existing incoming reversed =
@@ -371,15 +388,20 @@ module ConversationItems =
         items
         |> Map.map (fun id item ->
             if targets.Contains id then
-                { item with state = "withdrawn" }
+                { item with
+                    state = ItemState.Withdrawn }
             else
                 item)
 
     let private applyIncluded included (items: Map<string, ClientItem>) =
         items
         |> Map.map (fun id item ->
-            if item.kind = "user" && item.state = "pending" && Set.contains id included then
-                { item with state = "included" }
+            if
+                item.kind = ItemKind.User
+                && item.state = ItemState.Pending
+                && Set.contains id included
+            then
+                { item with state = ItemState.Included }
             else
                 item)
 
@@ -394,7 +416,7 @@ module ConversationItems =
             items =
                 let updated = view.items.Add(item.id, item)
 
-                (if item.kind = "user" || item.metadata.IsSome then
+                (if item.kind = ItemKind.User || item.metadata.IsSome then
                      applyWithdrawals updated
                  else
                      updated)
@@ -430,7 +452,8 @@ module ConversationItems =
                     |> List.distinct }
 
 type ClientPanel =
-    { name: string
+    { owner: string
+      name: PanelKind
       request: string option
       data: ClientPanelData option
       notice: string option }
@@ -453,14 +476,60 @@ type GoalEdit =
     member this.NeedsReview(revision) =
         this.isEditing && this.baseRevision <> revision
 
+module internal SettingFields =
+    let field name (value: ProviderSettings option) =
+        match value with
+        | None -> ""
+        | Some value ->
+            match name with
+            | SettingField.Kind -> value.kind.key
+            | SettingField.Model -> value.model
+            | SettingField.BaseUrl -> value.base_url
+            | SettingField.KeyEnvironment -> defaultArg value.key_env ""
+            | SettingField.AuthFile -> defaultArg value.auth_file ""
+            | SettingField.ContextWindow -> string value.context_window
+            | SettingField.MaxTokens -> string value.max_tokens
+            | SettingField.ReasoningEffort -> defaultArg value.reasoning_effort ""
+            | _ -> ""
+
+    let savedField name settings =
+        match name with
+        | SettingField.LocalEnabled ->
+            settings
+            |> Option.map (fun value -> if value.local.saved_enabled then "true" else "false")
+            |> Option.defaultValue ""
+        | SettingField.LocalRoot ->
+            settings
+            |> Option.bind (fun value -> value.local.saved_root)
+            |> Option.defaultValue ""
+        | _ -> field name (settings |> Option.map _.saved)
+
+[<RequireQualifiedAccess>]
+type PanelField =
+    | Default of SettingField
+    | Session of SettingField
+    | Model
+    | ReasoningEffort
+    | GoalObjective
+    | CapabilityQuery
+    | SessionTitle
+    | TokenBudget
+    | ByteOffset of path: string
+    | Query
+    | SessionQuery
+    | DirectoryFilter
+    | Path
+    | ReferenceQuery
+    | Line
+
 /// Saved-default edits retain the version the user reviewed, independent of later replies.
 type ConfigurationDraft =
     { version: string
-      values: Map<string, string>
-      selectedField: string option }
+      fields: Set<SettingField>
+      selectedField: SettingField option }
 
 module ConfigurationDraft =
-    let private edit name (draft: string) =
+    let private edit (name: SettingField) (draft: string) =
         let value = if draft = "" then None else Some draft
 
         let integer create =
@@ -471,45 +540,50 @@ module ConfigurationDraft =
                     Int64.TryParse(text, Globalization.NumberStyles.Integer, Globalization.CultureInfo.InvariantCulture)
                 with
                 | true, number -> Ok(create (Some number))
-                | _ -> Error(name + " must be an integer.")
+                | _ -> Error(name.key + " must be an integer.")
 
         match name with
-        | "kind" -> Ok(SettingEdit.Kind value)
-        | "model" -> Ok(SettingEdit.Model value)
-        | "base_url" -> Ok(SettingEdit.BaseUrl value)
-        | "key_env" -> Ok(SettingEdit.KeyEnvironment value)
-        | "auth_file" -> Ok(SettingEdit.AuthFile value)
-        | "reasoning_effort" -> Ok(SettingEdit.ReasoningEffort value)
-        | "local.root" -> Ok(SettingEdit.LocalRoot value)
-        | "context_window" -> integer SettingEdit.ContextWindow
-        | "max_tokens" -> integer SettingEdit.MaxTokens
-        | "local.enabled" ->
+        | SettingField.Kind ->
+            try
+                Ok(SettingEdit.Kind(value |> Option.map ProviderKind.ofKey))
+            with :? System.InvalidOperationException as error ->
+                Error error.Message
+        | SettingField.Model -> Ok(SettingEdit.Model value)
+        | SettingField.BaseUrl -> Ok(SettingEdit.BaseUrl value)
+        | SettingField.KeyEnvironment -> Ok(SettingEdit.KeyEnvironment value)
+        | SettingField.AuthFile -> Ok(SettingEdit.AuthFile value)
+        | SettingField.ReasoningEffort -> Ok(SettingEdit.ReasoningEffort value)
+        | SettingField.LocalRoot -> Ok(SettingEdit.LocalRoot value)
+        | SettingField.ContextWindow -> integer SettingEdit.ContextWindow
+        | SettingField.MaxTokens -> integer SettingEdit.MaxTokens
+        | SettingField.LocalEnabled ->
             match value with
             | None -> Ok(SettingEdit.LocalEnabled None)
             | Some text ->
                 match Boolean.TryParse text with
                 | true, flag -> Ok(SettingEdit.LocalEnabled(Some flag))
                 | _ -> Error "local.enabled must be true or false."
-        | _ -> Error "Unknown setting."
+        | _ -> Error "This field is a Session binding, not a saved default."
 
-    let set version name value draft =
+    let set version name draft =
         let draft =
             defaultArg
                 draft
                 { version = version
-                  values = Map.empty
+                  fields = Set.empty
                   selectedField = None }
 
         { draft with
-            values = draft.values.Add(name, value) }
+            fields = draft.fields.Add name }
 
-    let request draft =
+    let request values draft =
         if String.IsNullOrEmpty draft.version then
             Error "Load configuration before editing defaults."
-        elif draft.values.IsEmpty then
+        elif values |> Map.isEmpty then
             Error "No settings were supplied."
         else
-            (Ok [], Map.toList draft.values)
+            // Preserve field order at the outgoing protocol boundary.
+            (Ok [], values |> Map.toList |> List.sortBy (fun (field: SettingField, _) -> field.key))
             ||> List.fold (fun result (name, value) ->
                 result
                 |> Result.bind (fun edits -> edit name value |> Result.map (fun edit -> edit :: edits)))
@@ -518,67 +592,101 @@ module ConfigurationDraft =
 /// Local panel interaction state. The keyed model belongs to the client, not to a rendered widget.
 type TerminalPanelModel =
     { defaultsDraft: ConfigurationDraft option
-      fieldDrafts: Map<string * string * string * string, string>
-      listSelections: Map<string, string>
-      browserData: Map<string, WorkspaceReply>
-      browserScrolls: Map<string, int>
-      sessionRows: Map<string, SessionListEntry>
+      fields: Map<PanelField, TextEditor>
+      listSelections: Map<PanelListKey, string>
+      browserData: Map<PanelKind, ClientPanelData>
+      browserScrolls: Map<PanelKind, int>
       expandedSessions: Set<string>
-      directories: Map<string, DirectoryEntry list * string>
-      gitStatusEntries: Map<string, GitStatusEntry>
+      directories: Map<string, DirectoryPage>
       expandedDirectories: Set<string>
       directoryRoot: string
-      workspaceOwner: string
-      directoryRequests: Map<string * string, string> // Owning panel name and directory path to request identity.
+      workspaceOwner: (string * string) option
       focusedSessionId: string option
-      gitStatusCursor: string
       contextText: string
       contextId: string
       contextSelected: bool
       contextCode: string option
       selectedPartIndex: int option
-      queryText: string
-      sessionQuery: string
       attentionOnly: bool
-      attentionPrevious: (string * string * string * bool * string option * string option * int option) option
-      directoryFilter: string
-      stateFilter: string
-      path: string
-      referenceQuery: string
+      attentionPrevious:
+          (string * string * SessionRunState option * bool * string option * string option * int option) option
+      stateFilter: SessionRunState option
       fileSearch: string
       fileSearchDirectory: string
       fileSearchResult: (string * string) option
       showIgnored: bool
       workspaceOptions: bool
       staged: bool
-      selectedSessionField: string
-      lineValue: string
+      selectedSessionField: SettingField option
       selectedCall: string
-      settingsScope: string
+      settingsScope: SettingsScope
       goalEdit: GoalEdit }
+
+    member this.sessionPage =
+        this.browserData.TryFind PanelKind.Sessions
+        |> Option.bind ClientPanelData.sessions
+
+    member this.sessionRows =
+        this.sessionPage
+        |> Option.map (fun page ->
+            page.entries
+            |> List.map (fun entry -> entry.snapshot.session, entry)
+            |> Map.ofList)
+        |> Option.defaultValue Map.empty
+
+    member this.gitStatus =
+        this.browserData.TryFind PanelKind.Changes
+        |> Option.bind ClientPanelData.workspace
+        |> Option.bind (function
+            | WorkspaceReply.GitStatus page -> Some page
+            | _ -> None)
+
+    member this.gitStatusEntries =
+        this.gitStatus
+        |> Option.map (fun page -> page.entries |> List.map (fun entry -> entry.path, entry) |> Map.ofList)
+        |> Option.defaultValue Map.empty
+
+    member this.gitStatusCursor =
+        this.gitStatus |> Option.bind _.cursor |> Option.defaultValue ""
+
+    member this.editor field fallback =
+        this.fields.TryFind field |> Option.defaultWith (fun () -> TextEditor fallback)
+
+    member this.text field fallback =
+        this.fields.TryFind field |> Option.map _.Text |> Option.defaultValue fallback
+
+    member this.defaultValues =
+        this.defaultsDraft
+        |> Option.map (fun draft ->
+            draft.fields
+            |> Seq.map (fun name -> name, this.text (PanelField.Default name) "")
+            |> Map.ofSeq)
+        |> Option.defaultValue Map.empty
+
+    member this.queryText = this.text PanelField.Query ""
+    member this.sessionQuery = this.text PanelField.SessionQuery ""
+    member this.directoryFilter = this.text PanelField.DirectoryFilter ""
+    member this.path = this.text PanelField.Path "."
+    member this.referenceQuery = this.text PanelField.ReferenceQuery ""
+    member this.lineValue = this.text PanelField.Line ""
 
 [<RequireQualifiedAccess>]
 type TerminalPanelAction =
-    | SetDraft of (string * string * string * string) * string
-    | EditDefault of field: string * value: string * version: string
-    | SelectDefaultField of field: string * value: string * version: string
+    | SetField of PanelField * TextEditor
+    | SetFieldText of PanelField * string
+    | EditDefault of field: SettingField * editor: TextEditor * version: string
+    | SelectDefaultField of field: SettingField * value: string * version: string
     | ReviewDefaults of version: string
     | DiscardDefaults
-    | SelectList of string * string
+    | SelectList of PanelListKey * string
     | SetContext of id: string * text: string * selected: bool
     | SetCodeBlock of string option
     | SetPart of int option
-    | SetQuery of string
-    | SetSessionQuery of string
     | SetAttentionOnly of bool
-    | SetDirectoryFilter of string
-    | SetStateFilter of string
-    | SetPath of string
-    | SetReferenceQuery of string
-    | SetLine of string
+    | SetStateFilter of SessionRunState option
     | SetCall of string
-    | SetSettingsScope of string
-    | SelectSessionField of (string * string * string * string) * string * string
+    | SetSettingsScope of SettingsScope
+    | SelectSessionField of SettingField * string
     | CancelGoalEdit
     | SetStaged of bool
     | SetWorkspaceOptions of bool
@@ -595,60 +703,83 @@ type TerminalPanelAction =
 module TerminalPanelModel =
     let empty =
         { defaultsDraft = None
-          fieldDrafts = Map.empty
+          fields = Map.empty
           listSelections = Map.empty
           browserData = Map.empty
           browserScrolls = Map.empty
-          sessionRows = Map.empty
           expandedSessions = Set.empty
           directories = Map.empty
-          gitStatusEntries = Map.empty
           expandedDirectories = Set.empty
           directoryRoot = ""
-          workspaceOwner = ""
-          directoryRequests = Map.empty
+          workspaceOwner = None
           focusedSessionId = None
-          gitStatusCursor = ""
           contextText = ""
           contextId = ""
           contextSelected = false
           contextCode = None
           selectedPartIndex = None
-          queryText = ""
-          sessionQuery = ""
           attentionOnly = false
           attentionPrevious = None
-          directoryFilter = ""
-          stateFilter = ""
-          path = "."
-          referenceQuery = ""
+          stateFilter = None
           fileSearch = ""
           fileSearchDirectory = "."
           fileSearchResult = None
           showIgnored = false
           workspaceOptions = false
           staged = false
-          selectedSessionField = ""
-          lineValue = ""
+          selectedSessionField = None
           selectedCall = ""
-          settingsScope = "Session"
+          settingsScope = SettingsScope.Session
           goalEdit = GoalEdit.Viewing }
 
-    let update action model =
-        match action with
-        | TerminalPanelAction.SetDraft(key, value) ->
-            { model with
-                fieldDrafts = model.fieldDrafts.Add(key, value) }
-        | TerminalPanelAction.EditDefault(name, value, version) ->
-            { model with
-                defaultsDraft = Some(ConfigurationDraft.set version name value model.defaultsDraft) }
-        | TerminalPanelAction.SelectDefaultField(name, value, version) ->
-            let value =
-                model.defaultsDraft
-                |> Option.bind (fun draft -> draft.values.TryFind name)
-                |> Option.defaultValue value
+    let setText field value (model: TerminalPanelModel) =
+        let editor = model.editor field value
 
-            let draft = ConfigurationDraft.set version name value model.defaultsDraft
+        { model with
+            fields = model.fields.Add(field, if editor.Text = value then editor else editor.Replace value) }
+
+    let refreshDefaults settings (model: TerminalPanelModel) =
+        { model with
+            fields =
+                model.fields
+                |> Map.map (fun field editor ->
+                    match field with
+                    | PanelField.Default name when
+                        model.defaultsDraft
+                        |> Option.forall (fun draft -> not (draft.fields.Contains name))
+                        ->
+                        let value = SettingFields.savedField name (Some settings)
+                        if editor.Text = value then editor else editor.Replace value
+                    | _ -> editor) }
+
+    let discardDefaults model =
+        { model with
+            defaultsDraft = None
+            fields =
+                model.fields
+                |> Map.filter (fun field _ ->
+                    match field with
+                    | PanelField.Default _ -> false
+                    | _ -> true) }
+
+    let update action (model: TerminalPanelModel) =
+        match action with
+        | TerminalPanelAction.SetFieldText(key, value) -> setText key value model
+        | TerminalPanelAction.SetField(key, editor) ->
+            { model with
+                fields = model.fields.Add(key, editor) }
+        | TerminalPanelAction.EditDefault(name, editor, version) ->
+            { model with
+                fields = model.fields.Add(PanelField.Default name, editor)
+                defaultsDraft = Some(ConfigurationDraft.set version name model.defaultsDraft) }
+        | TerminalPanelAction.SelectDefaultField(name, value, version) ->
+            let model =
+                if model.fields.ContainsKey(PanelField.Default name) then
+                    model
+                else
+                    setText (PanelField.Default name) value model
+
+            let draft = ConfigurationDraft.set version name model.defaultsDraft
 
             { model with
                 defaultsDraft = Some { draft with selectedField = Some name } }
@@ -657,7 +788,7 @@ module TerminalPanelModel =
                 defaultsDraft =
                     model.defaultsDraft
                     |> Option.map (fun draft -> { draft with version = version }) }
-        | TerminalPanelAction.DiscardDefaults -> { model with defaultsDraft = None }
+        | TerminalPanelAction.DiscardDefaults -> discardDefaults model
         | TerminalPanelAction.SelectList(key, value) ->
             { model with
                 listSelections = model.listSelections.Add(key, value) }
@@ -674,20 +805,13 @@ module TerminalPanelModel =
                         None }
         | TerminalPanelAction.SetCodeBlock value -> { model with contextCode = value }
         | TerminalPanelAction.SetPart index -> { model with selectedPartIndex = index }
-        | TerminalPanelAction.SetQuery value -> { model with queryText = value }
-        | TerminalPanelAction.SetSessionQuery value -> { model with sessionQuery = value }
         | TerminalPanelAction.SetAttentionOnly value -> { model with attentionOnly = value }
-        | TerminalPanelAction.SetDirectoryFilter value -> { model with directoryFilter = value }
         | TerminalPanelAction.SetStateFilter value -> { model with stateFilter = value }
-        | TerminalPanelAction.SetPath value -> { model with path = value }
-        | TerminalPanelAction.SetReferenceQuery value -> { model with referenceQuery = value }
-        | TerminalPanelAction.SetLine value -> { model with lineValue = value }
         | TerminalPanelAction.SetCall value -> { model with selectedCall = value }
         | TerminalPanelAction.SetSettingsScope value -> { model with settingsScope = value }
-        | TerminalPanelAction.SelectSessionField(key, name, value) ->
-            { model with
-                selectedSessionField = name
-                fieldDrafts = model.fieldDrafts.Add(key, value) }
+        | TerminalPanelAction.SelectSessionField(name, value) ->
+            { setText (PanelField.Session name) value model with
+                selectedSessionField = Some name }
         | TerminalPanelAction.CancelGoalEdit ->
             { model with
                 goalEdit = GoalEdit.Viewing }
@@ -702,7 +826,6 @@ module TerminalPanelModel =
                         model.expandedSessions.Remove id
                     else
                         model.expandedSessions.Add id }
-        | TerminalPanelAction.ClearSessions -> { model with sessionRows = Map.empty }
         | TerminalPanelAction.ExpandDirectory path ->
             { model with
                 expandedDirectories = model.expandedDirectories.Add path
@@ -710,6 +833,9 @@ module TerminalPanelModel =
         | TerminalPanelAction.CollapseDirectory path ->
             { model with
                 expandedDirectories = model.expandedDirectories.Remove path }
+        | TerminalPanelAction.ClearSessions ->
+            { model with
+                browserData = model.browserData.Remove PanelKind.Sessions }
         | TerminalPanelAction.ClearDirectories -> { model with directories = Map.empty }
         | TerminalPanelAction.SetDirectoryRoot path -> { model with directoryRoot = path }
         | TerminalPanelAction.SetFileSearch(query, directory) ->
@@ -719,23 +845,22 @@ module TerminalPanelModel =
 
     let private resetWorkspace owner model =
         { model with
-            workspaceOwner = owner
-            browserData = Map.empty
+            workspaceOwner = Some owner
+            browserData = model.browserData.Remove(PanelKind.Files).Remove(PanelKind.Changes)
             browserScrolls = Map.empty
-            listSelections = model.listSelections.Remove("files:list").Remove("changes:list")
+            listSelections =
+                model.listSelections
+                |> Map.filter (fun key _ -> key.panel <> PanelKind.Files && key.panel <> PanelKind.Changes)
             directories = Map.empty
-            gitStatusEntries = Map.empty
             expandedDirectories = Set.empty
             directoryRoot = ""
-            directoryRequests = Map.empty
-            gitStatusCursor = ""
-            path = "."
+            fields = model.fields.Remove PanelField.Path
             fileSearch = ""
             fileSearchDirectory = "."
             fileSearchResult = None }
 
     let ensureWorkspace owner model =
-        if model.workspaceOwner = owner then
+        if model.workspaceOwner = Some owner then
             model
         else
             resetWorkspace owner model
@@ -744,26 +869,35 @@ module TerminalPanelModel =
     let applyResponse panelName request data model =
         let model =
             match panelName, data with
-            | Some("files" | "changes" as name),
-              ClientPanelData.Workspace((WorkspaceReply.List _ | WorkspaceReply.Search _ | WorkspaceReply.GitStatus _) as reply) ->
+            | Some(PanelKind.Files | PanelKind.Changes as name),
+              ClientPanelData.Workspace(WorkspaceReply.Search _ as reply) ->
                 { model with
-                    browserData = model.browserData.Add(name, reply) }
+                    browserData = model.browserData.Add(name, ClientPanelData.Workspace reply) }
             | _ -> model
 
         match request, data with
-        | Request.Sessions(_, query), ClientPanelData.Sessions data when panelName = Some "sessions" ->
+        | Request.Sessions(_, query), ClientPanelData.Sessions data when panelName = Some PanelKind.Sessions ->
             let previous = if query.cursor.IsSome then model.sessionRows else Map.empty
 
             let rows =
                 (previous, data.entries)
                 ||> List.fold (fun current item -> current.Add(item.snapshot.session, item))
 
-            { model with sessionRows = rows }
+            { model with
+                browserData =
+                    model.browserData.Add(
+                        PanelKind.Sessions,
+                        ClientPanelData.Sessions
+                            { data with
+                                entries = rows |> Map.values |> Seq.toList }
+                    ) }
         | Request.Workspace(_, { action = WorkspaceAction.List(_, cursor, _, _) }),
           ClientPanelData.Workspace(WorkspaceReply.List page) ->
             let previous =
                 if cursor.IsSome then
-                    model.directories.TryFind page.path |> Option.map fst |> Option.defaultValue []
+                    model.directories.TryFind page.path
+                    |> Option.map _.items
+                    |> Option.defaultValue []
                 else
                     []
 
@@ -775,7 +909,12 @@ module TerminalPanelModel =
                         page.path
                     else
                         model.directoryRoot
-                directories = model.directories.Add(page.path, (items, defaultArg page.cursor "")) }
+                directories = model.directories.Add(page.path, { page with items = items })
+                browserData =
+                    if panelName = Some PanelKind.Files then
+                        model.browserData.Remove PanelKind.Files
+                    else
+                        model.browserData }
         | Request.Workspace(_, { action = WorkspaceAction.GitStatus(_, cursor, _) }),
           ClientPanelData.Workspace(WorkspaceReply.GitStatus page) ->
             let previous = if cursor.IsSome then model.gitStatusEntries else Map.empty
@@ -785,8 +924,15 @@ module TerminalPanelModel =
                 ||> List.fold (fun current item -> current.Add(item.path, item))
 
             { model with
-                gitStatusEntries = entries
-                gitStatusCursor = defaultArg page.cursor "" }
+                browserData =
+                    model.browserData.Add(
+                        PanelKind.Changes,
+                        ClientPanelData.Workspace(
+                            WorkspaceReply.GitStatus
+                                { page with
+                                    entries = entries |> Map.values |> Seq.toList }
+                        )
+                    ) }
         | Request.Workspace(_, { action = WorkspaceAction.Search(path, query, _, _, _) }),
           ClientPanelData.Workspace(WorkspaceReply.Search _) ->
             { model with
@@ -794,44 +940,80 @@ module TerminalPanelModel =
         | _ -> model
 
 type RecordRead =
-    { entry: string
-      record: string
-      field: string
+    { source: RetainedEntry
+      field: RecordField
       offset: int64 }
+
+type PendingCopy =
+    { target: string
+      source: RetainedEntry
+      field: CopyContent }
 
 type ContentRead =
     { entry: string
-      record: string
+      record: RecordId option
       part: int
       digest: string
       offset: int64 }
 
 [<RequireQualifiedAccess>]
+type MessageOrigin =
+    | Composer
+    | Shell of displayId: string
+
+    member this.shellDisplayId =
+        match this with
+        | MessageOrigin.Shell id -> Some id
+        | MessageOrigin.Composer -> None
+
+type QueuedMessage =
+    { message: Message
+      origin: MessageOrigin }
+
+[<RequireQualifiedAccess>]
 type PendingPurpose =
+    | Message of MessageOrigin
     | RecordText of RecordRead
     | ContentBytes of ContentRead
-    | Capture of draft: (string * int64 * int * int) option
-    | SettingsRead of panel: string
-    | Operation of string
+    | Capture of draft: (EditorKey * int64 * int * int) option
+    | SettingsRead of panel: PanelKind
+    | Configuration
+    | SessionMetadata
+    | Search
+    | Detail
+    | Goal
+    | Operation
 
-    member this.operation =
+    member this.operation ordinary =
         match this with
-        | PendingPurpose.RecordText _ -> "record_text"
-        | PendingPurpose.ContentBytes _ -> "content_bytes"
-        | PendingPurpose.Capture _ -> "capture"
-        | PendingPurpose.SettingsRead _ -> "get"
-        | PendingPurpose.Operation name -> name
+        | PendingPurpose.Message _ -> ClientOperation.Message
+        | PendingPurpose.RecordText _ -> ClientOperation.RecordText
+        | PendingPurpose.ContentBytes _ -> ClientOperation.ContentBytes
+        | PendingPurpose.Capture _ -> (ClientOperation.Workspace WorkspaceOperation.Capture)
+        | PendingPurpose.SettingsRead _ -> (ClientOperation.Settings SettingsOperation.Get)
+        | PendingPurpose.Configuration -> ClientOperation.Configuration
+        | PendingPurpose.SessionMetadata -> ClientOperation.SessionMetadata
+        | PendingPurpose.Search -> ClientOperation.Search
+        | PendingPurpose.Detail -> ClientOperation.Detail
+        | PendingPurpose.Goal -> ClientOperation.Goal
+        | PendingPurpose.Operation -> ordinary
 
 type PendingRequest =
     {
         target: string
+        view: int64 option
         purpose: PendingPurpose
         /// Latest request for this operation and source; older receipts still retire independently.
         current: bool
         request: Request
     }
 
-    member this.operation = this.purpose.operation
+    member this.operation = this.purpose.operation (ClientOperation.ofRequest this.request)
+
+    member this.messageOrigin =
+        match this.purpose with
+        | PendingPurpose.Message origin -> origin
+        | _ -> MessageOrigin.Composer
 
     member this.recordRead =
         match this.purpose with
@@ -858,7 +1040,7 @@ type RecoveredDraft =
       text: string
       references: CapturedReference list
       editor: TextEditor
-      admission: string }
+      admission: AdmissionState }
 
 type RetainedNewerDraft =
     { recovered: RecoveredDraft
@@ -871,16 +1053,20 @@ type CapabilityView =
       cursor: string option
       version: string
       sessionId: string
-      status: string
+      status: CapabilityStatus
       notice: string option }
 
 /// Focus and reading state are client values, independent of rendered controls.
-type ClientFocus = { key: string option; region: string }
+type ClientFocus =
+    { key: string option
+      region: FocusRegion }
+
+    member this.composerControl = this.key |> Option.bind ComposerControl.tryOfKey
 
 [<RequireQualifiedAccess>]
 type NavigationFrame =
-    | Panel of owner: string * panel: ClientPanel * focus: ClientFocus
-    | Settings of owner: string * panel: ClientPanel option * focus: ClientFocus
+    | Panel of owner: string * panel: int64 * focus: ClientFocus
+    | Settings of owner: string * panel: int64 option * focus: ClientFocus
 
 module NavigationFrame =
     let panelReturn =
@@ -898,37 +1084,30 @@ module NavigationFrame =
         | NavigationFrame.Settings(owner, panel, focus) :: rest -> Some(owner, panel, focus, rest)
         | _ -> None
 
-    let map transform =
-        function
-        | NavigationFrame.Panel(owner, panel, focus) -> NavigationFrame.Panel(owner, transform owner panel, focus)
-        | NavigationFrame.Settings(owner, panel, focus) ->
-            NavigationFrame.Settings(owner, panel |> Option.map (transform owner), focus)
-
     let panels =
         function
-        | NavigationFrame.Panel(owner, panel, _) -> [ owner, panel ]
-        | NavigationFrame.Settings(owner, panel, _) -> panel |> Option.toList |> List.map (fun panel -> owner, panel)
+        | NavigationFrame.Panel(_, panel, _) -> [ panel ]
+        | NavigationFrame.Settings(_, panel, _) -> Option.toList panel
 
 type TerminalInteractionState =
     { preferences: ClientPreferences
-      clipboardPending: (string * string * (string * TranscriptState) option) option
+      clipboardPending: (string * string * (ReaderKey * TranscriptState) option) option
       preferencesPending: string option
       preferencesNotice: string option
-      preferenceAction: string
+      preferenceAction: KeyActionId
       terminal: UiInteractionState
-      editors: Map<string, TextEditor>
-      panelEditors: Map<string * string * string * string, TextEditor>
-      completions: Map<string, CommandCompletion>
-      readers: Map<string, TranscriptState>
-      historyPositions: Map<string, string array * int>
+      editors: Map<EditorKey, TextEditor>
+      completions: Map<EditorKey, CommandCompletion>
+      readers: Map<ReaderKey, TranscriptState>
+      historyPositions: Map<EditorKey, string array * int>
       shellHistory: Map<string, string list>
-      lastReadingRegion: Map<string, string>
+      lastReadingRegion: Map<string, FocusRegion>
       unreadConversations: Set<string>
       navigation: NavigationFrame list
       preferencesDraft: ClientPreferences option
       panelOrigin: ClientFocus option
-      browserFocus: Map<string * string, ClientFocus>
-      searchReturn: (string * ClientPanel * TranscriptBookmark * Set<string>) option
+      browserFocus: Map<string * PanelKind, ClientFocus>
+      searchReturn: (string * int64 * TranscriptBookmark * Set<string>) option
       referenceOrigin: (string * int) option }
 
     member this.panelReturn = NavigationFrame.panelReturn this.navigation
@@ -939,10 +1118,9 @@ module TerminalInteractionState =
           clipboardPending = None
           preferencesPending = None
           preferencesNotice = None
-          preferenceAction = ""
+          preferenceAction = KeyActionId.ApplicationNextRegion
           terminal = UiInteractionState.Empty
           editors = Map.empty
-          panelEditors = Map.empty
           completions = Map.empty
           readers = Map.empty
           historyPositions = Map.empty
@@ -968,20 +1146,22 @@ type ClientSnapshot =
       sessions: Map<string, SessionSnapshot>
       calls: Map<string, CallSnapshot>
       pending: Map<string, PendingRequest>
-      queued: Map<string, Message list>
+      queued: Map<string, QueuedMessage list>
       messageOrder: string list
       submittedDrafts: Map<string, SubmittedDraft>
       recoveredDrafts: Map<string, RecoveredDraft>
       retainedNewerDrafts: Map<string, RetainedNewerDraft>
       metadataRefresh: string list
       shellInputs: Map<string, string>
-      recordProgress: Map<string * string * string * string, int64 * ClientText>
-      pendingCopy: (string * string * string * string) option
+      recordProgress: Map<string * RetainedEntry * RecordField, int64 * ClientText>
+      pendingCopy: PendingCopy option
       conversationDefaults: SettingsSnapshot option
       capabilities: Map<string, CapabilityView>
       workView: ClientWorkView
-      settings: ClientPanel
-      panel: ClientPanel option
+      viewSequence: int64
+      panels: Map<int64, ClientPanel>
+      settingsView: int64
+      activePanel: int64 option
       panelModels: Map<string, TerminalPanelModel>
       interaction: TerminalInteractionState
       connected: bool
@@ -989,34 +1169,35 @@ type ClientSnapshot =
       attention: Set<string> }
 
     member this.notice = this.feedback.notice
+    member this.panel = this.activePanel |> Option.bind this.panels.TryFind
+    member this.settings = this.panels[this.settingsView]
 
 [<RequireQualifiedAccess>]
 type ClientAction =
     | NewSession of string
     | SelectSession of string
     | VisitSession of session: string * destination: ClientAction
-    | OpenPanel of string
+    | OpenPanel of PanelKind
     | OpenAttention
     | OpenCall of string
-    | OpenEvidence of string
-    | SetEditor of key: string * editor: TextEditor
+    | OpenEvidence of RecordId
+    | SetEditor of key: EditorKey * editor: TextEditor
     | SearchReferences of target: string
     | BrowseInput of direction: int
     | SubmitComposer
     | RefreshLayout
-    | SetReader of key: string * reader: TranscriptState
-    | SetPanelEditor of key: (string * string * string * string) * editor: TextEditor
-    | SetCompletion of key: string * completion: CommandCompletion
+    | SetReader of key: ReaderKey * reader: TranscriptState
+    | SetCompletion of key: EditorKey * completion: CommandCompletion
     | LoadPreferences of Result<ClientPreferences, string>
     | EditPreferences of ClientPreferences option
-    | SelectPreferenceAction of string
-    | ReadingRegionChanged of string
-    | RevealSearchResult of string
+    | SelectPreferenceAction of KeyActionId
+    | ReadingRegionChanged of FocusRegion
+    | RevealSearchResult of HistoryTarget
     | ReturnToSearch
     | InsertComposerText of string
     | UpdatePanel of target: string * TerminalPanelAction
     | ClosePanel
-    | RestorePanel of ClientPanel
+    | RestorePanel of int64
     | OpenWorkspace
     | InspectReference of string
     | CloseReader
@@ -1027,7 +1208,7 @@ type ClientAction =
     | SubmitDraft of
         id: string *
         target: string *
-        editorKey: string *
+        editorKey: EditorKey *
         text: string *
         editorVersion: int64 *
         references: CapturedReference list
@@ -1044,16 +1225,16 @@ type ClientAction =
     | QuerySessions of SessionsQuery
     | QueryWorkspace of WorkspaceRequest
     | QuerySettings of SettingsRequest
-    | QueryHistory of operation: string * request: HistoryRead
+    | QueryHistory of purpose: PendingPurpose * request: HistoryRead
     | QueryConfiguration
     | ApplyDefaults
-    | SendRequest of operation: string * request: Request
+    | SendRequest of request: Request
     | SendControl of ControlRequest
     | RenameSession of string
-    | LoadHistory of cursor: string option * around: string option
-    | LoadRecordText of displayId: string * field: string
+    | LoadHistory of cursor: string option * around: HistoryTarget option
+    | LoadRecordText of displayId: string * field: RecordField
     | LoadContentPart of displayId: string * index: int
-    | ClearReveal of string
+    | ClearReveal of HistoryTarget
     | ToggleDetails of string
     | SetBinding of workdir: string option * model: string option * effort: string option
     | ClearEffort
@@ -1063,10 +1244,10 @@ type ClientAction =
     | Interrupt
     | RemoveReference of string
     | CopyLatest
-    | CopySelection of readerKey: string
-    | CopyItem of displayId: string * field: string
+    | CopySelection of readerKey: ReaderKey
+    | CopyItem of displayId: string * content: CopyContent
     | Copy of string
-    | ValidationFailed of action: string * text: string
+    | ValidationFailed of action: ClientOperation * text: string
     | Notice of string
     | Progress of string
     | DismissNotice
@@ -1080,10 +1261,10 @@ type ClientEvent =
     | Received of Notification
     | Disconnected of string
     | Reconnected
-    | ReferenceSearchDue of target: string * editorKey: string * version: int64 * query: string
-    | ClipboardStarted of operation: string * target: string * selection: (string * TranscriptState) option
+    | ReferenceSearchDue of target: string * editorKey: EditorKey * version: int64 * query: string
+    | ClipboardStarted of operation: string * target: string * selection: (ReaderKey * TranscriptState) option
     | ClipboardFinished of operation: string * target: string * result: Result<unit, string>
-    | SelectionCopied of readerKey: string * snapshot: TranscriptState
+    | SelectionCopied of readerKey: ReaderKey * snapshot: TranscriptState
     | PreferencesSaved of operation: string * Result<unit, string>
     | ShellOutput of target: string * id: string * text: string
     | ShellFinished of target: string * id: string * share: bool * result: ShellResult
@@ -1091,32 +1272,43 @@ type ClientEvent =
 
 [<RequireQualifiedAccess>]
 type ClientEffect =
-    | DelayReferenceSearch of target: string * editorKey: string * version: int64 * query: string
+    | DelayReferenceSearch of target: string * editorKey: EditorKey * version: int64 * query: string
     | SavePreferences of operation: string * ClientPreferences
     | Send of Request
     | Copy of string
-    | CopySelection of readerKey: string * snapshot: TranscriptState
+    | CopySelection of readerKey: ReaderKey * snapshot: TranscriptState
     | RunShell of target: string * id: string * directory: string * command: string * share: bool
     | InterruptShell of string
     | ReadGitBranch of target: string * id: string * directory: string
     | Quit
     | QuitAgent
 
-/// Finds the owner of a query, including panels temporarily covered by navigation.
+/// Each retained page has one state record. Navigation and requests hold its identity.
 module internal ClientPanels =
-    let configurationNames = [ "settings"; "model"; "setup" ]
+    let configurationNames = [ PanelKind.Settings; PanelKind.Model; PanelKind.Setup ]
+
+    let update id transform (state: ClientSnapshot) =
+        { state with
+            panels = state.panels |> Map.change id (Option.map transform) }
+
+    let openPanel name data (state: ClientSnapshot) =
+        let id = state.viewSequence + 1L
+
+        let panel =
+            { owner = state.selected
+              name = name
+              request = None
+              data = data
+              notice = None }
+
+        { state with
+            viewSequence = id
+            activePanel = Some id
+            panels = state.panels.Add(id, panel) }
 
     let map transform (state: ClientSnapshot) =
         { state with
-            panel = state.panel |> Option.map (transform state.selected)
-            settings = transform state.selected state.settings
-            interaction =
-                { state.interaction with
-                    navigation = state.interaction.navigation |> List.map (NavigationFrame.map transform)
-                    searchReturn =
-                        state.interaction.searchReturn
-                        |> Option.map (fun (owner, panel, bookmark, expanded) ->
-                            owner, transform owner panel, bookmark, expanded) } }
+            panels = state.panels |> Map.map (fun _ panel -> transform panel.owner panel) }
 
     let mapConfiguration transform state =
         map
@@ -1128,24 +1320,58 @@ module internal ClientPanels =
             state
 
     let forTarget target (state: ClientSnapshot) =
-        [ if target = state.selected then
-              yield! state.panel |> Option.toList
-              yield state.settings
-          for owner, panel in state.interaction.navigation |> List.collect NavigationFrame.panels do
-              if owner = target then
-                  yield panel
-          match state.interaction.searchReturn with
-          | Some(owner, panel, _, _) when owner = target -> yield panel
-          | _ -> () ]
+        state.panels
+        |> Map.values
+        |> Seq.filter (fun panel -> panel.owner = target)
+        |> Seq.toList
 
-    let pending target id state =
-        forTarget target state |> List.tryFind (fun panel -> panel.request = Some id)
+    let pending target id (state: ClientSnapshot) =
+        state.pending.TryFind id
+        |> Option.filter (fun request -> request.target = target)
+        |> Option.bind _.view
+        |> Option.bind state.panels.TryFind
+        |> Option.filter (fun panel -> panel.request = Some id)
+
+    let reply (pending: PendingRequest) id transform state =
+        match pending.view with
+        | Some view -> update view (fun panel -> if panel.request = Some id then transform panel else panel) state
+        | None -> state
+
+    let retain (state: ClientSnapshot) =
+        let live =
+            [ yield state.settingsView
+              yield! Option.toList state.activePanel
+              yield! state.interaction.navigation |> List.collect NavigationFrame.panels
+              match state.interaction.searchReturn with
+              | Some(_, id, _, _) -> yield id
+              | None -> () ]
+            |> Set.ofList
+
+        { state with
+            panels =
+                state.panels
+                |> Map.filter (fun id _ -> live.Contains id)
+                |> Map.map (fun _ panel ->
+                    { panel with
+                        request = panel.request |> Option.filter state.pending.ContainsKey }) }
 
 type ClientCommand =
     { name: string
       purpose: string
       slash: string option
       action: ClientAction }
+
+    member this.binding =
+        match this.action with
+        | ClientAction.NewSession _ -> Some KeyActionId.ApplicationNew
+        | ClientAction.OpenPanel PanelKind.Sessions -> Some KeyActionId.ApplicationSessions
+        | ClientAction.OpenPanel PanelKind.Search -> Some KeyActionId.ApplicationSearch
+        | ClientAction.OpenPanel PanelKind.Model -> Some KeyActionId.ApplicationModel
+        | ClientAction.CopyLatest -> Some KeyActionId.ApplicationCopy
+        | ClientAction.OpenSettings -> Some KeyActionId.ApplicationSettings
+        | ClientAction.OpenPanel PanelKind.Help -> Some KeyActionId.ApplicationHelp
+        | ClientAction.Quit -> Some KeyActionId.ApplicationQuit
+        | _ -> None
 
 module ClientCommands =
     let registry =
@@ -1156,11 +1382,11 @@ module ClientCommands =
           { name = "Sessions"
             purpose = "Find a root or child conversation"
             slash = Some "/sessions"
-            action = ClientAction.OpenPanel "sessions" }
+            action = ClientAction.OpenPanel PanelKind.Sessions }
           { name = "Rename session"
             purpose = "Give the current Session a title"
             slash = Some "/rename"
-            action = ClientAction.OpenPanel "rename" }
+            action = ClientAction.OpenPanel PanelKind.Rename }
           { name = "Workspace"
             purpose = "Open the last inspected file or browse files"
             slash = None
@@ -1168,31 +1394,31 @@ module ClientCommands =
           { name = "Files"
             purpose = "Browse workspace files"
             slash = None
-            action = ClientAction.OpenPanel "files" }
+            action = ClientAction.OpenPanel PanelKind.Files }
           { name = "Changes"
             purpose = "Review Git changes"
             slash = Some "/diff"
-            action = ClientAction.OpenPanel "changes" }
+            action = ClientAction.OpenPanel PanelKind.Changes }
           { name = "Status"
             purpose = "Inspect current Session, connection, model, and usage"
             slash = Some "/status"
-            action = ClientAction.OpenPanel "status" }
+            action = ClientAction.OpenPanel PanelKind.Status }
           { name = "Tools and access"
             purpose = "Inspect selected tools, availability, and access"
             slash = Some "/tools"
-            action = ClientAction.OpenPanel "tools" }
+            action = ClientAction.OpenPanel PanelKind.Tools }
           { name = "Warnings"
             purpose = "Inspect unresolved notices and failures"
             slash = Some "/warnings"
-            action = ClientAction.OpenPanel "notice" }
+            action = ClientAction.OpenPanel PanelKind.Notice }
           { name = "Search"
             purpose = "Find messages in this conversation"
             slash = Some "/search"
-            action = ClientAction.OpenPanel "search" }
+            action = ClientAction.OpenPanel PanelKind.Search }
           { name = "Model"
             purpose = "Choose model and reasoning effort"
             slash = Some "/model"
-            action = ClientAction.OpenPanel "model" }
+            action = ClientAction.OpenPanel PanelKind.Model }
           { name = "Settings"
             purpose = "Session, defaults, and interface preferences"
             slash = Some "/settings"
@@ -1212,35 +1438,35 @@ module ClientCommands =
           { name = "Pause"
             purpose = "Stop starting new agent work"
             slash = None
-            action = ClientAction.OpenPanel "pause" }
+            action = ClientAction.OpenPanel PanelKind.Pause }
           { name = "Resume"
             purpose = "Continue paused agent work"
             slash = None
-            action = ClientAction.OpenPanel "resume" }
+            action = ClientAction.OpenPanel PanelKind.Resume }
           { name = "Stop"
             purpose = "Cancel agent execution"
             slash = None
-            action = ClientAction.OpenPanel "cancel" }
+            action = ClientAction.OpenPanel PanelKind.Cancel }
           { name = "Close session"
             purpose = "End this Session"
             slash = None
-            action = ClientAction.OpenPanel "close" }
+            action = ClientAction.OpenPanel PanelKind.Close }
           { name = "Goal"
             purpose = "Set or clear automatic continuation"
             slash = Some "/goal"
-            action = ClientAction.OpenPanel "goal" }
+            action = ClientAction.OpenPanel PanelKind.Goal }
           { name = "Budget"
             purpose = "Set the Session token budget"
             slash = None
-            action = ClientAction.OpenPanel "budget" }
+            action = ClientAction.OpenPanel PanelKind.Budget }
           { name = "Compact context"
             purpose = "Summarize model context"
             slash = Some "/compact"
-            action = ClientAction.OpenPanel "compact" }
+            action = ClientAction.OpenPanel PanelKind.Compact }
           { name = "Help"
             purpose = "Keys and interaction guidance"
             slash = Some "/help"
-            action = ClientAction.OpenPanel "help" }
+            action = ClientAction.OpenPanel PanelKind.Help }
           { name = "Quit agent"
             purpose = "Stop this agent and all its Sessions"
             slash = Some "/quit-agent"

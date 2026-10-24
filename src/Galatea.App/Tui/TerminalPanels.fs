@@ -9,34 +9,6 @@ open System.Text.RegularExpressions
 open Galatea.Terminal
 open Galatea.Protocol
 
-module private SettingsDisplay =
-    let field name (value: ProviderSettings option) =
-        match value with
-        | None -> ""
-        | Some value ->
-            match name with
-            | "kind" -> value.kind
-            | "model" -> value.model
-            | "base_url" -> value.base_url
-            | "key_env" -> defaultArg value.key_env ""
-            | "auth_file" -> defaultArg value.auth_file ""
-            | "context_window" -> string value.context_window
-            | "max_tokens" -> string value.max_tokens
-            | "reasoning_effort" -> defaultArg value.reasoning_effort ""
-            | _ -> ""
-
-    let savedField name settings =
-        match name with
-        | "local.enabled" ->
-            settings
-            |> Option.map (fun value -> if value.local.saved_enabled then "true" else "false")
-            |> Option.defaultValue ""
-        | "local.root" ->
-            settings
-            |> Option.bind (fun value -> value.local.saved_root)
-            |> Option.defaultValue ""
-        | _ -> field name (settings |> Option.map _.saved)
-
 /// Panel drafts are client editing state; accepted execution facts remain in ClientState.
 type TerminalPanelActions =
     { target: string
@@ -46,7 +18,7 @@ type TerminalPanelActions =
       palette: unit -> TerminalPalette
       reconnect: unit -> unit
       openLink: string -> unit
-      revealResult: string -> unit }
+      revealResult: HistoryTarget -> unit }
 
 type SessionListRow =
     { id: string
@@ -67,8 +39,7 @@ module TerminalHelp =
             |> List.filter (fun action -> ClientPreferences.bindingsFor preferences action.id |> List.isEmpty |> not)
             |> List.groupBy _.scope
             |> List.map (fun (scope, actions) ->
-                scope.Substring(0, 1).ToUpperInvariant()
-                + scope.Substring(1)
+                string scope
                 + "\n"
                 + (actions
                    |> List.map (fun action -> action.label + ": " + configured action.id)
@@ -76,35 +47,35 @@ module TerminalHelp =
             |> String.concat "\n\n"
 
         "Send or execute: "
-        + configured "composer.send"
+        + configured KeyActionId.ComposerSend
         + ". Insert a newline: "
-        + configured "composer.newline"
+        + configured KeyActionId.ComposerNewline
         + ". A trailing backslash also adds a line.\n\n"
         + "Interrupt, clear input, or quit: "
-        + configured "composer.interrupt"
+        + configured KeyActionId.ComposerInterrupt
         + ". In a picker or Settings, this returns without applying edits or interrupting the agent. In the conversation, active work and pending interruption keep the draft. When idle, a nonempty composer draft is cleared with undo; an empty composer exits only when no panel or unsent reference remains.\n\n"
         + "Exit or delete forward: "
-        + configured "composer.exit"
+        + configured KeyActionId.ComposerExit
         + ". An empty composer exits only when no panel or unsent reference remains; otherwise it deletes forward. /quit exits explicitly.\n\n"
         + "Move between controls and reading areas: "
-        + configured "panel.next-control"
+        + configured KeyActionId.PanelNextControl
         + " / "
-        + configured "panel.previous-control"
+        + configured KeyActionId.PanelPreviousControl
         + ". Dismiss a panel or selection: "
-        + configured "panel.dismiss"
+        + configured KeyActionId.PanelDismiss
         + ".\n\n"
         + "Type / at the start of the message editor to find actions above it. Keep typing to filter; Up/Down select and Tab completes without running. "
-        + configured "composer.send"
+        + configured KeyActionId.ComposerSend
         + " runs the selected action; "
-        + configured "panel.dismiss"
+        + configured KeyActionId.PanelDismiss
         + " hides suggestions and keeps the text. Actions also include the selected message and open file; readers have an Actions button.\n\n"
         + "Direct commands: "
         + (ClientCommands.registry |> List.choose _.slash |> String.concat ", ")
         + ". /clear starts a new conversation; previous Sessions and their work remain.\n\n"
         + "Conversation selection: "
-        + configured "conversation.select"
+        + configured KeyActionId.ConversationSelect
         + " starts or finishes; "
-        + configured "conversation.clear-selection"
+        + configured KeyActionId.ConversationClearSelection
         + " clears. Reading controls (fixed): arrows move the reader; PageUp/Down scroll; Ctrl+Home/End move to the ends; Shift+arrows extend selection. In the composer, Up/Down browse inputs from this Session and mode when empty or already browsing, and otherwise move through multiline text.\n\n"
         + "Type ! at the start to enter Shell mode. Use the Message button or Backspace on an empty shell draft to return. Commands run locally without interactive input while this client stays usable; Ctrl+C cancels a running command. Sharing records the captured result without waking the agent. @ finds files to attach. Pasting never executes commands.\n\n"
         + "Effective key bindings\n"
@@ -147,22 +118,22 @@ module SessionListPresentation =
 
                 let active =
                     sessionCalls
-                    |> Seq.filter (fun call -> call.state = "blocked" || call.state = "running")
-                    |> Seq.sortBy (fun call -> (if call.state = "blocked" then 0 else 1), -call.sequence)
+                    |> Seq.filter (fun call -> call.state = CallRunState.Blocked || call.state = CallRunState.Running)
+                    |> Seq.sortBy (fun call -> (if call.state = CallRunState.Blocked then 0 else 1), -call.sequence)
                     |> Seq.tryHead
 
                 let priority, activity =
                     match active with
-                    | Some call when call.state = "blocked" -> 0L, "Needs resolution: " + call.target
-                    | _ when snapshot.state = "blocked" -> 0L, "Needs resolution"
-                    | _ when snapshot.state = "paused" -> 0L, "Paused"
-                    | _ when snapshot.state = "stopped" -> 0L, "Stopped"
-                    | _ when snapshot.goal |> Option.exists (fun goal -> goal.state = "waiting") ->
+                    | Some call when call.state = CallRunState.Blocked -> 0L, "Needs resolution: " + call.target.name
+                    | _ when snapshot.state = SessionRunState.Blocked -> 0L, "Needs resolution"
+                    | _ when snapshot.state = SessionRunState.Paused -> 0L, "Paused"
+                    | _ when snapshot.state = SessionRunState.Stopped -> 0L, "Stopped"
+                    | _ when snapshot.goal |> Option.exists (fun goal -> goal.state = GoalRunState.Waiting) ->
                         0L, "Goal waiting: " + snapshot.goal.Value.reason
-                    | _ when snapshot.state = "ended" -> 2L, "Ended"
-                    | Some call -> 1L, "Running " + call.target
-                    | _ when snapshot.state = "running" -> 1L, "Running model request"
-                    | _ when snapshot.state = "runnable" -> 1L, "Ready to respond"
+                    | _ when snapshot.state = SessionRunState.Ended -> 2L, "Ended"
+                    | Some call -> 1L, "Running " + call.target.name
+                    | _ when snapshot.state = SessionRunState.Running -> 1L, "Running model request"
+                    | _ when snapshot.state = SessionRunState.Runnable -> 1L, "Ready to respond"
                     | _ -> 2L, "Idle"
 
                 let lastActivity =
@@ -289,23 +260,25 @@ module TerminalPanelState =
             let identity, text =
                 match data with
                 | ClientPanelData.WorkspaceText page ->
-                    JsonSerializer.Serialize((reader.kind, page.path, page.version, page.comparison, page.rangeStart)),
+                    JsonSerializer.Serialize(
+                        (reader.kind.key, page.path, page.version, page.comparison, page.rangeStart)
+                    ),
                     defaultArg page.text ""
                 | ClientPanelData.Workspace(WorkspaceReply.Capture capture) ->
-                    JsonSerializer.Serialize((reader.kind, capture.token, capture.digest)),
+                    JsonSerializer.Serialize((reader.kind.key, capture.token, capture.digest)),
                     defaultArg capture.preview ""
-                | _ -> JsonSerializer.Serialize((reader.kind, reader.path)), ""
+                | _ -> JsonSerializer.Serialize((reader.kind.key, reader.path)), ""
 
             { id = identity
               kind = TranscriptKind.Source
-              label = ""
+              summary = TranscriptSummary.plain ""
               text = text
               complete = true
-              state = "complete"
+              state = ItemState.Complete
               target = None
               expanded = true })
 
-    let commitPrepared (prepared: Map<string, TranscriptState>) (state: ClientSnapshot) =
+    let commitPrepared (prepared: Map<ReaderKey, TranscriptState>) (state: ClientSnapshot) =
         { state with
             interaction =
                 { state.interaction with
@@ -324,7 +297,7 @@ module TerminalPanelState =
                 | None -> readers
                 | Some(reader, _) ->
                     let entry = sourceEntry reader |> Option.get
-                    let key = target + ":reader"
+                    let key = ReaderKey.Panel(target, PanelKind.Reader, None)
                     let saved = readers.TryFind key |> Option.defaultWith (fun () -> TranscriptState())
 
                     let changedSource =
@@ -356,8 +329,8 @@ module ItemCaptureSource =
             state.interaction.panelReturn
             |> Option.filter (fun (owner, _, _) ->
                 owner = state.selected
-                && (state.panel |> Option.exists (fun panel -> panel.name = "item")))
-            |> Option.bind (fun (_, panel, _) -> panel.data)
+                && (state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Item)))
+            |> Option.bind (fun (_, panel, _) -> state.panels.TryFind panel |> Option.bind _.data)
             |> Option.bind ClientPanelData.workspaceText
 
         origin
@@ -367,16 +340,20 @@ module ItemCaptureSource =
             |> Option.bind ClientPanelData.workspaceText)
 
     let private workspaceSource includeRange (page: WorkspaceText) : CaptureSource =
-        let comparison = defaultArg page.comparison ""
+        let comparison = defaultArg (page.comparison |> Option.map _.key) ""
 
         let baseName, targetName =
             match page.comparison with
             | None -> None, None
-            | Some "HEAD to index" -> Some "HEAD", Some "index"
-            | Some "empty to working tree" -> Some "empty", Some "working tree"
+            | Some DiffComparison.HeadToIndex -> Some "HEAD", Some "index"
+            | Some DiffComparison.EmptyToWorkingTree -> Some "empty", Some "working tree"
             | Some _ -> Some "index", Some "working tree"
 
-        { kind = if page.comparison.IsSome then "diff" else "text"
+        { kind =
+            if page.comparison.IsSome then
+                CaptureKind.Diff
+            else
+                CaptureKind.Text
           id =
             if comparison = "" then
                 page.path
@@ -391,17 +368,17 @@ module ItemCaptureSource =
 
     let fromWorkspace page = workspaceSource true page
 
-    let fromContext (contextId: string) (previewSource: WorkspaceText option) selected toolItem =
+    let fromContext (contextId: string) (previewSource: WorkspaceText option) selected (item: ClientItem option) =
         match previewSource with
         | Some page when contextId <> "" && page.path = contextId -> workspaceSource (not selected) page
         | _ ->
             { kind =
-                if selected || toolItem then
-                    "text"
-                elif contextId.StartsWith("call:", StringComparison.Ordinal) then
-                    "log"
+                if selected || (item |> Option.exists (fun item -> item.kind = ItemKind.Tool)) then
+                    CaptureKind.Text
+                elif item |> Option.exists (fun item -> item.call.IsSome) then
+                    CaptureKind.Log
                 else
-                    "message"
+                    CaptureKind.Message
               id = contextId
               path = None
               version = None
@@ -510,9 +487,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
     member _.ClearToolDetailsCache() = toolDetailsCache <- None
 
     member _.ClearReaderSelection(target) =
-        match savedReader (target + ":reader") with
+        match savedReader (ReaderKey.Panel(target, PanelKind.Reader, None)) with
         | Some reader when reader.Selection.IsSome ->
-            replaceReader (target + ":reader") (reader.ClearSelection())
+            replaceReader (ReaderKey.Panel(target, PanelKind.Reader, None)) (reader.ClearSelection())
             true
         | _ -> false
 
@@ -521,7 +498,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
     member _.ReferenceQuery
         with get () = (model ()).referenceQuery
-        and set value = change (TerminalPanelAction.SetReferenceQuery value)
+        and set value = change (TerminalPanelAction.SetFieldText(PanelField.ReferenceQuery, value))
 
     member _.SearchReference() =
         dispatch (ClientAction.SearchReferences actions.target)
@@ -529,16 +506,17 @@ type TerminalPanels(actions: TerminalPanelActions) =
     member this.Render
         (
             state: ClientSnapshot,
+            ?panel: ClientPanel,
             ?width: int,
             ?height: int,
             ?unread: bool,
             ?capabilities: TerminalCapabilities,
             ?persistPreferences: bool,
-            ?prepareReader: string -> TranscriptState -> unit
+            ?prepareReader: ReaderKey -> TranscriptState -> unit
         ) : Element =
-        let panel = state.panel.Value
+        let panel = panel |> Option.defaultWith (fun () -> state.panel.Value)
 
-        if panel.name <> "diagnostics" then
+        if panel.name <> PanelKind.Diagnostics then
             toolDetailsCache <- None
 
         let width = max 1 (defaultArg width 68)
@@ -547,8 +525,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         let listHeight =
             match panel.name with
-            | "sessions" -> max 1 (defaultArg height 18 - 7)
-            | "search" -> max 1 (defaultArg height 18 - 4)
+            | PanelKind.Sessions -> max 1 (defaultArg height 18 - 7)
+            | PanelKind.Search -> max 1 (defaultArg height 18 - 4)
             | _ -> max 1 (min 10 (defaultArg height 18 - 4))
 
         let view = ClientState.conversation state
@@ -558,22 +536,34 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         let settingsVersion = settings |> Option.map _.version |> Option.defaultValue ""
         let defaultsDraft = panelState.defaultsDraft
+        let defaultValues = panelState.defaultValues
         let savingDefaults = ClientRequests.savingDefaults state
 
         let editDefault name value =
-            change (TerminalPanelAction.EditDefault(name, value, settingsVersion))
+            let existing = (model ()).editor (PanelField.Default name) value
+
+            let editor =
+                if existing.Text = value then
+                    existing
+                else
+                    existing.Replace value
+
+            change (TerminalPanelAction.EditDefault(name, editor, settingsVersion))
 
         let defaultValue name fallback =
-            defaultsDraft
-            |> Option.bind (fun draft -> draft.values.TryFind name)
-            |> Option.defaultValue fallback
+            defaultValues.TryFind name |> Option.defaultValue fallback
 
-        let fieldDrafts = panelState.fieldDrafts
         let listSelections = panelState.listSelections
-        let sessionRows = panelState.sessionRows
+
+        let sessionRows =
+            panelState.sessionPage |> Option.map _.entries |> Option.defaultValue []
+
         let expandedSessions = panelState.expandedSessions
         let directories = panelState.directories
-        let gitStatusEntries = panelState.gitStatusEntries
+
+        let gitStatusEntries =
+            panelState.gitStatus |> Option.map _.entries |> Option.defaultValue []
+
         let expandedDirectories = panelState.expandedDirectories
         let directoryRoot = panelState.directoryRoot
         let gitStatusCursor = panelState.gitStatusCursor
@@ -595,8 +585,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let staged = panelState.staged
 
         let selectedField =
-            if panelState.settingsScope = "Defaults" then
-                defaultsDraft |> Option.bind _.selectedField |> Option.defaultValue ""
+            if panelState.settingsScope = SettingsScope.Defaults then
+                defaultsDraft |> Option.bind _.selectedField
             else
                 panelState.selectedSessionField
 
@@ -610,72 +600,53 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         let metricName kind label =
             if label = "" then
-                panel.name + ":" + kind
+                panel.name.key + ":" + kind
             else
-                panel.name + ":" + kind + ":" + label
-
-        let draftKey field =
-            let scope =
-                if panel.name = "settings" || panel.name = "model" then
-                    settingsScope
-                elif panel.name = "call" then
-                    selectedCall
-                else
-                    ""
-
-            state.selected, panel.name, scope, field
+                panel.name.key + ":" + kind + ":" + label
 
         let draftFor field =
-            let key = draftKey field
-
-            (if panel.name = "settings" && settingsScope = "Defaults" then
-                 defaultsDraft |> Option.bind (fun draft -> draft.values.TryFind field)
-             else
-                 fieldDrafts.TryFind key)
-            |> Option.defaultWith (fun () ->
-                if panel.name = "rename" then
+            let fallback =
+                match field with
+                | PanelField.SessionTitle ->
                     ClientState.selectedSession state
                     |> Option.bind _.title
                     |> Option.defaultValue ""
-                elif panel.name = "budget" && field = "New total token budget" then
+                | PanelField.TokenBudget ->
                     ClientState.selectedSession state
                     |> Option.bind _.budget_limit
                     |> Option.map string
                     |> Option.defaultValue ""
-                else
-                    "")
+                | _ -> ""
+
+            panelState.text field fallback
 
         let setDraft field value =
-            if panel.name = "settings" && settingsScope = "Defaults" then
-                editDefault field value
-            else
-                change (TerminalPanelAction.SetDraft(draftKey field, value))
+            match field with
+            | PanelField.Default name -> editDefault name value
+            | key ->
+                let editor = (model ()).editor key value
+                change (TerminalPanelAction.SetField(key, if editor.Text = value then editor else editor.Replace value))
 
-        let fieldName =
-            (match panel.name with
-             | "settings"
-             | "model" -> selectedField
-             | "files"
-             | "changes" -> path
-             | "pause"
-             | "resume"
-             | "cancel"
-             | "end"
-             | "compact"
-             | "call" -> selectedCall
-             | _ -> "")
-
-        let fieldValue = draftFor fieldName
+        let fieldKey =
+            match panel.name with
+            | PanelKind.Settings ->
+                selectedField
+                |> Option.map (
+                    if settingsScope = SettingsScope.Defaults then
+                        PanelField.Default
+                    else
+                        PanelField.Session
+                )
+            | PanelKind.Rename -> Some PanelField.SessionTitle
+            | _ -> None
 
         let liveDraft () =
-            (if panel.name = "settings" && settingsScope = "Defaults" then
-                 (model ()).defaultsDraft
-                 |> Option.bind (fun draft -> draft.values.TryFind fieldName)
-             else
-                 (model ()).fieldDrafts.TryFind(draftKey fieldName))
-            |> Option.defaultValue fieldValue
+            fieldKey
+            |> Option.map (fun key -> (model ()).text key (draftFor key))
+            |> Option.defaultValue ""
 
-        let setFieldValue value = setDraft fieldName value
+        let setFieldValue value =
+            fieldKey |> Option.iter (fun key -> setDraft key value)
 
         let rows = ResizeArray<Element>()
         let palette = actions.palette ()
@@ -695,7 +666,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         if
             selectedMetadataMissing
-            && List.contains panel.name [ "status"; "goal"; "budget"; "tools" ]
+            && List.contains panel.name [ PanelKind.Status; PanelKind.Goal; PanelKind.Budget; PanelKind.Tools ]
         then
             let status =
                 if ClientState.hasPendingMetadata (Some state.selected) state then
@@ -713,25 +684,18 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         let mutable enterAction: unit -> unit = ignore
 
-        let entry (label: string) (value: string) (changed: string -> unit) =
+        let entry (label: string) key (value: string) =
             let multiline = false
-
-            let key = draftKey label
-
-            let editor =
-                state.interaction.panelEditors.TryFind key
-                |> Option.map (fun existing ->
-                    if existing.Text = value then
-                        existing
-                    else
-                        existing.Replace value)
-                |> Option.defaultWith (fun () -> TextEditor value)
+            let editor = panelState.editor key value
 
             let onChange (next: TextEditor) =
-                dispatch (ClientAction.SetPanelEditor(key, next))
+                let action =
+                    match key with
+                    | PanelField.Default name when next.Text <> editor.Text ->
+                        TerminalPanelAction.EditDefault(name, next, settingsVersion)
+                    | _ -> TerminalPanelAction.SetField(key, next)
 
-                if next.Text <> value then
-                    changed next.Text
+                change action
 
             Ui.horizontal
                 [ (text (label + ": ")).FixedWidth(min (label.Length + 2) (max 1 (width / 3)))
@@ -752,13 +716,13 @@ type TerminalPanels(actions: TerminalPanelActions) =
                       if not multiline then
                           TerminalKeys.configureEditorAccept (preferences ()) (fun () -> enterAction ()) bindings
 
-                      if panel.name = "reference" then
+                      if panel.name = PanelKind.Reference then
                           bindings.Bind(KeyPress.Of Key.Down, bindings.Focus.FocusNext)) ]
             |> Ui.fixedHeight (if multiline then 4 else 1)
 
-        let listNamed name (values: (string * string * (unit -> unit)) list) =
+        let listNamed slot (values: (string * string * (unit -> unit)) list) =
             let rows =
-                if panel.name = "search" || panel.name = "reference" then
+                if panel.name = PanelKind.Search || panel.name = PanelKind.Reference then
                     listHeight
                 else
                     max 1 (min listHeight values.Length)
@@ -766,7 +730,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
             if values.IsEmpty then
                 (text "No matching items.").FixedHeight(rows)
             else
-                let key = metricName "list" (if name = "list" then "" else name)
+                let key = { panel = panel.name; slot = slot }
 
                 let selected =
                     match listSelections.TryFind key with
@@ -790,7 +754,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 if index >= 0 && index < values.Length then
                                     let _, _, activate = values[index]
                                     activate () }
-                    |> Ui.key key
+                    |> Ui.key key.terminalKey
                     |> Ui.bind (TerminalKeys.configureControl (preferences ()))
 
                 if fileBrowser then
@@ -798,7 +762,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 else
                     widget.FixedHeight(rows)
 
-        let list values = listNamed "list" values
+        let list values = listNamed PanelListSlot.Main values
 
         let query action =
             let state = current ()
@@ -826,10 +790,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
             if state.selected = actions.target then
                 dispatch (ClientState.control create state)
 
-        let reading = panel.name = "reader"
-        let readerActions = panel.name = "reader-actions"
+        let reading = panel.name = PanelKind.Reader
+        let readerActions = panel.name = PanelKind.ReaderActions
         let inspected = (ClientState.conversation state).reader
-        let captured = inspected |> Option.exists (fun reader -> reader.kind = "reference")
+
+        let captured =
+            inspected |> Option.exists (fun reader -> reader.kind = PanelKind.Reference)
 
         let payload =
             if readerActions then
@@ -853,7 +819,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 | WorkspaceReply.Capture capture -> Some capture
                 | _ -> None)
 
-        let sessionPage = payload |> Option.bind ClientPanelData.sessions
+        let sessionPage = panelState.sessionPage
 
 
         let defaultDraftControls () =
@@ -868,16 +834,16 @@ type TerminalPanels(actions: TerminalPanelActions) =
             match defaultsDraft with
             | None -> ()
             | Some draft ->
-                rows.Add(text (sprintf "%d edited default fields" draft.values.Count))
+                rows.Add(text (sprintf "%d edited default fields" defaultValues.Count))
 
-                for KeyValue(name, value) in draft.values do
-                    rows.Add(text ("Pending " + name + ": " + value))
+                for KeyValue(name, value) in defaultValues do
+                    rows.Add(text ("Pending " + name.key + ": " + value))
 
                 if draft.version <> settingsVersion then
                     rows.Add(text "Configuration changed. Review the saved values before keeping these edits.")
 
-                    for name in draft.values.Keys do
-                        rows.Add(text ("Saved " + name + ": " + SettingsDisplay.savedField name settings))
+                    for name in defaultValues.Keys do
+                        rows.Add(text ("Saved " + name.key + ": " + SettingFields.savedField name settings))
 
                     rows.Add(
                         button "Keep edits against current version" (fun () ->
@@ -886,37 +852,42 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                 rows.Add(button "Discard default edits" (fun () -> change TerminalPanelAction.DiscardDefaults))
 
-        let settingsChoices name =
+        let settingsChoices select =
             settings
-            |> Option.map (fun settings ->
-                if name = "model_choices" then
-                    settings.model_choices
-                else
-                    settings.reasoning_choices)
+            |> Option.map (fun settings -> select settings)
             |> Option.defaultValue []
 
         let close () =
             dispatch (
-                if reading then ClientAction.CloseReader
-                elif panel.name = "settings" then ClientAction.CloseSettings
-                else ClientAction.ClosePanel
+                if reading then
+                    ClientAction.CloseReader
+                elif panel.name = PanelKind.Settings then
+                    ClientAction.CloseSettings
+                else
+                    ClientAction.ClosePanel
             )
 
         let refresh () =
             match panel.name with
-            | "files"
-            | "reference" when searchPage.IsSome -> this.SearchReference()
-            | "reference"
-            | "files" ->
+            | PanelKind.Files
+            | PanelKind.Reference when searchPage.IsSome -> this.SearchReference()
+            | PanelKind.Reference
+            | PanelKind.Files ->
                 let root = if directoryRoot = "" then path else directoryRoot
 
                 workspace (WorkspaceAction.List(root, None, 128, showIgnored))
-            | "changes" -> workspace (WorkspaceAction.GitStatus(".", None, 50))
+            | PanelKind.Changes -> workspace (WorkspaceAction.GitStatus(".", None, 50))
             | _ -> dispatch (ClientAction.OpenPanel panel.name)
 
-        let display slot title content =
-            let control = if reading then panel.name else panel.name + ":" + slot
-            let key = state.selected + ":" + control
+        let display (slot: ReaderSlot) title content =
+            let control =
+                if reading then
+                    panel.name.key
+                else
+                    panel.name.key + ":" + slot.key
+
+            let key =
+                ReaderKey.Panel(state.selected, panel.name, if reading then None else Some slot)
 
             let entry =
                 if reading then
@@ -924,10 +895,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 else
                     { id = JsonSerializer.Serialize((contextId, title))
                       kind = TranscriptKind.Message
-                      label = safeDisplay title
+                      summary = TranscriptSummary.plain (safeDisplay title)
                       text = content
                       complete = true
-                      state = "complete"
+                      state = ItemState.Complete
                       target = None
                       expanded = true }
 
@@ -970,7 +941,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         )
                     )
 
-                    dispatch (ClientAction.OpenPanel(if reading then "reader-actions" else "item")))
+                    dispatch (ClientAction.OpenPanel(if reading then PanelKind.ReaderActions else PanelKind.Item)))
                 (fun target ->
                     if (actions.current ()).selected = state.selected then
                         actions.openLink target)
@@ -1006,9 +977,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
             rows.Add(
                 buttons
                     [ if not compact then
-                          button "Files" (fun () -> dispatch (ClientAction.OpenPanel "files"))
-                          button "Changes" (fun () -> dispatch (ClientAction.OpenPanel "changes"))
-                      button "Actions" (fun () -> dispatch (ClientAction.OpenPanel "reader-actions"))
+                          button "Files" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Files))
+                          button "Changes" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Changes))
+                      button "Actions" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.ReaderActions))
                       button
                           (if compact && defaultArg unread false then
                                "Back · new output"
@@ -1026,14 +997,18 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         if panel.request.IsSome then
                             "Loading" + ellipsis
                         else
-                            workspaceText |> Option.bind _.comparison |> Option.defaultValue ""
+                            workspaceText
+                            |> Option.bind _.comparison
+                            |> Option.map _.key
+                            |> Option.defaultValue ""
                     )
                 )
             )
-        elif panel.name = "preferences" then
+        elif panel.name = PanelKind.Preferences then
             ()
         else
-            let title = panel.name.Substring(0, 1).ToUpperInvariant() + panel.name.Substring(1)
+            let title =
+                panel.name.key.Substring(0, 1).ToUpperInvariant() + panel.name.key.Substring(1)
 
             // Pending state shares the title row, so controls below keep their positions
             // when the response arrives and a click cannot land on a shifted control.
@@ -1067,12 +1042,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
         if readerActions then
             rows.Add(
                 buttons
-                    [ button "Files" (fun () -> dispatch (ClientAction.OpenPanel "files"))
-                      button "Changes" (fun () -> dispatch (ClientAction.OpenPanel "changes")) ]
+                    [ button "Files" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Files))
+                      button "Changes" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Changes)) ]
             )
 
         match panel.name with
-        | "preferences" ->
+        | PanelKind.Preferences ->
             let draft =
                 state.interaction.preferencesDraft
                 |> Option.defaultValue state.interaction.preferences
@@ -1091,7 +1066,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
             let previewPalette =
                 TerminalTheme.createForPreferences draft capabilities.Output.ColorDepth capabilities.Background
 
-            let keyEditor = panelEditor "$preferences.keys"
+            let keyEditor = panelEditor EditorKey.PreferenceKeys
 
             let controls =
                 [ button "Back" (fun () -> dispatch ClientAction.ClosePanel)
@@ -1142,7 +1117,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             + (if draft.statusFields.IsEmpty then
                                    "None"
                                else
-                                   String.concat ", " draft.statusFields)
+                                   String.concat ", " (draft.statusFields |> List.map _.key))
                         )
                         Ui.spans
                             Clip
@@ -1169,7 +1144,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                   for name in ClientPreferences.statusOptions do
                       Ui.flow
                           [ button
-                                (name
+                                (name.key
                                  + (if List.contains name draft.statusFields then
                                         " · shown"
                                     else
@@ -1186,7 +1161,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 editPreferences (fun draft ->
                                     { draft with
                                         statusFields = name :: (draft.statusFields |> List.filter ((<>) name)) }))
-                            |> Ui.key ("preferences:button:first:" + name) ]
+                            |> Ui.key ("preferences:button:first:" + name.key) ]
                   Ui.text "Key bindings (comma-separated keys)"
                   Ui.listBox
                       { Items = ClientPreferences.actions |> List.map _.label
@@ -1208,14 +1183,17 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                   |> Option.defaultValue latest.interaction.preferences
 
                               let text = String.concat ", " (ClientPreferences.bindingsFor selected action)
-                              setPanelEditor "$preferences.keys" ((panelEditor "$preferences.keys").Replace text) }
+
+                              setPanelEditor
+                                  EditorKey.PreferenceKeys
+                                  ((panelEditor EditorKey.PreferenceKeys).Replace text) }
                   |> Ui.key "preferences:list"
                   |> Ui.fixedHeight 5
                   |> Ui.bind (TerminalKeys.configureControl state.interaction.preferences)
-                  Ui.text state.interaction.preferenceAction
+                  Ui.text state.interaction.preferenceAction.key
                   Ui.editor
                       { Editor = keyEditor
-                        OnChange = setPanelEditor "$preferences.keys"
+                        OnChange = setPanelEditor EditorKey.PreferenceKeys
                         Prompt = ""
                         PromptStyle = Style.Default
                         Placeholder = ""
@@ -1224,35 +1202,34 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         MaximumRows = 1 }
                   |> Ui.key "preferences:entry:keys"
                   |> Ui.fixedHeight 1
-                  |> Ui.bind (configurePanelEditor keyEditor (setPanelEditor "$preferences.keys"))
+                  |> Ui.bind (configurePanelEditor keyEditor (setPanelEditor EditorKey.PreferenceKeys))
                   button "Apply keys" (fun () ->
                       let action = (current ()).interaction.preferenceAction
 
-                      if action <> "" then
-                          let keys =
-                              (panelEditor "$preferences.keys")
-                                  .Text.Split(
-                                      ',',
-                                      StringSplitOptions.TrimEntries ||| StringSplitOptions.RemoveEmptyEntries
-                                  )
-                              |> Array.toList
+                      let keys =
+                          (panelEditor EditorKey.PreferenceKeys)
+                              .Text.Split(
+                                  ',',
+                                  StringSplitOptions.TrimEntries ||| StringSplitOptions.RemoveEmptyEntries
+                              )
+                          |> Array.toList
 
-                          editPreferences (fun draft ->
-                              { draft with
-                                  bindings = draft.bindings.Add(action, keys) }))
+                      editPreferences (fun draft ->
+                          { draft with
+                              bindings = draft.bindings.Add(action, keys) }))
                   button "Restore defaults" (fun () -> editPreferences (fun _ -> ClientPreferences.defaults)) ]
 
             rows.AddRange controls
-        | "item"
-        | "diagnostics" ->
-            let diagnostics = panel.name <> "item"
+        | PanelKind.Item
+        | PanelKind.Diagnostics ->
+            let diagnostics = panel.name <> PanelKind.Item
 
             if diagnostics then
                 rows.Add(text contextId)
 
             let retained = ClientConversations.tryItem contextId view
             let wholeItem = retained.IsSome && not contextSelected
-            let toolItem = retained |> Option.exists (fun item -> item.kind = "tool")
+            let toolItem = retained |> Option.exists (fun item -> item.kind = ItemKind.Tool)
 
             retained
             |> Option.filter (fun _ -> diagnostics)
@@ -1263,11 +1240,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
             let sourceItem =
                 retained
                 |> Option.map (fun item ->
-                    if item.kind = "tool" then
+                    if item.kind = ItemKind.Tool then
                         item.call
                         |> Option.bind view.toolDetails.TryFind
                         |> Option.defaultValue []
-                        |> List.filter (fun record -> record.kind = "observation")
+                        |> List.filter (fun record -> record.kind = ItemKind.Observation)
                         |> List.sortByDescending (fun record -> record.recordPosition |> Option.defaultValue 0L)
                         |> List.tryHead
                         |> Option.defaultValue item
@@ -1283,13 +1260,14 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             let toolDetails =
                 retained
-                |> Option.filter (fun item -> item.kind = "tool")
+                |> Option.filter (fun item -> item.kind = ItemKind.Tool)
                 |> Option.map (fun item ->
                     let target =
                         item.call
                         |> Option.bind state.calls.TryFind
-                        |> Option.map _.target
-                        |> Option.defaultValue item.label
+                        |> Option.map _.target.name
+                        |> Option.orElse item.tool
+                        |> Option.defaultValue ""
 
                     let records =
                         item.call |> Option.bind view.toolDetails.TryFind |> Option.defaultValue []
@@ -1312,28 +1290,31 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 let records =
                     projection.records |> List.filter (fun record -> record.id <> callItem.id)
 
-                rows.Add(display "diagnostics" "Diagnostics" formatted)
+                rows.Add(display ReaderSlot.Diagnostics "Diagnostics" formatted)
 
                 let argumentSource =
                     callItem :: projection.records
-                    |> List.tryFind (fun item -> item.arguments.IsSome || item.fullText.ContainsKey "arguments")
+                    |> List.tryFind (fun item ->
+                        item.arguments.IsSome || item.fullText.ContainsKey RecordField.Arguments)
 
                 argumentSource
                 |> Option.iter (fun source ->
                     rows.Add(
                         buttons
-                            [ if source.fullText.TryFind "arguments" |> Option.isNone then
+                            [ if source.fullText.TryFind RecordField.Arguments |> Option.isNone then
                                   button "Load exact arguments" (fun () ->
-                                      dispatch (ClientAction.LoadRecordText(source.id, "arguments")))
+                                      dispatch (ClientAction.LoadRecordText(source.id, RecordField.Arguments)))
                               button "Copy exact arguments" (fun () ->
-                                  dispatch (ClientAction.CopyItem(source.id, "arguments"))) ]
+                                  dispatch (
+                                      ClientAction.CopyItem(source.id, CopyContent.Record RecordField.Arguments)
+                                  )) ]
                     ))
 
                 for record in records do
-                    let outputField = "text"
+                    let outputField = RecordField.Text
 
                     if
-                        record.availability = Some "chunked"
+                        record.availability = Some ContentAvailability.Chunked
                         && record.fullText.TryFind outputField |> Option.isNone
                     then
                         rows.Add(
@@ -1341,19 +1322,19 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 dispatch (ClientAction.LoadRecordText(record.id, outputField)))
                         )
 
-                    if record.availability <> Some "unavailable" then
+                    if record.availability <> Some ContentAvailability.Unavailable then
                         rows.Add(
                             button ("Copy exact output · " + record.id) (fun () ->
-                                dispatch (ClientAction.CopyItem(record.id, outputField)))
+                                dispatch (ClientAction.CopyItem(record.id, CopyContent.Record outputField)))
                         )
 
                     for index, part in List.indexed record.parts do
                         let kind = part.kind
 
-                        if kind = "text" then
-                            let field = sprintf "part:%d" index
+                        if kind = ContentPartKind.Text then
+                            let field = RecordField.Part index
 
-                            if record.availability <> Some "unavailable" then
+                            if record.availability <> Some ContentAvailability.Unavailable then
                                 rows.Add(
                                     buttons
                                         [ if record.fullText.TryFind field |> Option.isNone then
@@ -1361,7 +1342,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                                   (sprintf "Load exact part %d · %s" (index + 1) record.id)
                                                   (fun () -> dispatch (ClientAction.LoadRecordText(record.id, field)))
                                           button (sprintf "Copy exact part %d · %s" (index + 1) record.id) (fun () ->
-                                              dispatch (ClientAction.CopyItem(record.id, field))) ]
+                                              dispatch (ClientAction.CopyItem(record.id, CopyContent.Record field))) ]
                                 )
                         elif (part.digest |> Option.defaultValue "") <> "" then
                             let complete = record.contentSlices.TryFind index |> Option.exists _.complete
@@ -1376,10 +1357,16 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 retained
                 |> Option.iter (fun item ->
                     let diagnostic =
-                        [ "Record: " + (item.record |> Option.defaultValue item.id)
-                          "Kind: " + item.kind
-                          "State: " + (if item.state = "" then "unknown" else item.state)
-                          "Availability: " + (item.availability |> Option.defaultValue "unspecified")
+                        [ "Record: "
+                          + (item.record |> Option.map _.value |> Option.defaultValue "unavailable")
+                          "Kind: " + item.kind.key
+                          "State: "
+                          + (if item.state = ItemState.None then
+                                 "unknown"
+                             else
+                                 item.state.key)
+                          "Availability: "
+                          + (item.availability |> Option.map _.key |> Option.defaultValue "unspecified")
                           match item.metadata with
                           | Some metadata ->
                               "Metadata:\n"
@@ -1392,7 +1379,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                               + JsonSerializer.Serialize(part, JsonSerializerOptions(WriteIndented = true)) ]
                         |> String.concat "\n\n"
 
-                    rows.Add(display "diagnostics" "Diagnostics" diagnostic))
+                    rows.Add(display ReaderSlot.Diagnostics "Diagnostics" diagnostic))
 
             let selectedText =
                 if wholeItem && not toolItem then
@@ -1403,8 +1390,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
             let chunked =
                 sourceItem
                 |> Option.exists (fun item ->
-                    (item.availability = Some "chunked" || item.availability = Some "provisional")
-                    && not (item.fullText.ContainsKey "text"))
+                    (item.availability = Some ContentAvailability.Chunked
+                     || item.availability = Some ContentAvailability.Provisional)
+                    && not (item.fullText.ContainsKey RecordField.Text))
 
             if diagnostics && chunked then
                 rows.Add(text "Preview shown. Copy loads the complete retained text.")
@@ -1412,11 +1400,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 sourceItem
                 |> Option.iter (fun item ->
                     rows.Add(
-                        button "View full content" (fun () -> dispatch (ClientAction.LoadRecordText(item.id, "text")))
+                        button "View full content" (fun () ->
+                            dispatch (ClientAction.LoadRecordText(item.id, RecordField.Text)))
                     ))
 
             let openDiagnostics () =
-                dispatch (ClientAction.OpenPanel "diagnostics")
+                dispatch (ClientAction.OpenPanel PanelKind.Diagnostics)
 
                 retained
                 |> Option.bind _.call
@@ -1426,31 +1415,41 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     if not ((ClientState.conversation latest).toolDetails.ContainsKey callId) then
                         dispatch (
                             ClientState.queryHistory
-                                "detail"
+                                PendingPurpose.Detail
                                 { ConversationQuery.empty with
-                                    record = Some callId }
+                                    record = Some(RecordId.create callId) }
                                 latest
                         ))
 
             if diagnostics && toolDetails.IsNone then
                 let sourceTitle =
                     match retained with
-                    | Some item when item.kind = "user" || item.kind = "assistant" || item.kind = "reply" ->
+                    | Some item when
+                        item.kind = ItemKind.User
+                        || item.kind = ItemKind.Assistant
+                        || item.kind = ItemKind.Reply
+                        ->
                         "Retained Markdown"
                     | Some item when ClientItem.isShell item -> "Literal output"
-                    | Some item when item.kind = "tool" -> "Tool output"
+                    | Some item when item.kind = ItemKind.Tool -> "Tool output"
                     | _ -> "Retained source"
 
                 rows.Add(
                     buttons
                         [ match sourceItem with
                           | Some item when ClientItem.isShell item ->
-                              button "Copy output" (fun () -> dispatch (ClientAction.CopyItem(item.id, "output")))
-                          | Some item when item.kind = "user" || item.kind = "assistant" || item.kind = "reply" ->
+                              button "Copy output" (fun () ->
+                                  dispatch (ClientAction.CopyItem(item.id, CopyContent.ShellOutput)))
+                          | Some item when
+                              item.kind = ItemKind.User
+                              || item.kind = ItemKind.Assistant
+                              || item.kind = ItemKind.Reply
+                              ->
                               button "Copy retained Markdown" (fun () ->
-                                  dispatch (ClientAction.CopyItem(item.id, "text")))
+                                  dispatch (ClientAction.CopyItem(item.id, CopyContent.Record RecordField.Text)))
                           | Some item ->
-                              button "Copy source" (fun () -> dispatch (ClientAction.CopyItem(item.id, "text")))
+                              button "Copy source" (fun () ->
+                                  dispatch (ClientAction.CopyItem(item.id, CopyContent.Record RecordField.Text)))
                           | None -> () ]
                 )
 
@@ -1461,24 +1460,31 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     | _ -> sourceText
 
                 if readable <> "" then
-                    rows.Add(display "body" sourceTitle readable)
-                elif (retained |> Option.exists (fun item -> item.availability = Some "unavailable")) then
+                    rows.Add(display ReaderSlot.Body sourceTitle readable)
+                elif
+                    (retained
+                     |> Option.exists (fun item -> item.availability = Some ContentAvailability.Unavailable))
+                then
                     rows.Add(text "Retained content is unavailable.")
 
                 sourceItem
                 |> Option.iter (fun item ->
                     for index, part in List.indexed item.parts do
-                        let field = sprintf "part:%d" index
+                        let field = RecordField.Part index
                         let kind = part.kind
 
-                        let name = if kind = "text" then "Text attachment" else "Attachment"
+                        let name =
+                            if kind = ContentPartKind.Text then
+                                "Text attachment"
+                            else
+                                "Attachment"
 
-                        if kind = "text" && (part.digest |> Option.defaultValue "") <> "" then
+                        if kind = ContentPartKind.Text && (part.digest |> Option.defaultValue "") <> "" then
                             rows.Add(
                                 button ("View full content · " + name) (fun () ->
                                     dispatch (ClientAction.LoadRecordText(item.id, field)))
                             )
-                        elif kind <> "text" && (part.digest |> Option.defaultValue "") <> "" then
+                        elif kind <> ContentPartKind.Text && (part.digest |> Option.defaultValue "") <> "" then
                             let slice = item.contentSlices.TryFind index
 
                             if not (slice |> Option.exists _.complete) then
@@ -1514,9 +1520,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 |> Seq.toList
 
             let source =
-                ItemCaptureSource.fromContext contextId previewSource contextSelected toolItem
+                ItemCaptureSource.fromContext contextId previewSource contextSelected retained
 
-            if panel.name = "item" then
+            if panel.name = PanelKind.Item then
                 let copy action () =
                     close ()
                     dispatch action
@@ -1526,8 +1532,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         ClientAction.Copy contextText
                     else
                         match sourceItem with
-                        | Some item when ClientItem.isShell item -> ClientAction.CopyItem(item.id, "output")
-                        | Some item when not toolItem -> ClientAction.CopyItem(item.id, "text")
+                        | Some item when ClientItem.isShell item ->
+                            ClientAction.CopyItem(item.id, CopyContent.ShellOutput)
+                        | Some item when not toolItem ->
+                            ClientAction.CopyItem(item.id, CopyContent.Record RecordField.Text)
                         | _ -> ClientAction.Copy contextText
 
                 let actionsList =
@@ -1537,12 +1545,16 @@ type TerminalPanels(actions: TerminalPanelActions) =
                        else "Copy message"),
                       copy copyAction
                       match retained with
-                      | Some item when item.kind = "user" && item.state = "pending" ->
+                      | Some item when
+                          item.kind = ItemKind.User
+                          && item.state = ItemState.Pending
+                          && item.record.IsSome
+                          ->
                           "withdraw",
                           "Withdraw pending message",
                           (fun () ->
-                              let identity = item.record |> Option.defaultValue (item.id.Replace("input:", ""))
-                              control (fun session -> ControlRequest.WithdrawInput(session, identity)))
+                              let identity = item.record.Value
+                              control (fun session -> ControlRequest.WithdrawInput(session, identity.value)))
                       | _ -> ()
                       if not contextSelected then
                           match contextCode with
@@ -1554,7 +1566,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                           if chunked && wholeItem then
                               dispatch (
                                   ClientAction.ValidationFailed(
-                                      "capture",
+                                      (ClientOperation.Workspace WorkspaceOperation.Capture),
                                       "Open Details to load the full text before attaching it."
                                   )
                               )
@@ -1562,12 +1574,16 @@ type TerminalPanels(actions: TerminalPanelActions) =
                               workspace (WorkspaceAction.CaptureText(selectedText, source))
                           else
                               dispatch (
-                                  ClientAction.ValidationFailed("capture", "Select text before adding a reference.")
+                                  ClientAction.ValidationFailed(
+                                      (ClientOperation.Workspace WorkspaceOperation.Capture),
+                                      "Select text before adding a reference."
+                                  )
                               ))
                       if not contextSelected then
                           if
                               retained
-                              |> Option.exists (fun item -> List.contains item.kind [ "tool"; "reasoning"; "shell" ])
+                              |> Option.exists (fun item ->
+                                  List.contains item.kind [ ItemKind.Tool; ItemKind.Reasoning; ItemKind.Shell ])
                           then
                               "toggle-details",
                               "Expand or collapse",
@@ -1590,9 +1606,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         rows.Add(
                             buttons
                                 [ button "Load exact arguments" (fun () ->
-                                      dispatch (ClientAction.LoadRecordText(contextId, "arguments")))
+                                      dispatch (ClientAction.LoadRecordText(contextId, RecordField.Arguments)))
                                   button "Copy exact arguments" (fun () ->
-                                      dispatch (ClientAction.CopyItem(contextId, "arguments"))) ]
+                                      dispatch (
+                                          ClientAction.CopyItem(contextId, CopyContent.Record RecordField.Arguments)
+                                      )) ]
                         ))
 
                 if not item.parts.IsEmpty then
@@ -1607,7 +1625,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                     rows.Add(
                         (listNamed
-                            "parts"
+                            PanelListSlot.Parts
                             (item.parts
                              |> List.mapi (fun index part ->
                                  let kind = part.kind
@@ -1615,10 +1633,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                  let size = part.byte_length |> Option.defaultValue 0L
 
                                  let label =
-                                     if kind = "text" then
+                                     if kind = ContentPartKind.Text then
                                          sprintf "%d · text" (index + 1)
                                      else
-                                         sprintf "%d · %s · %s · %d bytes" (index + 1) kind media size
+                                         sprintf "%d · %s · %s · %d bytes" (index + 1) kind.key media size
 
                                  string index, label, fun () -> change (TerminalPanelAction.SetPart(Some index)))))
                             .FixedHeight(min 6 (max 2 item.parts.Length))
@@ -1630,22 +1648,22 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     let kind = part.kind
                     let digest = part.digest |> Option.defaultValue ""
 
-                    if kind = "text" then
-                        let field = sprintf "part:%d" index
+                    if kind = ContentPartKind.Text then
+                        let field = RecordField.Part index
 
                         rows.Add(
                             buttons
                                 [ button "Load exact part text" (fun () ->
                                       dispatch (ClientAction.LoadRecordText(contextId, field)))
                                   button "Copy exact part text" (fun () ->
-                                      dispatch (ClientAction.CopyItem(contextId, field))) ]
+                                      dispatch (ClientAction.CopyItem(contextId, CopyContent.Record field))) ]
                         )
 
                         let content =
                             item.fullText.TryFind field
                             |> Option.defaultValue ((part.text |> Option.defaultValue ""))
 
-                        rows.Add(display ("part-" + string index) (sprintf "Part %d" (index + 1)) content)
+                        rows.Add(display (ReaderSlot.Part index) (sprintf "Part %d" (index + 1)) content)
                     elif digest <> "" then
                         rows.Add(text ("Retained digest · " + digest))
                         let slice = item.contentSlices.TryFind index
@@ -1681,14 +1699,14 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             if chunk.IsSome then
                                 rows.Add(
                                     display
-                                        ("part-" + string index)
+                                        (ReaderSlot.Part index)
                                         (sprintf "Retained bytes %d–%d" start finish)
                                         chunk.Value
                                 )
                             else
                                 rows.Add(
                                     display
-                                        ("part-" + string index)
+                                        (ReaderSlot.Part index)
                                         (sprintf "Base64 bytes %d–%d" start finish)
                                         value.base64
                                 )
@@ -1696,7 +1714,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             let preview = part.preview |> Option.defaultValue ""
 
                             if preview <> "" then
-                                rows.Add(display ("part-" + string index) "Reference preview" preview)
+                                rows.Add(display (ReaderSlot.Part index) "Reference preview" preview)
                     else
                         rows.Add(text "This part has no retained content digest.")
                 | _ -> ())
@@ -1704,7 +1722,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
             if diagnostics && not links.IsEmpty then
                 rows.Add(
                     (listNamed
-                        "links"
+                        PanelListSlot.Links
                         (links
                          |> List.map (fun url -> url, "Open " + url, fun () -> actions.openLink url)))
                         .FixedHeight(min 3 links.Length)
@@ -1736,15 +1754,15 @@ type TerminalPanels(actions: TerminalPanelActions) =
             if diagnostics && not fileLinks.IsEmpty then
                 rows.Add(
                     listNamed
-                        "files"
+                        PanelListSlot.Files
                         (fileLinks
                          |> List.map (fun target ->
                              target, "View current file · " + target, fun () -> actions.openLink target))
                 )
-        | "notice"
-        | "status" ->
+        | PanelKind.Notice
+        | PanelKind.Status ->
             let content =
-                if panel.name = "status" then
+                if panel.name = PanelKind.Status then
                     ClientChrome.details state
                 else
                     ClientState.noticeDetails state
@@ -1752,27 +1770,27 @@ type TerminalPanels(actions: TerminalPanelActions) =
             rows.Add(
                 buttons
                     [ button
-                          (if panel.name = "status" then
+                          (if panel.name = PanelKind.Status then
                                "Copy full status"
                            else
                                "Copy full notice")
                           (fun () -> dispatch (ClientAction.Copy content))
-                      if panel.name = "notice" then
+                      if panel.name = PanelKind.Notice then
                           button "Hide notice" (fun () -> dispatch ClientAction.DismissNotice) ]
             )
 
-            rows.Add(display "summary" (if panel.name = "status" then "Status" else "Notice") content)
+            rows.Add(display ReaderSlot.Summary (if panel.name = PanelKind.Status then "Status" else "Notice") content)
 
-            if panel.name = "notice" then
+            if panel.name = PanelKind.Notice then
                 for KeyValue(id, recovered) in state.recoveredDrafts do
                     if recovered.target = state.selected then
-                        rows.Add(display ("recovered-" + id) "Recovered message" recovered.text)
+                        rows.Add(display (ReaderSlot.Recovered id) "Recovered message" recovered.text)
 
                         rows.Add(
                             text (
                                 sprintf
                                     "Admission: %s · Request: %s · References: %d"
-                                    recovered.admission
+                                    recovered.admission.label
                                     id
                                     recovered.references.Length
                             )
@@ -1783,7 +1801,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                         rows.Add(
                             buttons
-                                [ if recovered.admission <> "accepted" then
+                                [ if recovered.admission <> AdmissionState.Accepted then
                                       button "Restore recovered message" (fun () ->
                                           dispatch (ClientAction.RestoreRecovered id))
                                       |> Ui.key ("recovered.restore:" + id)
@@ -1812,14 +1830,14 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 rows.Add(button "Reconnect" actions.reconnect)
                         | _ -> ()
 
-            if panel.name = "status" then
+            if panel.name = PanelKind.Status then
                 rows.Add(
                     buttons
-                        [ button "Goal" (fun () -> dispatch (ClientAction.OpenPanel "goal"))
-                          button "Budget" (fun () -> dispatch (ClientAction.OpenPanel "budget"))
-                          button "Tools and access" (fun () -> dispatch (ClientAction.OpenPanel "tools"))
-                          button "Model" (fun () -> dispatch (ClientAction.OpenPanel "model"))
-                          button "Compact context" (fun () -> dispatch (ClientAction.OpenPanel "compact"))
+                        [ button "Goal" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Goal))
+                          button "Budget" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Budget))
+                          button "Tools and access" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Tools))
+                          button "Model" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Model))
+                          button "Compact context" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Compact))
                           button "Sessions needing attention" (fun () -> dispatch ClientAction.OpenAttention) ]
                 )
 
@@ -1833,11 +1851,13 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                     rows.Add(
                         listNamed
-                            "blocked-calls"
+                            PanelListSlot.BlockedCalls
                             (blocked
                              |> List.map (fun callId ->
                                  let target =
-                                     state.calls.TryFind callId |> Option.map _.target |> Option.defaultValue "Call"
+                                     state.calls.TryFind callId
+                                     |> Option.map _.target.name
+                                     |> Option.defaultValue "Call"
 
                                  callId, target + " · " + callId, fun () -> dispatch (ClientAction.OpenCall callId)))
                     )
@@ -1847,13 +1867,14 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 |> Option.iter (fun parent ->
                     rows.Add(
                         button "Open parent" (fun () ->
-                            dispatch (ClientAction.VisitSession(parent, ClientAction.OpenPanel "status")))
+                            dispatch (ClientAction.VisitSession(parent, ClientAction.OpenPanel PanelKind.Status)))
                     ))
 
                 if not state.connected then
                     rows.Add(button "Reconnect" actions.reconnect)
-        | "help" -> rows.Add(display "help" "Keyboard and commands" (TerminalHelp.content (preferences ())))
-        | "rename" ->
+        | PanelKind.Help ->
+            rows.Add(display ReaderSlot.Help "Keyboard and commands" (TerminalHelp.content (preferences ())))
+        | PanelKind.Rename ->
             rows.Add(
                 text (
                     "Current Session: "
@@ -1863,11 +1884,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 )
             )
 
-            rows.Add(entry "Title" (liveDraft ()) (fun value -> setFieldValue value))
+            rows.Add(entry "Title" fieldKey.Value (liveDraft ()))
             enterAction <- (fun () -> dispatch (ClientAction.RenameSession(liveDraft ())))
             rows.Add(button "Rename" enterAction)
-        | "sessions" ->
-            rows.Add(entry "Search" sessionQuery (fun value -> change (TerminalPanelAction.SetSessionQuery value)))
+        | PanelKind.Sessions ->
+            rows.Add(entry "Search" PanelField.SessionQuery sessionQuery)
 
             rows.Add(
                 button
@@ -1881,23 +1902,20 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         dispatch (ClientAction.QuerySessions(ClientState.sessionQuery latest)))
             )
 
-            rows.Add(
-                entry "Directory (exact)" directoryFilter (fun value ->
-                    change (TerminalPanelAction.SetDirectoryFilter value))
-            )
+            rows.Add(entry "Directory (exact)" PanelField.DirectoryFilter directoryFilter)
 
             rows.Add(
-                button ("State: " + (if stateFilter = "" then "all" else stateFilter)) (fun () ->
+                button ("State: " + (stateFilter |> Option.map _.key |> Option.defaultValue "all")) (fun () ->
                     let choices =
-                        [ ""
-                          "blocked"
-                          "running"
-                          "runnable"
-                          "paused"
-                          "stopped"
-                          "waiting"
-                          "idle"
-                          "ended" ]
+                        [ None
+                          Some SessionRunState.Blocked
+                          Some SessionRunState.Running
+                          Some SessionRunState.Runnable
+                          Some SessionRunState.Paused
+                          Some SessionRunState.Stopped
+                          Some SessionRunState.Waiting
+                          Some SessionRunState.Idle
+                          Some SessionRunState.Ended ]
 
                     let index = choices |> List.findIndex ((=) (model ()).stateFilter)
                     change (TerminalPanelAction.SetStateFilter choices[(index + 1) % choices.Length]))
@@ -1925,7 +1943,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 SessionListPresentation.rowsWithSymbols
                     (preferences ()).simpleSymbols
                     state
-                    (sessionRows |> Map.toList |> List.map snd)
+                    sessionRows
                     expandedSessions
                 |> List.map (fun row ->
                     { row with
@@ -1949,7 +1967,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             let followUpParent =
                 ClientState.selectedSession state
-                |> Option.filter (fun selected -> selected.parent.IsSome && selected.state = "ended")
+                |> Option.filter (fun selected -> selected.parent.IsSome && selected.state = SessionRunState.Ended)
 
             let cursor = sessionPage |> Option.bind _.cursor |> Option.defaultValue ""
 
@@ -1957,7 +1975,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 focusedSessionId
                 |> Option.filter valueIds.Contains
                 |> Option.bind (fun id ->
-                    sessionRows.TryFind id
+                    sessionRows
+                    |> List.tryFind (fun entry -> entry.snapshot.session = id)
                     |> Option.map (fun row ->
                         let snapshot = state.sessions.TryFind id
 
@@ -1980,7 +1999,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                     value
                                 else
                                     snapshot
-                                    |> Option.map (fun session -> session.state)
+                                    |> Option.map (fun session -> session.state.key)
                                     |> Option.defaultValue "Activity unavailable"
 
                         let parent =
@@ -2061,7 +2080,13 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 let model = ClientState.panelModel latest
                 let currentFocus = model.focusedSessionId |> Option.orElse focusedSessionId
 
-                if id <> "" && model.sessionRows.ContainsKey id && currentFocus = Some id then
+                if
+                    id <> ""
+                    && (model.sessionPage
+                        |> Option.exists (fun page ->
+                            page.entries |> List.exists (fun entry -> entry.snapshot.session = id)))
+                    && currentFocus = Some id
+                then
                     dispatch (ClientAction.SelectSession id)
 
             let sessionList =
@@ -2088,7 +2113,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 if index >= 0 && index < rowsArray.Length then
                                     let choice = rowsArray[index]
                                     openSession choice.id }
-                    |> Ui.key (metricName "list" "")
+                    |> Ui.key
+                        { panel = panel.name
+                          slot = PanelListSlot.Main }
+                            .terminalKey
                     |> Ui.fixedHeight sessionListHeight
                     |> Ui.bind (TerminalKeys.configureControl (preferences ()))
                     |> Ui.bind (fun bindings ->
@@ -2139,7 +2167,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
             focusedSessionId
             |> Option.iter (fun id ->
                 let snapshot = state.sessions.TryFind id
-                let listed = sessionRows.TryFind id
+                let listed = sessionRows |> List.tryFind (fun entry -> entry.snapshot.session = id)
 
                 let blocked =
                     snapshot
@@ -2148,19 +2176,21 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         state.calls
                         |> Map.toSeq
                         |> Seq.map snd
-                        |> Seq.tryFind (fun call -> call.session = id && call.state = "blocked")
+                        |> Seq.tryFind (fun call -> call.session = id && call.state = CallRunState.Blocked)
                         |> Option.map _.call)
 
                 let waiting =
                     snapshot
                     |> Option.bind _.goal
-                    |> Option.exists (fun goal -> goal.state = "waiting")
+                    |> Option.exists (fun goal -> goal.state = GoalRunState.Waiting)
 
                 let needsAttention =
                     blocked.IsSome
                     || waiting
                     || (snapshot
-                        |> Option.exists (fun selected -> selected.state = "paused" || selected.state = "stopped"))
+                        |> Option.exists (fun selected ->
+                            selected.state = SessionRunState.Paused
+                            || selected.state = SessionRunState.Stopped))
                     || (listed |> Option.exists (fun row -> row.priority = 0L))
 
                 if needsAttention then
@@ -2169,8 +2199,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             let destination =
                                 match blocked with
                                 | Some call -> ClientAction.OpenCall call
-                                | None when waiting -> ClientAction.OpenPanel "goal"
-                                | None -> ClientAction.OpenPanel "status"
+                                | None when waiting -> ClientAction.OpenPanel PanelKind.Goal
+                                | None -> ClientAction.OpenPanel PanelKind.Status
 
                             if
                                 id
@@ -2195,18 +2225,18 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             if cursor <> "" then
                 rows.Add(button "More sessions" (fun () -> fetch (Some cursor)))
-        | "search" ->
+        | PanelKind.Search ->
             let search cursor =
                 query (
                     ClientState.queryHistory
-                        "search"
+                        PendingPurpose.Search
                         { ConversationQuery.empty with
                             query = Some (model ()).queryText
                             cursor = cursor }
                 )
 
             enterAction <- (fun () -> search None)
-            rows.Add(entry "Find in conversation" queryText (fun value -> change (TerminalPanelAction.SetQuery value)))
+            rows.Add(entry "Find in conversation" PanelField.Query queryText)
             rows.Add(button "Search" (fun () -> search None))
 
             let page =
@@ -2223,14 +2253,23 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     |> List.map (fun result ->
                         result.id,
                         result.label + " · " + defaultArg result.text "",
-                        fun () -> actions.revealResult result.id)
+                        fun () ->
+                            match result.record with
+                            | Some record -> actions.revealResult (HistoryTarget.displayed record result.id)
+                            | None ->
+                                dispatch (
+                                    ClientAction.ValidationFailed(
+                                        ClientOperation.History,
+                                        "This search result has no retained record identity."
+                                    )
+                                ))
                 )
             )
 
             page
             |> Option.bind _.cursor
             |> Option.iter (fun cursor -> rows.Add(button "More results" (fun () -> search (Some cursor))))
-        | "references" ->
+        | PanelKind.References ->
             let references = (ClientState.conversation state).references
             rows.Add(text (sprintf "%d retained reference(s)" references.Length))
 
@@ -2248,8 +2287,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     .FixedHeight(min 8 (max 2 references.Length))
             )
 
-        | "reader"
-        | "reader-actions" when captured ->
+        | PanelKind.Reader
+        | PanelKind.ReaderActions when captured ->
             match capturedContent with
             | None -> rows.Add(text "Retained reference is unavailable.")
             | Some capture ->
@@ -2262,7 +2301,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         rows.Add(
                             button "Copy" (fun () ->
                                 let selected =
-                                    match savedReader (state.selected + ":reader") with
+                                    match savedReader (ReaderKey.Panel(state.selected, PanelKind.Reader, None)) with
                                     | Some reader when reader.SelectedText <> "" -> reader.SelectedText
                                     | _ -> preview
 
@@ -2286,23 +2325,23 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         rows.Add(text "Preview truncated; the retained reference is unchanged.")
 
                     rows.Add(
-                        display "reference" (inspected |> Option.map _.path |> Option.defaultValue "Reference") preview
+                        display
+                            ReaderSlot.Reference
+                            (inspected |> Option.map _.path |> Option.defaultValue "Reference")
+                            preview
                     )
                 else
                     rows.Add(text "This retained reference has no text preview.")
-        | "files"
-        | "changes"
-        | "reference"
-        | "reader"
-        | "reader-actions" ->
-            if panel.name = "files" || panel.name = "reference" then
-                if panel.name = "reference" then
-                    rows.Add(
-                        entry "Path or name" referenceQuery (fun value ->
-                            change (TerminalPanelAction.SetReferenceQuery value))
-                    )
+        | PanelKind.Files
+        | PanelKind.Changes
+        | PanelKind.Reference
+        | PanelKind.Reader
+        | PanelKind.ReaderActions ->
+            if panel.name = PanelKind.Files || panel.name = PanelKind.Reference then
+                if panel.name = PanelKind.Reference then
+                    rows.Add(entry "Path or name" PanelField.ReferenceQuery referenceQuery)
                 else
-                    rows.Add(entry "Path or name" path (fun value -> change (TerminalPanelAction.SetPath value)))
+                    rows.Add(entry "Path or name" PanelField.Path path)
 
             let candidateSlot = rows.Count
 
@@ -2316,7 +2355,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
             if not reading && not readerActions then
                 enterAction <- (fun () -> this.SearchReference())
 
-                if panel.name = "files" && (searchPage.IsSome) then
+                if panel.name = PanelKind.Files && (searchPage.IsSome) then
                     let source =
                         fileSearchResult
                         |> Option.map (fun (query, directory) -> "“" + query + "” in " + directory)
@@ -2347,24 +2386,24 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                 rows.Add(
                     buttons
-                        [ if panel.name = "changes" then
-                              button "Files" (fun () -> dispatch (ClientAction.OpenPanel "files"))
+                        [ if panel.name = PanelKind.Changes then
+                              button "Files" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Files))
                               button "Refresh" refresh
                           else
                               if searchPage.IsSome then
                                   button "Files" (fun () ->
                                       openDirectory (if directoryRoot = "" then "." else directoryRoot))
 
-                              if panel.name <> "reference" then
+                              if panel.name <> PanelKind.Reference then
                                   button "Changes" (fun () ->
                                       change (TerminalPanelAction.SetWorkspaceOptions false)
-                                      dispatch (ClientAction.OpenPanel "changes"))
+                                      dispatch (ClientAction.OpenPanel PanelKind.Changes))
 
                               button (if workspaceOptions then "Hide options" else "Options") (fun () ->
                                   change (TerminalPanelAction.SetWorkspaceOptions(not (model ()).workspaceOptions))) ]
                 )
 
-                if workspaceOptions && panel.name <> "changes" then
+                if workspaceOptions && panel.name <> PanelKind.Changes then
                     rows.Add(
                         buttons
                             [ button "Refresh" refresh
@@ -2375,8 +2414,14 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                               button "Browse path" (fun () ->
                                   change (TerminalPanelAction.SetDirectoryRoot "")
-                                  openDirectory (if panel.name = "reference" then referenceQuery else path))
-                              if panel.name = "files" then
+
+                                  openDirectory (
+                                      if panel.name = PanelKind.Reference then
+                                          referenceQuery
+                                      else
+                                          path
+                                  ))
+                              if panel.name = PanelKind.Files then
                                   button "Create directory" (fun () -> workspace (WorkspaceAction.Mkdir(path)))
 
                                   button "Use directory" (fun () ->
@@ -2392,7 +2437,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 let offset = page.rangeStart
                 let ending = page.rangeEnd
                 let total = page.totalBytes
-                let comparison = defaultArg page.comparison ""
+                let comparison = defaultArg (page.comparison |> Option.map _.key) ""
                 let line = defaultArg page.lineStart 0L
 
                 if not reading then
@@ -2428,7 +2473,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         buttons
                             [ button "Add to message" (fun () ->
                                   let selection =
-                                      match savedReader (state.selected + ":reader") with
+                                      match savedReader (ReaderKey.Panel(state.selected, PanelKind.Reader, None)) with
                                       | Some reader -> reader.Selection |> Option.filter (fun (a, b) -> a <> b)
                                       | _ -> None
 
@@ -2465,7 +2510,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                   else
                                       dispatch (
                                           ClientAction.ValidationFailed(
-                                              "capture",
+                                              (ClientOperation.Workspace WorkspaceOperation.Capture),
                                               "This preview has no text to attach."
                                           )
                                       ))
@@ -2487,22 +2532,27 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         rows.Add(button "More diff" (fun () -> loadDiff file ending))
 
                     if not isDiff then
-                        rows.Add(entry "Go to byte" (liveDraft ()) (fun value -> setFieldValue value))
+                        let offsetField = PanelField.ByteOffset file
+                        let offsetDraft () = (model ()).text offsetField ""
+                        rows.Add(entry "Go to byte" offsetField (offsetDraft ()))
 
                         rows.Add(
                             button "Go" (fun () ->
-                                match Int32.TryParse(liveDraft ()) with
+                                match Int32.TryParse(offsetDraft ()) with
                                 | true, position when position >= 0 ->
                                     workspace (
                                         WorkspaceAction.Preview(file, PreviewPosition.Offset((int64 position)), 8192)
                                     )
                                 | _ ->
                                     dispatch (
-                                        ClientAction.ValidationFailed("preview", "Enter a nonnegative byte offset.")
+                                        ClientAction.ValidationFailed(
+                                            (ClientOperation.Workspace WorkspaceOperation.Preview),
+                                            "Enter a nonnegative byte offset."
+                                        )
                                     ))
                         )
 
-                        rows.Add(entry "Go to line" lineValue (fun value -> change (TerminalPanelAction.SetLine value)))
+                        rows.Add(entry "Go to line" PanelField.Line lineValue)
 
                         rows.Add(
                             button "Go to line" (fun () ->
@@ -2511,13 +2561,16 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                     workspace (WorkspaceAction.Preview(file, PreviewPosition.Line position, 8192))
                                 | _ ->
                                     dispatch (
-                                        ClientAction.ValidationFailed("preview", "Enter a positive line number.")
+                                        ClientAction.ValidationFailed(
+                                            (ClientOperation.Workspace WorkspaceOperation.Preview),
+                                            "Enter a positive line number."
+                                        )
                                     ))
                         )
 
                 if not readerActions then
                     if sourceText <> "" then
-                        rows.Add(display "source" file sourceText)
+                        rows.Add(display ReaderSlot.Source file sourceText)
                     else
                         rows.Add(
                             text
@@ -2530,7 +2583,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 else
                     match directories.TryFind directoryPath with
                     | None -> []
-                    | Some(items, cursor) ->
+                    | Some page ->
+                        let items = page.items
+                        let cursor = defaultArg page.cursor ""
+
                         let listed =
                             items
                             |> List.collect (fun item ->
@@ -2564,14 +2620,14 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 let label = prefix + item.name + (if marks = "" then "" else " [" + marks + "]")
 
                                 let action () =
-                                    change (TerminalPanelAction.SetPath file)
+                                    change (TerminalPanelAction.SetFieldText(PanelField.Path, file))
 
                                     if isDirectory then
                                         if (model ()).expandedDirectories.Contains file then
                                             change (TerminalPanelAction.CollapseDirectory file)
                                         else
                                             openDirectory file
-                                    elif panel.name = "reference" then
+                                    elif panel.name = PanelKind.Reference then
                                         workspace (WorkspaceAction.CaptureFile(file, 0L, None, None))
                                     else
                                         workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset 0L, 8192))
@@ -2592,10 +2648,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             if not reading && not readerActions then
                 let values =
-                    if panel.name = "changes" then
+                    if panel.name = PanelKind.Changes then
                         gitStatusEntries
-                        |> Map.toList
-                        |> List.map snd
                         |> List.sortBy _.path
                         |> List.map (fun item ->
                             let file = item.path
@@ -2603,7 +2657,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             file,
                             item.index + item.worktree + " " + file,
                             fun () ->
-                                change (TerminalPanelAction.SetPath file)
+                                change (TerminalPanelAction.SetFieldText(PanelField.Path, file))
                                 loadDiff file 0L)
                     elif searchPage.IsSome then
                         (searchPage |> Option.map _.hits |> Option.defaultValue [])
@@ -2613,14 +2667,14 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             (String.concat
                                 "\u0000"
                                 [ file
-                                  item.kind
+                                  item.kind.key
                                   string (defaultArg item.line 0L)
                                   string (defaultArg item.column 0L) ]),
                             file + " " + defaultArg item.preview "",
                             fun () ->
-                                change (TerminalPanelAction.SetPath file)
+                                change (TerminalPanelAction.SetFieldText(PanelField.Path, file))
 
-                                if panel.name = "reference" then
+                                if panel.name = PanelKind.Reference then
                                     workspace (WorkspaceAction.CaptureFile(file, 0L, None, None))
                                 else
                                     workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset 0L, 8192)))
@@ -2629,7 +2683,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     else
                         tree 0 directoryRoot
 
-                if panel.name = "changes" then
+                if panel.name = PanelKind.Changes then
                     rows.Add(
                         button
                             (if staged then
@@ -2641,12 +2695,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                 if fileBrowser then
                     rows.Add(list values)
-                elif panel.name = "reference" then
+                elif panel.name = PanelKind.Reference then
                     rows.Insert(candidateSlot, list values)
                 elif not values.IsEmpty then
                     rows.Add(list values)
 
-                if panel.name = "changes" then
+                if panel.name = PanelKind.Changes then
                     if gitStatusCursor <> "" then
                         rows.Add(
                             button "More changes" (fun () ->
@@ -2670,7 +2724,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 )
                             ))
                     )
-        | "model" ->
+        | PanelKind.Model ->
             let currentModel =
                 view.model
                 |> Option.defaultValue (settings |> Option.map _.effective.model |> Option.defaultValue "")
@@ -2678,28 +2732,32 @@ type TerminalPanels(actions: TerminalPanelActions) =
             let currentEffort = view.effort |> Option.defaultValue ""
             let saved = settings |> Option.map _.saved
 
-            let candidate name fallback =
-                fieldDrafts.TryFind(state.selected, "model", "Session", name)
-                |> Option.defaultValue fallback
+            let candidate field fallback = (model ()).text field fallback
 
-            let chosenModel = candidate "Model" currentModel
-            let chosenEffort = candidate "Reasoning effort" currentEffort
-
-            let choices = settingsChoices
+            let chosenModel = candidate PanelField.Model currentModel
+            let chosenEffort = candidate PanelField.ReasoningEffort currentEffort
 
             let apply () =
                 let latest = current ()
                 let current = ClientState.conversation latest
-                let modelName = candidate "Model" (current.model |> Option.defaultValue "")
-                let effort = candidate "Reasoning effort" (current.effort |> Option.defaultValue "")
+                let modelName = candidate PanelField.Model (current.model |> Option.defaultValue "")
+
+                let effort =
+                    candidate PanelField.ReasoningEffort (current.effort |> Option.defaultValue "")
+
                 let modelChanged = current.model <> Some modelName
                 let effortChanged = current.effort <> (if effort = "" then None else Some effort)
 
                 if String.IsNullOrWhiteSpace modelName then
-                    dispatch (ClientAction.ValidationFailed("binding", "Choose a model before applying it."))
+                    dispatch (
+                        ClientAction.ValidationFailed(ClientOperation.Binding, "Choose a model before applying it.")
+                    )
                 elif not modelChanged && not effortChanged then
                     dispatch (
-                        ClientAction.ValidationFailed("binding", "This model and reasoning effort are already in use.")
+                        ClientAction.ValidationFailed(
+                            ClientOperation.Binding,
+                            "This model and reasoning effort are already in use."
+                        )
                     )
                 elif current.session.IsNone then
                     dispatch (
@@ -2745,25 +2803,25 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 )
             )
 
-            rows.Add(text ("Saved default: " + SettingsDisplay.field "model" saved))
+            rows.Add(text ("Saved default: " + SettingFields.field SettingField.Model saved))
             rows.Add(text ("Candidate: " + (if chosenModel = "" then "none" else chosenModel)))
-            rows.Add(entry "Model" chosenModel (fun value -> setDraft "Model" value))
+            rows.Add(entry "Model" PanelField.Model chosenModel)
 
             rows.Add(
                 listNamed
-                    "model-choices"
-                    (choices "model_choices"
-                     |> List.map (fun name -> name, name, fun () -> setDraft "Model" name))
+                    PanelListSlot.ModelChoices
+                    (settingsChoices _.model_choices
+                     |> List.map (fun name -> name, name, fun () -> setDraft PanelField.Model name))
             )
 
-            rows.Add(entry "Reasoning effort" chosenEffort (fun value -> setDraft "Reasoning effort" value))
+            rows.Add(entry "Reasoning effort" PanelField.ReasoningEffort chosenEffort)
 
             rows.Add(
                 listNamed
-                    "reasoning-choices"
-                    (("", "Default reasoning", fun () -> setDraft "Reasoning effort" "")
-                     :: (choices "reasoning_choices"
-                         |> List.map (fun name -> name, name, fun () -> setDraft "Reasoning effort" name)))
+                    PanelListSlot.ReasoningChoices
+                    (("", "Default reasoning", fun () -> setDraft PanelField.ReasoningEffort "")
+                     :: (settingsChoices _.reasoning_choices
+                         |> List.map (fun name -> name, name, fun () -> setDraft PanelField.ReasoningEffort name)))
             )
 
             rows.Add(text "The backend checks model and reasoning choices when applied.")
@@ -2779,21 +2837,23 @@ type TerminalPanels(actions: TerminalPanelActions) =
                           apply
                       button "More settings" (fun () -> dispatch ClientAction.OpenSettings) ]
             )
-        | "settings" ->
-            if settingsScope = "Defaults" then
+        | PanelKind.Settings ->
+            if settingsScope = SettingsScope.Defaults then
                 defaultDraftControls ()
 
             rows.Add(
                 buttons
-                    [ button "Current Session" (fun () -> change (TerminalPanelAction.SetSettingsScope "Session"))
-                      button "New Session defaults" (fun () -> change (TerminalPanelAction.SetSettingsScope "Defaults"))
-                      button "Tools and access" (fun () -> dispatch (ClientAction.OpenPanel "tools"))
-                      button "Interface" (fun () -> dispatch (ClientAction.OpenPanel "preferences")) ]
+                    [ button "Current Session" (fun () ->
+                          change (TerminalPanelAction.SetSettingsScope SettingsScope.Session))
+                      button "New Session defaults" (fun () ->
+                          change (TerminalPanelAction.SetSettingsScope SettingsScope.Defaults))
+                      button "Tools and access" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Tools))
+                      button "Interface" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Preferences)) ]
             )
 
             rows.Add(
                 text (
-                    if settingsScope = "Defaults" then
+                    if settingsScope = SettingsScope.Defaults then
                         "Saved defaults; backend restart required. Running Sessions are unchanged."
                     else
                         "Current Session. Changes are refused while a model request is running."
@@ -2803,18 +2863,21 @@ type TerminalPanels(actions: TerminalPanelActions) =
             if settings |> Option.exists _.restart_required then
                 rows.Add(text "Saved and effective configuration differ. Restart the backend when its work permits.")
 
-            if selectedField <> "" then
-                rows.Add(entry selectedField (liveDraft ()) (fun value -> setFieldValue value))
+            if selectedField.IsSome then
+                rows.Add(entry selectedField.Value.key fieldKey.Value (liveDraft ()))
 
-                if settingsScope = "Session" || not savingDefaults then
+                if settingsScope = SettingsScope.Session || not savingDefaults then
                     rows.Add(
                         button "Apply" (fun () ->
-                            if settingsScope = "Session" then
-                                match selectedField with
-                                | "model" -> dispatch (ClientAction.SetBinding(None, Some(liveDraft ()), None))
-                                | "workdir" -> dispatch (ClientAction.SetBinding(Some(liveDraft ()), None, None))
-                                | "reasoning_effort" when (liveDraft ()) = "" -> dispatch ClientAction.ClearEffort
-                                | "reasoning_effort" ->
+                            if settingsScope = SettingsScope.Session then
+                                match selectedField.Value with
+                                | SettingField.Model ->
+                                    dispatch (ClientAction.SetBinding(None, Some(liveDraft ()), None))
+                                | SettingField.Workdir ->
+                                    dispatch (ClientAction.SetBinding(Some(liveDraft ()), None, None))
+                                | SettingField.ReasoningEffort when (liveDraft ()) = "" ->
+                                    dispatch ClientAction.ClearEffort
+                                | SettingField.ReasoningEffort ->
                                     dispatch (ClientAction.SetBinding(None, None, Some(liveDraft ())))
                                 | _ ->
                                     let values =
@@ -2823,14 +2886,14 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                         |> Some
 
                                     let change =
-                                        match selectedField with
-                                        | "tools" ->
+                                        match selectedField.Value with
+                                        | SettingField.Tools ->
                                             { BindingRequest.empty with
                                                 tools = values }
-                                        | "read_scope" ->
+                                        | SettingField.ReadScope ->
                                             { BindingRequest.empty with
                                                 read_scope = values }
-                                        | "write_scope" ->
+                                        | SettingField.WriteScope ->
                                             { BindingRequest.empty with
                                                 write_scope = values }
                                         | _ -> invalidOp "Unknown binding field."
@@ -2840,90 +2903,89 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 dispatch ClientAction.ApplyDefaults)
                     )
 
-            let choices = settingsChoices
-
-            if selectedField = "model" then
+            if selectedField = Some SettingField.Model then
                 rows.Add(text "Model choices (or enter a model name):")
 
                 rows.Add(
                     listNamed
-                        "model-choices"
-                        (choices "model_choices"
+                        PanelListSlot.ModelChoices
+                        (settingsChoices _.model_choices
                          |> List.map (fun name -> name, name, fun () -> setFieldValue name))
                 )
 
-            if selectedField = "reasoning_effort" then
+            if selectedField = Some SettingField.ReasoningEffort then
                 rows.Add(text "Reasoning choices (or enter a value):")
 
                 rows.Add(
                     listNamed
-                        "reasoning-choices"
+                        PanelListSlot.ReasoningChoices
                         (("", "clear", fun () -> setFieldValue "")
-                         :: (choices "reasoning_choices"
+                         :: (settingsChoices _.reasoning_choices
                              |> List.map (fun name -> name, name, fun () -> setFieldValue name)))
                 )
 
             let current = ClientState.selectedSession state
 
             let settingFields =
-                if settingsScope = "Defaults" then
-                    [ "kind"
-                      "model"
-                      "reasoning_effort"
-                      "key_env"
-                      "auth_file"
-                      "base_url"
-                      "context_window"
-                      "max_tokens"
-                      "local.enabled"
-                      "local.root" ]
-                    |> List.map (fun name -> name, SettingsDisplay.savedField name settings)
+                if settingsScope = SettingsScope.Defaults then
+                    [ SettingField.Kind
+                      SettingField.Model
+                      SettingField.ReasoningEffort
+                      SettingField.KeyEnvironment
+                      SettingField.AuthFile
+                      SettingField.BaseUrl
+                      SettingField.ContextWindow
+                      SettingField.MaxTokens
+                      SettingField.LocalEnabled
+                      SettingField.LocalRoot ]
+                    |> List.map (fun name -> name, SettingFields.savedField name settings)
                 else
-                    [ "model", defaultArg view.model ""
-                      "reasoning_effort", defaultArg view.effort ""
-                      "workdir", view.workdir
-                      "tools",
+                    [ SettingField.Model, defaultArg view.model ""
+                      SettingField.ReasoningEffort, defaultArg view.effort ""
+                      SettingField.Workdir, view.workdir
+                      SettingField.Tools,
                       current
                       |> Option.map (fun s -> String.concat "\n" s.binding.tools)
                       |> Option.defaultValue ""
-                      "read_scope",
+                      SettingField.ReadScope,
                       current
                       |> Option.map (fun s -> String.concat "\n" s.binding.read_scope)
                       |> Option.defaultValue ""
-                      "write_scope",
+                      SettingField.WriteScope,
                       current
                       |> Option.map (fun s -> String.concat "\n" s.binding.write_scope)
                       |> Option.defaultValue "" ]
 
             rows.Add(
                 listNamed
-                    "settings-fields"
+                    PanelListSlot.SettingsFields
                     (settingFields
                      |> List.map (fun (name, value) ->
-                         name,
-                         name + " · " + value.Replace("\n", ", "),
+                         name.key,
+                         name.key + " · " + value.Replace("\n", ", "),
                          fun () ->
                              change (
-                                 if settingsScope = "Defaults" then
+                                 if settingsScope = SettingsScope.Defaults then
                                      TerminalPanelAction.SelectDefaultField(name, value, settingsVersion)
                                  else
-                                     TerminalPanelAction.SelectSessionField(
-                                         (state.selected, panel.name, settingsScope, name),
-                                         name,
-                                         value
-                                     )
+                                     TerminalPanelAction.SelectSessionField(name, value)
                              )))
             )
 
-            rows.Add(button "Connection setup" (fun () -> dispatch (ClientAction.OpenPanel "setup")))
-        | "setup" ->
+            rows.Add(button "Connection setup" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Setup)))
+        | PanelKind.Setup ->
             defaultDraftControls ()
             let saved = settings |> Option.map _.saved
 
-            for name in [ "kind"; "model"; "key_env"; "auth_file"; "base_url" ] do
-                let value = defaultValue name (SettingsDisplay.field name saved)
+            for name in
+                [ SettingField.Kind
+                  SettingField.Model
+                  SettingField.KeyEnvironment
+                  SettingField.AuthFile
+                  SettingField.BaseUrl ] do
+                let value = defaultValue name (SettingFields.field name saved)
 
-                rows.Add(entry name value (fun value -> editDefault name value))
+                rows.Add(entry name.key (PanelField.Default name) value)
 
             rows.Add(
                 buttons (
@@ -2933,37 +2995,42 @@ type TerminalPanels(actions: TerminalPanelActions) =
                       "openai-chatgpt"
                       "openai-chatgpt-lite"
                       "anthropic" ]
-                    |> List.map (fun kind -> button kind (fun () -> editDefault "kind" kind))
+                    |> List.map (fun kind -> button kind (fun () -> editDefault SettingField.Kind kind))
                 )
             )
 
             let choices = settings |> Option.map _.model_choices |> Option.defaultValue []
 
-            rows.Add(list (choices |> List.map (fun name -> name, name, fun () -> editDefault "model" name)))
+            rows.Add(
+                list (
+                    choices
+                    |> List.map (fun name -> name, name, fun () -> editDefault SettingField.Model name)
+                )
+            )
 
             rows.Add(text "Enter environment variable names or authentication file paths. Never paste a secret here.")
 
             if not savingDefaults then
                 rows.Add(button "Save defaults" (fun () -> dispatch ClientAction.ApplyDefaults))
-        | "pause"
-        | "resume"
-        | "cancel"
-        | "close"
-        | "compact" ->
-            rows.Add(text (sprintf "%s · %s" panel.name state.selected))
+        | PanelKind.Pause
+        | PanelKind.Resume
+        | PanelKind.Cancel
+        | PanelKind.Close
+        | PanelKind.Compact ->
+            rows.Add(text (sprintf "%s · %s" panel.name.key state.selected))
             rows.Add(text "This applies to the selected Session. Parent controls may also affect its descendants.")
 
             let operation =
                 match panel.name with
-                | "pause" -> ControlRequest.Pause
-                | "resume" -> ControlRequest.Resume
-                | "cancel" -> ControlRequest.Cancel
-                | "close" -> ControlRequest.Close
-                | "compact" -> ControlRequest.Compact
+                | PanelKind.Pause -> ControlRequest.Pause
+                | PanelKind.Resume -> ControlRequest.Resume
+                | PanelKind.Cancel -> ControlRequest.Cancel
+                | PanelKind.Close -> ControlRequest.Close
+                | PanelKind.Compact -> ControlRequest.Compact
                 | _ -> invalidOp "Unexpected control panel."
 
             rows.Add(button "Apply" (fun () -> control operation))
-        | "call" ->
+        | PanelKind.Call ->
             let call = state.calls.TryFind selectedCall
 
             let retained =
@@ -2977,15 +3044,16 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             let blocked =
                 match call with
-                | Some current -> current.state = "blocked"
+                | Some current -> current.state = CallRunState.Blocked
                 | None -> blockedBySession
 
             let facts =
                 [ "Call: " + selectedCall
-                  "Target: " + (call |> Option.map _.target |> Option.defaultValue "Unavailable")
+                  "Target: "
+                  + (call |> Option.map _.target.name |> Option.defaultValue "Unavailable")
                   "State: "
                   + (call
-                     |> Option.map _.state
+                     |> Option.map _.state.key
                      |> Option.defaultValue (
                          if blocked then
                              "blocked (Session snapshot)"
@@ -3006,9 +3074,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             let retainedText =
                 retained
-                |> List.map (fun item -> item.label + " · " + item.state + "\n" + item.text)
+                |> List.map (fun item -> item.label + " · " + item.state.key + "\n" + item.text)
 
-            rows.Add(display "call" "Call" (String.concat "\n" (facts @ retainedText)))
+            rows.Add(display ReaderSlot.Call "Call" (String.concat "\n" (facts @ retainedText)))
 
             if call.IsNone && retained.IsEmpty then
                 rows.Add(text "Loading retained Call details, or the source is unavailable.")
@@ -3019,7 +3087,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         "The original outcome remains unknown. Describe new observations in a message or request a new inspection tool call."
                 )
 
-        | "goal" ->
+        | PanelKind.Goal ->
             let snapshot = ClientState.selectedSession state
             let goal = snapshot |> Option.bind _.goal
 
@@ -3032,15 +3100,15 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         "\n"
                         [ "Objective: " + goal.objective
                           "Revision: " + string goal.revision
-                          "State: " + goal.state
+                          "State: " + goal.state.key
                           "Reason: " + (if goal.reason = "" then "Unavailable" else goal.reason)
                           "Observations: "
                           + (if goal.evidence.IsEmpty then
                                  "None"
                              else
-                                 String.concat ", " goal.evidence) ]
+                                 goal.evidence |> List.map _.value |> String.concat ", ") ]
 
-            rows.Add(display "goal" "Goal" content)
+            rows.Add(display ReaderSlot.Goal "Goal" content)
 
             goal
             |> Option.iter (fun currentGoal ->
@@ -3049,13 +3117,13 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                     for source in currentGoal.evidence do
                         rows.Add(
-                            button ("Open evidence · " + source) (fun () ->
+                            button ("Open evidence · " + source.value) (fun () ->
                                 dispatch (ClientAction.OpenEvidence source))
                         ))
 
             let editable =
                 snapshot
-                |> Option.exists (fun selected -> selected.parent.IsNone && selected.state <> "ended")
+                |> Option.exists (fun selected -> selected.parent.IsNone && selected.state <> SessionRunState.Ended)
 
             if editable then
                 if panelState.goalEdit.isEditing then
@@ -3067,7 +3135,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 "The recorded goal changed while this draft was open. Review the current definition above before applying your draft."
                         )
 
-                    rows.Add(entry "Objective" (draftFor "Objective") (setDraft "Objective"))
+                    rows.Add(entry "Objective" PanelField.GoalObjective (draftFor PanelField.GoalObjective))
 
                     if panelState.goalEdit.baseRevision <> liveRevision then
                         rows.Add(button "Review current definition" (fun () -> dispatch ClientAction.ReviewGoalEdit))
@@ -3094,13 +3162,13 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     )
 
                     rows.Add(text "Stop work cancels this Session and its descendants; effects may be uncertain.")
-                    rows.Add(button "Stop work" (fun () -> dispatch (ClientAction.OpenPanel "cancel")))
+                    rows.Add(button "Stop work" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Cancel)))
             elif snapshot |> Option.exists (fun selected -> selected.parent.IsSome) then
                 rows.Add(
                     text
                         "This child goal is part of its parent assignment. Change the assignment from the parent Session."
                 )
-        | "budget" ->
+        | PanelKind.Budget ->
             match ClientState.selectedSession state with
             | None when selectedMetadataMissing ->
                 rows.Add(text "Budget information is unavailable until Session details load.")
@@ -3128,7 +3196,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                 rows.Add(
                     display
-                        "budget"
+                        ReaderSlot.Budget
                         "Budget"
                         (String.concat
                             "\n"
@@ -3149,20 +3217,15 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 if metadataKnown && not isRoot then
                     rows.Add(
                         button "Open root budget" (fun () ->
-                            dispatch (ClientAction.VisitSession(owner, ClientAction.OpenPanel "budget")))
+                            dispatch (ClientAction.VisitSession(owner, ClientAction.OpenPanel PanelKind.Budget)))
                     )
-                elif metadataKnown && selected.state <> "ended" then
+                elif metadataKnown && selected.state <> SessionRunState.Ended then
                     rows.Add(
                         text
                             "Enter a new total token budget. It must be nonnegative and can only increase; the backend checks the current limit."
                     )
 
-                    rows.Add(
-                        entry
-                            "New total token budget"
-                            (draftFor "New total token budget")
-                            (setDraft "New total token budget")
-                    )
+                    rows.Add(entry "New total token budget" PanelField.TokenBudget (draftFor PanelField.TokenBudget))
 
                     let pending =
                         state.pending
@@ -3178,8 +3241,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     rows.Add(
                         button "Apply new total" (fun () ->
                             let proposed =
-                                (model ()).fieldDrafts.TryFind(state.selected, "budget", "", "New total token budget")
-                                |> Option.defaultValue (draftFor "New total token budget")
+                                (model ()).text PanelField.TokenBudget (draftFor PanelField.TokenBudget)
 
                             match Int64.TryParse proposed with
                             | true, value when value >= 0L ->
@@ -3187,12 +3249,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             | _ ->
                                 dispatch (
                                     ClientAction.ValidationFailed(
-                                        "budget",
+                                        ClientOperation.Budget,
                                         "Enter a nonnegative integer total token budget."
                                     )
                                 ))
                     )
-        | "tools" ->
+        | PanelKind.Tools ->
             let snapshot = ClientState.selectedSession state
             let inspection = state.capabilities.TryFind state.selected
 
@@ -3200,7 +3262,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             rows.Add(
                 display
-                    "tools"
+                    ReaderSlot.Tools
                     "Tools and access"
                     (match binding with
                      | Some current ->
@@ -3238,13 +3300,16 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             rows.Add(
                 button "Edit access" (fun () ->
-                    change (TerminalPanelAction.SetSettingsScope "Session")
+                    change (TerminalPanelAction.SetSettingsScope SettingsScope.Session)
                     dispatch ClientAction.OpenSettings)
             )
 
-            let search = draftFor "Search capabilities"
-            enterAction <- (fun () -> dispatch (ClientAction.RefreshCapabilities(draftFor "Search capabilities", None)))
-            rows.Add(entry "Search capabilities" search (setDraft "Search capabilities"))
+            let search = draftFor PanelField.CapabilityQuery
+
+            enterAction <-
+                (fun () -> dispatch (ClientAction.RefreshCapabilities(draftFor PanelField.CapabilityQuery, None)))
+
+            rows.Add(entry "Search capabilities" PanelField.CapabilityQuery search)
             rows.Add(button "Search" enterAction)
 
             rows.Add(
@@ -3277,12 +3342,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     )
                 )
 
-                rows.Add(text ("Inspection: " + capabilities.status))
+                rows.Add(text ("Inspection: " + capabilities.status.label))
                 capabilities.notice |> Option.iter (fun notice -> rows.Add(text notice))
 
                 let entries = capabilities.entries |> List.sortBy (fun item -> item.kind, item.name)
 
-                if capabilities.status = "ready" && entries.IsEmpty then
+                if capabilities.status = CapabilityStatus.Ready && entries.IsEmpty then
                     rows.Add(text "No capabilities match this search.")
 
                 let label (entry: CapabilityEntry) =
@@ -3296,13 +3361,18 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         match entry.available with
                         | Some true -> "available"
                         | Some false -> "unavailable"
-                        | None -> entry.activation |> Option.defaultValue "state unavailable"
+                        | None -> entry.activation |> Option.map _.key |> Option.defaultValue "state unavailable"
 
-                    entry.kind + " · " + entry.name + " · " + selected + " · " + state
+                    entry.kind.key + " · " + entry.name + " · " + selected + " · " + state
 
-                rows.Add(listNamed "capabilities" (entries |> List.map (fun item -> item.id, label item, ignore)))
+                rows.Add(
+                    listNamed PanelListSlot.Capabilities (entries |> List.map (fun item -> item.id, label item, ignore))
+                )
 
-                let selectedId = listSelections.TryFind(metricName "list" "capabilities")
+                let selectedId =
+                    listSelections.TryFind
+                        { panel = panel.name
+                          slot = PanelListSlot.Capabilities }
 
                 selectedId
                 |> Option.bind (fun id -> entries |> List.tryFind (fun item -> item.id = id))
@@ -3318,7 +3388,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 [ "Description: " + optional (Some item.description)
                                   "Source: " + optional item.source
                                   "Contract key: " + optional item.contract_key
-                                  "Activation: " + optional item.activation
+                                  "Activation: " + optional (item.activation |> Option.map _.key)
                                   "Reason: " + optional item.reason
                                   if item.shortened then
                                       "Description shortened by the backend." ]
@@ -3338,7 +3408,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
             |> Ui.fillWidth
             |> Ui.bind (TerminalKeys.configureNavigation (preferences ()))
 
-        if panel.name = "sessions" || panel.name = "item" || panel.name = "diagnostics" then
+        if
+            panel.name = PanelKind.Sessions
+            || panel.name = PanelKind.Item
+            || panel.name = PanelKind.Diagnostics
+        then
             content |> Ui.scroll |> Ui.key (metricName "scroll" "content")
         else
             content

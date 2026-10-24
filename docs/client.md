@@ -72,6 +72,11 @@ Keep later snapshot positions while a read is pending; continue from the complet
 The interface shows synchronization progress or a history gap after failure.
 Local drafts remain unchanged.
 `active_calls` restores current operations whose completed records are not yet available.
+Call snapshots retain the string `target` and include `target_kind`: `model`, `compaction`, or `tool`.
+The model and compaction categories use `model` and `compact` as their target names.
+Tool names remain unrestricted, including these same names.
+Missing or null categories from older messages remain unclassified; clients must not infer a category from the name.
+The same fields apply to Call notifications and nested Session snapshots.
 An older notification cannot restore an operation absent from a newer snapshot.
 These rules require neither a second client event queue nor a durable event broker.
 
@@ -330,6 +335,21 @@ The obsolete `recall` operation is rejected.
 History queries do not start model execution.
 
 History reads retain record identity, source, byte range, completeness, and availability.
+A history item's `record` locates retained data; its `id` identifies a displayed entry.
+Clients use `record` for reads and pass `id` separately when selecting an entry within that record.
+Record identities use `RecordId` in client contracts and remain JSON strings on the wire.
+Missing or null history provenance remains unavailable. An explicitly empty record identity fails decoding.
+Search results without provenance remain visible, but cannot initiate a history jump.
+Conversation navigation uses the record identity and keeps the desired display entry locally.
+Legacy `stream:` and `reply:` request identities normalize at JSON decoding; internal callers use retained record identities.
+Malformed legacy identities fail decoding without querying storage.
+
+Tool history includes an optional `tool` name, separate from `label`.
+Without this field or a matching Call snapshot, clients show a generic tool result.
+Labels never select tool-specific parsing.
+
+Capability kinds and activation states decode into explicit client values.
+Their wire values remain strings. Unknown response values remain available for display.
 Pagination binds scope, filters, and a fixed history boundary.
 Later commits require a new search.
 A late read cannot replace a newer observation in the same display item.

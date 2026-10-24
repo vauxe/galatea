@@ -27,8 +27,16 @@ let private receive id settings state =
 let private panelSettings (state: ClientSnapshot) =
     state.panel |> Option.bind _.data |> Option.bind ClientPanelData.settings
 
+let private draftState (model: TerminalPanelModel) =
+    model.defaultsDraft, model.defaultValues
+
 let private edit name value version state =
-    act (ClientAction.UpdatePanel(state.selected, TerminalPanelAction.EditDefault(name, value, version))) state
+    act
+        (ClientAction.UpdatePanel(
+            state.selected,
+            TerminalPanelAction.EditDefault(name, Galatea.Terminal.TextEditor value, version)
+        ))
+        state
     |> fst
 
 let private sent effects =
@@ -43,7 +51,7 @@ let private refresh snapshot state =
 
     let id, _ = sent effects
 
-    ClientState.update (ClientEvent.Received(Notification.Settings(id, snapshot))) pending
+    (ClientTransition.update 120 40) (ClientEvent.Received(Notification.Settings(id, snapshot))) pending
     |> fst
 
 let private handle root effective (request: JsonElement) =
@@ -196,7 +204,7 @@ let private integrationTests =
                   let editing =
                       ClientState.create root "main"
                       |> refresh first
-                      |> edit "model" "my-edit" first.version
+                      |> edit SettingField.Model "my-edit" first.version
 
                   ClientSettings.handle
                       root
@@ -241,10 +249,10 @@ let private integrationTests =
                   let snapshot = backend (SettingsRequest.Get None)
 
                   let setup, effects =
-                      act (ClientAction.OpenPanel "setup") (ClientState.create root "main")
+                      act (ClientAction.OpenPanel PanelKind.Setup) (ClientState.create root "main")
 
                   let loaded = receive (sent effects |> fst) snapshot setup
-                  let editing = edit "model" "chosen" snapshot.version loaded
+                  let editing = edit SettingField.Model "chosen" snapshot.version loaded
                   let saving, effects = act ClientAction.ApplyDefaults editing
                   let id, request = sent effects
                   let repeated, duplicate = act ClientAction.ApplyDefaults saving
@@ -283,7 +291,7 @@ let private integrationTests =
                       let snapshot = backend (SettingsRequest.Get None)
 
                       let setup, effects =
-                          act (ClientAction.OpenPanel "setup") (ClientState.create root "main")
+                          act (ClientAction.OpenPanel PanelKind.Setup) (ClientState.create root "main")
 
                       let loaded = receive (sent effects |> fst) snapshot setup
 
@@ -296,7 +304,7 @@ let private integrationTests =
 
                       let saving, effects =
                           editing
-                          |> edit "model" "chosen" snapshot.version
+                          |> edit SettingField.Model "chosen" snapshot.version
                           |> act ClientAction.ApplyDefaults
 
                       let saveId, request = sent effects
@@ -461,25 +469,28 @@ let private unitTests =
               let initial = Galatea.Tui.ClientState.create "/project" "main"
 
               let editing, _ =
-                  Galatea.Tui.ClientState.update
+                  (Galatea.Tui.ClientTransition.update 120 40)
                       (Galatea.Tui.ClientEvent.Act(
-                          Galatea.Tui.ClientAction.SetEditor("main:message", Galatea.Terminal.TextEditor("unsent"))
+                          Galatea.Tui.ClientAction.SetEditor(
+                              (EditorKey.Message "main"),
+                              Galatea.Terminal.TextEditor("unsent")
+                          )
                       ))
                       initial
 
-              let editing = edit "max_tokens" "invalid" "v" editing
+              let editing = edit SettingField.MaxTokens "invalid" "v" editing
               let next, effects = act ClientAction.ApplyDefaults editing
 
               Expect.isEmpty effects "invalid edit never enters the transport"
               Expect.stringContains next.notice.Value "max_tokens" "the failed field is visible"
-              Expect.equal next.interaction.editors["main:message"].Text "unsent" "local draft remains"
+              Expect.equal next.interaction.editors[(EditorKey.Message "main")].Text "unsent" "local draft remains"
 
           testCase "default edits submit only changed fields and preserve explicit clearing"
           <| fun () ->
               let editing =
                   ClientState.create "/project" "main"
-                  |> edit "model" "chosen" "v1"
-                  |> edit "auth_file" "" "v2"
+                  |> edit SettingField.Model "chosen" "v1"
+                  |> edit SettingField.AuthFile "" "v2"
 
               let _, effects = act ClientAction.ApplyDefaults editing
               let _, request = sent effects
@@ -492,13 +503,15 @@ let private unitTests =
           testCase "save receipts clear only the unchanged draft of their originating conversation"
           <| fun () ->
               for changeWhileSaving in [ false; true ] do
-                  let editing = ClientState.create "/project" "main" |> edit "model" "submitted" "v1"
+                  let editing =
+                      ClientState.create "/project" "main" |> edit SettingField.Model "submitted" "v1"
+
                   let pending, effects = act ClientAction.ApplyDefaults editing
                   let id, _ = sent effects
 
                   let pending =
                       if changeWhileSaving then
-                          edit "model" "newer" "v1" pending
+                          edit SettingField.Model "newer" "v1" pending
                       else
                           pending
 
@@ -512,12 +525,12 @@ let private unitTests =
                           selected = "other"
                           conversations = pending.conversations.Add("other", other.conversations["other"]) }
 
-                  let pending = edit "model" "independent" "v2" pending
-                  let pending, effects = act (ClientAction.OpenPanel "setup") pending
+                  let pending = edit SettingField.Model "independent" "v2" pending
+                  let pending, effects = act (ClientAction.OpenPanel PanelKind.Setup) pending
                   let otherRead, _ = sent effects
 
                   let accepted, _ =
-                      ClientState.update
+                      (ClientTransition.update 120 40)
                           (ClientEvent.Received(
                               Notification.Settings(
                                   id,
@@ -540,25 +553,29 @@ let private unitTests =
 
                   if changeWhileSaving then
                       Expect.equal
-                          (draft |> Option.map (fun draft -> draft.version, draft.values["model"]))
+                          (draft
+                           |> Option.map (fun draft ->
+                               draft.version, accepted.panelModels["main"].defaultValues[SettingField.Model]))
                           (Some("v1", "newer"))
                           "a receipt cannot discard newer edits or silently rebase them"
                   else
                       Expect.isNone draft "the saved draft is retired"
 
                   Expect.equal
-                      accepted.panelModels["other"].defaultsDraft
-                      pending.panelModels["other"].defaultsDraft
+                      (draftState accepted.panelModels["other"])
+                      (draftState pending.panelModels["other"])
                       "another conversation keeps its edits"
 
           testCase "conflicts retain default drafts and reselection does not replace unsaved values"
           <| fun () ->
-              let editing = ClientState.create "/project" "main" |> edit "model" "unsent" "v1"
+              let editing =
+                  ClientState.create "/project" "main" |> edit SettingField.Model "unsent" "v1"
+
               let pending, effects = act ClientAction.ApplyDefaults editing
               let id, _ = sent effects
 
               let failed, _ =
-                  ClientState.update
+                  (ClientTransition.update 120 40)
                       (ClientEvent.Received(
                           Notification.Problem
                               { id = Some id
@@ -569,19 +586,22 @@ let private unitTests =
 
               let selected, _ =
                   act
-                      (ClientAction.UpdatePanel("main", TerminalPanelAction.SelectDefaultField("model", "server", "v2")))
+                      (ClientAction.UpdatePanel(
+                          "main",
+                          TerminalPanelAction.SelectDefaultField(SettingField.Model, "server", "v2")
+                      ))
                       failed
 
               Expect.equal
                   (selected.panelModels["main"].defaultsDraft
-                   |> Option.map (fun draft -> draft.version, draft.values))
+                   |> Option.map (fun draft -> draft.version, selected.panelModels["main"].defaultValues))
                   (editing.panelModels["main"].defaultsDraft
-                   |> Option.map (fun draft -> draft.version, draft.values))
+                   |> Option.map (fun draft -> draft.version, editing.panelModels["main"].defaultValues))
                   "conflict and reselection preserve both the value and its base version"
 
               Expect.equal
                   (selected.panelModels["main"].defaultsDraft |> Option.bind _.selectedField)
-                  (Some "model")
+                  (Some SettingField.Model)
                   "selection belongs to the default draft"
 
               let discarded, _ =
@@ -607,13 +627,13 @@ let private unitTests =
               let boot = receive (sent effects |> fst) first boot
               let settings, effects = act ClientAction.OpenSettings boot
               let settings = receive (sent effects |> fst) latest settings
-              let setup, effects = act (ClientAction.OpenPanel "setup") settings
+              let setup, effects = act (ClientAction.OpenPanel PanelKind.Setup) settings
               let id, query = sent effects
               Expect.equal query (SettingsRequest.Get None) "setup owns a fresh read"
               Expect.isNone (panelSettings setup) "startup data is not installed as an editor snapshot"
               let loaded = receive id latest setup
               let shown = panelSettings loaded |> Option.get
-              let editing = edit "model" "edited" shown.version loaded
+              let editing = edit SettingField.Model "edited" shown.version loaded
               let saving, effects = act ClientAction.ApplyDefaults editing
               let id, request = sent effects
 
@@ -624,7 +644,7 @@ let private unitTests =
 
               let saved = receive id { latest with version = "v3" } saving
               let closed = act ClientAction.ClosePanel saved |> fst
-              let reopened, effects = act (ClientAction.OpenPanel "setup") closed
+              let reopened, effects = act (ClientAction.OpenPanel PanelKind.Setup) closed
               let id, _ = sent effects
               let reloaded = receive id { latest with version = "v3" } reopened
               Expect.equal (panelSettings reloaded |> Option.map _.version) (Some "v3") "reopening reads again"
@@ -636,13 +656,13 @@ let private unitTests =
 
           testCase "covered settings panels receive successful and failed reads once"
           <| fun () ->
-              for name in [ "model"; "setup" ] do
+              for name in [ PanelKind.Model; PanelKind.Setup ] do
                   for succeeded in [ true; false ] do
                       let opened, effects =
                           act (ClientAction.OpenPanel name) (ClientState.create "/project" "main")
 
                       let id, _ = sent effects
-                      let covered = act (ClientAction.OpenPanel "preferences") opened |> fst
+                      let covered = act (ClientAction.OpenPanel PanelKind.Preferences) opened |> fst
 
                       let event =
                           if succeeded then
@@ -681,10 +701,10 @@ let private unitTests =
           <| fun () ->
               for reverse in [ false; true ] do
                   let model, effects =
-                      act (ClientAction.OpenPanel "model") (ClientState.create "/project" "main")
+                      act (ClientAction.OpenPanel PanelKind.Model) (ClientState.create "/project" "main")
 
                   let modelId, _ = sent effects
-                  let setup, effects = act (ClientAction.OpenPanel "setup") model
+                  let setup, effects = act (ClientAction.OpenPanel PanelKind.Setup) model
                   let setupId, _ = sent effects
                   Expect.isTrue setup.pending[modelId].current "covered model still owns its read"
 
@@ -712,13 +732,13 @@ let private unitTests =
 
           testCase "repeated same-name navigation instances retain their own reads"
           <| fun () ->
-              for name in [ "model"; "setup" ] do
+              for name in [ PanelKind.Model; PanelKind.Setup ] do
                   for reverse in [ false; true ] do
                       let first, effects =
                           act (ClientAction.OpenPanel name) (ClientState.create "/project" "main")
 
                       let firstId, _ = sent effects
-                      let covered = act (ClientAction.OpenPanel "preferences") first |> fst
+                      let covered = act (ClientAction.OpenPanel PanelKind.Preferences) first |> fst
                       let second, effects = act (ClientAction.OpenPanel name) covered
                       let replacedId, _ = sent effects
 
@@ -735,7 +755,7 @@ let private unitTests =
                           refreshed.pending[replacedId].current
                           "only the active instance's old read is superseded"
 
-                      let covered = act (ClientAction.OpenPanel "preferences") refreshed |> fst
+                      let covered = act (ClientAction.OpenPanel PanelKind.Preferences) refreshed |> fst
                       let third, effects = act (ClientAction.OpenPanel name) covered
                       let thirdId, _ = sent effects
 
@@ -785,10 +805,208 @@ let private unitTests =
 
                       Expect.isEmpty first.pending "all receipts retire independently"
 
+          testCase "closing and reopening a page cannot apply an earlier read to the new page"
+          <| fun () ->
+              let first, effects =
+                  act (ClientAction.OpenPanel PanelKind.Setup) (ClientState.create "/project" "main")
+
+              let oldId, _ = sent effects
+              let closed = act ClientAction.ClosePanel first |> fst
+              Expect.isFalse (closed.panels.ContainsKey first.activePanel.Value) "dismissal releases the page"
+              let reopened, effects = act (ClientAction.OpenPanel PanelKind.Setup) closed
+              let newId, _ = sent effects
+
+              let late =
+                  receive
+                      oldId
+                      { SettingsFixtures.defaults with
+                          version = "old" }
+                      reopened
+
+              Expect.isNone (panelSettings late) "the old reply cannot fill a new instance"
+              Expect.equal late.panel.Value.request (Some newId) "the new read remains pending"
+
+              let ready =
+                  receive
+                      newId
+                      { SettingsFixtures.defaults with
+                          version = "new" }
+                      late
+
+              Expect.equal (panelSettings ready |> Option.map _.version) (Some "new") "only the new reply is displayed"
+              Expect.isEmpty ready.pending "both receipts retire"
+
+              let readyFirst =
+                  receive
+                      newId
+                      { SettingsFixtures.defaults with
+                          version = "new" }
+                      reopened
+
+              let moved = Galatea.Terminal.TextEditor("echo").SetCursor(1)
+
+              let movedState =
+                  act
+                      (ClientAction.UpdatePanel(
+                          "main",
+                          TerminalPanelAction.SetField(PanelField.Default SettingField.Model, moved)
+                      ))
+                      readyFirst
+                  |> fst
+
+              let late =
+                  receive
+                      oldId
+                      { SettingsFixtures.defaults with
+                          version = "old" }
+                      movedState
+
+              Expect.equal
+                  (ClientState.panelModel late).fields[PanelField.Default SettingField.Model].Cursor
+                  1
+                  "a dismissed read cannot reset a newer field"
+
+          testCase "disconnect ends loading on visible and covered pages without losing drafts"
+          <| fun () ->
+              let first, _ =
+                  act (ClientAction.OpenPanel PanelKind.Setup) (ClientState.create "/project" "main")
+
+              let edited = edit SettingField.Model "keep" "v1" first
+              let covered = act (ClientAction.OpenPanel PanelKind.Model) edited |> fst
+
+              let disconnected =
+                  ClientTransition.update 110 40 (ClientEvent.Disconnected "offline") covered
+                  |> fst
+
+              Expect.isNone disconnected.panel.Value.request "visible page stops loading"
+              Expect.isNone disconnected.panels[first.activePanel.Value].request "covered page stops loading"
+              let returned = act ClientAction.ClosePanel disconnected |> fst
+
+              Expect.equal
+                  (ClientState.panelModel returned).defaultValues
+                  (Map.ofList [ SettingField.Model, "keep" ])
+                  "navigation preserves the unsaved editor"
+
+          testCase "refresh preserves edited fields and replaces untouched field text"
+          <| fun () ->
+              let opened, effects =
+                  act (ClientAction.OpenPanel PanelKind.Setup) (ClientState.create "/project" "main")
+
+              let initial = receive (sent effects |> fst) SettingsFixtures.defaults opened
+              let moved = Galatea.Terminal.TextEditor("echo").SetCursor(1)
+
+              let selected =
+                  act
+                      (ClientAction.UpdatePanel(
+                          "main",
+                          TerminalPanelAction.SetField(PanelField.Default SettingField.Model, moved)
+                      ))
+                      initial
+                  |> fst
+
+              let unchanged = refresh SettingsFixtures.defaults selected
+
+              Expect.equal
+                  (ClientState.panelModel unchanged).fields[PanelField.Default SettingField.Model].Cursor
+                  1
+                  "an unchanged refresh preserves the cursor"
+
+              let settings =
+                  { SettingsFixtures.defaults with
+                      version = "v2"
+                      saved =
+                          { SettingsFixtures.defaults.saved with
+                              model = "server" } }
+
+              let refreshed = refresh settings selected
+              Expect.isNone (ClientState.panelModel refreshed).defaultsDraft "an untouched field is not a save draft"
+
+              Expect.equal
+                  ((ClientState.panelModel refreshed).editor
+                      (PanelField.Default SettingField.Model)
+                      settings.saved.model)
+                      .Text
+                  "server"
+                  "refresh replaces untouched text"
+
+              let editor = Galatea.Terminal.TextEditor("server").SetCursor(2).Insert("!")
+
+              let edited =
+                  act
+                      (ClientAction.UpdatePanel(
+                          "main",
+                          TerminalPanelAction.EditDefault(SettingField.Model, editor, "v2")
+                      ))
+                      refreshed
+                  |> fst
+
+              let refreshed = refresh { settings with version = "v3" } edited
+
+              let field =
+                  (ClientState.panelModel refreshed).fields[PanelField.Default SettingField.Model]
+
+              Expect.equal
+                  (field.Text, field.Cursor, (field.Undo()).Text)
+                  ("se!rver", 3, "server")
+                  "refresh preserves text, cursor and undo together"
+
+              Expect.equal
+                  (ClientState.panelModel refreshed).defaultsDraft.Value.version
+                  "v2"
+                  "refresh cannot silently rebase the draft"
+
+          testCase "successful save preserves the matching field's cursor and undo history"
+          <| fun () ->
+              let opened, effects =
+                  act (ClientAction.OpenPanel PanelKind.Setup) (ClientState.create "/project" "main")
+
+              let initial = receive (sent effects |> fst) SettingsFixtures.defaults opened
+              let editor = Galatea.Terminal.TextEditor("echo").Insert("!")
+
+              let edited =
+                  act
+                      (ClientAction.UpdatePanel(
+                          "main",
+                          TerminalPanelAction.EditDefault(SettingField.Model, editor, SettingsFixtures.defaults.version)
+                      ))
+                      initial
+                  |> fst
+
+              let saving, effects = act ClientAction.ApplyDefaults edited
+              let moved = editor.SetCursor(2)
+
+              let saving =
+                  act
+                      (ClientAction.UpdatePanel(
+                          "main",
+                          TerminalPanelAction.SetField(PanelField.Default SettingField.Model, moved)
+                      ))
+                      saving
+                  |> fst
+
+              let saved =
+                  { SettingsFixtures.defaults with
+                      version = "confirmed"
+                      saved =
+                          { SettingsFixtures.defaults.saved with
+                              model = "echo!" } }
+
+              let confirmed = receive (sent effects |> fst) saved saving
+              let model = ClientState.panelModel confirmed
+              let editor = model.fields[PanelField.Default SettingField.Model]
+              Expect.isNone model.defaultsDraft "the submitted edits are confirmed"
+
+              Expect.equal
+                  (editor.Text, editor.Cursor, (editor.Undo()).Text)
+                  ("echo!", 2, "echo")
+                  "confirmation does not rebuild an unchanged editor"
+
           testCase "configuration saves share one pending write across conversations and release on either result"
           <| fun () ->
               for succeeds in [ false; true ] do
-                  let editing = ClientState.create "/project" "main" |> edit "model" "first" "v1"
+                  let editing =
+                      ClientState.create "/project" "main" |> edit SettingField.Model "first" "v1"
+
                   let saving, effects = act ClientAction.ApplyDefaults editing
                   let id, _ = sent effects
                   let other = ClientState.create "/other" "other"
@@ -797,7 +1015,7 @@ let private unitTests =
                       { saving with
                           selected = "other"
                           conversations = saving.conversations.Add("other", other.conversations["other"]) }
-                      |> edit "model" "second" "v1"
+                      |> edit SettingField.Model "second" "v1"
 
                   let attempted, effects = act ClientAction.ApplyDefaults switched
                   Expect.isEmpty effects "another conversation cannot start a conflicting write"
@@ -832,8 +1050,8 @@ let private unitTests =
                           |> fst
 
                   Expect.equal
-                      (ClientState.panelModel completed).defaultsDraft
-                      (ClientState.panelModel switched).defaultsDraft
+                      (draftState (ClientState.panelModel completed))
+                      (draftState (ClientState.panelModel switched))
                       "the waiting conversation keeps its draft"
 
                   let reviewed =
@@ -850,7 +1068,9 @@ let private unitTests =
 
           testCase "disconnect releases save admission without resending or accepting a late receipt"
           <| fun () ->
-              let editing = ClientState.create "/project" "main" |> edit "model" "chosen" "v1"
+              let editing =
+                  ClientState.create "/project" "main" |> edit SettingField.Model "chosen" "v1"
+
               let saving, effects = act ClientAction.ApplyDefaults editing
               let id, _ = sent effects
 
@@ -862,8 +1082,8 @@ let private unitTests =
                   "a lost connection does not hold local write admission forever"
 
               Expect.equal
-                  (ClientState.panelModel disconnected).defaultsDraft
-                  (ClientState.panelModel editing).defaultsDraft
+                  (draftState (ClientState.panelModel disconnected))
+                  (draftState (ClientState.panelModel editing))
                   "the unconfirmed draft survives"
 
               let reconnected, effects =
@@ -884,8 +1104,8 @@ let private unitTests =
                       reconnected
 
               Expect.equal
-                  (ClientState.panelModel late).defaultsDraft
-                  (ClientState.panelModel editing).defaultsDraft
+                  (draftState (ClientState.panelModel late))
+                  (draftState (ClientState.panelModel editing))
                   "an old connection's receipt cannot clear the draft"
 
               let _, effects = act ClientAction.ApplyDefaults late
@@ -899,7 +1119,7 @@ let private unitTests =
           testCase "refresh supersedes only the same settings panel's prior read"
           <| fun () ->
               let opened, effects =
-                  act (ClientAction.OpenPanel "setup") (ClientState.create "/project" "main")
+                  act (ClientAction.OpenPanel PanelKind.Setup) (ClientState.create "/project" "main")
 
               let oldId, _ = sent effects
 
@@ -928,22 +1148,25 @@ let private unitTests =
           <| fun () ->
               for discard in [ false; true ] do
                   let editing =
-                      ClientState.create "/project" "main" |> edit "model" "saved-default" "v1"
+                      ClientState.create "/project" "main"
+                      |> edit SettingField.Model "saved-default" "v1"
 
                   let saving, effects = act ClientAction.ApplyDefaults editing
                   let id, _ = sent effects
 
                   let switched =
-                      act (ClientAction.UpdatePanel("main", TerminalPanelAction.SetSettingsScope "Session")) saving
+                      act
+                          (ClientAction.UpdatePanel("main", TerminalPanelAction.SetSettingsScope SettingsScope.Session))
+                          saving
                       |> fst
 
-                  let key = "main", "settings", "Session", "model"
+                  let key = (PanelField.Session SettingField.Model)
 
                   let editing =
                       act
                           (ClientAction.UpdatePanel(
                               "main",
-                              TerminalPanelAction.SelectSessionField(key, "model", "session-draft")
+                              TerminalPanelAction.SelectSessionField(SettingField.Model, "session-draft")
                           ))
                           switched
                       |> fst
@@ -961,14 +1184,14 @@ let private unitTests =
 
                   let model = ClientState.panelModel cleared
                   Expect.isNone model.defaultsDraft "the default draft is cleared"
-                  Expect.equal model.selectedSessionField "model" "the Session editor stays open"
-                  Expect.equal model.fieldDrafts[key] "session-draft" "the Session text survives"
+                  Expect.equal model.selectedSessionField (Some SettingField.Model) "the Session editor stays open"
+                  Expect.equal model.fields[key].Text "session-draft" "the Session text survives"
 
           testCase "covered save receipts update the saved view and preserve newer edits"
           <| fun () ->
               for newerEdit in [ false; true ] do
                   let setup, effects =
-                      act (ClientAction.OpenPanel "setup") (ClientState.create "/project" "main")
+                      act (ClientAction.OpenPanel PanelKind.Setup) (ClientState.create "/project" "main")
 
                   let loaded =
                       receive
@@ -977,21 +1200,21 @@ let private unitTests =
                               version = "v1" }
                           setup
 
-                  let editing = edit "model" "submitted" "v1" loaded
+                  let editing = edit SettingField.Model "submitted" "v1" loaded
                   let saving, effects = act ClientAction.ApplyDefaults editing
                   let id, _ = sent effects
 
                   let saving =
                       if newerEdit then
-                          edit "model" "newer" "v1" saving
+                          edit SettingField.Model "newer" "v1" saving
                       else
                           saving
 
-                  let model, effects = act (ClientAction.OpenPanel "model") saving
+                  let model, effects = act (ClientAction.OpenPanel PanelKind.Model) saving
                   let modelRead, _ = sent effects
                   let model, effects = act ClientAction.QueryConfiguration model
                   let defaultsRead, _ = sent effects
-                  let covered = act (ClientAction.OpenPanel "preferences") model |> fst
+                  let covered = act (ClientAction.OpenPanel PanelKind.Preferences) model |> fst
 
                   let received =
                       receive
@@ -1039,7 +1262,9 @@ let private unitTests =
 
                   if newerEdit then
                       Expect.equal
-                          (draft |> Option.map (fun draft -> draft.version, draft.values["model"]))
+                          (draft
+                           |> Option.map (fun draft ->
+                               draft.version, (ClientState.panelModel restored).defaultValues[SettingField.Model]))
                           (Some("v1", "newer"))
                           "newer edits retain their base"
                   else
@@ -1062,11 +1287,11 @@ let private unitTests =
                                           model = "submitted" } }
 
                           let setup, effects =
-                              act (ClientAction.OpenPanel "setup") (ClientState.create "/project" "main")
+                              act (ClientAction.OpenPanel PanelKind.Setup) (ClientState.create "/project" "main")
 
                           let loaded =
                               receive (sent effects |> fst) initial setup
-                              |> edit "model" "submitted" initial.version
+                              |> edit SettingField.Model "submitted" initial.version
 
                           let saving, saveId, readId =
                               if readFirst then
@@ -1091,7 +1316,7 @@ let private unitTests =
 
                                   reading, saveId, sent effects |> fst
 
-                          let editing = edit "model" "newer" initial.version saving
+                          let editing = edit SettingField.Model "newer" initial.version saving
 
                           let readReply state =
                               if readFails then
@@ -1121,8 +1346,8 @@ let private unitTests =
                           Expect.isNone confirmed.notice "confirmation resolves obsolete read errors"
 
                           Expect.equal
-                              (ClientState.panelModel confirmed).defaultsDraft
-                              (ClientState.panelModel editing).defaultsDraft
+                              (draftState (ClientState.panelModel confirmed))
+                              (draftState (ClientState.panelModel editing))
                               "new edits keep their reviewed version"
 
                           let refreshed, effects =
@@ -1139,13 +1364,13 @@ let private unitTests =
           testCase "save confirmation resolves editor read failures after their view closes"
           <| fun () ->
               let setup, effects =
-                  act (ClientAction.OpenPanel "setup") (ClientState.create "/project" "main")
+                  act (ClientAction.OpenPanel PanelKind.Setup) (ClientState.create "/project" "main")
 
               let loaded = receive (sent effects |> fst) SettingsFixtures.defaults setup
 
               let saving, effects =
                   loaded
-                  |> edit "model" "chosen" SettingsFixtures.defaults.version
+                  |> edit SettingField.Model "chosen" SettingsFixtures.defaults.version
                   |> act ClientAction.ApplyDefaults
 
               let saveId, _ = sent effects
@@ -1187,10 +1412,10 @@ let private unitTests =
           testCase "failed saves preserve independent reads and their drafts"
           <| fun () ->
               let setup, effects =
-                  act (ClientAction.OpenPanel "setup") (ClientState.create "/project" "main")
+                  act (ClientAction.OpenPanel PanelKind.Setup) (ClientState.create "/project" "main")
 
               let readId, _ = sent effects
-              let editing = edit "model" "unsent" "v1" setup
+              let editing = edit SettingField.Model "unsent" "v1" setup
               let saving, effects = act ClientAction.ApplyDefaults editing
               let saveId, _ = sent effects
 
@@ -1218,8 +1443,8 @@ let private unitTests =
                   "successful reading cannot resolve a failed write"
 
               Expect.equal
-                  (ClientState.panelModel received).defaultsDraft
-                  (ClientState.panelModel editing).defaultsDraft
+                  (draftState (ClientState.panelModel received))
+                  (draftState (ClientState.panelModel editing))
                   "failed writes preserve edits"
 
           testCase "oversized settings replies keep their request correlation"

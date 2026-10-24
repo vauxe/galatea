@@ -11,7 +11,7 @@ let private draft text =
         connected = true
         interaction =
             { state.interaction with
-                editors = Map.ofList [ "main:message", TextEditor text ] } }
+                editors = Map.ofList [ (EditorKey.Message "main"), TextEditor text ] } }
 
 let private focus region (state: ClientSnapshot) =
     { state with
@@ -48,13 +48,13 @@ let tests =
 
                         let bindings =
                             if up then
-                                bindings.Add("application.help", [ "Up" ])
+                                bindings.Add(KeyActionId.ApplicationHelp, [ "Up" ])
                             else
                                 bindings
 
                         let bindings =
                             if down then
-                                bindings.Add("application.settings", [ "Down" ])
+                                bindings.Add(KeyActionId.ApplicationSettings, [ "Down" ])
                             else
                                 bindings
 
@@ -110,7 +110,7 @@ let tests =
                                         { state.interaction.preferences with
                                             bindings =
                                                 state.interaction.preferences.bindings.Add(
-                                                    "composer.send",
+                                                    KeyActionId.ComposerSend,
                                                     [ "Ctrl+S" ]
                                                 ) } } }
 
@@ -124,7 +124,7 @@ let tests =
                         ClientTransition.update
                             80
                             24
-                            (ClientEvent.Act(ClientAction.OpenPanel "help"))
+                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Help))
                             (draft "Question")
 
                     let editing = focus "composer" opened
@@ -163,7 +163,8 @@ let tests =
                     let preferences =
                         { state.interaction.preferences with
                             simpleSymbols = true
-                            bindings = state.interaction.preferences.bindings.Add("application.help", [ "Left" ]) }
+                            bindings =
+                                state.interaction.preferences.bindings.Add(KeyActionId.ApplicationHelp, [ "Left" ]) }
 
                     let state =
                         { state with

@@ -40,13 +40,13 @@ let tests =
               let defaultChords = defaults.bindings |> Map.toList |> List.collect snd
 
               for action in
-                  [ "application.next-region"
-                    "application.previous-region"
-                    "application.actions" ] do
+                  [ KeyActionId.ApplicationNextRegion
+                    KeyActionId.ApplicationPreviousRegion
+                    KeyActionId.ApplicationActions ] do
                   Expect.equal
                       (ClientPreferences.bindingsFor defaults action)
                       []
-                      (action + " is reachable by visible controls and Tab")
+                      (action.key + " is reachable by visible controls and Tab")
 
               Expect.isFalse (defaultChords |> List.exists isFunctionKey) "no default binding uses F1 through F12"
           testCase "aliases on one action work and overlapping shortcuts fail"
@@ -55,31 +55,31 @@ let tests =
 
               let aliased =
                   { defaults with
-                      bindings = defaults.bindings.Add("application.actions", [ "Ctrl+O"; "F10"; "Ctrl+P" ]) }
+                      bindings = defaults.bindings.Add(KeyActionId.ApplicationActions, [ "Ctrl+O"; "F10"; "Ctrl+P" ]) }
 
               ClientPreferences.validate aliased |> ok |> ignore
 
               let duplicate =
                   { aliased with
-                      bindings = aliased.bindings.Add("application.help", [ "Ctrl+P" ]) }
+                      bindings = aliased.bindings.Add(KeyActionId.ApplicationHelp, [ "Ctrl+P" ]) }
 
               Expect.isError (ClientPreferences.validate duplicate) "application conflict"
 
               let scoped =
                   { defaults with
-                      bindings = defaults.bindings.Add("composer.newline", [ "Enter" ]) }
+                      bindings = defaults.bindings.Add(KeyActionId.ComposerNewline, [ "Enter" ]) }
 
               Expect.isError (ClientPreferences.validate scoped) "same composer key cannot run two actions"
 
               let panelEditor =
                   { defaults with
-                      bindings = defaults.bindings.Add("panel.dismiss", [ "Ctrl+C" ]) }
+                      bindings = defaults.bindings.Add(KeyActionId.PanelDismiss, [ "Ctrl+C" ]) }
 
               Expect.isError (ClientPreferences.validate panelEditor) "panel dismiss cannot replace an editor interrupt"
 
               let panelNavigation =
                   { defaults with
-                      bindings = defaults.bindings.Add("panel.next-control", [ "Ctrl+C" ]) }
+                      bindings = defaults.bindings.Add(KeyActionId.PanelNextControl, [ "Ctrl+C" ]) }
 
               Expect.isError
                   (ClientPreferences.validate panelNavigation)
@@ -87,29 +87,34 @@ let tests =
 
               let panelAccept =
                   { defaults with
-                      bindings = defaults.bindings.Add("panel.accept", [ "Ctrl+C" ]) }
+                      bindings = defaults.bindings.Add(KeyActionId.PanelAccept, [ "Ctrl+C" ]) }
 
               match ClientPreferences.validate panelAccept with
               | Error message ->
-                  Expect.stringContains message "composer.interrupt" "conflict names the root interrupt action"
+                  Expect.stringContains
+                      message
+                      KeyActionId.ComposerInterrupt.key
+                      "conflict names the root interrupt action"
               | Ok _ -> failtest "panel activation cannot replace Ctrl+C at the application root"
 
               let sharedPanelEditor =
                   { defaults with
                       bindings =
-                          defaults.bindings.Add("composer.newline", [ "Ctrl+P" ]).Add("panel.accept", [ "Ctrl+P" ]) }
+                          defaults.bindings
+                              .Add(KeyActionId.ComposerNewline, [ "Ctrl+P" ])
+                              .Add(KeyActionId.PanelAccept, [ "Ctrl+P" ]) }
 
               Expect.isError (ClientPreferences.validate sharedPanelEditor) "panel editor actions share a focus scope"
 
               let composerEscape =
                   { defaults with
-                      bindings = defaults.bindings.Add("composer.send", [ "Esc" ]) }
+                      bindings = defaults.bindings.Add(KeyActionId.ComposerSend, [ "Esc" ]) }
 
               Expect.isError (ClientPreferences.validate composerEscape) "composer send cannot override dismiss"
 
               let rootNavigation =
                   { defaults with
-                      bindings = defaults.bindings.Add("application.help", [ "Tab" ]) }
+                      bindings = defaults.bindings.Add(KeyActionId.ApplicationHelp, [ "Tab" ]) }
 
               Expect.isError
                   (ClientPreferences.validate rootNavigation)
@@ -117,51 +122,53 @@ let tests =
 
               let panelEnter =
                   { defaults with
-                      bindings = defaults.bindings.Add("panel.accept", [ "Ctrl+M" ]) }
+                      bindings = defaults.bindings.Add(KeyActionId.PanelAccept, [ "Ctrl+M" ]) }
 
               ClientPreferences.validate panelEnter |> ok |> ignore
 
               let aliasedEnter =
                   { defaults with
-                      bindings = defaults.bindings.Add("composer.newline", [ "Ctrl+M" ]) }
+                      bindings = defaults.bindings.Add(KeyActionId.ComposerNewline, [ "Ctrl+M" ]) }
 
               Expect.isError (ClientPreferences.validate aliasedEnter) "Ctrl+M is the same key as Enter"
 
               let aliasedTab =
                   { defaults with
-                      bindings = defaults.bindings.Add("application.help", [ "Ctrl+I" ]) }
+                      bindings = defaults.bindings.Add(KeyActionId.ApplicationHelp, [ "Ctrl+I" ]) }
 
               Expect.isError (ClientPreferences.validate aliasedTab) "Ctrl+I is the same key as Tab"
 
               let lowerAlias =
                   { defaults with
-                      bindings = defaults.bindings.Add("application.help", [ "Ctrl+i" ]) }
+                      bindings = defaults.bindings.Add(KeyActionId.ApplicationHelp, [ "Ctrl+i" ]) }
 
               Expect.isError (ClientPreferences.validate lowerAlias) "lowercase Ctrl+i is also Tab"
 
               for enterAlias in [ "Ctrl+J"; "Ctrl+j" ] do
                   let selected =
                       { defaults with
-                          bindings = defaults.bindings.Add("composer.newline", [ enterAlias ]) }
+                          bindings = defaults.bindings.Add(KeyActionId.ComposerNewline, [ enterAlias ]) }
 
                   Expect.isError (ClientPreferences.validate selected) (enterAlias + " is Enter")
 
               let backspaceAlias =
                   { defaults with
                       bindings =
-                          defaults.bindings.Add("panel.accept", [ "Backspace" ]).Add("panel.dismiss", [ "Ctrl+h" ]) }
+                          defaults.bindings
+                              .Add(KeyActionId.PanelAccept, [ "Backspace" ])
+                              .Add(KeyActionId.PanelDismiss, [ "Ctrl+h" ]) }
 
               Expect.isError (ClientPreferences.validate backspaceAlias) "Ctrl+h is Backspace"
 
               let repeatedAlias =
                   { defaults with
-                      bindings = defaults.bindings.Add("panel.accept", [ "Enter"; "Ctrl+M" ]) }
+                      bindings = defaults.bindings.Add(KeyActionId.PanelAccept, [ "Enter"; "Ctrl+M" ]) }
 
               Expect.isError (ClientPreferences.validate repeatedAlias) "aliases duplicate the same action"
 
               let sensibleControlKey =
                   { defaults with
-                      bindings = defaults.bindings.Add("application.help", [ "Ctrl+Y" ]) }
+                      bindings = defaults.bindings.Add(KeyActionId.ApplicationHelp, [ "Ctrl+Y" ]) }
 
               ClientPreferences.validate sensibleControlKey |> ok |> ignore
               Expect.isTrue (ClientPreferences.usesChord defaults "Ctrl+M") "physical Enter is already assigned"
@@ -169,14 +176,14 @@ let tests =
 
               let arrowAction =
                   { defaults with
-                      bindings = defaults.bindings.Add("application.help", [ "Up" ]) }
+                      bindings = defaults.bindings.Add(KeyActionId.ApplicationHelp, [ "Up" ]) }
 
               Expect.isTrue (ClientPreferences.usesChord arrowAction "Up") "history must yield to an assigned arrow"
 
               // Ctrl+_ is decoded directly, so no chord is reserved to carry it.
               let formerlyReserved =
                   { defaults with
-                      bindings = defaults.bindings.Add("application.help", [ "Ctrl+Alt+Shift+F12" ]) }
+                      bindings = defaults.bindings.Add(KeyActionId.ApplicationHelp, [ "Ctrl+Alt+Shift+F12" ]) }
 
               Expect.isOk (ClientPreferences.validate formerlyReserved) "every modified function key is available"
           testCase "save and load keep order, flags and bindings"
@@ -186,16 +193,27 @@ let tests =
 
                   let selected =
                       { ClientPreferences.defaults with
-                          statusFields = [ "budget"; "model"; "context" ]
+                          statusFields = [ StatusFieldKind.Budget; StatusFieldKind.Model; StatusFieldKind.Context ]
                           mouseAutoCopy = false
                           appearance = HighContrastLight
                           colorEnabled = false
                           simpleSymbols = true
-                          bindings = ClientPreferences.defaults.bindings.Add("application.help", [ "Ctrl+H" ]) }
+                          bindings = ClientPreferences.defaults.bindings.Add(KeyActionId.ApplicationHelp, [ "Ctrl+H" ]) }
 
                   ClientPreferences.save path selected |> ok
                   let loaded = ClientPreferences.load path |> ok
                   Expect.equal loaded selected "round trip"
+                  use json = System.Text.Json.JsonDocument.Parse(File.ReadAllText path)
+
+                  Expect.equal
+                      (json.RootElement.GetProperty("status_fields").[0].GetString())
+                      "budget"
+                      "saved field names remain compatible"
+
+                  Expect.equal
+                      (json.RootElement.GetProperty("bindings").GetProperty("application.help").[0].GetString())
+                      "Ctrl+H"
+                      "saved action names remain compatible"
 
                   Expect.isFalse
                       (File.ReadAllText(path).Contains("reasoning_collapsed", StringComparison.Ordinal))
@@ -208,7 +226,7 @@ let tests =
                       (ClientPreferences.save
                           path
                           { selected with
-                              statusFields = [ "model"; "model" ] })
+                              statusFields = [ StatusFieldKind.Model; StatusFieldKind.Model ] })
                       "invalid edits do not overwrite")
           testCase "appearance defaults for old files and rejects malformed values"
           <| fun () ->
@@ -216,7 +234,7 @@ let tests =
                   let path = Path.Combine(root, "preferences.json")
                   File.WriteAllText(path, "{\"status_fields\":[\"model\"]}")
                   let loaded = ClientPreferences.load path |> ok
-                  Expect.equal loaded.statusFields [ "model" ] "saved field choices stay explicit"
+                  Expect.equal loaded.statusFields [ StatusFieldKind.Model ] "saved field choices stay explicit"
                   Expect.equal loaded.appearance Auto "old preference files use Auto"
                   Expect.isTrue loaded.colorEnabled "old preference files use color"
                   Expect.isFalse loaded.simpleSymbols "old preference files use Unicode symbols"
@@ -233,7 +251,7 @@ let tests =
 
                   Expect.equal
                       withoutSelection.statusFields
-                      [ "model"; "reasoning"; "context" ]
+                      [ StatusFieldKind.Model; StatusFieldKind.Reasoning; StatusFieldKind.Context ]
                       "new defaults apply only when status fields were never saved"
 
                   for invalid in [ "null"; "42"; "\"dark\""; "{}" ] do

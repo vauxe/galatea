@@ -286,7 +286,7 @@ let tests =
                         let queries = ResizeArray<ConversationQuery>()
 
                         let apply event =
-                            let next, effects = ClientState.update event state
+                            let next, effects = (ClientTransition.update 120 40) event state
                             state <- next
 
                             for effect in effects do
@@ -311,7 +311,7 @@ let tests =
 
                         let hasMessage message =
                             (ClientState.conversation state).items
-                            |> Map.exists (fun _ item -> item.kind = "user" && item.text = message)
+                            |> Map.exists (fun _ item -> item.kind = ItemKind.User && item.text = message)
 
                         let submit id text =
                             let _, receipt =
@@ -338,7 +338,7 @@ let tests =
                             apply (
                                 ClientEvent.Act(
                                     ClientAction.SetEditor(
-                                        "main:message",
+                                        (EditorKey.Message "main"),
                                         Galatea.Terminal.TextEditor("local unsent draft")
                                     )
                                 )
@@ -375,7 +375,7 @@ let tests =
                                 "reconnect reads all missing pages, not only the newest page"
 
                             Expect.equal
-                                state.interaction.editors["main:message"].Text
+                                state.interaction.editors[(EditorKey.Message "main")].Text
                                 "local unsent draft"
                                 "another client's input preserves this window's draft"
 
@@ -384,7 +384,7 @@ let tests =
                                     (ClientState.conversation state).items
                                     |> Map.toList
                                     |> List.filter (fun (_, item) ->
-                                        item.kind = "user" && item.text = "gap message " + string index)
+                                        item.kind = ItemKind.User && item.text = "gap message " + string index)
                                     |> List.length
 
                                 Expect.equal count 1 "each missing message appears once"
