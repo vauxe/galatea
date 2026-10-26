@@ -15,7 +15,8 @@ let main argv =
             argv
             (testList
                 "Galatea.App"
-                [ SessionListPanelTests.tests
+                [ AvatarTests.tests
+                  SessionListPanelTests.tests
                   StatusTests.tests
                   ClientWorkspaceTests.tests
                   ClientWorkspaceReadTests.tests

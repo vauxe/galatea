@@ -118,29 +118,109 @@ type private FaultingDevice(inner: TestTerminalDevice, ?failStart: bool, ?failRe
             else
                 (inner :> ITerminalDevice).Read token
 
-        member _.Write(text) =
+        member _.Write(text, cancellation) =
             if defaultArg failRestoreWrite false && text.Contains "\u001b[?1049l" then
                 raise (IO.IOException "output failed during restore")
 
-            (inner :> ITerminalDevice).Write text
+            (inner :> ITerminalDevice).Write(text, cancellation)
 
         [<CLIEvent>]
         member _.Resized = (inner :> ITerminalDevice).Resized
 
+type private LifecycleDevice(inner: TestTerminalDevice, onStart: unit -> unit, onStop: unit -> unit) =
+    let mutable starts = 0
+    let mutable stops = 0
+    member _.Starts = Volatile.Read(&starts)
+    member _.Stops = Volatile.Read(&stops)
+
+    interface ITerminalDevice with
+        member _.Size = (inner :> ITerminalDevice).Size
+
+        member _.Start() =
+            Interlocked.Increment(&starts) |> ignore
+            onStart ()
+            (inner :> ITerminalDevice).Start()
+
+        member _.Stop() =
+            Interlocked.Increment(&stops) |> ignore
+            onStop ()
+            (inner :> ITerminalDevice).Stop()
+
+        member _.Read(token) = (inner :> ITerminalDevice).Read token
+
+        member _.Write(text, token) =
+            (inner :> ITerminalDevice).Write(text, token)
+
+        [<CLIEvent>]
+        member _.Resized = (inner :> ITerminalDevice).Resized
+
+let private awaitRun (running: Task) =
+    running.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+
+let private hold (entered: ManualResetEventSlim) (release: ManualResetEventSlim) () =
+    entered.Set()
+    Expect.isTrue (release.Wait(TimeSpan.FromSeconds 5.)) "lifecycle gate is released"
+
 type private BlockingFrameDevice
-    (inner: TestTerminalDevice, writing: ManualResetEventSlim, release: ManualResetEventSlim) =
+    (inner: TestTerminalDevice, writing: ManualResetEventSlim, release: ManualResetEventSlim, ?failFrame: bool) =
+    let threads = Collections.Concurrent.ConcurrentDictionary<int, byte>()
+    let mutable active = 0
+    let mutable stopped = false
+    let mutable overlap = false
+    let mutable stoppedDuringWrite = false
+    member _.WriterThreads = threads.Count
+    member _.Overlapped = overlap
+    member _.Stopped = stopped
+    member _.StoppedDuringWrite = stoppedDuringWrite
+
+    interface ITerminalDevice with
+        member _.Size = (inner :> ITerminalDevice).Size
+        member _.Start() = (inner :> ITerminalDevice).Start()
+
+        member _.Stop() =
+            stoppedDuringWrite <- Volatile.Read(&active) <> 0
+            stopped <- true
+            (inner :> ITerminalDevice).Stop()
+
+        member _.Read(token) = (inner :> ITerminalDevice).Read token
+
+        member _.Write(text, cancellation) =
+            threads.TryAdd(Environment.CurrentManagedThreadId, 0uy) |> ignore
+
+            if Interlocked.Increment(&active) <> 1 then
+                overlap <- true
+
+            try
+                if text.Contains("BLOCK", StringComparison.Ordinal) then
+                    writing.Set()
+                    release.Wait(cancellation)
+
+                    if defaultArg failFrame false then
+                        (inner :> ITerminalDevice).Write("\u001b[?2026h\u001b[2J", cancellation)
+                        raise (IO.IOException "partial frame failed")
+
+                (inner :> ITerminalDevice).Write(text, cancellation)
+            finally
+                Interlocked.Decrement(&active) |> ignore
+
+        [<CLIEvent>]
+        member _.Resized = (inner :> ITerminalDevice).Resized
+
+type private CountingInputDevice(inner: TestTerminalDevice) =
+    let mutable reads = 0
+    member _.Reads = Volatile.Read(&reads)
+
     interface ITerminalDevice with
         member _.Size = (inner :> ITerminalDevice).Size
         member _.Start() = (inner :> ITerminalDevice).Start()
         member _.Stop() = (inner :> ITerminalDevice).Stop()
-        member _.Read(token) = (inner :> ITerminalDevice).Read token
 
-        member _.Write(text) =
-            if text.Contains("BLOCK", StringComparison.Ordinal) then
-                writing.Set()
-                release.Wait(TimeSpan.FromSeconds 5.) |> ignore
+        member _.Read(token) =
+            Interlocked.Increment(&reads) |> ignore
+            (inner :> ITerminalDevice).Read token
 
-            (inner :> ITerminalDevice).Write text
+        member _.Write(text, token) =
+            (inner :> ITerminalDevice).Write(text, token)
 
         [<CLIEvent>]
         member _.Resized = (inner :> ITerminalDevice).Resized
@@ -150,7 +230,317 @@ let tests =
         "ui app"
         [ testList
               "integration"
-              [ testCase "pre-run invalidation cannot suppress an update after startup"
+              [ testCase "lifecycle admits startup posts but rejects idle and stopped posts"
+                <| fun () ->
+                    let inner = TestTerminalDevice(24, 3)
+                    use entered = new ManualResetEventSlim(false)
+                    use release = new ManualResetEventSlim(false)
+                    use executed = new ManualResetEventSlim(false)
+                    let device = LifecycleDevice(inner, hold entered release, ignore)
+                    let app = UiApp(device, fun () -> Ui.text "READY")
+                    Expect.isFalse (app.TryPost ignore) "idle work is refused"
+                    Expect.throwsT<InvalidOperationException> (fun () -> app.Post ignore) "Post reports refusal"
+                    app.Stop()
+                    app.Invalidate()
+                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                    let running = Task.Run(Func<Task>(fun () -> app.RunAsync cancellation.Token))
+
+                    try
+                        Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 2.)) "startup entered"
+                        Expect.isFalse app.Running "startup is not active presentation"
+                        Expect.isTrue (app.TryPost executed.Set) "startup work belongs to this run"
+                        release.Set()
+                        Expect.isTrue (executed.Wait(TimeSpan.FromSeconds 3.)) "startup work executes"
+                        waitScreen inner "READY"
+                    finally
+                        app.Stop()
+                        release.Set()
+                        awaitRun running
+
+                    Expect.isFalse (app.TryPost ignore) "stopped work is refused"
+                    Expect.equal device.Stops 1 "device restored once"
+
+                testCase "lifecycle rejects duplicate startup and preserves stop during Start"
+                <| fun () ->
+                    let inner = TestTerminalDevice(24, 3)
+                    use entered = new ManualResetEventSlim(false)
+                    use release = new ManualResetEventSlim(false)
+                    let device = LifecycleDevice(inner, hold entered release, ignore)
+                    let app = UiApp(device, fun () -> Ui.text "READY")
+                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                    let running = Task.Run(Func<Task>(fun () -> app.RunAsync cancellation.Token))
+                    let mutable executed = false
+
+                    try
+                        Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 2.)) "startup entered"
+
+                        Expect.throwsT<InvalidOperationException>
+                            (fun () -> awaitRun (app.RunAsync CancellationToken.None))
+                            "a second run cannot replace the first inbox"
+
+                        Expect.isTrue (app.TryPost(fun () -> executed <- true)) "original inbox remains open"
+                        app.Stop()
+                        Expect.isFalse (app.TryPost ignore) "Stop closes admission synchronously"
+                    finally
+                        app.Stop()
+                        release.Set()
+                        awaitRun running
+
+                    Expect.equal device.Starts 1 "duplicate did not touch the device"
+                    Expect.equal device.Stops 1 "partial startup was restored"
+                    Expect.equal inner.Output "" "cancelled Start never enters terminal modes"
+                    Expect.isFalse executed "stop abandons pending work"
+                    Expect.isFalse app.Running "run finished"
+
+                testCase "lifecycle retains ownership through cleanup and isolates old parent cancellation"
+                <| fun () ->
+                    let inner = TestTerminalDevice(24, 3)
+                    use entered = new ManualResetEventSlim(false)
+                    use release = new ManualResetEventSlim(false)
+                    let device = LifecycleDevice(inner, ignore, hold entered release)
+                    let app = UiApp(device, fun () -> Ui.text "READY")
+                    use firstCancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                    let first = app.RunAsync firstCancellation.Token
+
+                    try
+                        waitScreen inner "READY"
+
+                        Expect.throwsT<InvalidOperationException>
+                            (fun () -> awaitRun (app.RunAsync CancellationToken.None))
+                            "an active run retains ownership"
+
+                        app.Stop()
+                        Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 2.)) "cleanup entered"
+                        Expect.isFalse app.Running "stopping is not running"
+                        Expect.isFalse (app.TryPost ignore) "cleanup refuses work"
+
+                        Expect.throwsT<InvalidOperationException>
+                            (fun () -> awaitRun (app.RunAsync CancellationToken.None))
+                            "cleanup retains ownership"
+                    finally
+                        app.Stop()
+                        release.Set()
+                        awaitRun first
+
+                    use secondCancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                    use executed = new ManualResetEventSlim(false)
+                    let second = app.RunAsync secondCancellation.Token
+
+                    try
+                        waitUntil "second run active" (fun () -> app.Running)
+                        firstCancellation.Cancel()
+                        Expect.isTrue (app.TryPost executed.Set) "old token cannot close the new inbox"
+                        Expect.isTrue (executed.Wait(TimeSpan.FromSeconds 2.)) "new run still dispatches"
+                    finally
+                        app.Stop()
+                        awaitRun second
+
+                    Expect.equal device.Starts 2 "only admitted runs start"
+                    Expect.equal device.Stops 2 "each run restores the device"
+
+                testCase "lifecycle releases ownership after startup failure"
+                <| fun () ->
+                    let inner = TestTerminalDevice(24, 3)
+                    let mutable fail = true
+
+                    let start () =
+                        if fail then
+                            raise (IO.IOException "startup failed")
+
+                    let device = LifecycleDevice(inner, start, ignore)
+                    let app = UiApp(device, fun () -> Ui.text "READY")
+
+                    Expect.throwsT<IO.IOException>
+                        (fun () -> awaitRun (app.RunAsync CancellationToken.None))
+                        "startup failure propagates"
+
+                    Expect.isFalse (app.TryPost ignore) "failed run closes admission"
+                    fail <- false
+                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                    let running = app.RunAsync cancellation.Token
+
+                    try
+                        waitScreen inner "READY"
+                    finally
+                        app.Stop()
+                        awaitRun running
+
+                    Expect.equal device.Starts 2 "retry acquires ownership"
+                    Expect.equal device.Stops 2 "failed and successful runs both clean up"
+
+                testCase "lifecycle handles parent cancellation before and during startup"
+                <| fun () ->
+                    let inner = TestTerminalDevice(24, 3)
+                    use entered = new ManualResetEventSlim(false)
+                    use release = new ManualResetEventSlim(false)
+                    let device = LifecycleDevice(inner, hold entered release, ignore)
+                    let app = UiApp(device, fun () -> Ui.text "READY")
+                    use cancelled = new CancellationTokenSource()
+                    cancelled.Cancel()
+
+                    let rejected =
+                        try
+                            awaitRun (app.RunAsync cancelled.Token)
+                            false
+                        with :? OperationCanceledException ->
+                            true
+
+                    Expect.isTrue rejected "cancelled admission is reported"
+                    Expect.equal device.Starts 0 "cancelled admission never starts"
+                    Expect.equal device.Stops 0 "cancelled admission never stops an unused device"
+                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                    let running = Task.Run(Func<Task>(fun () -> app.RunAsync cancellation.Token))
+
+                    try
+                        Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 2.)) "startup entered"
+                        cancellation.Cancel()
+                        Expect.isFalse (app.TryPost ignore) "parent cancellation closes admission"
+                    finally
+                        app.Stop()
+                        release.Set()
+                        awaitRun running
+
+                    Expect.equal inner.Output "" "cancelled startup writes no terminal escapes"
+                    Expect.equal device.Stops 1 "cancelled startup restores the device"
+
+                testCase "updates publish before drawing and completion follows output"
+                <| fun () ->
+                    let device = TestTerminalDevice(24, 3)
+                    let gate = obj ()
+                    let mutable value, published = 0, 0
+                    let mutable completed = Unchecked.defaultof<UiFrameTiming>
+                    use updated = new ManualResetEventSlim(false)
+                    use release = new ManualResetEventSlim(false)
+                    use written = new ManualResetEventSlim(false)
+                    let app = UiApp(device, (fun () -> Ui.text (string published)), gate = gate)
+
+                    app.AfterUpdate <-
+                        fun () ->
+                            Expect.isFalse (Monitor.IsEntered gate) "publication is outside the drawing lock"
+                            published <- value
+                            updated.Set()
+                            Expect.isTrue (release.Wait(TimeSpan.FromSeconds 3.)) "test permits the next frame"
+
+                    let mutable composedValue = 0
+                    app.BeforeFrame <- fun () -> composedValue <- published
+
+                    app.FrameCompleted <-
+                        fun timing ->
+                            Expect.isFalse (Monitor.IsEntered gate) "observations run outside the drawing lock"
+
+                            if composedValue = 42 then
+                                Expect.isTrue (device.Contains "42") "output has reached the device"
+                                completed <- timing
+                                written.Set()
+
+                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                    let running = app.RunAsync cancellation.Token
+
+                    try
+                        waitScreen device "0"
+                        app.Post(fun () -> value <- 42)
+
+                        Expect.isTrue
+                            (updated.Wait(TimeSpan.FromSeconds 2.))
+                            "mutation is published without requiring a frame"
+
+                        Expect.equal published 42 "the input snapshot is current"
+                        Expect.isFalse (device.Contains "42") "drawing has not started"
+                        release.Set()
+                        Expect.isTrue (written.Wait(TimeSpan.FromSeconds 2.)) "the completed frame is observed"
+
+                        Expect.isTrue
+                            (completed.StartedAt <= completed.ComposedAt
+                             && completed.ComposedAt <= completed.WrittenAt)
+                            "timestamps preserve stage order"
+
+                        Expect.isGreaterThan completed.OutputCharacters 0 "the observation describes actual output"
+                    finally
+                        release.Set()
+                        app.Stop()
+                        Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
+
+                testCase "before-frame consumes the latest update outside the state gate"
+                <| fun () ->
+                    let device = TestTerminalDevice(24, 3)
+                    let gate = obj ()
+                    let mutable latest, consumed, callbacks = 0, -1, 0
+
+                    let app =
+                        UiApp(
+                            device,
+                            (fun () -> Ui.text (string consumed)),
+                            gate = gate,
+                            frameInterval = TimeSpan.FromMilliseconds 100.
+                        )
+
+                    app.BeforeFrame <-
+                        fun () ->
+                            Expect.isFalse (Monitor.IsEntered gate) "conversion must not hold the shared state gate"
+                            consumed <- Volatile.Read(&latest)
+                            Interlocked.Increment(&callbacks) |> ignore
+
+                    use posted = new ManualResetEventSlim(false)
+                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                    let running = app.RunAsync cancellation.Token
+
+                    try
+                        waitScreen device "0"
+
+                        app.Post(fun () ->
+                            for value in 1..100 do
+                                Volatile.Write(&latest, value)
+                                app.Invalidate()
+
+                            Expect.equal consumed 0 "notifications do not eagerly consume updates"
+                            posted.Set())
+
+                        Expect.isTrue (posted.Wait(TimeSpan.FromSeconds 2.)) "updates reach the UI loop"
+                        waitScreen device "100"
+                        let before = Volatile.Read(&callbacks)
+                        Thread.Sleep 150
+                        Expect.equal (Volatile.Read(&callbacks)) before "idle output does not call the hook"
+                        Expect.equal before 2 "one scheduled frame consumes all pending updates"
+                    finally
+                        app.Stop()
+                        Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
+
+                testCase "frame interval validates bounds and zero remains idle without changes"
+                <| fun () ->
+                    let device = TestTerminalDevice(24, 3)
+
+                    for invalid in [ TimeSpan.FromTicks -1L; TimeSpan.FromSeconds 2. ] do
+                        Expect.throwsT<ArgumentException>
+                            (fun () -> UiApp(device, (fun () -> Ui.text "idle"), frameInterval = invalid) |> ignore)
+                            "invalid interval is rejected"
+
+                    let mutable draws = 0
+                    let mutable label = "idle"
+
+                    let app =
+                        UiApp(
+                            device,
+                            (fun () ->
+                                draws <- draws + 1
+                                Ui.text label),
+                            frameInterval = TimeSpan.Zero
+                        )
+
+                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                    let running = app.RunAsync cancellation.Token
+
+                    try
+                        waitScreen device "idle"
+                        let before = Volatile.Read(&draws)
+                        Thread.Sleep 60
+                        Expect.equal (Volatile.Read(&draws)) before "zero interval does not continuously redraw"
+                        app.Post(fun () -> label <- "updated")
+                        waitScreen device "updated"
+                    finally
+                        app.Stop()
+                        Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "zero interval still stops"
+
+                testCase "pre-run invalidation cannot suppress an update after startup"
                 <| fun () ->
                     let device = TestTerminalDevice(24, 3)
                     let mutable label = "before"
@@ -451,6 +841,103 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
+                testCase "input backpressure stops device reads and cancellation releases admission"
+                <| fun () ->
+                    let inner = TestTerminalDevice(24, 4)
+                    let device = CountingInputDevice(inner)
+                    use entered = new ManualResetEventSlim(false)
+                    use release = new ManualResetEventSlim(false)
+
+                    let view () =
+                        Ui.editor
+                            { Editor = TextEditor()
+                              OnChange = ignore
+                              Prompt = ""
+                              PromptStyle = Style.Default
+                              Placeholder = "ready"
+                              Wrap = true
+                              Multiline = true
+                              MaximumRows = 1 }
+                        |> Ui.key "input"
+                        |> Ui.bind (fun bindings ->
+                            bindings.Text <-
+                                Some(fun _ ->
+                                    entered.Set()
+                                    release.Wait(TimeSpan.FromSeconds 5.) |> ignore
+                                    true))
+
+                    let app = UiApp(device, view)
+                    let running = app.RunAsync CancellationToken.None
+
+                    try
+                        waitScreen inner "ready"
+                        let before = device.Reads
+                        inner.Push(String('q', 8192 * 96))
+                        Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 2.)) "input dispatch begins"
+                        waitUntil "bounded backlog fills" (fun () -> device.Reads >= before + 30)
+                        Thread.Sleep 50
+                        let stoppedAt = device.Reads
+                        Thread.Sleep 50
+                        Expect.equal device.Reads stoppedAt "full admission budget stops further transport reads"
+                        Expect.isLessThanOrEqual stoppedAt (before + 34) "active, queued and pending input stay bounded"
+                        app.Stop()
+                        release.Set()
+
+                        Expect.isTrue
+                            (running.Wait(TimeSpan.FromSeconds 2.))
+                            "shutdown cancels a reader waiting for capacity"
+                    finally
+                        release.Set()
+                        app.Stop()
+                        Expect.isTrue (running.Wait(TimeSpan.FromSeconds 2.)) "loop stops"
+
+                testCase "resize and output completion bypass a long input batch"
+                <| fun () ->
+                    let device = TestTerminalDevice(24, 4)
+                    let mutable handled = 0
+                    use resized = new ManualResetEventSlim(false)
+
+                    let app =
+                        UiApp(
+                            device,
+                            (fun () ->
+                                Ui.text (sprintf "keys=%d" handled)
+                                |> Ui.key "root"
+                                |> Ui.bind (fun bindings ->
+                                    bindings.Bind(
+                                        "Left",
+                                        fun () ->
+                                            Interlocked.Increment(&handled) |> ignore
+                                            Thread.Sleep 1
+                                    ))),
+                            frameInterval = TimeSpan.Zero
+                        )
+
+                    app.FrameCompleted <-
+                        fun _ ->
+                            if app.Size = struct (30, 5) then
+                                resized.Set()
+
+                    let running = app.RunAsync CancellationToken.None
+
+                    try
+                        waitScreen device "keys=0"
+                        device.Push(String.replicate 1024 "\u001b[D")
+                        waitUntil "input starts" (fun () -> Volatile.Read(&handled) >= 8)
+                        device.Resize(30, 5)
+
+                        Expect.isTrue
+                            (resized.Wait(TimeSpan.FromSeconds 1.))
+                            "resize produces a completed frame without draining input"
+
+                        Expect.isLessThan
+                            (Volatile.Read(&handled))
+                            1024
+                            "control notification is not behind the whole input batch"
+                    finally
+                        app.Stop()
+                        Expect.isTrue (running.Wait(TimeSpan.FromSeconds 2.)) "stop bypasses input backlog"
+
                 testCase "terminal frame output does not hold the shared state gate"
                 <| fun () ->
                     let inner = TestTerminalDevice(20, 3)
@@ -475,6 +962,176 @@ let tests =
                         release.Set()
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
+
+                testCase "backpressure coalesces state while input uses the completed layout"
+                <| fun () ->
+                    let inner = TestTerminalDevice(24, 4, colorUpdates = true)
+                    use writing = new ManualResetEventSlim(false)
+                    use release = new ManualResetEventSlim(false)
+                    let device = BlockingFrameDevice(inner, writing, release)
+                    let mutable label = ""
+                    let mutable clicks = 0
+                    let mutable frames = 0
+                    let mutable completions = 0
+
+                    let app =
+                        UiApp(
+                            device,
+                            (fun () ->
+                                Ui.vertical
+                                    [ if label <> "" then
+                                          Ui.text label
+                                      Ui.button "Target" (fun () -> clicks <- clicks + 1) |> Ui.key "target" ]),
+                            frameInterval = TimeSpan.Zero
+                        )
+
+                    app.BeforeFrame <- fun () -> frames <- frames + 1
+                    app.FrameCompleted <- fun _ -> completions <- completions + 1
+                    let running = app.RunAsync CancellationToken.None
+
+                    try
+                        waitUntil "first committed frame" (fun () -> Volatile.Read(&completions) = 1)
+                        app.Post(fun () -> label <- "BLOCK")
+                        Expect.isTrue (writing.Wait(TimeSpan.FromSeconds 2.)) "second frame blocks"
+                        Expect.equal (app.Bounds("target").Value.Y) 0 "unwritten layout is not published"
+                        use updated = new ManualResetEventSlim(false)
+
+                        app.Post(fun () ->
+                            for index in 1..100 do
+                                label <- sprintf "LATEST %03d" index
+                                app.Invalidate()
+
+                            updated.Set())
+
+                        Expect.isTrue (updated.Wait(TimeSpan.FromSeconds 2.)) "posted work proceeds during output"
+                        inner.Push "\u001b[<0;2;1M\u001b[<0;2;1m"
+                        waitUntil "click on the displayed row" (fun () -> Volatile.Read(&clicks) = 1)
+                        Expect.equal (Volatile.Read(&frames)) 2 "dirty states are not composed while output is busy"
+                        Expect.equal (Volatile.Read(&completions)) 1 "blocked output has no completion"
+                        // Control writes and resize must wait for the same writer;
+                        // the earlier completion must not erase the repaint request.
+                        inner.Push "\u001b[?997;1n"
+                        inner.Resize(30, 5)
+                        use resized = new ManualResetEventSlim(false)
+                        app.Post(fun () -> resized.Set())
+                        Expect.isTrue (resized.Wait(TimeSpan.FromSeconds 2.)) "resize does not wait for output"
+                        release.Set()
+                        waitScreen inner "LATEST 100"
+
+                        waitUntil "new layout committed" (fun () ->
+                            app.Bounds("target") |> Option.exists (fun bounds -> bounds.Y = 1))
+
+                        Expect.isFalse (inner.Contains "BLOCK") "diff removes the last successfully written contents"
+                        Expect.isFalse device.Overlapped "control and frame writes never overlap"
+                    finally
+                        app.Stop()
+                        Expect.isTrue (running.Wait(TimeSpan.FromSeconds 2.)) "loop stops"
+
+                    Expect.equal device.WriterThreads 1 "startup, frames, queries and cleanup share one writer"
+                    Expect.isFalse device.StoppedDuringWrite "writer returns before device shutdown"
+
+                testCase "a full repaint request survives completion of an older frame"
+                <| fun () ->
+                    let inner = TestTerminalDevice(24, 4)
+                    use writing = new ManualResetEventSlim(false)
+                    use release = new ManualResetEventSlim(false)
+                    let device = BlockingFrameDevice(inner, writing, release)
+                    let mutable label = "ready"
+                    let completed = Collections.Concurrent.ConcurrentQueue<UiFrameTiming>()
+                    let app = UiApp(device, (fun () -> Ui.text label), frameInterval = TimeSpan.Zero)
+                    app.FrameCompleted <- completed.Enqueue
+                    let running = app.RunAsync CancellationToken.None
+
+                    try
+                        waitUntil "first committed frame" (fun () -> completed.Count = 1)
+                        app.Post(fun () -> label <- "BLOCK")
+                        Expect.isTrue (writing.Wait(TimeSpan.FromSeconds 2.)) "second frame blocks"
+                        use requested = new ManualResetEventSlim(false)
+
+                        app.Post(fun () ->
+                            app.RequestFullRepaint()
+                            requested.Set())
+
+                        Expect.isTrue
+                            (requested.Wait(TimeSpan.FromSeconds 2.))
+                            "repaint request reaches the UI during output"
+
+                        release.Set()
+                        waitUntil "forced repaint completes" (fun () -> completed.Count >= 3)
+
+                        let observations = completed.ToArray()
+
+                        Expect.isGreaterThan
+                            observations[2].OutputCharacters
+                            0
+                            "unchanged cells are written after the reset"
+                    finally
+                        app.Stop()
+                        Expect.isTrue (running.Wait(TimeSpan.FromSeconds 2.)) "loop stops"
+
+                testCase "stop cancels an active frame and permits a clean restart"
+                <| fun () ->
+                    let inner = TestTerminalDevice(24, 4)
+                    use writing = new ManualResetEventSlim(false)
+                    use release = new ManualResetEventSlim(false)
+                    let device = BlockingFrameDevice(inner, writing, release)
+                    let mutable label = "BLOCK"
+                    let mutable completions = 0
+                    let app = UiApp(device, (fun () -> Ui.text label |> Ui.key "label"))
+                    app.FrameCompleted <- fun _ -> completions <- completions + 1
+                    let running = app.RunAsync CancellationToken.None
+                    Expect.isTrue (writing.Wait(TimeSpan.FromSeconds 2.)) "frame blocks"
+                    app.Stop()
+                    Expect.isTrue (running.Wait(TimeSpan.FromSeconds 2.)) "stop interrupts the actual write"
+                    Expect.equal completions 0 "cancelled frame never completes"
+                    Expect.isNone (app.Bounds "label") "cancelled frame has no presented layout"
+                    Expect.isFalse device.StoppedDuringWrite "output ends before terminal shutdown"
+                    Expect.isTrue device.Stopped "device is stopped"
+                    Expect.isFalse (inner.Read(fun screen -> screen.ModeEnabled 1049)) "alternate screen restored"
+                    label <- "restarted"
+                    let again = app.RunAsync CancellationToken.None
+
+                    try
+                        waitScreen inner "restarted"
+                    finally
+                        app.Stop()
+                        Expect.isTrue (again.Wait(TimeSpan.FromSeconds 2.)) "a second run stops cleanly"
+
+                testCase "a partial output failure preserves the committed layout and restores modes"
+                <| fun () ->
+                    let inner = TestTerminalDevice(24, 4)
+                    use writing = new ManualResetEventSlim(false)
+                    use release = new ManualResetEventSlim(false)
+                    let device = BlockingFrameDevice(inner, writing, release, failFrame = true)
+                    let mutable label = "ready"
+                    let mutable completions = 0
+                    let app = UiApp(device, (fun () -> Ui.text label |> Ui.key label))
+                    app.FrameCompleted <- fun _ -> completions <- completions + 1
+                    let running = app.RunAsync CancellationToken.None
+                    waitUntil "first committed frame" (fun () -> Volatile.Read(&completions) = 1)
+                    app.Post(fun () -> label <- "BLOCK")
+                    Expect.isTrue (writing.Wait(TimeSpan.FromSeconds 2.)) "failing frame begins"
+                    release.Set()
+
+                    let error =
+                        try
+                            running.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult()
+                            None
+                        with :? IO.IOException as error ->
+                            Some error
+
+                    Expect.isSome error "write failure propagates"
+                    Expect.equal completions 1 "partial output does not complete a frame"
+                    Expect.isSome (app.Bounds "ready") "previous layout remains committed"
+                    Expect.isNone (app.Bounds "BLOCK") "failed layout is not published"
+
+                    Expect.isFalse
+                        (inner.Read(fun screen -> screen.ModeEnabled 2026))
+                        "partial synchronized update is closed"
+
+                    Expect.isFalse (inner.Read(fun screen -> screen.ModeEnabled 1049)) "alternate screen is restored"
+                    Expect.isTrue device.Stopped "failed output still stops the device"
+                    Expect.isFalse device.StoppedDuringWrite "cleanup follows the failed operation"
 
                 testCase "clicks focus and activate; the wheel never moves focus"
                 <| fun () ->
@@ -756,7 +1413,7 @@ let tests =
                                |> List.map (fun mode -> sprintf "\u001b[?%d%c" mode (if enabled then 'h' else 'l'))
                                |> String.concat "")
 
-                        (device :> ITerminalDevice).Write initial
+                        (device :> ITerminalDevice).Write(initial, CancellationToken.None)
                         let app, running, cancellation = start device (Sample())
                         waitScreen device "Title"
                         finish app running cancellation
@@ -772,7 +1429,7 @@ let tests =
                 testCase "unreported modes use terminal private mode save and restore"
                 <| fun () ->
                     let device = TestTerminalDevice(40, 10, modeReports = false)
-                    (device :> ITerminalDevice).Write "\u001b[?25l\u001b[?1003h\u001b[?2004h"
+                    (device :> ITerminalDevice).Write("\u001b[?25l\u001b[?1003h\u001b[?2004h", CancellationToken.None)
                     let app, running, cancellation = start device (Sample())
                     waitScreen device "Title"
                     finish app running cancellation
@@ -991,6 +1648,75 @@ let tests =
                         device.Push "\u001b[<32;2;1M\u001b[<0;2;1m"
                         waitUntil "drag finish" (fun () -> finishedWidth = 12)
                         Expect.equal movedWidth 12 "movement uses the current bounds"
+                    finally
+                        app.Stop()
+                        Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
+
+                testCase "right drag captures only its button and preserves right click fallback"
+                <| fun () ->
+                    let device = TestTerminalDevice(20, 3)
+                    let mutable starts, moves, finishes, clicks, leftStarts = 0, 0, 0, 0, 0
+                    let mutable enabled = true
+                    let mutable movedWidth = 0
+
+                    let view () =
+                        Ui.canvas
+                            { Draw = fun painter -> painter.Write(0, 0, "target", Style.Default) |> ignore
+                              Measure = fun _ -> 1
+                              Focusable = true }
+                        |> Ui.key "target"
+                        |> Ui.bind (fun bindings ->
+                            bindings.RightClick <- Some(fun _ -> clicks <- clicks + 1)
+
+                            bindings.Drag <-
+                                Some(fun _ ->
+                                    leftStarts <- leftStarts + 1
+                                    None)
+
+                            bindings.RightDrag <-
+                                Some(fun args ->
+                                    Expect.equal args.Button Right "right start receives its button"
+
+                                    if not enabled then
+                                        None
+                                    else
+                                        starts <- starts + 1
+
+                                        Some
+                                            { Move =
+                                                fun args ->
+                                                    moves <- moves + 1
+                                                    movedWidth <- args.Bounds.Width
+                                              Finish = fun _ -> finishes <- finishes + 1 }))
+
+                    let app = UiApp(device, view)
+                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                    let running = app.RunAsync cancellation.Token
+
+                    try
+                        waitScreen device "target"
+                        device.Push "\u001b[<2;1;1M"
+                        waitUntil "right capture" (fun () -> starts = 1)
+                        app.Invalidate()
+                        device.Resize(12, 3)
+
+                        waitUntil "right capture resize" (fun () ->
+                            app.Bounds("target") |> Option.exists (fun b -> b.Width = 12))
+
+                        device.Push "\u001b[<32;2;1M\u001b[<0;2;1m\u001b[<34;18;3M\u001b[<2;18;3m"
+                        waitUntil "right drag finish outside control" (fun () -> finishes = 1)
+                        Expect.equal moves 1 "other button movement is ignored"
+                        Expect.equal movedWidth 12 "captured right drag uses resized bounds"
+                        Expect.equal clicks 0 "drag suppresses right click"
+                        device.Push "\u001b[<2;1;1M\u001b[<2;1;1m"
+                        waitUntil "stationary right click" (fun () -> clicks = 1)
+                        Expect.equal finishes 2 "stationary capture finishes once"
+                        enabled <- false
+                        device.Push "\u001b[<2;1;1M"
+                        waitUntil "declined right drag clicks on press" (fun () -> clicks = 2)
+                        device.Push "\u001b[<2;1;1m\u001b[<0;1;1M"
+                        waitUntil "left drag remains independent" (fun () -> leftStarts = 1)
+                        Expect.equal starts 2 "left press does not start right capture"
                     finally
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"

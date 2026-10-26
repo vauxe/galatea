@@ -83,6 +83,7 @@
     <Compile Include="ClientBottomPaneTests.fs" />
     <Compile Include="ClientControlPanelTests.fs" />
     <Compile Include="ClientBrowserStateTests.fs" />
+    <Compile Include="AvatarTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

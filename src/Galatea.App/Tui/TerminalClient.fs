@@ -49,7 +49,8 @@ module TerminalClient =
     let private configureEditing = TerminalKeys.configureEditing
 
 
-    let internal runWithPreferences
+    let internal runWithAvatar
+        (createAvatar: Galatea.Avatar.AvatarOptions -> (unit -> unit) -> AvatarView)
         (device: ITerminalDevice)
         (attach: UiApp -> unit)
         (copyText: string -> Result<unit, string>)
@@ -80,6 +81,7 @@ module TerminalClient =
             let shells = Dictionary<string, UserShell>()
             let shellTasks = ResizeArray<Task>()
             let gitTasks = ResizeArray<Task>()
+            let mutable publishAvatar: unit -> unit = ignore
             let mutable app: UiApp option = None
             let mutable palette = TerminalTheme.create None
             let mutable stopped = false
@@ -493,6 +495,7 @@ module TerminalClient =
                     if pendingChanged.CurrentCount = 0 then
                         pendingChanged.Release() |> ignore
 
+                    publishAvatar ()
                     invalidate ())
 
             sender <- Some(createSender connection)
@@ -500,6 +503,40 @@ module TerminalClient =
             match preferencesPath with
             | Some path -> act (ClientAction.LoadPreferences(ClientPreferences.load path))
             | None -> ()
+
+            let avatar =
+                state.interaction.preferences.avatar
+                |> Option.bind (fun options ->
+                    try
+                        Some(createAvatar options invalidate)
+                    with error ->
+                        act (ClientAction.Notice("Avatar disabled: " + error.Message))
+                        None)
+
+            use _avatarLifetime =
+                { new IDisposable with
+                    member _.Dispose() =
+                        avatar |> Option.iter (fun value -> (value :> IDisposable).Dispose()) }
+
+            let avatarHeight columns lines =
+                match avatar with
+                | Some value when
+                    not value.Failed
+                    && state.panel.IsNone
+                    && state.workView = ClientWorkView.Conversation
+                    ->
+                    let layout = ClientComposer.layout columns lines state
+                    let conversationRows = TerminalLayout.minimumConversationRows lines layout
+                    AvatarView.Height(columns, lines, conversationRows)
+                | _ -> 0
+
+            publishAvatar <-
+                fun () ->
+                    lock gate (fun () ->
+                        let struct (columns, lines) = device.Size
+
+                        avatar
+                        |> Option.iter (fun value -> value.Publish(columns, avatarHeight columns lines, state)))
 
             let loadConfiguration () = act (ClientAction.QueryConfiguration)
             loadConfiguration ()
@@ -572,6 +609,8 @@ module TerminalClient =
                     let conversation = ClientState.conversation snapshot
                     let editor = currentEditor ()
                     let columns, lines = (let struct (w, h) = device.Size in max 1 w, max 1 h)
+                    let avatarRows = avatarHeight columns lines
+                    let lines = lines - avatarRows
 
                     let editorKey = currentEditorKey ()
                     let setEditor = setEditor editorKey
@@ -598,13 +637,7 @@ module TerminalClient =
                         focus FocusRegion.Composer
 
                     let canOpenSessionsFromComposer () = ClientComposer.canOpenSessions state
-                    let welcoming = ClientComposer.welcoming snapshot
-
-                    let readerKey =
-                        if welcoming then
-                            ReaderKey.Welcome
-                        else
-                            ReaderKey.Conversation snapshot.selected
+                    let readerKey = ReaderKey.Conversation snapshot.selected
 
                     let reader = readerFor readerKey
                     let activeRegion = (focusOrigin snapshot).region
@@ -627,41 +660,38 @@ module TerminalClient =
                     let context id =
                         let reader = readerFor readerKey
 
-                        if welcoming && reader.SelectedText = "" then
-                            openCommands ()
-                        else
-                            let item = conversation.items.TryFind id
+                        let item = conversation.items.TryFind id
 
-                            let text =
-                                if reader.SelectedText <> "" then
-                                    reader.SelectedText
-                                elif item |> Option.exists (fun entry -> entry.kind = ItemKind.Tool) then
-                                    match reader.Entries |> List.tryFind (fun entry -> entry.id = id) with
-                                    | Some entry ->
-                                        let displayed =
-                                            TranscriptState()
-                                                .SetEntries([ { entry with expanded = true } ])
-                                                .BeginSelection({ entryId = id; offset = 0 })
-                                                .ExtendSelection(
-                                                    { entryId = id
-                                                      offset = entry.text.Length }
-                                                )
+                        let text =
+                            if reader.SelectedText <> "" then
+                                reader.SelectedText
+                            elif item |> Option.exists (fun entry -> entry.kind = ItemKind.Tool) then
+                                match reader.Entries |> List.tryFind (fun entry -> entry.id = id) with
+                                | Some entry ->
+                                    let displayed =
+                                        TranscriptState()
+                                            .SetEntries([ { entry with expanded = true } ])
+                                            .BeginSelection({ entryId = id; offset = 0 })
+                                            .ExtendSelection(
+                                                { entryId = id
+                                                  offset = entry.text.Length }
+                                            )
 
-                                        displayed.SelectedText
-                                    | None -> ""
-                                else
-                                    item |> Option.map _.text |> Option.defaultValue ""
+                                    displayed.SelectedText
+                                | None -> ""
+                            else
+                                item |> Option.map _.text |> Option.defaultValue ""
 
-                            (panels ()).SetContext(id, text, reader.SelectedText <> "")
+                        (panels ()).SetContext(id, text, reader.SelectedText <> "")
 
-                            act (
-                                ClientAction.UpdatePanel(
-                                    state.selected,
-                                    TerminalPanelAction.SetCodeBlock reader.CodeBlockAtCursor
-                                )
+                        act (
+                            ClientAction.UpdatePanel(
+                                state.selected,
+                                TerminalPanelAction.SetCodeBlock reader.CodeBlockAtCursor
                             )
+                        )
 
-                            act (ClientAction.OpenPanel PanelKind.Item)
+                        act (ClientAction.OpenPanel PanelKind.Item)
 
                     let button key label action =
                         Ui.button label action
@@ -1141,7 +1171,7 @@ module TerminalClient =
 
                     let contextualActions =
                         [ match reader.FocusedEntryId with
-                          | Some id when not welcoming || reader.SelectedText <> "" ->
+                          | Some id ->
                               let label =
                                   reader.Entries
                                   |> List.tryFind (fun entry -> entry.id = id)
@@ -1597,11 +1627,39 @@ module TerminalClient =
                                        |> Ui.fixedHeight height)) ]
 
                     Ui.layers layers
+                    |> fun content ->
+                        match avatar with
+                        | Some value when avatarRows > 0 ->
+                            let stage =
+                                value.Element avatarRows
+                                |> Ui.bind (fun bindings ->
+                                    for definition in ClientPreferences.actions do
+                                        if definition.scope = KeyScope.Application then
+                                            for chord in
+                                                ClientPreferences.bindingsFor
+                                                    state.interaction.preferences
+                                                    definition.id do
+                                                bindings.Remove(TerminalInput.mapChord chord: string)
+                                                bindings.Remove(chord: string))
+
+                            Ui.vertical [ stage; content |> Ui.fill ]
+                        | _ -> content
                     |> Ui.paint
                         { Style.Default with
                             Background = palette.Background }
                     |> Ui.bind (fun bindings ->
                         TerminalKeys.configureNavigation state.interaction.preferences bindings
+
+                        if avatarRows > 0 then
+                            let reserved =
+                                ClientPreferences.actions
+                                |> List.collect (fun action ->
+                                    ClientPreferences.bindingsFor state.interaction.preferences action.id)
+                                |> List.choose KeyChord.tryParse
+                                |> Set.ofList
+
+                            avatar |> Option.iter (fun value -> value.BindShortcuts(bindings, reserved))
+
                         bindAction bindings KeyActionId.PanelDismiss escape
 
                         bindAction bindings KeyActionId.ComposerInterrupt (fun () ->
@@ -1676,6 +1734,11 @@ module TerminalClient =
                             { TerminalTheme.theme palette with
                                 SimpleSymbols = state.interaction.preferences.simpleSymbols }),
                     gate = gate,
+                    frameInterval =
+                        (match avatar with
+                         | Some value when value.Options.OutputFps = 0. -> TimeSpan.Zero
+                         | Some value -> TimeSpan.FromSeconds(1. / value.Options.OutputFps)
+                         | None -> TimeSpan.FromMilliseconds 16.),
                     interaction = (fun () -> state.interaction.terminal),
                     // Frame preparation and input resolve focus and scroll positions.
                     // That view state is committed directly: it runs no transition,
@@ -1688,6 +1751,18 @@ module TerminalClient =
                                         { state.interaction with
                                             terminal = value } })
                 )
+
+            ui.AfterUpdate <- publishAvatar
+
+            ui.FrameCompleted <- fun timing -> avatar |> Option.iter (fun value -> value.FrameCompleted timing)
+
+            ui.BeforeFrame <-
+                fun () ->
+                    publishAvatar ()
+
+                    lock gate (fun () ->
+                        avatar
+                        |> Option.iter (fun value -> value.BeforeFrame() |> Option.iter (ClientAction.Notice >> act)))
 
             // A control that disappears hands focus to its region, then to the composer.
             ui.Fallback <- fun region targets -> ClientNavigation.fallback state region targets
@@ -1707,7 +1782,13 @@ module TerminalClient =
                 fun target ->
                     target
                     |> Option.iter (fun target ->
-                        ui.Post(fun () -> act (ClientAction.ReadingRegionChanged(FocusRegion.ofKey target.Region))))
+                        // Cancellation can close admission while the current frame resolves focus.
+                        let admitted =
+                            ui.TryPost(fun () ->
+                                act (ClientAction.ReadingRegionChanged(FocusRegion.ofKey target.Region)))
+
+                        if not admitted && not stopped && not lifetime.IsCancellationRequested then
+                            invalidOp "The terminal could not queue a focus change.")
 
             use _resizeSubscription = device.Resized.Subscribe(fun _ -> lock gate reconcile)
             reconcile ()
@@ -1721,7 +1802,9 @@ module TerminalClient =
 
             try
                 focus (focusOrigin state).region
-                do! ui.RunAsync lifetime.Token
+                let uiRun = ui.RunAsync lifetime.Token
+                avatar |> Option.iter (fun value -> value.Start())
+                do! uiRun
             with error ->
                 failure <- Some error
 
@@ -1755,6 +1838,9 @@ module TerminalClient =
             | Some error -> System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(error).Throw()
             | None -> ()
         }
+
+    let internal runWithPreferences device attach copyText preferencesPath workdir selector connection cancellation =
+        runWithAvatar AvatarView.create device attach copyText preferencesPath workdir selector connection cancellation
 
     /// Uses the same view and event loop with an injected terminal device.
     let runWith (device: ITerminalDevice) attach copyText workdir selector connection cancellation =

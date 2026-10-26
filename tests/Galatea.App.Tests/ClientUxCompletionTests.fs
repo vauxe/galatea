@@ -146,8 +146,7 @@ let private withClient check =
                     respond writer "settings" id settings cancellation.Token
                 | request -> failtestf "Expected startup settings query, got %A" request
 
-                presentation.WaitFor("Describe what you want to do.", cancellation.Token)
-                |> waitUnit
+                presentation.WaitFor("Message Galatea", cancellation.Token) |> waitUnit
 
                 presentation.WaitForFocusedRegion("composer", cancellation.Token) |> waitUnit
                 check presentation reader writer peer copies cancellation.Token

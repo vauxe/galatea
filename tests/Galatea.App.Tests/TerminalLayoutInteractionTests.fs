@@ -499,7 +499,7 @@ let tests =
                                 waitFor presentation "/workspace —" cancellation.Token
                                 clickText presentation "/workspace —"
 
-                            waitFor presentation "Describe what you want to do." cancellation.Token
+                            waitFor presentation "Message Galatea" cancellation.Token
                             expectComposerAtBottom 120 40
                             presentation.Push("draft survives")
                             waitFor presentation "draft survives" cancellation.Token

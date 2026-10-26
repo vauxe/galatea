@@ -11,7 +11,48 @@ let tests =
         "cells"
         [ testList
               "unit"
-              [ testCase "width follows grapheme clusters as grapheme-aware terminals draw them"
+              [ testCase "prepared glyphs preserve cell invariants and sanitize controls"
+                <| fun () ->
+                    for invalid in [ ""; "ab"; "\u200B" ] do
+                        Expect.throwsT<System.ArgumentException>
+                            (fun () -> PreparedGlyph.Create invalid |> ignore)
+                            "one visible grapheme is required"
+
+                    for text in [ "a"; "中"; "e\u0301"; "👩‍💻"; "\u001b" ] do
+                        let glyph = PreparedGlyph.Create text
+
+                        for x in -2 .. 5 do
+                            let expected, actual = CellBuffer(5, 1), CellBuffer(5, 1)
+                            expected.Write(1, 0, "中中", Style.Default) |> ignore
+                            actual.Write(1, 0, "中中", Style.Default) |> ignore
+                            expected.Write(x, 0, text, Style.Default) |> ignore
+                            actual.WriteGlyph(x, 0, glyph, Style.Default)
+                            Expect.equal (row actual 0) (row expected 0) "wide overlap and right clipping agree"
+
+                testCase "prepared glyph painting clips both wide halves"
+                <| fun () ->
+                    let buffer = CellBuffer(6, 1)
+
+                    let painter =
+                        Painter(
+                            buffer,
+                            { X = 0; Y = 0; Width = 6; Height = 1 },
+                            { X = 1; Y = 0; Width = 3; Height = 1 }
+                        )
+
+                    buffer.Write(0, 0, "abcdef", Style.Default) |> ignore
+                    let glyph = PreparedGlyph.Create "中"
+                    painter.WriteGlyph(0, 0, glyph, Style.Default)
+                    painter.WriteGlyph(3, 0, glyph, Style.Default)
+                    Expect.equal (buffer.RowText 0) "a c ef" "only the visible halves become spaces"
+                    painter.WriteGlyph(1, 0, glyph, Style.Default)
+
+                    Expect.equal
+                        (row buffer 0)
+                        [ "a", 1; "中", 2; "", 0; " ", 1; "e", 1; "f", 1 ]
+                        "a complete glyph is preserved"
+
+                testCase "width follows grapheme clusters as grapheme-aware terminals draw them"
                 <| fun () ->
                     for text, expected in
                         [ "a", 1
