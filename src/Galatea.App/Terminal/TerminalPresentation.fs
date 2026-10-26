@@ -1,0 +1,117 @@
+namespace Galatea.Terminal
+
+open System
+open System.Diagnostics
+open System.Threading
+open System.Threading.Tasks
+
+/// Monotonic timestamps for one completed UI frame; output completion is not display presentation.
+[<Struct>]
+type UiFrameTiming =
+    { StartedAt: int64
+      ComposedAt: int64
+      WrittenAt: int64
+      OutputCharacters: int }
+
+type internal PreparedTerminalFrame<'Layout> =
+    { Frame: Frame
+      Layout: 'Layout
+      Generation: int64
+      BaselineVersion: int64
+      Text: string
+      StartedAt: int64
+      ComposedAt: int64 }
+
+type private PresentationWrite<'Layout> =
+    { Completion: Task<int64>
+      Frame: PreparedTerminalFrame<'Layout> option }
+
+/// UI-owned output state. Transport completion and displayed metadata stay paired.
+type internal TerminalPresentation<'Layout>() =
+    let mutable generation = 0L
+    let mutable baselineVersion = 0L
+    let mutable displayed: (int64 * Frame * 'Layout) option = None
+    let mutable writing: PresentationWrite<'Layout> option = None
+
+    let requireIdle () =
+        if writing.IsSome then
+            invalidOp "Terminal presentation already has a write in flight."
+
+    let commit frame writtenAt =
+        baselineVersion <- baselineVersion + 1L
+        displayed <- Some(frame.Generation, frame.Frame, frame.Layout)
+
+        { StartedAt = frame.StartedAt
+          ComposedAt = frame.ComposedAt
+          WrittenAt = writtenAt
+          OutputCharacters = frame.Text.Length }
+
+    let submit (writer: TerminalWriter) text frame cancellation notify =
+        requireIdle ()
+        let pending = writer.WriteAsync(text, cancellation)
+        writing <- Some { Completion = pending; Frame = frame }
+
+        pending.ContinueWith(
+            (fun (_: Task<int64>) -> notify ()),
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default
+        )
+        |> ignore
+
+    member _.IsIdle = writing.IsNone
+    member _.Displayed = displayed |> Option.map (fun (_, _, layout) -> layout)
+    member _.Reset() = generation <- generation + 1L
+
+    member _.Prepare(options, frame, layout, startedAt) =
+        requireIdle ()
+
+        let baseline =
+            match displayed with
+            | Some(version, frame, _) when version = generation -> ValueSome frame
+            | _ -> ValueNone
+
+        let text = FrameOutput.render options baseline frame
+
+        { Frame = frame
+          Layout = layout
+          Generation = generation
+          BaselineVersion = baselineVersion
+          Text = text
+          StartedAt = startedAt
+          ComposedAt = Stopwatch.GetTimestamp() }
+
+    member _.SubmitFrame(writer, frame, cancellation, notify) =
+        requireIdle ()
+
+        if frame.BaselineVersion <> baselineVersion then
+            invalidOp "Prepared terminal frame has a stale diff baseline."
+
+        if frame.Text = "" then
+            Some(commit frame (Stopwatch.GetTimestamp()))
+        else
+            submit writer frame.Text (Some frame) cancellation notify
+            None
+
+    member _.SubmitControl(writer, text, cancellation, notify) =
+        submit writer text None cancellation notify
+
+    member _.Poll() =
+        match writing with
+        | Some pending when pending.Completion.IsCompleted ->
+            writing <- None
+            let writtenAt = pending.Completion.GetAwaiter().GetResult()
+            pending.Frame |> Option.map (fun frame -> commit frame writtenAt)
+        | _ -> None
+
+    /// The owner cancels transport first. A failed or abandoned frame never commits.
+    member _.JoinPending() =
+        let pending = writing
+        writing <- None
+
+        pending
+        |> Option.iter (fun operation ->
+            try
+                operation.Completion.GetAwaiter().GetResult() |> ignore
+            with _ ->
+                ())

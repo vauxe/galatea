@@ -35,8 +35,26 @@
     <Compile Include="Terminal/TextEditor.fs" />
     <Compile Include="Terminal/UiElement.fs" />
     <Compile Include="Terminal/UiLayout.fs" />
+    <Compile Include="Terminal/TerminalWriter.fs" />
+    <Compile Include="Terminal/TerminalPresentation.fs" />
+    <Compile Include="Terminal/UiMailbox.fs" />
     <Compile Include="Terminal/UiApp.fs" />
     <Compile Include="Terminal/TerminalDevice.fs" />
+    <Compile Include="Avatar/NativeLibraries.fs" />
+    <Compile Include="Avatar/TextureImage.fs" />
+    <Compile Include="Avatar/Model.fs" />
+    <Compile Include="Avatar/SceneState.fs" />
+    <Compile Include="Avatar/Animator.fs" />
+    <Compile Include="Avatar/Scene.fs" />
+    <Compile Include="Avatar/Camera.fs" />
+    <Compile Include="Avatar/MaterialProfile.fs" />
+    <Compile Include="Avatar/CellFrame.fs" />
+    <Compile Include="Avatar/GpuRaster.fs" />
+    <Compile Include="Avatar/TerminalFrame.fs" />
+    <Compile Include="Avatar/StageRenderer.fs" />
+    <Compile Include="Avatar/FrameCoordinator.fs" />
+    <Compile Include="Avatar/FrameMeasurements.fs" />
+    <Compile Include="Avatar/AvatarOptions.fs" />
     <Compile Include="Tui/UserShell.fs" />
     <Compile Include="Tui/TerminalInput.fs" />
     <Compile Include="Tui/ClientPreferences.fs" />
@@ -68,6 +86,7 @@
     <Compile Include="Tui/TerminalPanels.fs" />
     <Compile Include="Tui/ClientPresentation.fs" />
     <Compile Include="Tui/ClientTransition.fs" />
+    <Compile Include="Tui/AvatarView.fs" />
     <Compile Include="Tui/TerminalClient.fs" />
     <Compile Include="Failures.fs" />
     <Compile Include="ResourceCleanup.fs" />
@@ -143,10 +162,17 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="Avatar/Assets/**/*" Link="avatar/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="Avatar/Native/vendor/directx-headers/LICENSE" Link="avatar/licenses/DirectX-Headers-LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../../artifacts/avatar-native/gpu/*.so;../../artifacts/avatar-native/gpu/*.dll;../../artifacts/avatar-native/gpu/*.dylib" Link="avatar/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- pure-managed zstd (no native deps): compresses the ChatGPT-subscription request body the backend accepts -->
     <PackageReference Include="ZstdSharp.Port" />
     <PackageReference Include="YamlDotNet" />
     <PackageReference Include="Markdig" />
+    <PackageReference Include="StbImageSharp" />
     <PackageReference Include="Wcwidth" />
   </ItemGroup>
 

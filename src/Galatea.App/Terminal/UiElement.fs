@@ -162,6 +162,9 @@ type Bindings(focus: IFocusControl, ?bounds: Rect) =
     /// Start a left-button drag; None declines it.
     member val Drag: (MouseArgs -> DragSession option) option = None with get, set
 
+    /// Opt into right-button capture. None preserves immediate RightClick behavior.
+    member val RightDrag: (MouseArgs -> DragSession option) option = None with get, set
+
 /// A run of text in one style.
 type Span = { Text: string; Style: Style }
 
@@ -219,6 +222,16 @@ type Painter(buffer: CellBuffer, bounds: Rect, clip: Rect) =
 
         if visible.Contains(x, y) && (cell.Width < 2 || x + 1 < visible.Right) then
             buffer.Write(x, y, cell.Text, cell.Style, visible.Right, visible.X) |> ignore
+
+    /// Draw a validated glyph; replace a clipped wide half with a space.
+    member _.WriteGlyph(column: int, row: int, glyph: PreparedGlyph, style: Style) =
+        let x, y = bounds.X + column, bounds.Y + row
+
+        if y >= visible.Y && y < visible.Bottom then
+            if x >= visible.X && x + glyph.Width <= visible.Right then
+                buffer.WriteGlyph(x, y, glyph, style)
+            elif x < visible.Right && x + glyph.Width > visible.X then
+                buffer.Fill(max x visible.X, y, min (x + glyph.Width) visible.Right - max x visible.X, 1, style)
 
     /// A painter for a region inside this one, in this painter's coordinates.
     member _.Region(column: int, row: int, columns: int, rows: int) =

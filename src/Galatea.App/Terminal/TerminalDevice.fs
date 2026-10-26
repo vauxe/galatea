@@ -6,6 +6,7 @@ open System.Runtime.InteropServices
 open System.Text
 open System.Threading
 open System.Threading.Tasks
+open Microsoft.Win32.SafeHandles
 
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type internal WindowSize =
@@ -37,7 +38,16 @@ module internal Libc =
     extern nativeint read(int descriptor, byte[] buffer, unativeint count)
 
     [<DllImport("libc", SetLastError = true)>]
-    extern nativeint write(int descriptor, byte[] buffer, unativeint count)
+    extern nativeint write(int descriptor, nativeint buffer, unativeint count)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int ttyname_r(int descriptor, byte[] buffer, unativeint count)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int ``open``(string path, int flags)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int close(int descriptor)
 
     [<DllImport("libc", SetLastError = true)>]
     extern int poll([<In; Out>] PollDescriptor[] descriptors, unativeint count, int timeout)
@@ -51,6 +61,7 @@ module internal Libc =
 type UnixTerminalDevice() =
     let input = 0
     let output = 1
+    let mutable writer = -1
     let resized = Event<unit>()
     let original = Array.zeroCreate<byte> 256
     let mutable raw = false
@@ -102,6 +113,29 @@ type UnixTerminalDevice() =
 
                     raw <- true
 
+                if writer < 0 then
+                    let path = Array.zeroCreate<byte> 1024
+
+                    if Libc.ttyname_r (output, path, unativeint path.Length) <> 0 then
+                        raise (IOException "Cannot resolve the output terminal.")
+
+                    let length = Array.IndexOf(path, 0uy)
+                    // A separate open description avoids changing stdout flags
+                    // shared with the parent shell. O_WRONLY | O_NONBLOCK |
+                    // O_NOCTTY | O_CLOEXEC use the host's constants.
+                    let flags =
+                        if OperatingSystem.IsMacOS() then
+                            0x1 ||| 0x4 ||| 0x20000 ||| 0x1000000
+                        elif OperatingSystem.IsFreeBSD() then
+                            0x1 ||| 0x4 ||| 0x8000 ||| 0x100000
+                        else
+                            0x1 ||| 0x800 ||| 0x100 ||| 0x80000
+
+                    writer <- Libc.``open`` (Encoding.UTF8.GetString(path, 0, length), flags)
+
+                    if writer < 0 then
+                        raise (IOException "Cannot open cancellable terminal output.")
+
                 if registration.IsNone then
                     registration <-
                         Some(PosixSignalRegistration.Create(PosixSignal.SIGWINCH, fun _ -> resized.Trigger())))
@@ -111,7 +145,11 @@ type UnixTerminalDevice() =
 
             lock gate (fun () ->
                 registration |> Option.iter _.Dispose()
-                registration <- None)
+                registration <- None
+
+                if writer >= 0 then
+                    Libc.close writer |> ignore
+                    writer <- -1)
 
         member _.Read(cancellation) =
             Task.Run<byte array>(
@@ -142,28 +180,60 @@ type UnixTerminalDevice() =
                 cancellation
             )
 
-        member _.Write(text: string) =
+        member _.Write(text: string, cancellation) =
+            if writer < 0 then
+                invalidOp "Terminal output is not started."
+
             let bytes = Encoding.UTF8.GetBytes text
+            let pinned = GCHandle.Alloc(bytes, GCHandleType.Pinned)
+            let descriptors = [| PollDescriptor(Descriptor = writer, Events = 4s) |]
             let mutable offset = 0
 
-            while offset < bytes.Length do
-                let chunk =
-                    if offset = 0 then
-                        bytes
+            try
+                while offset < bytes.Length do
+                    cancellation.ThrowIfCancellationRequested()
+
+                    let written =
+                        Libc.write (
+                            writer,
+                            pinned.AddrOfPinnedObject() + nativeint offset,
+                            unativeint (bytes.Length - offset)
+                        )
+
+                    if written > 0n then
+                        offset <- offset + int written
                     else
-                        Array.sub bytes offset (bytes.Length - offset)
+                        let error = Marshal.GetLastPInvokeError()
 
-                let written = Libc.write (output, chunk, unativeint chunk.Length)
+                        if written < 0n && error = 4 then
+                            ()
+                        elif written < 0n && (error = 11 || error = 35) then
+                            descriptors[0].Returned <- 0s
+                            let ready = Libc.poll (descriptors, 1un, 25)
 
-                if written > 0n then
-                    offset <- offset + int written
-                elif Marshal.GetLastPInvokeError() <> 4 && Marshal.GetLastPInvokeError() <> 11 then
-                    raise (IOException "Cannot write to the terminal.")
+                            if ready < 0 && Marshal.GetLastPInvokeError() <> 4 then
+                                raise (IOException "Cannot wait for terminal output.")
+                        else
+                            raise (IOException $"Cannot write to the terminal (errno %d{error}).")
+            finally
+                pinned.Free()
 
         [<CLIEvent>]
         member _.Resized = resized.Publish
 
 module internal Kernel32 =
+    [<DllImport("kernel32", SetLastError = true)>]
+    extern SafeWaitHandle OpenThread(uint32 access, bool inheritHandle, uint32 threadId)
+
+    [<DllImport("kernel32")>]
+    extern uint32 GetCurrentThreadId()
+
+    [<DllImport("kernel32", SetLastError = true)>]
+    extern bool CancelSynchronousIo(SafeWaitHandle thread)
+
+    [<DllImport("kernel32", SetLastError = true)>]
+    extern bool WriteFile(nativeint handle, nativeint buffer, uint32 count, uint32& written, nativeint overlapped)
+
     [<DllImport("kernel32", SetLastError = true)>]
     extern nativeint GetStdHandle(int handle)
 
@@ -205,7 +275,6 @@ type WindowsTerminalDevice() =
     let mutable started = false
     let mutable lastSize = struct (0, 0)
     let buffer = Array.zeroCreate<byte> 8192
-    let stream = lazy (Console.OpenStandardOutput())
 
     let size () =
         try
@@ -284,10 +353,54 @@ type WindowsTerminalDevice() =
                 cancellation
             )
 
-        member _.Write(text: string) =
+        member _.Write(text: string, cancellation) =
+            use thread = Kernel32.OpenThread(1u, false, Kernel32.GetCurrentThreadId())
+
+            if thread.IsInvalid then
+                raise (IOException "Cannot open the terminal writer thread.")
+            // Retry cancellation across the gap between checking the token and
+            // entering WriteFile. Stop callbacks before this thread can write again.
+            use timer =
+                new Timer(
+                    (fun _ -> Kernel32.CancelSynchronousIo thread |> ignore),
+                    null,
+                    Timeout.Infinite,
+                    Timeout.Infinite
+                )
+
+            let registration = cancellation.Register(fun () -> timer.Change(0, 10) |> ignore)
             let bytes = Encoding.UTF8.GetBytes text
-            stream.Value.Write(bytes, 0, bytes.Length)
-            stream.Value.Flush()
+            let pinned = GCHandle.Alloc(bytes, GCHandleType.Pinned)
+            let mutable offset = 0
+
+            try
+                while offset < bytes.Length do
+                    cancellation.ThrowIfCancellationRequested()
+                    let mutable written = 0u
+
+                    if
+                        not (
+                            Kernel32.WriteFile(
+                                output,
+                                pinned.AddrOfPinnedObject() + nativeint offset,
+                                uint32 (bytes.Length - offset),
+                                &written,
+                                0n
+                            )
+                        )
+                    then
+                        let error = Marshal.GetLastPInvokeError()
+                        cancellation.ThrowIfCancellationRequested()
+                        raise (IOException $"Cannot write to the Windows console (error %d{error}).")
+
+                    if written = 0u then
+                        raise (IOException "Windows console output made no progress.")
+
+                    offset <- offset + int written
+            finally
+                registration.Dispose()
+                timer.DisposeAsync().AsTask().GetAwaiter().GetResult()
+                pinned.Free()
 
         [<CLIEvent>]
         member _.Resized = resized.Publish

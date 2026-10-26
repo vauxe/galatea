@@ -88,3 +88,6 @@ module TerminalLayout =
           reader = reader
           pickerWidth = max 1 (min 72 columns)
           pickerRows = max 1 (min 18 workRows) }
+
+    /// Keep normal composer decoration and four reading rows when sharing the terminal.
+    let minimumConversationRows rows (layout: TerminalLayout) = max 12 (rows - layout.workRows + 4)

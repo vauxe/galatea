@@ -6,6 +6,7 @@ open System.Diagnostics
 open System.IO
 open System.Text
 open System.Text.Json
+open Galatea.Avatar
 open System.Threading
 
 [<RequireQualifiedAccess>]
@@ -106,6 +107,7 @@ type ClientAppearance =
 type ClientPreferences =
     { statusFields: StatusFieldKind list
       mouseAutoCopy: bool
+      avatar: AvatarOptions option
       appearance: ClientAppearance
       colorEnabled: bool
       simpleSymbols: bool
@@ -242,6 +244,7 @@ module ClientPreferences =
     let defaults =
         { statusFields = [ StatusFieldKind.Model; StatusFieldKind.Reasoning; StatusFieldKind.Context ]
           mouseAutoCopy = true
+          avatar = None
           appearance = Auto
           colorEnabled = true
           simpleSymbols = false
@@ -332,6 +335,8 @@ module ClientPreferences =
 
     let validate preferences =
         try
+            preferences.avatar |> Option.iter (AvatarOptions.validate >> ignore)
+
             if
                 preferences.statusFields.Length
                 <> (preferences.statusFields |> List.distinct |> List.length)
@@ -452,6 +457,7 @@ module ClientPreferences =
                                 [ "status_fields"
                                   "reasoning_collapsed"
                                   "mouse_auto_copy"
+                                  "avatar"
                                   "appearance"
                                   "color_enabled"
                                   "simple_symbols"
@@ -516,6 +522,7 @@ module ClientPreferences =
                     field "mouse_auto_copy"
                     |> Option.map _.GetBoolean()
                     |> Option.defaultValue defaults.mouseAutoCopy
+                  avatar = field "avatar" |> Option.bind AvatarOptions.parse
                   appearance =
                     field "appearance"
                     |> Option.map parseAppearance
@@ -559,6 +566,7 @@ module ClientPreferences =
                 JsonSerializer.SerializeToUtf8Bytes
                     {| status_fields = preferences.statusFields |> List.map _.key
                        mouse_auto_copy = preferences.mouseAutoCopy
+                       avatar = AvatarOptions.toJson preferences.avatar
                        appearance = appearanceName preferences.appearance
                        color_enabled = preferences.colorEnabled
                        simple_symbols = preferences.simpleSymbols

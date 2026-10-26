@@ -137,8 +137,8 @@ let tests =
                                     secondConnection
                                     cancellation.Token
 
-                            first.WaitFor("Describe what you want to do.", cancellation.Token).GetAwaiter().GetResult()
-                            second.WaitFor("Describe what you want to do.", cancellation.Token).GetAwaiter().GetResult()
+                            first.WaitFor("Message Galatea", cancellation.Token).GetAwaiter().GetResult()
+                            second.WaitFor("Message Galatea", cancellation.Token).GetAwaiter().GetResult()
                             first.Push("alpha-private-draft")
                             second.Push("beta-private-draft")
                             first.WaitFor("alpha-private-draft", cancellation.Token).GetAwaiter().GetResult()
@@ -302,7 +302,7 @@ let tests =
                                     cancellation.Token
 
                             try
-                                waitFor presentation "Describe what you want to do." cancellation.Token
+                                waitFor presentation "Message Galatea" cancellation.Token
                                 presentation.Push("uncertain-payload\r")
                                 let original = readMessage firstReader firstWriter cancellation.Token
                                 Expect.equal original.text "uncertain-payload" "first peer receives the submitted text"

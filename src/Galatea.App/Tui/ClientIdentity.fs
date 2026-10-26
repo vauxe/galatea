@@ -213,7 +213,6 @@ type ReaderSlot =
 
 [<RequireQualifiedAccess>]
 type ReaderKey =
-    | Welcome
     | Conversation of conversation: string
     | Panel of conversation: string * panel: PanelKind * slot: ReaderSlot option
 

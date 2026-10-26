@@ -4,7 +4,6 @@ open System
 open System.Collections.Generic
 open System.Diagnostics
 open System.Threading
-open System.Threading.Channels
 open System.Threading.Tasks
 
 /// The byte stream and window of one terminal. Implementations put input in
@@ -14,9 +13,11 @@ type ITerminalDevice =
     abstract Size: struct (int * int)
     abstract Start: unit -> unit
     abstract Stop: unit -> unit
-    /// Wait for input; an empty array means input has ended.
+    /// Read at most 8192 bytes; an empty array means input has ended.
     abstract Read: CancellationToken -> Task<byte array>
-    abstract Write: string -> unit
+    /// Write all bytes or fail. Cancellation must interrupt transport backpressure.
+    /// Calls are serialized; Stop runs only after the last write has returned.
+    abstract Write: text: string * cancellation: CancellationToken -> unit
 
     [<CLIEvent>]
     abstract Resized: IEvent<unit>
@@ -83,15 +84,26 @@ module TerminalCapabilities =
           Hyperlinks = term <> "linux" && term <> "dumb" && program <> "Apple_Terminal"
           StyledUnderlines = modern && not multiplexed }
 
-type private Message =
-    | Input of InputEvent list
-    | Resize
-    | Invalidate
-    | Run of (unit -> unit)
-    | Finish
+type private PresentedLayout =
+    { Root: Arranged
+      Targets: FocusTarget list
+      View: UiViewState }
+
+[<RequireQualifiedAccess>]
+type private UiRunPhase =
+    | Starting
+    | Running
+    | Stopping
+
+type private UiRun =
+    { Inbox: UiMailbox
+      Cancellation: CancellationTokenSource
+      mutable Phase: UiRunPhase
+      mutable CancellationCompletion: Task }
 
 type private PointerCapture =
-    { Drag: DragSession
+    { Button: MouseButton
+      Drag: DragSession
       DragOwner: Arranged
       Click: (MouseArgs * (MouseArgs -> unit) * Arranged) option }
 
@@ -110,8 +122,15 @@ type UiApp
         ?environment: string -> string option,
         ?gate: obj,
         ?interaction: unit -> UiInteractionState,
-        ?onInteractionChange: UiInteractionState -> unit
+        ?onInteractionChange: UiInteractionState -> unit,
+        ?frameInterval: TimeSpan
     ) =
+    let frameInterval = defaultArg frameInterval (TimeSpan.FromMilliseconds 16.)
+
+    do
+        if frameInterval < TimeSpan.Zero || frameInterval > TimeSpan.FromSeconds 1. then
+            invalidArg "frameInterval" "Frame interval must be between zero and one second."
+
     let themeFor = defaultArg themeFor (fun _ -> Theme.Plain)
     let gate = defaultArg gate (obj ())
 
@@ -121,6 +140,9 @@ type UiApp
     let mutable focusChanged: FocusTarget option -> unit = ignore
     let mutable reportedFocus: FocusTarget option = None
     let mutable preparedFocus = ""
+    let mutable afterUpdate: unit -> unit = ignore
+    let mutable frameCompleted: UiFrameTiming -> unit = ignore
+    let mutable beforeFrame: unit -> unit = ignore
     let mutable layoutPrepared: (string -> Rect option) -> unit = ignore
     let mutable localInteraction = UiInteractionState.Empty
     let interaction = defaultArg interaction (fun () -> localInteraction)
@@ -141,35 +163,72 @@ type UiApp
         | None, (:? ITerminalEnvironment as described) -> described.Variable
         | None, _ -> fun (name: string) -> Environment.GetEnvironmentVariable name |> Option.ofObj
 
-    let messageGate = obj ()
-    let mutable messages = Channel.CreateUnbounded<Message>()
+    let lifecycleGate = obj ()
+    let mutable currentRun: UiRun option = None
+
+    let acquireRun (cancellation: CancellationToken) =
+        lock lifecycleGate (fun () ->
+            if currentRun.IsSome then
+                invalidOp "The terminal already has a starting, running, or stopping run."
+
+            cancellation.ThrowIfCancellationRequested()
+
+            let run =
+                { Inbox = new UiMailbox()
+                  Cancellation = new CancellationTokenSource()
+                  Phase = UiRunPhase.Starting
+                  CancellationCompletion = Task.CompletedTask }
+
+            currentRun <- Some run
+            run)
+
+    let requestStop run =
+        lock lifecycleGate (fun () ->
+            match currentRun with
+            | Some active when obj.ReferenceEquals(active, run) && run.Phase <> UiRunPhase.Stopping ->
+                run.Phase <- UiRunPhase.Stopping
+                // The token changes synchronously; callbacks execute outside this lock.
+                run.CancellationCompletion <- run.Cancellation.CancelAsync()
+            | _ -> ())
+
+    let activateRun run =
+        lock lifecycleGate (fun () ->
+            run.Cancellation.Token.ThrowIfCancellationRequested()
+            run.Phase <- UiRunPhase.Running)
+
+    let releaseRun run =
+        requestStop run
+
+        try
+            run.CancellationCompletion.GetAwaiter().GetResult()
+        finally
+            lock lifecycleGate (fun () ->
+                try
+                    (run.Inbox :> IDisposable).Dispose()
+                    run.Cancellation.Dispose()
+                finally
+                    currentRun <- None)
+
     let mutable theme = Theme.Plain
     let mutable capabilities: TerminalCapabilities option = None
     let mutable focusRequest: (FocusTarget list -> FocusTarget option) option = None
     let mutable arranged: Arranged option = None
     // Pointer coordinates describe the frame the user could see, even when
     // earlier queued input has prepared a newer, unpainted keyboard view.
-    let mutable presented: Arranged option = None
-    let mutable presentedTargets: FocusTarget list = []
-    let mutable presentedView = UiViewState.Empty
+    let presentation = TerminalPresentation<PresentedLayout>()
     let mutable pointerView: UiViewState option = None
 
     let inputView () =
         pointerView |> Option.defaultWith (fun () -> (interaction ()).View)
 
     let mutable targets: FocusTarget list = []
-    let mutable previous: Frame voption = ValueNone
+    let mutable queryColors = false
+    let mutable enableColorUpdates = false
     let mutable pointerCapture: PointerCapture option = None
     let mutable lastPress = struct (0L, -1, -1, 0)
     let mutable pushedKeyboard = false
     let mutable managesColorUpdates = false
-    let mutable running = false
-    let mutable stopRequested = 0
-    let mutable invalidated = 0
     let bindings = Dictionary<Arranged, Bindings>(HashIdentity.Reference)
-
-    let post message =
-        lock messageGate (fun () -> messages.Writer.TryWrite message |> ignore)
 
     // Probe before changing any mode. Unknown modes also use xterm's private
     // save/restore extension; on terminals supporting neither, cleanup uses
@@ -654,46 +713,43 @@ type UiApp
             root, width, height)
 
     let render () =
-        let output =
-            lock gate (fun () ->
-                let root, width, height = prepare ()
-                let buffer = CellBuffer(width, height)
+        let startedAt = Stopwatch.GetTimestamp()
+        beforeFrame ()
 
-                let focusPath = HashSet<Arranged>(HashIdentity.Reference)
+        lock gate (fun () ->
+            let root, width, height = prepare ()
+            let buffer = CellBuffer(width, height)
 
-                UiLayout.path (interaction ()).FocusedKey root
-                |> Option.iter (List.iter (focusPath.Add >> ignore))
+            let focusPath = HashSet<Arranged>(HashIdentity.Reference)
 
-                let cursor =
-                    UiDraw.draw
-                        theme
-                        (interaction ()).View
-                        (interaction ()).FocusedKey
-                        focusPath
-                        (interaction ()).Hover
-                        theme.Text
-                        buffer
-                        root
+            UiLayout.path (interaction ()).FocusedKey root
+            |> Option.iter (List.iter (focusPath.Add >> ignore))
 
-                let frame = { Cells = buffer; Cursor = cursor }
+            let cursor =
+                UiDraw.draw
+                    theme
+                    (interaction ()).View
+                    (interaction ()).FocusedKey
+                    focusPath
+                    (interaction ()).Hover
+                    theme.Text
+                    buffer
+                    root
 
-                let options =
-                    capabilities
-                    |> Option.map _.Output
-                    |> Option.defaultValue OutputOptions.Conservative
+            let frame = { Cells = buffer; Cursor = cursor }
 
-                let output = FrameOutput.render options previous frame
+            let options =
+                capabilities
+                |> Option.map _.Output
+                |> Option.defaultValue OutputOptions.Conservative
 
-                previous <- ValueSome frame
-                presented <- Some root
-                presentedTargets <- UiLayout.focusables (scopeOf root) ""
-                presentedView <- (interaction ()).View
-                arranged <- Some root
-                bindings.Clear()
-                output)
+            let layout =
+                { Root = root
+                  Targets = UiLayout.focusables (scopeOf root) ""
+                  View = (interaction ()).View }
 
-        if output <> "" then
-            device.Write output
+            bindings.Clear()
+            presentation.Prepare(options, frame, layout, startedAt))
 
     let mouseArgs (event: MouseEvent) (node: Arranged) clicks =
         { Column = event.Column
@@ -806,9 +862,11 @@ type UiApp
         |> Option.iter (fun handler -> handler text |> ignore)
 
     let mouseEvent (event: MouseEvent) =
-        match presented with
+        match presentation.Displayed with
         | None -> ()
-        | Some root ->
+        | Some displayed ->
+            let root = displayed.Root
+
             match event.Action, event.Button with
             | Move, _ ->
                 updateInteraction (fun state ->
@@ -820,7 +878,7 @@ type UiApp
                         Hover = ValueSome(struct (event.Column, event.Row)) })
 
                 match pointerCapture with
-                | Some capture ->
+                | Some capture when event.Button = capture.Button || event.Button = NoButton ->
                     let current, _, _ = prepare ()
 
                     match activeOwner current capture.DragOwner with
@@ -833,8 +891,11 @@ type UiApp
 
                         capture.Drag.Move(mouseArgs event currentOwner 1)
                     | None -> pointerCapture <- None
-                | None -> ()
-            | Release, (Left | NoButton) ->
+                | _ -> ()
+            | Release, button when
+                pointerCapture
+                |> Option.exists (fun capture -> button = capture.Button || button = NoButton)
+                ->
                 let current, _, _ = prepare ()
                 let capture = pointerCapture
                 pointerCapture <- None
@@ -902,7 +963,8 @@ type UiApp
                     deepest
                     |> List.tryFind (fun node -> UiLayout.isFocusable node.Element)
                     |> Option.filter (fun node ->
-                        presentedTargets |> List.exists (fun target -> target.Key = node.Element.Key))
+                        (presentation.Displayed |> Option.map _.Targets |> Option.defaultValue [])
+                        |> List.exists (fun target -> target.Key = node.Element.Key))
                     |> Option.iter (fun node ->
                         updateInteraction (fun state ->
                             { state with
@@ -935,22 +997,43 @@ type UiApp
                         | Some(session, owner), Some(handler, node) ->
                             pointerCapture <-
                                 Some
-                                    { Drag = session
+                                    { Button = Left
+                                      Drag = session
                                       DragOwner = owner
                                       Click = Some(mouseArgs event node clicks, handler, node) }
                         | Some(session, owner), None ->
                             pointerCapture <-
                                 Some
-                                    { Drag = session
+                                    { Button = Left
+                                      Drag = session
                                       DragOwner = owner
                                       Click = None }
                         | None, Some(handler, node) -> handler (mouseArgs event node clicks)
                         | None, None -> ()
                 | _, Right ->
-                    deepest
-                    |> List.tryPick (fun node ->
-                        (bindingsFor node).RightClick |> Option.map (fun handler -> handler, node))
-                    |> Option.iter (fun (handler, node) -> handler (mouseArgs event node 1))
+                    let drag =
+                        deepest
+                        |> List.tryPick (fun node ->
+                            (bindingsFor node).RightDrag
+                            |> Option.bind (fun start -> start (mouseArgs event node 1))
+                            |> Option.map (fun session -> session, node))
+
+                    let click =
+                        deepest
+                        |> List.tryPick (fun node ->
+                            (bindingsFor node).RightClick |> Option.map (fun handler -> handler, node))
+
+                    match drag with
+                    | Some(session, owner) ->
+                        pointerCapture <-
+                            Some
+                                { Button = Right
+                                  Drag = session
+                                  DragOwner = owner
+                                  Click =
+                                    click
+                                    |> Option.map (fun (handler, node) -> mouseArgs event node 1, handler, node) }
+                    | None -> click |> Option.iter (fun (handler, node) -> handler (mouseArgs event node 1))
                 | _ -> ()
 
     let applyReply (current: TerminalCapabilities) reply =
@@ -984,7 +1067,12 @@ type UiApp
                 prepare () |> ignore
                 pasteEvent text
             | MouseInput mouse ->
-                pointerView <- Some presentedView
+                pointerView <-
+                    Some(
+                        presentation.Displayed
+                        |> Option.map _.View
+                        |> Option.defaultValue UiViewState.Empty
+                    )
 
                 try
                     mouseEvent mouse
@@ -997,13 +1085,13 @@ type UiApp
                     |> Option.exists (fun setting -> setting = 1 || setting = 2 || setting = 3)
 
                 if active then
-                    device.Write colorQueries
+                    queryColors <- true
             | Reply(ModeReport(2031, setting) as reply) ->
                 capabilities <- capabilities |> Option.map (fun current -> applyReply current reply)
 
                 if setting = 2 && not managesColorUpdates then
                     managesColorUpdates <- true
-                    device.Write "\u001b[?2031h"
+                    enableColorUpdates <- true
             | Reply((ColorReport(-1, _, _, _) | ColorReport(-2, _, _, _)) as reply) ->
                 match capabilities with
                 | Some current ->
@@ -1012,7 +1100,7 @@ type UiApp
                     if updated <> current then
                         capabilities <- Some updated
                         theme <- themeFor updated
-                        previous <- ValueNone
+                        presentation.Reset()
                 | None -> ()
             | FocusChange _
             | Reply _ -> ())
@@ -1024,6 +1112,18 @@ type UiApp
             environment name |> Option.defaultValue ""
 
         not (value "TERM_PROGRAM" = "vscode" && value "WSL_DISTRO_NAME" <> "")
+
+    /// Runs after each input batch, posted action, or resize, outside the state gate.
+    member _.AfterUpdate
+        with set (callback: unit -> unit) = afterUpdate <- callback
+
+    /// Runs after successful frame output, outside the state gate.
+    member _.FrameCompleted
+        with set (callback: UiFrameTiming -> unit) = frameCompleted <- callback
+
+    /// Runs on the UI loop immediately before a scheduled frame, outside the state gate.
+    member _.BeforeFrame
+        with set (callback: unit -> unit) = beforeFrame <- callback
 
     /// Publish derived layout preparation after bounds are available, before drawing.
     member _.LayoutPrepared
@@ -1038,23 +1138,32 @@ type UiApp
     member this.RefreshTheme() =
         lock gate (fun () ->
             theme <- themeFor (capabilities |> Option.defaultValue TerminalCapabilities.Unknown)
-            previous <- ValueNone)
+            presentation.Reset())
 
         this.Invalidate()
 
     /// Request a frame from any thread.
     member _.Invalidate() =
-        lock messageGate (fun () ->
-            if Interlocked.Exchange(&invalidated, 1) = 0 then
-                messages.Writer.TryWrite Invalidate |> ignore)
+        lock lifecycleGate (fun () ->
+            match currentRun with
+            | Some run when run.Phase <> UiRunPhase.Stopping -> run.Inbox.Signal UiSignal.Invalidate
+            | _ -> ())
 
-    /// Run an action on the loop, from any thread.
-    member _.Post(action: unit -> unit) = post (Run action)
+    /// Admit work only while starting or running; return false when stopped, stopping, or full.
+    member _.TryPost(action: unit -> unit) =
+        lock lifecycleGate (fun () ->
+            match currentRun with
+            | Some run when run.Phase <> UiRunPhase.Stopping -> run.Inbox.TryPost action
+            | _ -> false)
 
-    /// End `RunAsync` after the current message.
+    /// Run an action on the loop. Reject overflow explicitly; never block the UI thread.
+    member this.Post(action: unit -> unit) =
+        if not (this.TryPost action) then
+            invalidOp "The terminal is not accepting actions, or its action queue is full."
+
+    /// Cancel I/O and end the loop without waiting for input queue capacity.
     member _.Stop() =
-        Interlocked.Exchange(&stopRequested, 1) |> ignore
-        post Finish
+        lock lifecycleGate (fun () -> currentRun |> Option.iter requestStop)
 
     member _.Capabilities =
         capabilities |> Option.defaultValue TerminalCapabilities.Unknown
@@ -1124,272 +1233,372 @@ type UiApp
 
     /// The bounds of any element with a key in the last frame.
     member _.Bounds(key: string) =
-        presented
-        |> Option.bind (UiLayout.tryFind (fun node -> node.Element.Key = key))
+        presentation.Displayed
+        |> Option.bind (fun displayed -> UiLayout.tryFind (fun node -> node.Element.Key = key) displayed.Root)
         |> Option.map _.Bounds
 
     member _.FocusNext() = move 1
     member _.FocusPrevious() = move -1
-    member _.Running = running
+
+    /// True after startup completes and before stopping begins.
+    member _.Running =
+        lock lifecycleGate (fun () -> currentRun |> Option.exists (fun run -> run.Phase = UiRunPhase.Running))
 
     /// Draw every cell again on the next frame.
     member this.RequestFullRepaint() =
-        previous <- ValueNone
+        presentation.Reset()
         this.Invalidate()
 
     member this.RunAsync(cancellation: CancellationToken) : Task =
         task {
-            Interlocked.Exchange(&stopRequested, 0) |> ignore
-
-            // The first frame uses current state, so an invalidation queued before
-            // this run is already covered. Keep channel replacement and its flag
-            // reset atomic with requests from other threads.
-            lock messageGate (fun () ->
-                messages <- Channel.CreateUnbounded<Message>(UnboundedChannelOptions(SingleReader = true))
-                Interlocked.Exchange(&invalidated, 0) |> ignore)
-
-            use stop = CancellationTokenSource.CreateLinkedTokenSource cancellation
-            use _resize = device.Resized.Subscribe(fun () -> post Resize)
-            let mutable entered = false
-            managesColorUpdates <- false
+            let run = acquireRun cancellation
 
             try
-                device.Start()
-                running <- true
-                entered <- true
-                originalModes <- Map.empty
-                device.Write saveModes
+                let inbox = run.Inbox
+                let stop = run.Cancellation
+                use _externalCancellation = cancellation.Register(fun () -> requestStop run)
+                let buffered = Queue<UiDelivery>()
+                let mutable dispatching: UiDelivery option = None
+                let mutable reader: Task = Task.CompletedTask
+                use _resize = device.Resized.Subscribe(fun () -> inbox.Signal UiSignal.Resize)
+                let mutable entered = false
+                let mutable startAttempted = false
+                managesColorUpdates <- false
+                queryColors <- false
+                enableColorUpdates <- false
+                use writer = new TerminalWriter(device.Write)
+                let write text = writer.WriteAsync(text, stop.Token)
+                let outputReady () = inbox.Signal UiSignal.OutputReady
 
-                let mutable readerError: exn option = None
+                let draw () =
+                    let frame = render ()
 
-                let reader =
-                    task {
-                        let decoder = InputDecoder()
-
-                        try
-                            let mutable reading = true
-
-                            while reading && not stop.IsCancellationRequested do
-                                let read = device.Read stop.Token
-
-                                // A lone Escape becomes a key after a short quiet period.
-                                let! ready =
-                                    if decoder.HasLoneEscape then
-                                        Task.WhenAny(read, Task.Delay(30, stop.Token))
-                                    else
-                                        Task.FromResult(read :> Task)
-
-                                if not (obj.ReferenceEquals(ready, read)) then
-                                    post (Input(decoder.Flush()))
-
-                                let! bytes = read
-
-                                if bytes.Length = 0 then
-                                    reading <- false
-                                    post Finish
-                                else
-                                    match decoder.Feed(ReadOnlySpan bytes) with
-                                    | [] -> ()
-                                    | events -> post (Input events)
-                        with
-                        | :? OperationCanceledException when stop.IsCancellationRequested -> ()
-                        | error ->
-                            readerError <- Some error
-                            post Finish
-                    }
-
-                let waiting = List<Message>()
-                let mutable finishRequested = false
-
-                device.Write probeQueries
-                let mutable found = TerminalCapabilities.Unknown
-                let deadline = Stopwatch.GetTimestamp()
-                let mutable answered = false
-                let mutable sawDeviceAttributes = false
-
-                while not answered && Stopwatch.GetElapsedTime(deadline).TotalMilliseconds < 300. do
-                    let remaining = 300. - Stopwatch.GetElapsedTime(deadline).TotalMilliseconds
-
-                    use timeout =
-                        new CancellationTokenSource(TimeSpan.FromMilliseconds(max 1. remaining))
-
-                    use linked =
-                        CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, stop.Token)
-
-                    try
-                        match! messages.Reader.ReadAsync linked.Token with
-                        | Input events ->
-                            for event in events do
-                                match event with
-                                | Reply(DeviceAttributes _) -> sawDeviceAttributes <- true
-                                | Reply(ModeReport(mode, setting) as reply) ->
-                                    if List.contains mode ownedModes then
-                                        originalModes <- originalModes.Add(mode, setting)
-
-                                    found <- applyReply found reply
-                                | Reply reply -> found <- applyReply found reply
-                                | other -> waiting.Add(Input [ other ])
-
-                            answered <-
-                                sawDeviceAttributes
-                                && found.ColorUpdateMode.IsSome
-                                && originalModes.Count = ownedModes.Length
-                        | Finish ->
-                            finishRequested <- true
-                            answered <- true
-                        | other -> waiting.Add other
-                    with :? OperationCanceledException ->
-                        answered <- true
-
-                if not finishRequested then
-                    device.Write(enterModes ())
-
-                let output =
-                    TerminalCapabilities.output environment found.SynchronizedOutput found.Name
-
-                capabilities <- Some { found with Output = output }
-                theme <- themeFor capabilities.Value
-
-                let current = capabilities.Value
-
-                if not finishRequested && current.ColorUpdateMode = Some 2 then
-                    managesColorUpdates <- true
-                    device.Write "\u001b[?2031h"
-
-                if not finishRequested && current.KeyboardFlags.IsSome && keyboardAllowed () then
-                    device.Write "\u001b[>1u"
-                    pushedKeyboard <- true
-
-                previous <- ValueNone
-                render ()
-
-                let mutable finished = finishRequested
-                let mutable dirty = false
-                let buffered = Queue<Message>(waiting)
-                let mutable pendingInput: InputEvent list = []
-                let mutable pendingText: (string * int) option = None
-
-                let handle next =
-                    match next with
-                    | Input events -> pendingInput <- events
-                    | Resize ->
-                        previous <- ValueNone
-                        dirty <- true
-                    | Invalidate -> dirty <- true
-                    | Run action ->
-                        action ()
-                        dirty <- true
-                    | Finish -> finished <- true
-
-                let nextInput () =
-                    let direct =
-                        match pendingText with
-                        | Some _ -> None
-                        | None ->
-                            let event = pendingInput.Head
-                            pendingInput <- pendingInput.Tail
-
-                            match event with
-                            | TextInput text when text.Length > 1024 ->
-                                pendingText <- Some(text, 0)
-                                None
-                            | _ -> Some event
-
-                    match direct with
-                    | Some event -> event
-                    | None ->
-                        let text, start = pendingText.Value
-                        // Keep the source string and advance by offsets, so
-                        // very large input never copies its remaining suffix.
-                        let mutable finish = start
-
-                        while finish < text.Length && finish - start < 1024 do
-                            finish <- finish + Globalization.StringInfo.GetNextTextElementLength(text, finish)
-
-                        pendingText <- if finish < text.Length then Some(text, finish) else None
-                        TextInput(text.Substring(start, finish - start))
-
-                let mutable lastFrame = Stopwatch.GetTimestamp()
-
-                while not finished
-                      && not cancellation.IsCancellationRequested
-                      && Volatile.Read(&stopRequested) = 0 do
-                    let elapsed = Stopwatch.GetElapsedTime(lastFrame).TotalMilliseconds
-
-                    if dirty && elapsed >= 16. then
-                        Interlocked.Exchange(&invalidated, 0) |> ignore
-                        render ()
-                        lastFrame <- Stopwatch.GetTimestamp()
-                        dirty <- false
-
-                    if pendingText.IsSome || not pendingInput.IsEmpty then
-                        let started = Stopwatch.GetTimestamp()
-                        let mutable handled = 0
-
-                        while (pendingText.IsSome || not pendingInput.IsEmpty)
-                              && handled < 64
-                              && Stopwatch.GetElapsedTime(started).TotalMilliseconds < 8.
-                              && Volatile.Read(&stopRequested) = 0 do
-                            dispatch (nextInput ())
-
-                            handled <- handled + 1
-                            dirty <- true
-                    else
-                        let mutable message = Unchecked.defaultof<Message>
-
-                        if buffered.Count > 0 then
-                            message <- buffered.Dequeue()
-                        elif not (messages.Reader.TryRead(&message)) then
-                            if dirty then
-                                let remaining = max 0. (16. - Stopwatch.GetElapsedTime(lastFrame).TotalMilliseconds)
-                                let wait = messages.Reader.WaitToReadAsync(stop.Token).AsTask()
-
-                                let! _ = Task.WhenAny(wait, Task.Delay(TimeSpan.FromMilliseconds remaining, stop.Token))
-
-                                ()
-                            else
-                                try
-                                    let! next = messages.Reader.ReadAsync stop.Token
-                                    message <- next
-                                with :? OperationCanceledException ->
-                                    finished <- true
-
-                        if not (obj.ReferenceEquals(message, null)) then
-                            handle message
-
-                stop.Cancel()
-
-                do! reader
-                readerError |> Option.iter raise
-            finally
-                stop.Cancel()
+                    lock gate (fun () -> presentation.SubmitFrame(writer, frame, stop.Token, outputReady))
+                    |> Option.iter frameCompleted
 
                 try
-                    if managesColorUpdates then
-                        try
-                            device.Write "\u001b[?2031l"
-                        with _ ->
+                    try
+                        stop.Token.ThrowIfCancellationRequested()
+                        startAttempted <- true
+                        device.Start()
+                        stop.Token.ThrowIfCancellationRequested()
+                        entered <- true
+                        originalModes <- Map.empty
+                        let! _ = write saveModes
+                        ()
+
+                        let mutable readerError: exn option = None
+
+                        reader <-
+                            task {
+                                let decoder = InputDecoder()
+
+                                try
+                                    let mutable reading = true
+
+                                    while reading && not stop.IsCancellationRequested do
+                                        let read = device.Read stop.Token
+
+                                        // A lone Escape becomes a key after a short quiet period.
+                                        let! ready =
+                                            if decoder.HasLoneEscape then
+                                                Task.WhenAny(read, Task.Delay(30, stop.Token))
+                                            else
+                                                Task.FromResult(read :> Task)
+
+                                        if not (obj.ReferenceEquals(ready, read)) then
+                                            do! inbox.SendInputAsync(decoder.Flush(), stop.Token)
+
+                                        let! bytes = read
+
+                                        if bytes.Length > 8192 then
+                                            invalidOp "Terminal device returned more than 8192 input bytes."
+
+                                        if bytes.Length = 0 then
+                                            reading <- false
+                                            do! inbox.FinishInputAsync(stop.Token)
+                                        else
+                                            match decoder.Feed(ReadOnlySpan bytes) with
+                                            | [] -> ()
+                                            | events -> do! inbox.SendInputAsync(events, stop.Token)
+                                with
+                                | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                                | error ->
+                                    readerError <- Some error
+                                    do! inbox.FinishInputAsync(stop.Token)
+                            }
+
+                        let mutable finishRequested = false
+
+                        let! _ = write probeQueries
+                        ()
+                        let mutable found = TerminalCapabilities.Unknown
+                        let deadline = Stopwatch.GetTimestamp()
+                        let mutable answered = false
+                        let mutable sawDeviceAttributes = false
+
+                        while not answered && Stopwatch.GetElapsedTime(deadline).TotalMilliseconds < 300. do
+                            let remaining = 300. - Stopwatch.GetElapsedTime(deadline).TotalMilliseconds
+
+                            use timeout =
+                                new CancellationTokenSource(TimeSpan.FromMilliseconds(max 1. remaining))
+
+                            use linked =
+                                CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, stop.Token)
+
+                            try
+                                match inbox.TryTake() with
+                                | Some delivery ->
+                                    match delivery.Message with
+                                    | Input events ->
+                                        let deferred = ResizeArray<InputEvent>()
+                                        let mutable retained = false
+
+                                        try
+                                            for event in events do
+                                                match event with
+                                                | Reply(DeviceAttributes _) -> sawDeviceAttributes <- true
+                                                | Reply(ModeReport(mode, setting) as reply) ->
+                                                    if List.contains mode ownedModes then
+                                                        originalModes <- originalModes.Add(mode, setting)
+
+                                                    found <- applyReply found reply
+                                                | Reply reply -> found <- applyReply found reply
+                                                | other -> deferred.Add other
+
+                                            if deferred.Count > 0 then
+                                                buffered.Enqueue(
+                                                    new UiDelivery(
+                                                        Input(List.ofSeq deferred),
+                                                        fun () -> (delivery :> IDisposable).Dispose()
+                                                    )
+                                                )
+
+                                                retained <- true
+                                        finally
+                                            if not retained then
+                                                (delivery :> IDisposable).Dispose()
+
+                                        answered <-
+                                            sawDeviceAttributes
+                                            && found.ColorUpdateMode.IsSome
+                                            && originalModes.Count = ownedModes.Length
+                                    | Finish ->
+                                        (delivery :> IDisposable).Dispose()
+                                        finishRequested <- true
+                                        answered <- true
+                                    | Run _ -> buffered.Enqueue delivery
+                                | None ->
+                                    inbox.TakeSignals() |> ignore
+                                    do! inbox.WaitAsync linked.Token
+                            with :? OperationCanceledException ->
+                                answered <- true
+
+                        if not finishRequested then
+                            let! _ = write (enterModes ())
                             ()
+
+                        let output =
+                            TerminalCapabilities.output environment found.SynchronizedOutput found.Name
+
+                        capabilities <- Some { found with Output = output }
+                        theme <- themeFor capabilities.Value
+
+                        let current = capabilities.Value
+
+                        if not finishRequested && current.ColorUpdateMode = Some 2 then
+                            managesColorUpdates <- true
+                            let! _ = write "\u001b[?2031h"
+                            ()
+
+                        if not finishRequested && current.KeyboardFlags.IsSome && keyboardAllowed () then
+                            let! _ = write "\u001b[>1u"
+                            ()
+                            pushedKeyboard <- true
+
+                        presentation.Reset()
+
+                        if not finishRequested then
+                            activateRun run
+                            draw ()
+
+                        let mutable finished = finishRequested
+                        let mutable dirty = false
+                        let mutable pendingInput: InputEvent list = []
+                        let mutable pendingText: (string * int) option = None
+
+                        let handle (delivery: UiDelivery) =
+                            match delivery.Message with
+                            | Input events ->
+                                pendingInput <- events
+                                dispatching <- Some delivery
+                            | Run action ->
+                                try
+                                    action ()
+                                    dirty <- true
+                                    afterUpdate ()
+                                finally
+                                    (delivery :> IDisposable).Dispose()
+                            | Finish ->
+                                (delivery :> IDisposable).Dispose()
+                                finished <- true
+
+                        let finishInput () =
+                            if pendingText.IsNone && pendingInput.IsEmpty then
+                                dispatching |> Option.iter (fun delivery -> (delivery :> IDisposable).Dispose())
+                                dispatching <- None
+
+                        let nextInput () =
+                            let direct =
+                                match pendingText with
+                                | Some _ -> None
+                                | None ->
+                                    let event = pendingInput.Head
+                                    pendingInput <- pendingInput.Tail
+
+                                    match event with
+                                    | TextInput text when text.Length > 1024 ->
+                                        pendingText <- Some(text, 0)
+                                        None
+                                    | _ -> Some event
+
+                            match direct with
+                            | Some event -> event
+                            | None ->
+                                let text, start = pendingText.Value
+                                // Keep the source string and advance by offsets, so
+                                // very large input never copies its remaining suffix.
+                                let mutable finish = start
+
+                                while finish < text.Length && finish - start < 1024 do
+                                    finish <- finish + Globalization.StringInfo.GetNextTextElementLength(text, finish)
+
+                                pendingText <- if finish < text.Length then Some(text, finish) else None
+                                TextInput(text.Substring(start, finish - start))
+
+                        let mutable lastFrame = Stopwatch.GetTimestamp()
+
+                        while not finished && not stop.IsCancellationRequested do
+                            // Control notifications bypass queued input and posted work.
+                            let signals = inbox.TakeSignals()
+
+                            if signals &&& UiSignal.Resize <> UiSignal.None then
+                                presentation.Reset()
+                                dirty <- true
+                                afterUpdate ()
+
+                            if signals &&& UiSignal.Invalidate <> UiSignal.None then
+                                dirty <- true
+
+                            lock gate presentation.Poll |> Option.iter frameCompleted
+
+                            let elapsed = Stopwatch.GetElapsedTime(lastFrame).TotalMilliseconds
+
+                            if presentation.IsIdle && (queryColors || enableColorUpdates) then
+                                let control =
+                                    (if enableColorUpdates then "\u001b[?2031h" else "")
+                                    + (if queryColors then colorQueries else "")
+
+                                queryColors <- false
+                                enableColorUpdates <- false
+                                presentation.SubmitControl(writer, control, stop.Token, outputReady)
+
+                            if presentation.IsIdle && dirty && elapsed >= frameInterval.TotalMilliseconds then
+                                // Drawing and output consume the frame interval, rather than extending it.
+                                lastFrame <- Stopwatch.GetTimestamp()
+                                draw ()
+                                dirty <- false
+
+                            if pendingText.IsSome || not pendingInput.IsEmpty then
+                                let started = Stopwatch.GetTimestamp()
+                                let mutable handled = 0
+
+                                while (pendingText.IsSome || not pendingInput.IsEmpty)
+                                      && handled < 64
+                                      && Stopwatch.GetElapsedTime(started).TotalMilliseconds < 8.
+                                      && not stop.IsCancellationRequested do
+                                    dispatch (nextInput ())
+
+                                    handled <- handled + 1
+                                    dirty <- true
+
+                                afterUpdate ()
+                            else
+                                finishInput ()
+
+                                let next =
+                                    if buffered.Count > 0 then
+                                        Some(buffered.Dequeue())
+                                    else
+                                        inbox.TryTake()
+
+                                match next with
+                                | Some delivery -> handle delivery
+                                | None ->
+                                    if presentation.IsIdle && dirty then
+                                        let remaining =
+                                            max
+                                                0.
+                                                (frameInterval.TotalMilliseconds
+                                                 - Stopwatch.GetElapsedTime(lastFrame).TotalMilliseconds)
+
+                                        let! _ =
+                                            Task.WhenAny(
+                                                inbox.WaitAsync(stop.Token),
+                                                Task.Delay(TimeSpan.FromMilliseconds remaining, stop.Token)
+                                            )
+
+                                        ()
+                                    else
+                                        do! inbox.WaitAsync stop.Token
+
+                            finishInput ()
+
+                        requestStop run
+
+                        do! reader
+                        readerError |> Option.iter raise
+                    with :? OperationCanceledException when stop.IsCancellationRequested ->
+                        ()
+                finally
+                    requestStop run
+
+                    // Input must stop before a handoff or a later run can reuse the device.
+                    try
+                        reader.GetAwaiter().GetResult()
+                    with _ ->
+                        ()
+
+                    dispatching |> Option.iter (fun delivery -> (delivery :> IDisposable).Dispose())
+
+                    while buffered.Count > 0 do
+                        (buffered.Dequeue() :> IDisposable).Dispose()
+
+                    presentation.JoinPending()
+
+                    try
+                        use cleanup = new CancellationTokenSource(TimeSpan.FromMilliseconds 250.)
+
+                        let restore =
+                            "\u0018\u001b\\\u001b[?2026l"
+                            + (if managesColorUpdates then "\u001b[?2031l" else "")
+                            + (if pushedKeyboard then "\u001b[<u" else "")
+                            + (if entered then leaveModes () else "")
+
+                        if entered then
+                            try
+                                writer.WriteAsync(restore, cleanup.Token).GetAwaiter().GetResult() |> ignore
+                            with _ ->
+                                ()
 
                         managesColorUpdates <- false
-
-                    if pushedKeyboard then
-                        try
-                            device.Write "\u001b[<u"
-                        with _ ->
-                            ()
-
                         pushedKeyboard <- false
-
-                    if entered then
-                        try
-                            device.Write(leaveModes ())
-                        with _ ->
-                            ()
-                finally
-                    try
-                        device.Stop()
                     finally
-                        running <- false
-                        pointerCapture <- None
+                        try
+                            if startAttempted then
+                                device.Stop()
+                        finally
+                            pointerCapture <- None
+            finally
+                releaseRun run
         }

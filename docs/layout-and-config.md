@@ -142,6 +142,8 @@ The terminal client saves display and shortcut preferences in `tui.json` in the 
 Change them through `/settings` → Interface.
 They apply immediately in that client and load when another client starts.
 This file contains no model credentials or backend settings.
+Its optional `avatar` field configures client-local 3D presentation at startup.
+See [Terminal avatar](avatar.md) for fields, asset paths, and native build requirements.
 
 Settings saves edited backend defaults in `config.json`.
 The panel distinguishes saved defaults from active configuration.

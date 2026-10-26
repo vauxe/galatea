@@ -569,10 +569,7 @@ let tests =
 
                             sendQuery writer "settings" (Request.id initial) projectSettings cancellation.Token
 
-                            presentation
-                                .WaitFor("Describe what you want to do.", cancellation.Token)
-                                .GetAwaiter()
-                                .GetResult()
+                            presentation.WaitFor("Message Galatea", cancellation.Token).GetAwaiter().GetResult()
 
                             presentation.Push("/settings\r")
 
@@ -722,7 +719,7 @@ let tests =
                                         Expect.equal
                                             (presentation.Cell(x, y) |> Option.get).Background
                                             (Nullable())
-                                            "welcome, chrome, and empty space retain the terminal background"
+                                            "chrome and empty space retain the terminal background"
 
                             // The terminal draws the insertion cursor, where input methods compose text.
                             Expect.equal
@@ -1080,29 +1077,13 @@ let tests =
                             | SettingsRequest(id, _) -> sendQuery writer "settings" id testSettings cancellation.Token
                             | other -> failtestf "Expected startup settings, got %A" other
 
-                            presentation
-                                .WaitFor("Describe what you want to do.", cancellation.Token)
-                                .GetAwaiter()
-                                .GetResult()
+                            presentation.WaitFor("Message Galatea", cancellation.Token).GetAwaiter().GetResult()
 
                             presentation.WaitFor("Demo echo", cancellation.Token).GetAwaiter().GetResult()
 
-                            presentation
-                                .WaitFor("Describe what you want to do.", cancellation.Token)
-                                .GetAwaiter()
-                                .GetResult()
-
-                            Expect.isTrue
-                                (presentation.ScreenContains "Enter to send")
-                                "first launch explains how to send"
-
-                            let welcomeRows = presentation.Screen.Split('\n')
-
-                            Expect.isTrue
-                                (welcomeRows
-                                 |> Array.takeWhile (fun row -> not (row.StartsWith("> ")))
-                                 |> Array.exists (fun row -> row.Contains('/')))
-                                "first launch explains command discovery in the welcome"
+                            Expect.isFalse
+                                (presentation.ScreenContains "Describe what you want to do.")
+                                "startup has no introduction"
 
                             Expect.isFalse
                                 (presentation.ScreenContains "/sessions to resume")
@@ -1172,10 +1153,6 @@ let tests =
                                 (presentation.ScreenContains "/settings")
                                 "narrow notice keeps its configuration action"
 
-                            Expect.isTrue
-                                (presentation.ScreenContains "Enter to send")
-                                "narrow welcome keeps send guidance"
-
                             resize 80 24
 
                             clickLabel "Details"
@@ -1185,20 +1162,13 @@ let tests =
                             presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
 
                             let checkEmptyConversation width height (supportingText: string option) =
-                                presentation
-                                    .WaitFor("Describe what you want to do.", cancellation.Token)
-                                    .GetAwaiter()
-                                    .GetResult()
+                                supportingText
+                                |> Option.iter (fun text ->
+                                    presentation.WaitFor(text, cancellation.Token).GetAwaiter().GetResult())
 
                                 let rows = presentation.Screen.TrimEnd('\n').Split('\n')
 
-                                let introY =
-                                    rows
-                                    |> Array.findIndex (fun row -> row.Contains("Describe what you want to do."))
-
                                 let frameY = rows |> Array.findIndex (fun row -> row.StartsWith("> "))
-
-                                let introX = rows[introY].IndexOf("Describe", StringComparison.Ordinal)
 
                                 Expect.equal rows[frameY].Length width "composer uses the available width"
 
@@ -1231,9 +1201,9 @@ let tests =
                                     "echo"
                                     "status retains the configured model"
 
-                                Expect.isLessThanOrEqual introY 3 "welcome starts near the top of the work area"
-                                Expect.equal introX 1 "welcome has only a small text margin"
-                                Expect.isLessThan introY frameY "guidance remains above the input"
+                                Expect.isTrue
+                                    (rows |> Array.take (frameY - 1) |> Array.forall String.IsNullOrWhiteSpace)
+                                    "empty conversations contain no introduction or placeholder entries"
 
                                 frameY
 
@@ -1253,8 +1223,8 @@ let tests =
                                 "dismissed notice stays hidden on resize"
 
                             Expect.isTrue
-                                (presentation.ScreenContains "Enter to send")
-                                "narrow startup retains send guidance"
+                                (presentation.ScreenContains "/ commands")
+                                "narrow footer retains command guidance"
 
                             let narrowRows = presentation.Screen.Split('\n')
                             let narrowStatus = narrowRows[(presentation.Bounds "status" |> Option.get).Y]
@@ -1375,44 +1345,6 @@ let tests =
                                 presentation.Cell(x, y)
                                 |> Option.exists (fun cell -> cell.Attributes.HasFlag TextAttributes.Reverse)
 
-                            let introY =
-                                presentation.Screen.Split('\n')
-                                |> Array.findIndex (fun row -> row.Contains("Describe what you want to do."))
-
-                            let introX = (presentation.Screen.Split('\n')[introY]).IndexOf("Describe")
-                            presentation.Push(sprintf "\u001b[<0;%d;%dM" (introX + 1) (introY + 1))
-                            presentation.Push(sprintf "\u001b[<32;%d;%dM" (introX + 8) (introY + 1))
-
-                            waitUntil (fun () -> selectedCell (introX + 2) introY)
-
-                            Expect.equal copies.Count 0 "dragging does not copy before release"
-                            presentation.Push(sprintf "\u001b[<0;%d;%dm" (introX + 8) (introY + 1))
-                            waitCopy 1 "Describe"
-                            presentation.WaitFor("Copied.", cancellation.Token).GetAwaiter().GetResult()
-
-                            presentation.Push("\u001b")
-
-                            waitUntil (fun () ->
-                                presentation.Cell(introX + 2, introY)
-                                |> Option.exists (fun cell -> not (cell.Attributes.HasFlag TextAttributes.Reverse)))
-
-                            let editorRow =
-                                presentation.Screen.Split('\n')
-                                |> Array.findIndex (fun row -> row.StartsWith("> "))
-
-                            presentation.Push(sprintf "\u001b[<64;5;%dM" (editorRow + 1))
-                            Task.Delay(80, cancellation.Token).GetAwaiter().GetResult()
-
-                            Expect.equal
-                                presentation.FocusedRegion
-                                (Some "conversation")
-                                "scrolling the editor preserves reading focus"
-
-                            // Copy feedback must not replace the introduction or feed it to the host.
-                            Expect.isTrue
-                                (presentation.ScreenContains "Describe what you want to do.")
-                                "introduction remains visible"
-
                             let frameBeforeMenu = checkEmptyConversation 80 24 None
                             presentation.TabToRegion("composer", cancellation.Token)
                             presentation.Push("/Sessions")
@@ -1456,7 +1388,7 @@ let tests =
                                 cancellation.Token
 
                             presentation.WaitForFocusedRegion("panel", cancellation.Token).GetAwaiter().GetResult()
-                            Expect.equal copies.Count 1 "clicking a menu action does not copy text"
+                            Expect.equal copies.Count 0 "clicking a menu action does not copy text"
                             presentation.Push("\u001b")
                             presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
 
@@ -1617,6 +1549,8 @@ let tests =
                             )
 
                             waitUntil (fun () -> selectedCell (multilineBounds.X + 4) multilineBounds.Y)
+
+                            Expect.equal copies.Count copyCount "dragging does not copy before release"
 
                             presentation.Push(
                                 sprintf "\u001b[<0;%d;%dm" (multilineBounds.X + 6) (multilineBounds.Y + 2)
@@ -1804,7 +1738,7 @@ let tests =
 
                             Expect.isFalse
                                 (presentation.ScreenContains "Describe what you want to do.")
-                                "accepted first message removes the welcome"
+                                "accepted messages have no introduction"
 
                             Expect.equal
                                 acceptedComposerY
@@ -1918,6 +1852,14 @@ let tests =
                                 presentation.Screen.Split('\n')
                                 |> Array.findIndex (fun line -> line.StartsWith("> "))
 
+                            presentation.Push(sprintf "\u001b[<64;5;%dM" (unfocusedComposerY + 1))
+                            Task.Delay(80, cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.equal
+                                presentation.FocusedRegion
+                                (Some "conversation")
+                                "scrolling the editor preserves reading focus"
+
                             Expect.equal unfocusedComposerY acceptedComposerY "focus keeps composer geometry"
 
                             waitUntil (fun () ->
@@ -1946,7 +1888,7 @@ let tests =
 
                             Expect.isFalse
                                 (presentation.ScreenContains "Describe what you want to do.")
-                                "the introduction disappears after sending without entering conversation history"
+                                "conversation history contains no introduction"
 
                             let initialHistory =
                                 expectRequest
@@ -2408,10 +2350,7 @@ let tests =
 
                             sendQuery writer "settings" (Request.id initial) testSettings cancellation.Token
 
-                            presentation
-                                .WaitFor("Describe what you want to do.", cancellation.Token)
-                                .GetAwaiter()
-                                .GetResult()
+                            presentation.WaitFor("Message Galatea", cancellation.Token).GetAwaiter().GetResult()
 
                             presentation.Push("/clear\r")
                             Task.Delay(100, cancellation.Token).GetAwaiter().GetResult()

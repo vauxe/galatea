@@ -39,13 +39,6 @@ module ClientComposer =
             || ClientState.selectedSession state
                |> Option.exists (fun session -> session.running_calls > 0)
 
-    let welcoming state =
-        let conversation = ClientState.conversation state
-
-        conversation.session.IsNone
-        && conversation.items.IsEmpty
-        && not conversation.shellMode
-
     let completionVisible state =
         let current = editor state
 
@@ -72,7 +65,9 @@ module ClientComposer =
         && not (ClientPreferences.usesChord state.interaction.preferences "Left")
 
     let jumpVisible state =
-        not (welcoming state)
+        let conversation = ClientState.conversation state
+
+        (not conversation.items.IsEmpty || not conversation.toolDetails.IsEmpty)
         && (state.interaction.readers.TryFind(ReaderKey.Conversation state.selected)
             |> Option.exists (fun reader -> not reader.Follow))
 
