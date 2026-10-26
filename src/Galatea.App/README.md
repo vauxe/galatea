@@ -67,3 +67,9 @@ Exact behavior belongs to [configuration](../../docs/layout-and-config.md),
 [providers](../../docs/providers.md), [tools](../../docs/tool-interface.md),
 [shell](../../docs/shell.md), [delegation](../../docs/subagents.md), and
 [clients](../../docs/client.md).
+
+## Optional avatar presentation
+
+[Avatar](Avatar) contains the PMX loader, animation evaluator, GPU bridge, and frame coordinator inside App.
+[Tui.AvatarView](Tui/AvatarView.fs) connects that renderer to the selected conversation without submitting backend work.
+[Terminal avatar](../../docs/avatar.md) defines configuration, resource ownership, and build requirements.

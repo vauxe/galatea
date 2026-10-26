@@ -535,12 +535,7 @@ let private run () =
                 nextWorkRequest ()
             | _ -> request
 
-        until
-            (fun () ->
-                screen.Contains "Describe what you want to do."
-                && screen.Contains "Message Galatea"
-                && screen.Contains "Shared")
-            "initial render"
+        until (fun () -> screen.Contains "Message Galatea" && screen.Contains "Shared") "initial render"
 
         until
             (fun () ->
@@ -573,28 +568,13 @@ let private run () =
         let statusX = initialStatus.IndexOf(directoryName, StringComparison.Ordinal)
         Expect.equal statusY 21 "status stays above the reserved hint and outer blank rows"
         Expect.equal (screen.Cell(statusX, statusY)).Background (Nullable()) "status leaves the host background visible"
-        Expect.isTrue (screen.Contains "Galatea") "PTY startup welcome identifies Galatea"
-        Expect.isTrue (screen.Contains "Describe what you want to do.") "PTY startup welcome invites typing"
-
-        let welcomeY =
-            initialRows
-            |> Array.findIndex (fun row -> row.Contains "Describe what you want to do.")
-
-        let welcomeX = initialRows[welcomeY].IndexOf("Describe")
-
-        Expect.isTrue (welcomeY > 0 && welcomeY < 6) "welcome starts near the top of the conversation"
-        Expect.isTrue (welcomeX > 0 && welcomeX < 6) "welcome has a small left margin"
-
-        let welcomeCell = screen.Cell(welcomeX, welcomeY)
-
-        Expect.equal welcomeCell.Background (Nullable()) "welcome text leaves background to the host"
+        Expect.isFalse (screen.Contains "Describe what you want to do.") "PTY startup has no introduction"
 
         Expect.isTrue
-            (welcomeCell.Foreground.HasValue && welcomeCell.Foreground.Value.R < 80uy)
-            "a light host background produces dark welcome text"
+            (initialRows |> Array.take 18 |> Array.forall String.IsNullOrWhiteSpace)
+            "empty conversation has no synthetic content"
 
-        Expect.equal (screen.Cell(0, welcomeY)).Background (Nullable()) "empty space leaves background to the host"
-        Expect.isTrue (screen.Contains "Enter to send") "PTY startup welcome names the send key"
+        Expect.equal (screen.Cell(0, 0)).Background (Nullable()) "empty space leaves background to the host"
         Expect.isFalse (screen.Contains "/sessions to resume") "PTY startup omits the old history hint"
 
         let composerY =
@@ -603,7 +583,6 @@ let private run () =
         Expect.equal composerY (statusY - 2) "borderless editor leaves a blank row before context"
         Expect.isTrue (String.IsNullOrWhiteSpace initialRows[statusY - 1]) "PTY composer gap is blank"
         Expect.isTrue (String.IsNullOrWhiteSpace initialRows[composerY - 1]) "PTY composer has top padding"
-        Expect.isTrue (composerY > welcomeY) "startup editor follows the top welcome"
         Expect.isFalse (initialRows |> Array.exists isComposerBorder) "input has no enclosing border"
         Expect.stringContains initialRows[22] "/ commands" "idle footer advertises command discovery"
         Expect.isTrue (String.IsNullOrWhiteSpace initialRows[23]) "PTY outer footer row stays blank"
@@ -660,7 +639,7 @@ let private run () =
         let activeComposerY =
             activeRows |> Array.findIndexBack (fun row -> row.TrimStart().StartsWith("> "))
 
-        Expect.isFalse (screen.Contains "Describe what you want to do.") "accepted message hides welcome"
+        Expect.isFalse (screen.Contains "Describe what you want to do.") "conversation contains no introduction"
 
         let activeStatus =
             activeRows
@@ -1193,12 +1172,7 @@ let private runKeyboardWorkflow () =
                     expectRequest description matches
                 | _ -> failtestf "Expected %s, got %s. PTY: %s" description (request.GetRawText()) (tail ())
 
-        until
-            (fun () ->
-                screen.Contains "Describe what you want to do."
-                && screen.Contains "/ commands"
-                && screen.Contains "Shared")
-            "initial render"
+        until (fun () -> screen.Contains "/ commands" && screen.Contains "Shared") "initial render"
 
         let startupRows = screen.Rows
 

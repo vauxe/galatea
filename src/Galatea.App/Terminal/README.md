@@ -15,6 +15,7 @@ They use no Runtime types and define no client-protocol or conversation policy.
 | [Keys.fs](Keys.fs), [InputDecoder.fs](InputDecoder.fs) | Represent input events and decode fragmented keys, paste, pointer input, and terminal replies. |
 | [TextEditor.fs](TextEditor.fs) | Edit immutable text with selection and undo. Move and delete at grapheme boundaries. |
 | [UiElement.fs](UiElement.fs), [UiLayout.fs](UiLayout.fs) | Describe, arrange, and draw controls, scrolling regions, and focus targets. |
+| [UiMailbox.fs](UiMailbox.fs), [TerminalPresentation.fs](TerminalPresentation.fs), [TerminalWriter.fs](TerminalWriter.fs) | Bound admission, pair writes with displayed layouts, and serialize cancellable output. |
 | [UiApp.fs](UiApp.fs) | Dispatch events, prepare and render invalidated frames, query capabilities, and restore terminal modes. |
 | [TerminalDevice.fs](TerminalDevice.fs) | Provide Unix terminal and Windows console input and output devices. |
 | [CommandProcessContracts.fs](CommandProcessContracts.fs), [CommandProcess.fs](CommandProcess.fs) | Define owned noninteractive command I/O and select its platform implementation. |

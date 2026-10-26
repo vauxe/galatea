@@ -417,6 +417,13 @@ A focus change that affects client policy becomes an event after the frame.
 Hit regions and cursor belong to the presented snapshot.
 Pointer events use that snapshot's geometry.
 
+Elements opt into right-button dragging through `Bindings.RightDrag`.
+An accepted drag captures its initiating button through movement and release, including outside the element.
+Capture follows the same active control through redraw and resize; removing or covering that control cancels it.
+Other buttons cannot move or release that capture.
+A drag suppresses its pending click; a stationary release invokes it.
+Without an accepted right drag, `RightClick` runs on press as before.
+
 Editor gestures must not overwrite newer accepted text with an old frame.
 
 Preparation never sends requests, copies text, or starts processes.
@@ -446,8 +453,12 @@ neither state nor effects. Real terminal window acceptance has a separate record
 
 ## Rendering
 
+The optional [terminal avatar](avatar.md#ownership-and-frame-flow) runs inside App and publishes character frames to the existing terminal host.
+It reads selected-conversation presentation state and cannot submit messages or alter Runtime execution.
+
+
 Each frame is a cell grid. Cells contain graphemes, wide-grapheme continuations,
-styles, and optional links. Compare each frame with its predecessor.
+styles, and optional links. Compare each frame with the last successfully written frame.
 Write only changed cells. If the terminal supports synchronized output, write
 these cells as one update.
 
@@ -458,8 +469,81 @@ hit testing, and output use one width rule. Qualify that rule against actual
 CJK, combining, emoji, and ambiguous-width rendering for each terminal and font.
 
 Drawing performs no I/O. The frame scheduler combines invalidations and lays out
-batched stream updates together. It draws nothing while idle. Tool lifecycle
-updates change existing entries. They do not show incomplete argument JSON as
+batched stream updates together. Measure the frame interval from the start of
+rendering, including preparation and output time. It draws nothing while idle.
+`UiApp` accepts an optional `frameInterval` from zero through one second.
+The default is 16 milliseconds. Zero removes the deliberate pacing delay; input processing remains bounded.
+`AfterUpdate` runs after an input batch, posted action, or resize, outside the shared state gate.
+An application can publish immutable worker inputs there, without waiting for another frame.
+`BeforeFrame` runs on the UI loop before each scheduled frame, outside the shared state gate.
+It can select the latest external result before view preparation.
+Input-only layout preparation does not invoke this callback; exceptions follow the normal terminal cleanup path.
+`FrameCompleted` reports monotonic timestamps after successful composition and output.
+Its output timestamp records completion of the device write, not terminal painting or monitor presentation.
+These callbacks run on the UI loop; exceptions follow the terminal cleanup path.
+Input can advance state before `FrameCompleted`; capture frame-specific metadata in `BeforeFrame` instead of reading newer state.
+
+Terminal input and posted actions share an ordered, bounded work queue.
+The input budget permits 32 batches and accounts for 1 MiB of decoded payload.
+Accounting charges two bytes per text code unit and 64 bytes per event; it does not measure total managed memory.
+A batch above the normal byte budget waits for exclusive input admission, up to a hard limit of 33 MiB.
+This accommodates the decoder's existing 16 MiB paste limit and the final transport chunk.
+The reader suspends admission and further reads when capacity is unavailable; it never drops accepted input to relieve pressure.
+Device reads contain at most 8192 bytes.
+Startup buffering and active dispatch retain their reservations until handling finishes.
+The decoder and one pending admission batch have separate, bounded storage.
+
+Posted actions have 256 reserved slots, separate from the input budget.
+`TryPost` returns false when those slots are full, or no run accepts work.
+`Post` throws on refusal; neither method waits on the UI thread.
+Reservations bound the number of closures, not the object graphs captured by those closures.
+Repaint, resize, and output-ready notifications coalesce outside the work queue and are checked between bounded input batches.
+Stop cancels directly; EOF stays ordered after accepted input.
+Cancellation wakes asynchronous waiters without running UI cleanup inline in the cancelling callback.
+
+Each `RunAsync` atomically acquires exclusive ownership before starting the device.
+Its phases are starting, running, and stopping; stopped means no run owns the device.
+A concurrent `RunAsync` fails, including during startup and cleanup.
+An already-cancelled caller token prevents acquisition without touching the device.
+`Running` becomes true after startup completes and false when stopping begins.
+
+Starting and running accept posted actions; stopped and stopping reject them.
+Startup work stays in that run's mailbox until dispatch after initial frame submission.
+Stop or failure can abandon pending work; a later run never inherits it.
+`Stop` closes admission and marks cancellation synchronously; cancellation callbacks execute asynchronously.
+Stopping an idle application has no effect on its next run.
+`Invalidate` outside an accepting run has no effect; startup always prepares an initial frame.
+
+Each run owns its mailbox, cancellation source, subscriptions, reader, and writer.
+The run retains ownership until I/O, device restoration, subscription disposal, and cancellation callbacks finish.
+A stop request during device startup remains effective after `Start` returns.
+If device startup was attempted, cleanup calls `Stop`, including after startup failure.
+After cleanup, callers can start another run; cancellation from an earlier caller cannot stop it.
+Device methods and user callbacks must return for cleanup to finish.
+
+One dedicated writer serializes startup, frame, capability-query, and cleanup bytes.
+`TerminalWriter` rejects a second operation while either queued or active transport work exists.
+`TerminalPresentation` owns the pending operation, frame metadata, successful baseline, and displayed layout.
+A prepared delta identifies its baseline version; submission rejects a delta prepared against an older successful frame.
+A repaint generation prevents an older completion from satisfying a newer full-repaint request.
+The UI allows one write in flight and keeps subsequent changes as dirty state.
+While output is busy, input processing continues without composing replacement frames.
+When output completes, compose the latest state at the next eligible deadline.
+Never discard an ANSI delta after writing its first byte.
+Commit the differential baseline and pointer layout only after the complete write succeeds.
+Resize and appearance invalidations survive completion of an older frame.
+Observe output completion between bounded input batches, even when the input queue remains busy.
+
+`ITerminalDevice.Write` accepts cancellation and must interrupt transport backpressure.
+Shutdown cancels and joins active I/O before stopping the device.
+A write failure terminates the run; partial output never commits a frame.
+Cleanup closes incomplete control sequences and requests mode restoration within a 250-millisecond write budget.
+If the terminal remains blocked, escape-based restoration is best effort; device shutdown still restores operating-system terminal settings.
+
+Repeated glyphs can use `PreparedGlyph` to validate Unicode segmentation once.
+`CellBuffer.WriteGlyph` and `Painter.WriteGlyph` preserve control sanitization, wide-cell ownership, and clipping.
+
+Tool lifecycle updates change existing entries. They do not show incomplete argument JSON as
 prose. Streaming shows output and visible reasoning without exposing live request
 context.
 

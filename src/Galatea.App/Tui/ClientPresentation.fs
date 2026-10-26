@@ -597,28 +597,6 @@ module ClientPresentation =
 
                     readers.Add(ReaderKey.Conversation target, next), unread)
 
-        let sendHint =
-            ClientPreferences.bindingsFor preferences KeyActionId.ComposerSend
-            |> List.tryHead
-            |> Option.map (fun key -> key + " to send.")
-            |> Option.defaultValue ""
-
-        let welcome =
-            readers.TryFind ReaderKey.Welcome
-            |> Option.defaultWith (fun () -> TranscriptState())
-            |> fun reader -> reader.SetSimpleSymbols(preferences.simpleSymbols)
-
-        let welcome =
-            welcome.SetEntries
-                [ { id = "welcome"
-                    kind = TranscriptKind.Notice
-                    summary = TranscriptSummary.plain ""
-                    text = "# Galatea\n\nDescribe what you want to do.\n" + sendHint + " / for commands."
-                    state = ItemState.Complete
-                    target = None
-                    complete = true
-                    expanded = true } ]
-
         let conversations =
             if sameContent then
                 state.conversations
@@ -638,7 +616,7 @@ module ClientPresentation =
                 conversations = conversations
                 interaction =
                     { state.interaction with
-                        readers = readers.Add(ReaderKey.Welcome, welcome)
+                        readers = readers
                         unreadConversations = unread } }
 
         if
@@ -658,18 +636,7 @@ module ClientPresentation =
 
     /// Actual arranged canvas bounds are a preparation input, never reading state.
     let internal prepareReaderLayouts (bounds: string -> Rect option) (state: ClientSnapshot) =
-        let conversation = ClientState.conversation state
-
-        let welcoming =
-            conversation.session.IsNone
-            && conversation.items.IsEmpty
-            && not conversation.shellMode
-
-        let conversationKey =
-            if welcoming then
-                ReaderKey.Welcome
-            else
-                ReaderKey.Conversation state.selected
+        let conversationKey = ReaderKey.Conversation state.selected
 
         let simpleSymbols = state.interaction.preferences.simpleSymbols
 

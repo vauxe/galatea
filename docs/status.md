@@ -97,6 +97,7 @@ The verification section records test scope; outstanding acceptance remains expl
 
 ## Client architecture
 
+- Empty conversations show no introduction; the composer placeholder and supporting row provide input guidance.
 - History, settings, workspace results, Session lists, and capability pages use shared typed records.
   Protocol decoding validates replies before client state changes; rename receipts match their requested Session.
 - Page identities route replies through one page table. Navigation retains identities and focus, without response copies.
@@ -164,6 +165,47 @@ This table records current limits within that scope.
 
 ### Terminal rendering and performance
 
+The terminal element API supports opt-in right-button drag capture, with button-specific movement and release.
+The optional avatar now uses this inside the real terminal client.
+Its managed renderer and client adapter are part of App and the formal solution.
+Native compilation and glyph reproduction have a separate Linux x64 CI job.
+
+- Avatar settings are startup-only fields in `tui.json`; the Interface panel preserves them but does not edit them.
+- Avatar layout preserves normal composer growth, padding, controls, and at least four reading rows; the character uses the remaining height.
+- The avatar requires 60 columns and 13 remaining rows; insufficient space hides it before reducing the conversation area.
+- Prototype framing, action, expression, tint, picking, and help controls are available in the real client.
+  Client shortcuts take precedence; panels temporarily use the full terminal.
+- Render statistics and optional bounded frame timing records are available. Studio and authored lighting are selectable at startup.
+- GPU and asset failures disable avatar presentation while retaining the conversation.
+- The PMX importer approximates SDEF and skips non-vertex Morphs; full MMD physics and animation import are absent.
+- Animation uses common Japanese MMD bone and expression names; alternate naming and automatic rest-pose retargeting remain unsupported.
+- Model-specific hair motion and fixed hand-pose files are removed. Material names no longer drive body-part rendering rules.
+- GPU submission and readback remain serial across frames. Selected snapshots and UI composition still allocate.
+- GPU driver destruction can block indefinitely; process isolation does not yet bound that failure.
+- Native runtime qualification covers the current NVIDIA/WSL environment. Windows and macOS execution remain unqualified.
+- Main-client PTY checks cover a real local echo conversation, GPU output, camera drag, resize, retained drafts, and terminal restoration.
+  The migrated decoder produced identical RGBA pixels for all 31 checked model and Toon textures.
+
+- The terminal host exposes `AfterUpdate` for immutable worker-input publication and `FrameCompleted` for composition and write timing.
+These callbacks run outside the state gate; write completion does not establish physical presentation.
+- The terminal host exposes `BeforeFrame` for selecting external results at scheduled rendering time, outside its state gate.
+- Terminal input uses bounded admission; reservations include startup buffering and active dispatch.
+  Oversized paste batches wait for exclusive admission. Input backpressure suspends reads without dropping accepted events.
+  Posted actions have a separate count limit; `TryPost` reports refusal and `Post` throws on refusal.
+- Terminal runs acquire exclusive ownership before device startup and retain it through complete cleanup.
+  Starting runs accept posts; idle and stopping applications reject them. Pending work never carries into another run.
+  Stop closes admission synchronously and preserves cancellation during startup. Old caller tokens cannot cancel a later run.
+- Resize, repaint, and output-completion notifications coalesce outside the ordered work queue.
+  Cancellation wakes asynchronously, so cleanup can join another reader on the same cancellation source.
+- `TerminalPresentation` pairs pending output with its frame metadata and owns the successful baseline and displayed layout.
+  The writer enforces single-operation admission independently of its caller.
+- Terminal output has one dedicated writer. Input continues during backpressure; dirty state coalesces without preparing additional frames.
+  Frame baselines and pointer layouts commit after successful writes. Control queries use the same writer.
+- Unix output uses a private nonblocking terminal descriptor. Cancellation leaves the inherited stdout flags unchanged.
+  Windows output requests synchronous I/O cancellation; execution on Windows remains unqualified.
+  A blocked terminal can prevent escape-based mode restoration, even though device shutdown restores operating-system settings.
+- Prepared glyphs reuse validated Unicode segmentation during cell writes.
+- The frame scheduler measures its interval between render starts. The default remains 16 ms; callers can select zero through one second. Rendering and terminal writes consume this interval; they do not extend it.
 - Width changes reflow loaded history. Row aggregation grows with loaded content, and large tables can take time to prepare.
 - Unsafe Markdown appends can make the parser process an entire entry again.
 - The glyph-cache budget does not limit loaded source text or all layout data.

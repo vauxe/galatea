@@ -30,7 +30,21 @@ let tests =
         "client bottom pane"
         [ testList
               "unit"
-              [ testCase "completion navigation hints omit reassigned directions"
+              [ testCase "shared terminal retains normal composer geometry and required controls"
+                <| fun _ ->
+                    for draftRows in 1..6 do
+                        for reference in [ false; true ] do
+                            for shell in [ false; true ] do
+                                for jump in [ false; true ] do
+                                    let full = TerminalLayout.calculate 100 45 draftRows true reference shell jump
+                                    let rows = TerminalLayout.minimumConversationRows 45 full
+                                    let shared = TerminalLayout.calculate 100 rows draftRows true reference shell jump
+                                    Expect.equal shared.composerRows draftRows "all input rows remain visible"
+                                    Expect.equal shared.composerGapRows full.composerGapRows "symmetric input padding"
+                                    Expect.equal shared.bottomPaddingRows full.bottomPaddingRows "bottom margin"
+                                    Expect.equal shared.supportingRows full.supportingRows "supporting controls"
+                                    Expect.isGreaterThanOrEqual shared.workRows 4 "readable conversation"
+                testCase "completion navigation hints omit reassigned directions"
                 <| fun _ ->
                     let state = draft "/"
 

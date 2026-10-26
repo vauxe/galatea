@@ -194,9 +194,7 @@ let tests =
                         ClientPresentation.reconcileInteraction ClientPreferences.defaults 120 40 initial
 
                     let conversation = state.interaction.readers[ReaderKey.Conversation "welcome"]
-                    let welcome = state.interaction.readers[ReaderKey.Welcome]
                     Expect.isSome (conversation.Entry "message") "real conversation retains its message"
-                    Expect.isNone (welcome.Entry "message") "welcome reader has independent content"
                     let panelKey = ReaderKey.Panel("welcome", PanelKind.Reader, None)
                     let otherKey = ReaderKey.Conversation "welcome:reader"
 
@@ -211,7 +209,7 @@ let tests =
                         ClientTransition.update
                             120
                             40
-                            (ClientEvent.Act(ClientAction.SetReader(otherKey, welcome)))
+                            (ClientEvent.Act(ClientAction.SetReader(otherKey, TranscriptState())))
                             state
 
                     Expect.isSome

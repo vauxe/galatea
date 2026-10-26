@@ -5,6 +5,8 @@
     <RestoreLockedMode>true</RestoreLockedMode>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="AvatarGlyphs.fs" />
+    <Compile Include="AvatarNative.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
   <ItemGroup>

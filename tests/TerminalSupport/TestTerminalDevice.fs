@@ -26,6 +26,8 @@ type TestTerminalDevice
     let mutable answered = 0
     let mutable size = struct (width, height)
     let mutable started = 0
+    let mutable unread = [||]
+    let mutable unreadOffset = 0
     let mutable reportedBackground = background
     let mutable reportedForeground = foreground
 
@@ -131,23 +133,23 @@ type TestTerminalDevice
 
         member _.Read(cancellation) =
             task {
-                let mutable result = None
-
-                while result.IsNone do
+                if unreadOffset = unread.Length then
                     let! more = input.Reader.WaitToReadAsync(cancellation)
 
-                    if not more then
-                        result <- Some [||]
-                    else
-                        let mutable chunk = [||]
+                    if more then
+                        let! next = input.Reader.ReadAsync(cancellation)
+                        unread <- next
+                        unreadOffset <- 0
 
-                        if input.Reader.TryRead(&chunk) then
-                            result <- Some chunk
-
-                return result.Value
+                let count = min 8192 (unread.Length - unreadOffset)
+                let chunk = Array.sub unread unreadOffset count
+                unreadOffset <- unreadOffset + count
+                return chunk
             }
 
-        member _.Write(text: string) =
+        member _.Write(text: string, cancellation) =
+            cancellation.ThrowIfCancellationRequested()
+
             lock gate (fun () ->
                 log.Append text |> ignore
                 screen.Apply text

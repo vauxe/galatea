@@ -71,6 +71,9 @@ The operations guide explains [model setup](docs/operations.md#use-a-real-model-
 Add preferences or a fictional role to the optional user-level `AGENTS.md`.
 [User instructions](docs/layout-and-config.md#user-instructions) explains this file.
 
+An optional [terminal avatar](docs/avatar.md) can display a local 3D character above the real conversation.
+It is disabled by default and requires user-supplied model assets and a compatible GPU.
+
 ## Documentation
 
 - Start here: [operations](docs/operations.md),

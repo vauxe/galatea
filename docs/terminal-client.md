@@ -190,10 +190,10 @@ Use error color at 95%. These thresholds imply no execution failure or backend
 limit. Apply activity, attention, and failure colors to their labels. Connection
 failure must not recolor the row. Color Off keeps labels and ordinary weight.
 
-Startup focuses the composer. Empty conversation shows a short selectable
-invitation and effective send key outside history. Muted `Message Galatea`
-disappears while typing and is never copied/sent. First admission removes the
-invitation without replacing the editor or cursor.
+Startup focuses the composer. Empty conversations have no introduction or synthetic history entry.
+Muted `Message Galatea` disappears while typing and is never copied or sent.
+The supporting row provides contextual keyboard hints.
+First admission preserves the editor and cursor.
 
 The composer has no side border or title. With known colors, use a subtle
 background. Otherwise, use horizontal top and bottom rules. Simple symbols uses

@@ -21,6 +21,7 @@ let main argv =
                   VirtualTerminalTests.tests
                   TextEditorTests.tests
                   UiLayoutTests.tests
+                  TerminalFlowTests.tests
                   UiAppTests.tests
                   CommandProcessTests.tests
                   TerminalOutputCaptureTests.tests ])

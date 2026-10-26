@@ -166,7 +166,7 @@ let tests =
 
                     try
                         peer.Writing.WaitAsync(lifetime.Token).GetAwaiter().GetResult()
-                        terminal.WaitFor("Describe what you want to do", lifetime.Token).GetAwaiter().GetResult()
+                        terminal.WaitFor("Message Galatea", lifetime.Token).GetAwaiter().GetResult()
                         terminal.Push "draft while blocked"
                         terminal.WaitFor("draft while blocked", lifetime.Token).GetAwaiter().GetResult()
 
@@ -212,7 +212,7 @@ let tests =
 
                     try
                         peer.Writing.WaitAsync(lifetime.Token).GetAwaiter().GetResult()
-                        terminal.WaitFor("Describe what you want to do", lifetime.Token).GetAwaiter().GetResult()
+                        terminal.WaitFor("Message Galatea", lifetime.Token).GetAwaiter().GetResult()
                         terminal.WaitForFocusedRegion("composer", lifetime.Token).GetAwaiter().GetResult()
                         terminal.Push "message while blocked"
                         terminal.WaitFor("message while blocked", lifetime.Token).GetAwaiter().GetResult()

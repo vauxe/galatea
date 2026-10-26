@@ -1,0 +1,25 @@
+The 8x8 block and line templates in avatar/shaders/glyphs.bin are derived from
+Chafa 1.18.3 (commit 3b160556b3a6107196b614de1eb0634844144e15).
+Copyright (C) 2018-2025 Hans Petter Jansson.
+These templates are licensed under LGPL-3.0-or-later.
+The original source is retained under tools/Avatar/chafa-symbols-block.h.
+The avatar-glyphs target in tools/Build reproduces the selected table from that source and octant-mapping.txt.
+The rounded corners are prototype-authored geometric templates.
+The table is an external, replaceable file; CPU and GPU use the same table.
+
+wgpu-native v29.0.1.1 is distributed under Apache-2.0 OR MIT.
+Upstream: https://github.com/gfx-rs/wgpu-native/tree/v29.0.1.1
+The downloaded release and exact URL/SHA256 are recorded under artifacts/avatar-native/.
+Character models and textures are user-supplied and are not included in this distribution.
+
+DirectX-Headers v1.614.1 supplies DXCore declarations and WSL compatibility headers under MIT.
+Upstream: https://github.com/microsoft/DirectX-Headers/tree/v1.614.1
+The retained vendor LICENSE is copied to DirectX-Headers-LICENSE during build and publish.
+
+StbImageSharp 2.30.16 is supplied as a NuGet dependency.
+Its package declares the license expression Unlicense OR MIT.
+Authors: StbImageSharpTeam.
+Upstream: https://github.com/StbSharp/StbImageSharp
+Package: https://www.nuget.org/packages/StbImageSharp/2.30.16
+Declared source revision: 125af70cb557033f2c46aec8e82eaaf72ac49817.
+The package's license declaration also appears in its .nuspec metadata.

@@ -234,10 +234,9 @@ let tests =
                             interaction =
                                 { initial.interaction with
                                     readers =
-                                        initial.interaction.readers.Add(
-                                            (ReaderKey.Panel("draft", PanelKind.Reader, None)),
-                                            source
-                                        ) } }
+                                        initial.interaction.readers
+                                            .Add(ReaderKey.Conversation "draft", source)
+                                            .Add((ReaderKey.Panel("draft", PanelKind.Reader, None)), source) } }
 
                     let bounds key =
                         match key with
@@ -256,7 +255,7 @@ let tests =
                         | _ -> None
 
                     let prepared = ClientPresentation.prepareReaderLayouts bounds initial
-                    let welcome = prepared.interaction.readers[ReaderKey.Welcome]
+                    let conversation = prepared.interaction.readers[ReaderKey.Conversation "draft"]
 
                     let file =
                         prepared.interaction.readers[(ReaderKey.Panel("draft", PanelKind.Reader, None))]
@@ -268,7 +267,7 @@ let tests =
                         "unchanged canvas bounds emit no model replacement"
 
                     Expect.isTrue
-                        (obj.ReferenceEquals(welcome.Rows[0], (welcome.Layout(98, 18)).Rows[0]))
+                        (obj.ReferenceEquals(conversation.Rows[0], (conversation.Layout(98, 18)).Rows[0]))
                         "conversation drawing reuses completed rows at the arranged width"
 
                     Expect.isTrue

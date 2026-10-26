@@ -67,3 +67,23 @@ jobs:
       # Unit tests already run in the matrix. Full covers integration and e2e.
       - name: Build and run full suites
         run: dotnet run --project tools/Build -- --target full
+
+  avatar-native:
+    name: Avatar native build (Linux x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+        with:
+          global-json-file: global.json
+          cache: true
+          cache-dependency-path: '**/packages.lock.json'
+      - name: Reproduce glyph assets
+        run: |
+          dotnet run --project tools/Build -- --target avatar-glyphs
+          git diff --exit-code -- src/Galatea.App/Avatar/Assets/shaders/glyphs.bin
+      - name: Build pinned native renderer
+        run: dotnet run --project tools/Build -- --target avatar-native

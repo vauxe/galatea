@@ -20,6 +20,26 @@ module Cell =
     let space style =
         { Text = " "; Width = 1; Style = style }
 
+/// One validated, displayable grapheme. Reuse it when drawing repeated glyphs.
+type PreparedGlyph private (text: string, width: int) =
+    member _.Text = text
+    member _.Width = width
+
+    static member Create(text: string) =
+        ArgumentNullException.ThrowIfNull text
+        let clusters = TextWidth.clusters text |> Seq.toArray
+
+        if clusters.Length <> 1 then
+            invalidArg "text" "A prepared glyph requires exactly one grapheme."
+
+        let struct (start, length) = clusters[0]
+        let width = TextWidth.cluster text start length
+
+        if width < 1 || width > 2 then
+            invalidArg "text" "A prepared glyph must occupy one or two columns."
+
+        PreparedGlyph(TextWidth.display text start length, width)
+
 /// A grid of cells for one frame, indexed by column and row from the top left.
 /// Writes outside the grid are ignored. A wide character is never split: a
 /// write that would leave half of one replaces the remaining half with a space.
@@ -73,6 +93,18 @@ type CellBuffer(width: int, height: int) =
                 raise (ArgumentOutOfRangeException(nameof x, $"Cell (%d{x}, %d{y}) is outside %d{width}x%d{height}."))
 
     member _.Clear() = Array.Fill(cells, Cell.blank)
+
+    /// Place a validated glyph without repeating Unicode segmentation.
+    member _.WriteGlyph(x, y, glyph: PreparedGlyph, style: Style) =
+        if x < 0 && x + glyph.Width > 0 then
+            place 0 y (Cell.space style)
+        else
+            place
+                x
+                y
+                { Text = glyph.Text
+                  Width = glyph.Width
+                  Style = style }
 
     /// Fill a rectangle with spaces in `style`, typically to paint a surface.
     member _.Fill(x, y, columns, rows, style: Style) =

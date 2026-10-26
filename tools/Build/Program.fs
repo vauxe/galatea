@@ -63,6 +63,9 @@ let main argv =
 
     Target.create "build" (fun _ -> dotnet [ "build"; solution; "--no-restore"; "-v"; "quiet"; "-graphBuild"; "-m:1" ])
 
+    Target.create "avatar-glyphs" (fun _ -> AvatarGlyphs.export repo)
+    Target.create "avatar-native" (fun _ -> AvatarNative.build repo)
+
     Target.create "unit" (fun _ -> tests [ "unit" ])
     Target.create "full" (fun _ -> tests [ "integration"; "e2e" ])
 
