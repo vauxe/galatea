@@ -78,6 +78,8 @@ let private initial panelName =
             created.panels.Add(
                 1L,
                 { owner = created.selected
+                  tree = DirectoryTree.empty
+                  searchSource = None
                   name = panelName
                   request = None
                   data = None
@@ -869,16 +871,21 @@ let tests =
                     let state =
                         { state with
                             sessions = Map.empty
+                            panels =
+                                state.panels.Add(
+                                    state.activePanel.Value,
+                                    { state.panel.Value with
+                                        data =
+                                            Some(
+                                                ClientPanelData.Sessions
+                                                    { entries = [ QueryResponseFixtures.entry row ]
+                                                      cursor = None }
+                                            ) }
+                                )
                             panelModels =
                                 Map.ofList
                                     [ "draft",
                                       { TerminalPanelModel.empty with
-                                          browserData =
-                                              Map.ofList
-                                                  [ PanelKind.Sessions,
-                                                    ClientPanelData.Sessions
-                                                        { entries = [ QueryResponseFixtures.entry row ]
-                                                          cursor = None } ]
                                           focusedSessionId = Some "root" } ] }
 
                     inspect state (fun presentation token _ _ snapshot ->

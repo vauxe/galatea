@@ -78,7 +78,7 @@ module ClientComposer =
         |> Option.filter (fun panel ->
             panel.name = PanelKind.Reference
             && panel.request.IsNone
-            && (model.fileSearchResult
+            && (panel.searchSource
                 |> Option.exists (fun (query, _) -> query = model.referenceQuery)))
         |> Option.bind _.data
         |> Option.bind ClientPanelData.workspace

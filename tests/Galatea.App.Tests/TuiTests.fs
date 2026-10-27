@@ -2128,6 +2128,8 @@ let tests =
 
                     let panel =
                         { owner = initial.selected
+                          tree = DirectoryTree.empty
+                          searchSource = None
                           name = PanelKind.Files
                           request = Some id
                           data = Some(ClientPanelData.Sessions { entries = []; cursor = None })

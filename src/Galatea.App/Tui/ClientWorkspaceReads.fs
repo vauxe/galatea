@@ -84,9 +84,7 @@ module internal ClientWorkspaceReads =
 
         let view = state.conversations[pending.target]
 
-        let model =
-            state.panelModels.TryFind pending.target
-            |> Option.defaultValue TerminalPanelModel.empty
+        let panel = pending.view |> Option.bind state.panels.TryFind
 
         let resolve path =
             Path.GetFullPath((if path = "" then "." else path), view.workdir)
@@ -111,7 +109,8 @@ module internal ClientWorkspaceReads =
 
             if cursor.IsSome then
                 require
-                    (model.directories.TryFind page.path
+                    (panel
+                     |> Option.bind (fun panel -> panel.tree.pages.TryFind page.path)
                      |> Option.exists (fun saved -> saved.cursor = cursor))
                     "Directory continuation has no matching page; refresh the directory."
 
@@ -124,10 +123,10 @@ module internal ClientWorkspaceReads =
                 if cursor.IsNone then
                     count
                 else
-                    let previous = model.gitStatus
+                    let previous = panel |> Option.bind _.gitStatus
 
                     require
-                        (cursor = Some model.gitStatusCursor && previous.IsSome)
+                        (previous |> Option.exists (fun page -> page.cursor = cursor))
                         "Git continuation has no matching page; refresh Changes."
 
                     let previous = previous.Value
@@ -138,10 +137,10 @@ module internal ClientWorkspaceReads =
                          && previous.total_entries = page.total_entries)
                         "Git status changed; refresh Changes."
 
-                    let entries = model.gitStatusEntries
+                    let entries = previous.entries |> List.map _.path |> Set.ofList
 
                     require
-                        (page.entries |> List.forall (fun entry -> not (entries.ContainsKey entry.path)))
+                        (page.entries |> List.forall (fun entry -> not (entries.Contains entry.path)))
                         "Git continuation repeats an earlier entry."
 
                     require (page.cursor <> cursor) "Git continuation makes no progress."

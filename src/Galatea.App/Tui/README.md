@@ -13,7 +13,9 @@ commands.
 Pagination comes from each saved request. Response handlers update accumulated entries and their cursor together; navigation restores existing state.
 Directory reads use pending requests and page identities, without a second request index.
 Panels and readers retain typed workspace text through rendering and capture actions.
-Page results live in one table; navigation and pending requests retain page identities.
+Open page results live in one table; navigation and pending requests retain page identities.
+Each page owns its directory tree and continuation cursors.
+Closed browser snapshots transfer to new page identities when reopened; they receive no late responses.
 Request supersession and feedback use typed operation keys. History and workspace searches have independent owners.
 Field editors own text and editing history. Configuration drafts identify edited fields and their reviewed version.
 

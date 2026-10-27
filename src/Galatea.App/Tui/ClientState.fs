@@ -113,40 +113,23 @@ module ClientState =
             [ ClientEffect.ReadGitBranch(state.selected, id, view.workdir) ]
 
     let private browserReply (pending: PendingRequest) id data before state =
-        let panel = pending.view |> Option.bind before.panels.TryFind
-
         let accepted =
             match pending.request with
             | Request.Workspace(_, { action = WorkspaceAction.List _ }) -> ownsDirectory pending before
             | _ -> pending.current && (ClientPanels.pending pending.target id before).IsSome
 
-        if not accepted then
-            state
-        else
-            let model =
-                state.panelModels.TryFind pending.target
-                |> Option.defaultValue TerminalPanelModel.empty
-                |> TerminalPanelModel.ensureWorkspace (pending.target, state.conversations[pending.target].workdir)
-                |> TerminalPanelModel.applyResponse (panel |> Option.map _.name) pending.request data
+        match pending.view with
+        | Some view when accepted ->
+            ClientPanels.update
+                view
+                (fun panel ->
+                    let updated = ClientPanel.applyResponse pending.request data panel
 
-            let data =
-                match data with
-                | ClientPanelData.Workspace(WorkspaceReply.List page) ->
-                    ClientPanelData.Workspace(WorkspaceReply.List model.directories[page.path])
-                | ClientPanelData.Sessions _
-                | ClientPanelData.Workspace(WorkspaceReply.GitStatus _) ->
-                    panel
-                    |> Option.bind (fun panel -> model.browserData.TryFind panel.name)
-                    |> Option.defaultValue data
-                | _ -> data
-
-            { state with
-                panelModels = state.panelModels.Add(pending.target, model) }
-            |> ClientPanels.reply pending id (fun panel ->
-                { panel with
-                    request = None
-                    data = Some data
-                    notice = None })
+                    { updated with
+                        request = if panel.request = Some id then None else panel.request
+                        notice = if panel.request = Some id then None else panel.notice })
+                state
+        | _ -> state
 
     let create workdir selector =
         { selected = selector
@@ -174,14 +157,7 @@ module ClientState =
           workView = ClientWorkView.Conversation
           viewSequence = 0L
           settingsView = 0L
-          panels =
-            Map.ofList
-                [ 0L,
-                  { owner = selector
-                    name = PanelKind.Settings
-                    request = None
-                    data = None
-                    notice = None } ]
+          panels = Map.ofList [ 0L, ClientPanel.create selector PanelKind.Settings None ]
           activePanel = None
           panelModels = Map.empty
           interaction = TerminalInteractionState.empty
@@ -214,11 +190,9 @@ module ClientState =
     let readerPanel state =
         (conversation state).reader
         |> Option.map (fun reader ->
-            { owner = state.selected
-              name = reader.kind
-              request = reader.request
-              data = reader.data
-              notice = reader.notice })
+            { ClientPanel.create state.selected reader.kind reader.data with
+                request = reader.request
+                notice = reader.notice })
 
     let selectedSession state =
         match (conversation state).session with
@@ -1100,29 +1074,13 @@ module ClientState =
                 let arrived, nextEffects = apply (ClientEvent.Act destination) selected
                 arrived, firstEffects @ nextEffects
             | ClientAction.OpenPanel name ->
-                let owner = state.selected, (conversation state).workdir
-
-                let browser =
-                    state.panelModels.TryFind state.selected
-                    |> Option.filter (fun model -> model.workspaceOwner = Some owner)
-
-                let savedData =
-                    browser
-                    |> Option.bind (fun model ->
-                        model.browserData.TryFind name
-                        |> Option.orElseWith (fun () ->
-                            if name = PanelKind.Files then
-                                model.directories.TryFind model.directoryRoot
-                                |> Option.map (WorkspaceReply.List >> ClientPanelData.Workspace)
-                            else
-                                None))
-
-                let model = panelModel state
-
                 let next =
                     match state.panel with
                     | Some panel when panel.name = name && panel.owner = state.selected -> state
-                    | _ -> ClientPanels.openPanel name savedData state
+                    | _ -> ClientPanels.openPanel name None state
+
+                let model = panelModel next
+                let panel = next.panel.Value
 
                 let requested =
                     match name with
@@ -1130,10 +1088,8 @@ module ClientState =
                     | PanelKind.Model
                     | PanelKind.Setup -> Some(ClientAction.QuerySettings(SettingsRequest.Get None))
                     | PanelKind.Files ->
-                        let model = browser |> Option.defaultValue TerminalPanelModel.empty
-
                         if
-                            savedData
+                            panel.data
                             |> Option.exists (function
                                 | ClientPanelData.Workspace(WorkspaceReply.Search _) -> true
                                 | _ -> false)
@@ -1141,8 +1097,10 @@ module ClientState =
                             Some(
                                 workspace
                                     (WorkspaceAction.Search(
-                                        model.fileSearchDirectory,
-                                        model.fileSearch,
+                                        panel.searchSource
+                                        |> Option.map snd
+                                        |> Option.defaultValue model.fileSearchDirectory,
+                                        panel.searchSource |> Option.map fst |> Option.defaultValue model.fileSearch,
                                         WorkspaceSearchMode.Paths,
                                         None,
                                         50
@@ -1150,11 +1108,7 @@ module ClientState =
                                     next
                             )
                         else
-                            let root =
-                                if model.directoryRoot = "" then
-                                    "."
-                                else
-                                    model.directoryRoot
+                            let root = if panel.tree.root = "" then "." else panel.tree.root
 
                             Some(workspace (WorkspaceAction.List(root, None, 128, false)) next)
                     | PanelKind.Changes -> Some(workspace (WorkspaceAction.GitStatus(".", None, 50)) next)
@@ -1304,13 +1258,11 @@ module ClientState =
                         else
                             model.path
 
-                    let owner = target, (conversation state).workdir
-
                     let directory =
-                        if model.workspaceOwner <> Some owner || model.directoryRoot = "" then
-                            "."
-                        else
-                            model.directoryRoot
+                        state.panel
+                        |> Option.map _.tree.root
+                        |> Option.filter ((<>) "")
+                        |> Option.defaultValue "."
 
                     let next =
                         { state with
@@ -1515,6 +1467,27 @@ module ClientState =
                         next, effects @ opening
                     else
                         next, effects
+            | ClientAction.UpdateDirectory(id, action) ->
+                ClientPanels.update
+                    id
+                    (fun panel ->
+                        let tree = panel.tree
+
+                        let tree =
+                            match action with
+                            | DirectoryAction.Expand path ->
+                                { tree with
+                                    expanded = tree.expanded.Add path
+                                    pages = tree.pages.Remove path }
+                            | DirectoryAction.Collapse path ->
+                                { tree with
+                                    expanded = tree.expanded.Remove path }
+                            | DirectoryAction.Clear -> { tree with pages = Map.empty }
+                            | DirectoryAction.SetRoot root -> { tree with root = root }
+
+                        { panel with tree = tree })
+                    state,
+                []
             | ClientAction.UpdatePanel(target, action) ->
                 let model =
                     state.panelModels.TryFind target |> Option.defaultValue TerminalPanelModel.empty
@@ -2346,7 +2319,9 @@ module ClientState =
                 && not (
                     model.fileSearch = queryText
                     && (state.panel |> Option.exists (fun panel -> panel.request.IsSome)
-                        || model.fileSearchResult |> Option.exists (fun (query, _) -> query = queryText))
+                        || state.panel
+                           |> Option.bind _.searchSource
+                           |> Option.exists (fun (query, _) -> query = queryText))
                 )
             then
                 apply (ClientEvent.Act(ClientAction.SearchReferences target)) state
@@ -2516,6 +2491,15 @@ module ClientState =
                             historyRequest = None
                             desiredHistoryTarget = None
                             reveal = None
+                            reader =
+                                view.reader
+                                |> Option.map (fun reader ->
+                                    if reader.request |> Option.exists (fun id -> not (retained.ContainsKey id)) then
+                                        { reader with
+                                            request = None
+                                            notice = Some "Read interrupted by disconnection. Refresh to retry." }
+                                    else
+                                        reader)
                             items =
                                 view.items
                                 |> Map.map (fun _ item ->

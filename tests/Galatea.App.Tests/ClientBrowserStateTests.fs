@@ -71,7 +71,164 @@ let tests =
         "client browser state"
         [ testList
               "unit"
-              [ testCase "search results without provenance remain visible without inventing a jump target"
+              [ testCase "Attention responses cannot replace the covered Sessions result or cursor"
+                <| fun () ->
+                    let page names cursor : SessionPage =
+                        { entries =
+                            names
+                            |> List.map (fun name ->
+                                { snapshot =
+                                    { QueryResponseFixtures.snapshot name with
+                                        title = Some name
+                                        state = SessionRunState.Paused }
+                                  activity = "Paused"
+                                  priority = 0L
+                                  last_activity = 0L })
+                          cursor = cursor }
+
+                    let receive id data state =
+                        transition (ClientEvent.Received(Notification.Sessions(id, data))) state |> fst
+
+                    for attentionFirst in [ false; true ] do
+                        let initial = ClientState.create (absolutePath "/project") "draft"
+
+                        let filtered =
+                            initial
+                            |> act (
+                                ClientAction.UpdatePanel(
+                                    "draft",
+                                    TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "original")
+                                )
+                            )
+                            |> fst
+
+                        let sessions, effects = act (ClientAction.OpenPanel PanelKind.Sessions) filtered
+                        let originalId = sessions.activePanel.Value
+                        let request = sentId effects
+                        let attention, effects = act ClientAction.OpenAttention sessions
+                        let attentionRequest = sentId effects
+                        Expect.isTrue attention.pending[request].current "covering the page does not supersede its read"
+
+                        let responses =
+                            [ request, page [ "original" ] (Some "original-next")
+                              attentionRequest, page [ "other" ] (Some "attention-next") ]
+
+                        let responses = if attentionFirst then List.rev responses else responses
+
+                        let loaded =
+                            (attention, responses)
+                            ||> List.fold (fun state (id, data) -> receive id data state)
+
+                        let returned, _ = act ClientAction.ClosePanel loaded
+                        Expect.equal returned.activePanel (Some originalId) "return to original page identity"
+                        Expect.equal (ClientState.panelModel returned).sessionQuery "original" "restore original query"
+
+                        Expect.equal
+                            returned.panel.Value.sessionPage
+                            (Some(page [ "original" ] (Some "original-next")))
+                            "result and cursor stay with their page"
+
+                        let actions =
+                            { target = returned.selected
+                              current = (fun () -> returned)
+                              dispatch = ignore
+                              append = (fun _ _ -> ())
+                              palette = (fun () -> TerminalTheme.create None)
+                              openLink = ignore
+                              reconnect = ignore
+                              revealResult = ignore }
+
+                        let list =
+                            TerminalPanels(actions).Render(returned)
+                            |> findList "sessions:list"
+                            |> Option.get
+
+                        Expect.equal list.Items.Length 1 "render only original results"
+                        Expect.stringContains (string list.Items[0]) "original" "render the original Session"
+
+                testCase "Files and a covered reference picker own independent directory pagination"
+                <| fun () ->
+                    let directory cursor names =
+                        WorkspaceReply.List
+                            { path = absolutePath "/project"
+                              cursor = cursor
+                              repository = None
+                              items =
+                                names
+                                |> List.map (fun name ->
+                                    { name = name
+                                      path = absolutePath ("/project/" + name)
+                                      directory = false
+                                      link = false
+                                      git = None }) }
+
+                    let receive id data state =
+                        transition (ClientEvent.Received(Notification.Workspace(id, data))) state |> fst
+
+                    let query cursor state =
+                        act (ClientState.workspace (WorkspaceAction.List(".", cursor, 128, false)) state) state
+
+                    for pickerFirst in [ false; true ] do
+                        let opened, effects =
+                            act
+                                (ClientAction.OpenPanel PanelKind.Files)
+                                (ClientState.create (absolutePath "/project") "draft")
+
+                        let files = opened.activePanel.Value
+
+                        let first =
+                            receive (sentId effects) (directory (Some "files-next") [ "a.fs" ]) opened
+
+                        let loading, effects = query (Some "files-next") first
+                        let continuation = sentId effects
+                        let picker, _ = act (ClientAction.OpenPanel PanelKind.Reference) loading
+                        let pickerId = picker.activePanel.Value
+                        let picker, effects = query None picker
+
+                        let responses =
+                            [ continuation, directory None [ "b.fs" ]
+                              sentId effects, directory (Some "picker-next") [ "picker.fs" ] ]
+
+                        let responses = if pickerFirst then List.rev responses else responses
+
+                        let loaded =
+                            (picker, responses)
+                            ||> List.fold (fun state (id, data) -> receive id data state)
+
+                        Expect.equal
+                            (loaded.panels[files].tree.pages[(absolutePath "/project")].items
+                             |> List.map _.name)
+                            [ "a.fs"; "b.fs" ]
+                            "covered Files continuation uses its own first page"
+
+                        Expect.equal
+                            loaded.panels[pickerId].tree.pages[(absolutePath "/project")].cursor
+                            (Some "picker-next")
+                            "picker owns its cursor"
+
+                        let returned, _ = act ClientAction.ClosePanel loaded
+                        Expect.equal returned.activePanel (Some files) "return to Files"
+
+                        Expect.equal
+                            returned.panel.Value.tree.pages[(absolutePath "/project")].items.Length
+                            2
+                            "keep both Files pages"
+
+                        let closed, _ = act ClientAction.ClosePanel returned
+                        Expect.isFalse (closed.panels.ContainsKey files) "closed page identity is released"
+                        let reopened, _ = act (ClientAction.OpenPanel PanelKind.Files) closed
+                        Expect.notEqual reopened.activePanel (Some files) "reopening uses a new identity"
+
+                        Expect.equal
+                            reopened.panel.Value.tree.pages
+                            returned.panel.Value.tree.pages
+                            "move the saved tree into the reopened page"
+
+                        Expect.isFalse
+                            ((ClientState.panelModel reopened).savedBrowsers.ContainsKey PanelKind.Files)
+                            "open page has no second cached copy"
+
+                testCase "search results without provenance remain visible without inventing a jump target"
                 <| fun () ->
                     use wire =
                         JsonDocument.Parse """{"id":"stream:display","label":"Found text","text":"preview"}"""
@@ -313,6 +470,8 @@ let tests =
                                     [ 0L, state.settings
                                       1L,
                                       { owner = state.selected
+                                        tree = DirectoryTree.empty
+                                        searchSource = None
                                         name = PanelKind.References
                                         request = None
                                         data = None
@@ -391,7 +550,9 @@ let tests =
                             opened
 
                     let expanded, _ =
-                        act (ClientAction.UpdatePanel("first", TerminalPanelAction.ExpandDirectory "src")) listed
+                        act
+                            (ClientAction.UpdateDirectory(listed.activePanel.Value, DirectoryAction.Expand "src"))
+                            listed
 
                     let childQuery =
                         WorkspaceResponseFixtures.query
@@ -463,10 +624,10 @@ let tests =
                         "src/One.fs"
                         "row ID remains selected"
 
-                    Expect.isTrue (model.expandedDirectories.Contains "src") "directory stays expanded"
-                    Expect.isTrue (model.directories.ContainsKey "src") "child listing remains loaded"
+                    Expect.isTrue (reopened.panel.Value.tree.expanded.Contains "src") "directory stays expanded"
+                    Expect.isTrue (reopened.panel.Value.tree.pages.ContainsKey "src") "child listing remains loaded"
                     Expect.equal reopened.interaction.terminal.View.Scrolls["files:list"] 4 "scroll returns"
-                    Expect.isSome reopened.panel.Value.data "cached list remains visible during refresh"
+                    Expect.isNonEmpty reopened.panel.Value.tree.pages "cached list remains visible during refresh"
 
                     Expect.equal
                         (ClientState.conversation reopened).reader.Value.path
@@ -490,7 +651,7 @@ let tests =
                     Expect.isNone late.panel "late result does not reopen browser"
 
                     Expect.isEmpty
-                        (ClientState.panelModel late).browserData
+                        (ClientState.panelModel late).savedBrowsers
                         "late result does not add a browser to second Session"
 
                     let returned, _ = act (ClientAction.SelectSession "first") late
@@ -501,7 +662,7 @@ let tests =
                     Expect.isNone restoredPanel.panel "a dismissed page identity cannot reopen an old request"
 
                     let restored, _ = act (ClientAction.OpenPanel PanelKind.Files) restoredPanel
-                    Expect.isSome restored.panel.Value.data "reopening keeps the cached list"
+                    Expect.isNonEmpty restored.panel.Value.tree.pages "reopening keeps the cached list"
                     Expect.notEqual restored.activePanel reopened.activePanel "reopening allocates a fresh page"
 
                     Expect.equal
@@ -623,9 +784,9 @@ let tests =
                     let requestDirectory path state =
                         let expanded, _ =
                             act
-                                (ClientAction.UpdatePanel(
-                                    "first",
-                                    TerminalPanelAction.ExpandDirectory(absolutePath ("/project/" + path))
+                                (ClientAction.UpdateDirectory(
+                                    state.activePanel.Value,
+                                    DirectoryAction.Expand(absolutePath ("/project/" + path))
                                 ))
                                 state
 
@@ -660,7 +821,7 @@ let tests =
                             waitingBoth
 
                     Expect.isTrue
-                        ((ClientState.panelModel receivedA).directories.ContainsKey(absolutePath "/project/a"))
+                        (receivedA.panel.Value.tree.pages.ContainsKey(absolutePath "/project/a"))
                         "the first expanded directory keeps its result while the second request is pending"
 
                     let receivedBoth =
@@ -679,14 +840,12 @@ let tests =
                                           git = (None: obj option) |} |] |})
                             receivedA
 
-                    let model = ClientState.panelModel receivedBoth
-
                     Expect.isTrue
-                        (model.directories.ContainsKey(absolutePath "/project/a"))
+                        (receivedBoth.panel.Value.tree.pages.ContainsKey(absolutePath "/project/a"))
                         "first directory is populated"
 
                     Expect.isTrue
-                        (model.directories.ContainsKey(absolutePath "/project/b"))
+                        (receivedBoth.panel.Value.tree.pages.ContainsKey(absolutePath "/project/b"))
                         "second directory is populated"
 
                     let pageReady = receivedBoth
@@ -726,8 +885,7 @@ let tests =
                                           git = (None: obj option) |} |] |})
                             waitingBothPages
 
-                    let aItems =
-                        (ClientState.panelModel appended).directories[(absolutePath "/project/a")].items
+                    let aItems = appended.panel.Value.tree.pages[(absolutePath "/project/a")].items
 
                     Expect.equal
                         aItems.Length
@@ -768,9 +926,9 @@ let tests =
 
                     let expanded, _ =
                         act
-                            (ClientAction.UpdatePanel(
-                                "first",
-                                TerminalPanelAction.ExpandDirectory(absolutePath "/project/a")
+                            (ClientAction.UpdateDirectory(
+                                opened.activePanel.Value,
+                                DirectoryAction.Expand(absolutePath "/project/a")
                             ))
                             listed
 
@@ -794,7 +952,7 @@ let tests =
                             second
 
                     Expect.isFalse
-                        ((ClientState.panelModel oldResult).directories.ContainsKey(absolutePath "/project/a"))
+                        (oldResult.panel.Value.tree.pages.ContainsKey(absolutePath "/project/a"))
                         "an older request for the same path is superseded"
 
                     let closed, _ = act ClientAction.ClosePanel oldResult
@@ -817,7 +975,7 @@ let tests =
                             reopened
 
                     Expect.isFalse
-                        ((ClientState.panelModel lateResult).directories.ContainsKey(absolutePath "/project/a"))
+                        (lateResult.panel.Value.tree.pages.ContainsKey(absolutePath "/project/a"))
                         "closing and reopening the browser invalidates its prior directory request"
                 testCase "directory responses from an old workdir cannot populate the new browser"
                 <| fun _ ->
@@ -845,7 +1003,7 @@ let tests =
                             moved
 
                     Expect.isFalse
-                        ((ClientState.panelModel stale).directories.ContainsKey(absolutePath "/project"))
+                        (stale.panel.Value.tree.pages.ContainsKey(absolutePath "/project"))
                         "changing the workspace owner invalidates the old listing"
 
                     Expect.isNone stale.panel.Value.data "the old workspace cannot replace panel data"
@@ -1055,7 +1213,7 @@ let tests =
                     Expect.equal reopened.interaction.terminal.View.Scrolls["changes:list"] 3 "Changes scroll returns"
 
                     Expect.isTrue
-                        (model.gitStatusEntries.ContainsKey "src/One.fs")
+                        (reopened.panel.Value.gitStatusEntries.ContainsKey "src/One.fs")
                         "cached changed file remains visible"
 
                     let refreshed =
@@ -1076,6 +1234,6 @@ let tests =
                                           renamed_from = (None: string option) |} |] |})
                             reopened
 
-                    let model = ClientState.panelModel refreshed
-                    Expect.isFalse (model.gitStatusEntries.ContainsKey "src/One.fs") "removed change is discarded"
-                    Expect.isTrue (model.gitStatusEntries.ContainsKey "src/Two.fs") "new change appears" ] ]
+                    let panel = refreshed.panel.Value
+                    Expect.isFalse (panel.gitStatusEntries.ContainsKey "src/One.fs") "removed change is discarded"
+                    Expect.isTrue (panel.gitStatusEntries.ContainsKey "src/Two.fs") "new change appears" ] ]

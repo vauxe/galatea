@@ -112,7 +112,7 @@ The verification section records test scope; outstanding acceptance remains expl
   Default and Session field selections have separate owners.
   Each field editor owns its text, cursor, and undo history. Configuration drafts identify edited fields without copying their text.
   Cursor movement stages no save. Refresh replaces untouched values and preserves edited fields.
-  Other panel interaction state still combines browser caches and selection maps.
+  Conversation interaction state retains closed browser snapshots and selection maps.
 - Callers pass typed request purposes directly. Response handlers match those purposes and protocol request types.
   Request supersession and feedback ownership use typed operation keys, including distinct history and workspace search cases.
   Pending directory reads supply page ownership and normalized-path supersession without a second request index.
@@ -137,6 +137,10 @@ The verification section records test scope; outstanding acceptance remains expl
   Session filters, capture kinds, diff comparisons, file-search kinds, and provider kinds also use explicit cases.
 - Directory, Session, and Git browser entries retain their cursor and metadata in one accepted page value.
   Accepted replies update browser state in their response handler, without a later event-reconciliation pass.
+  Open pages own their results and directory trees; rendering and continuation validation use the originating page.
+  Closing a browser can retain its snapshot. Reopening transfers that snapshot to a fresh page identity without keeping a second copy.
+  Request supersession respects page identity, including covered Session and Git pages.
+  Disconnection clears pending reader identities across conversations, preserves loaded content, and reports interrupted reads.
 - Hosts and interaction tests use `ClientTransition.update`; internal reducers do not repeat validation and navigation.
 - The host queues synchronous effect results until the current event's effects have been scheduled.
 - Protocol errors carry text and correlation identities, without stable machine-readable error codes.
