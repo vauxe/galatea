@@ -27,7 +27,7 @@ module GpuCompletion =
             ready <- poll ()
 
             if not ready then
-                Thread.Yield() |> ignore
+                token.WaitHandle.WaitOne(1) |> ignore
 
 /// Offscreen graphics and adaptive character matching through wgpu-native.
 module GpuRaster =
@@ -170,6 +170,9 @@ module GpuRaster =
     /// One worker owns this renderer; calls may move between threads.
     type Renderer(model: Model, ?gpu: string, ?studio: bool, ?materialProfile: string) =
         do
+            if model.Materials.Length < 1 || model.Materials.Length > Model.maximumMaterials then
+                invalidArg "model" (sprintf "Avatar models require 1 to %d materials." Model.maximumMaterials)
+
             if studio = Some false && materialProfile.IsSome then
                 invalidArg "materialProfile" "A studio material profile requires studio lighting."
 
@@ -248,7 +251,7 @@ module GpuRaster =
                     Native.avatar_gpu_surface (
                         handle.Pointer,
                         i,
-                        [| 0.f
+                        [| if material.DoubleSided then 1.f else 0.f
                            0.f
                            0.f
                            0.f

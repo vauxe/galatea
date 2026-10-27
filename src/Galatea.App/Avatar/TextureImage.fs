@@ -20,9 +20,19 @@ type TextureImage =
     member this.Item
         with get (x, y) = this.Pixels[y * this.Width + x]
 
+/// Cumulative base-level pixels, including shared maps and retained color-map copies.
+type TextureBudget() =
+    let mutable used = 0L
+
+    member _.Reserve(pixels: int64) =
+        if pixels < 0L || pixels > 67108864L - used then
+            invalidOp "Avatar textures exceed the combined 64 Mi-pixel budget."
+
+        used <- used + pixels
+
 module TextureImage =
     /// Inspect dimensions before decoding; one read-only stream supplies both operations.
-    let load limit path =
+    let load (budget: TextureBudget) limit path =
         use input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
 
         if input.Length > 128L * 1024L * 1024L then
@@ -38,6 +48,7 @@ module TextureImage =
         if info.Width < 1 || info.Height < 1 || info.Width > limit || info.Height > limit then
             invalidOp (sprintf "Texture dimensions exceed %d by %d." limit limit)
 
+        budget.Reserve(int64 info.Width * int64 info.Height)
         input.Position <- 0L
         let image = ImageResult.FromStream(input, ColorComponents.RedGreenBlueAlpha)
 

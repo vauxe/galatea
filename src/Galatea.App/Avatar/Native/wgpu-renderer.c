@@ -366,6 +366,8 @@ static WGPURenderPipeline pipeline(Renderer *r, WGPUShaderModule module, int mod
     depth.depthBiasSlopeScale = 2.5f;
   }
   d.depthStencil = &depth;
+  // PMX uses clockwise front faces. Fragment passes apply each material's sidedness.
+  d.primitive.frontFace = WGPUFrontFace_CW;
   d.multisample.count = mode >= 3 ? 1 : 4;
   return wgpuDeviceCreateRenderPipeline(r->device, &d);
 }
@@ -468,7 +470,7 @@ API Renderer *avatar_gpu_create_selected(const char *directory, int textures,
   char selector_copy[512];
   snprintf(selector_copy, sizeof(selector_copy), "%s", selector);
   selector = selector_copy;
-  if (textures < 0 || textures > 4096 || materials < 1 || materials > 255) {
+  if (textures < 0 || textures > 4096 || materials < 1 || materials > UINT8_MAX) {
     fail(r, "Invalid model resource count.");
     goto failed;
   }
@@ -1081,12 +1083,13 @@ API int avatar_gpu_pmx(Renderer *r, int index, int sphere, int mode, int toon, c
   bind_material(r,m);
   return !atomic_load(&r->lifecycle.failed);
 }
-// Four reserved zeros followed by outline strength and RGB.
+// Double-sided flag, three reserved zeros, outline strength and RGB.
 API int avatar_gpu_surface(Renderer *r, int index, const float *surface) {
   if (index < 0 || index >= r->material_count || !r->materials[index].buffer)
     return fail(r, "Invalid surface material index.");
   for (int i=0;i<8;i++)
-    if (!isfinite(surface[i]) || surface[i]<0 || surface[i]>1.f || (i<4 && surface[i]!=0.f))
+    if (!isfinite(surface[i]) || surface[i]<0 || surface[i]>1.f ||
+        (i==0 && surface[i]!=0.f && surface[i]!=1.f) || (i>0 && i<4 && surface[i]!=0.f))
       return fail(r, "Invalid material surface parameters.");
   Material *m=&r->materials[index];
   memcpy(m->data+8,surface,8*sizeof(float));
@@ -1099,9 +1102,13 @@ static int resize(Renderer *r, int width, int height) {
          bytes = pixels / 64 * 20;
   if (width == r->width && height == r->height && r->staging_size == bytes)
     return 1;
+  // 38 bytes of single-sample targets, 88 of MSAA, 12 of compute storage,
+  // and two packed cell buffers. Driver overhead and model assets are separate.
+  if (pixels * 138 + bytes * 2 > 512u * 1024u * 1024u)
+    return fail(r, "Avatar frame targets exceed the 512 MiB budget.");
   if (width < 8 || height < 8 || width % 8 || height % 8 ||
       width > (int)r->limits.maxTextureDimension2D ||
-      height > (int)r->limits.maxTextureDimension2D || pixels > 16777216 ||
+      height > (int)r->limits.maxTextureDimension2D ||
       pixels * 8 > r->limits.maxStorageBufferBindingSize)
     return fail(r, "Frame exceeds GPU limits or is not an 8x8 cell grid.");
   clear_targets(r);

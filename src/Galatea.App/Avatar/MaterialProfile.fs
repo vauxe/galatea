@@ -39,7 +39,7 @@ module MaterialProfile =
 
         [| center.X; center.Y; center.Z; radius |]
 
-    let private loadProfile (model: Model) (path: string) =
+    let private loadProfile (budget: TextureBudget) (model: Model) (path: string) =
         use profile = JsonDocument.Parse(File.ReadAllText path)
         let settings = profile.RootElement
         let applies = settings.GetProperty("model").GetString() = model.Name
@@ -149,7 +149,7 @@ module MaterialProfile =
                             invalidArg "materialProfile" "Profile requires a parent directory.")
                     )
 
-                let image = TextureImage.load 4096 mapPath
+                let image = TextureImage.load budget 4096 mapPath
 
                 let samples =
                     Array.init (image.Width * image.Height) (fun j -> image[j % image.Width, j / image.Width].R)
@@ -200,10 +200,12 @@ module MaterialProfile =
               Materials = entries.ToArray() }
 
     let load (model: Model) (studio: bool option) (materialProfile: string option) =
+        let budget = Model.textureBudget model
+
         match studio, materialProfile with
         | Some false, Some _ -> invalidArg "materialProfile" "A studio material profile requires studio lighting."
         | Some false, None -> None
-        | _, Some path -> loadProfile model path
+        | _, Some path -> loadProfile budget model path
         | _, None ->
             Some
                 { Lighting = Array.append [| -0.6f; 0.55f; -0.7f; 1.4f; 0.24f; 0.1f; 0.7f; 1.f |] (shadowVolume model)

@@ -181,6 +181,9 @@ Native compilation and glyph reproduction have a separate Linux x64 CI job.
   Client shortcuts take precedence; panels temporarily use the full terminal.
 - Render statistics and optional bounded frame timing records are available. Studio and authored lighting are selectable at startup.
 - GPU and asset failures disable avatar presentation while retaining the conversation.
+- PMX material admission matches packed picking capacity. Color, picking, and shadow passes honor authored material sidedness.
+- Cumulative asset and viewport budgets reject oversized inputs before their corresponding allocations.
+  [Terminal avatar](avatar.md#resources-and-builds) defines these limits and the optional hardware checks.
 - The PMX importer approximates SDEF and skips non-vertex Morphs; full MMD physics and animation import are absent.
 - Animation uses common Japanese MMD bone and expression names; alternate naming and automatic rest-pose retargeting remain unsupported.
 - Model-specific hair motion and fixed hand-pose files are removed. Material names no longer drive body-part rendering rules.
@@ -219,8 +222,10 @@ These callbacks run outside the state gate; write completion does not establish 
 
 ## Verification
 
-On 2026-10-25, the final `check` run passed: 1,126 tests passed, one was ignored, and none failed or errored.
-The run included locked restore, dependency audit, formatting, analyzers, build, unit, integration, and e2e checks.
+On 2026-10-27, validation passed 1,177 tests; one was ignored.
+Validation included locked restore, dependency audit, formatting, analyzers, build, unit, integration, and e2e checks.
+One PTY assertion required a shorter checkout name because the status row truncated the longer name.
+That assertion passed after shortening the checkout name; all remaining tests passed.
 
 Resource regressions cover stored subscriptions, full execution capacity, and configured tool aliases.
 Alias regressions cover all delegation operations, captured and current grants, cancellation, and original Call identity.
