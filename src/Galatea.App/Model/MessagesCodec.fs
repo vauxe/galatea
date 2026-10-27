@@ -10,10 +10,116 @@ open JsonValue
 open ProviderJson
 
 module internal MessagesCodec =
+    let private digest value =
+        value |> Utf8.encode |> ContentDigest.compute |> ContentDigest.toText
+
+    // Count union parameters across schema nodes, including array items and variants.
+    let rec private unions (schema: JsonNode | null) =
+        match schema with
+        | :? JsonObject as value ->
+            let own =
+                if value["type"] :? JsonArray || value["anyOf"] :? JsonArray then
+                    1
+                else
+                    0
+
+            let properties =
+                match value["properties"] with
+                | :? JsonObject as fields -> fields |> Seq.sumBy (fun field -> unions field.Value)
+                | _ -> 0
+
+            let variants =
+                match value["anyOf"] with
+                | :? JsonArray as choices -> choices |> Seq.sumBy unions
+                | _ -> 0
+
+            own + properties + variants + unions value["items"]
+        | _ -> 0
+
+    // Rendering and continuity validation share the same wire prefix, including
+    // strict decisions that can change across configuration edits and restarts.
+    let private requestPrefix (configuration: ProviderConfiguration) (request: TurnRequest) =
+        let mutable strictTools = 0
+        let mutable strictUnions = 0
+
+        let tools =
+            request.tools
+            |> List.map (fun declaration ->
+                let schema = JsonNode.Parse(ExactText.value declaration.inputSchema)
+                let count = unions schema
+
+                let strict =
+                    configuration.capabilities.strictSchema
+                    && supportsStrict "messages" schema
+                    && strictTools < 20
+                    && strictUnions + count <= 16
+
+                let tool =
+                    node
+                        [ "name", text declaration.name
+                          "description", text declaration.description
+                          "input_schema", schema ]
+
+                if strict then
+                    strictTools <- strictTools + 1
+                    strictUnions <- strictUnions + count
+                    tool["strict"] <- boolean true
+
+                tool :> JsonNode)
+            |> array
+
+        let prefix = JsonObject()
+        let instructions = Content.preview request.prefix
+
+        if not (String.IsNullOrEmpty instructions) then
+            prefix["system"] <- array [ node [ "type", text "text"; "text", text instructions ] ]
+
+        if tools.Count > 0 then
+            prefix["tools"] <- tools
+
+        prefix
+
+    // Signed thinking binds to the earlier thinking as well as system, tools,
+    // and neutral history. Record the retained chain so a dropped block cannot
+    // silently invalidate later signatures, including on a subsequent turn.
+    let private thinkingHistory configuration (request: TurnRequest) prefixDigest =
+        let wanted = reasoningReplay configuration request
+        let retained = ResizeArray<NativeEnvelope>()
+        let mutable chain = ""
+
+        for envelope in request.envelopes |> List.sortBy _.startIndex do
+            let eligible =
+                wanted envelope
+                && envelope.prefixDigest = request.prefixDigest
+                && not envelope.predecessorsRemoved
+
+            let bound =
+                if eligible then
+                    use document = JsonDocument.Parse(ExactText.value envelope.content)
+
+                    document.RootElement.EnumerateArray()
+                    |> Seq.tryHead
+                    |> Option.exists (fun entry ->
+                        optionalString entry "prefix" = Some prefixDigest
+                        && optionalString entry "prior" = Some chain)
+                else
+                    false
+
+            if bound then
+                retained.Add envelope
+
+                chain <- digest (chain + ExactText.value envelope.content)
+
+        List.ofSeq retained, chain
+
     let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let messages = JsonArray()
         let mutable previousRole = ""
         let mutable blocks = JsonArray()
+
+        let prefix = requestPrefix configuration request
+        let prefixDigest = digest (prefix.ToJsonString())
+        let envelopes = thinkingHistory configuration request prefixDigest |> fst
 
         let add role block =
             if role <> previousRole then
@@ -24,7 +130,7 @@ module internal MessagesCodec =
             blocks.Add(block: JsonNode)
 
         let continuity index =
-            for envelope in request.envelopes |> List.filter (reusable configuration request) do
+            for envelope in envelopes do
                 use document = JsonDocument.Parse(ExactText.value envelope.content)
 
                 for entry in document.RootElement.EnumerateArray() do
@@ -63,46 +169,33 @@ module internal MessagesCodec =
         continuity request.conversation.Length
         let cache () = node [ "type", text "ephemeral" ]
 
-        if blocks.Count > 0 then
-            (nonNull blocks[blocks.Count - 1])["cache_control"] <- cache ()
+        match prefix["system"] with
+        | :? JsonArray as system -> (nonNull system[0])["cache_control"] <- cache ()
+        | _ -> ()
 
-        let tools =
-            request.tools
-            |> List.map (fun tool ->
-                let schema = JsonNode.Parse(ExactText.value tool.inputSchema)
-                let strict = configuration.capabilities.strictSchema && supportsStrict schema
+        let cacheable (block: JsonNode) =
+            match (nonNull block["type"]).GetValue<string>() with
+            | "thinking"
+            | "redacted_thinking" -> false
+            | "text" -> not (String.IsNullOrEmpty((nonNull block["text"]).GetValue<string>()))
+            | _ -> true
 
-                let tool =
-                    node
-                        [ "name", text tool.name
-                          "description", text tool.description
-                          "input_schema", schema ]
+        messages
+        |> Seq.collect (fun message -> (nonNull ((nonNull message)["content"])).AsArray())
+        |> Seq.map nonNull
+        |> Seq.tryFindBack cacheable
+        |> Option.iter (fun block -> block["cache_control"] <- cache ())
 
-                if strict then
-                    tool["strict"] <- boolean true
+        let root = prefix
+        root["model"] <- text configuration.model
+        root["max_tokens"] <- number configuration.maxOutputTokens
+        root["messages"] <- messages
+        root["stream"] <- boolean true
 
-                tool :> JsonNode)
-            |> array
-
-        let prefix =
-            node
-                [ "type", text "text"
-                  "text", text (Content.preview request.prefix)
-                  "cache_control", cache () ]
-
-        let root =
-            node
-                [ "model", text configuration.model
-                  "max_tokens", number configuration.maxOutputTokens
-                  "system", array [ prefix ]
-                  "messages", messages
-                  "tools", tools
-                  "stream", boolean true ]
-
-        if not configuration.capabilities.parallelTools then
+        if request.tools.Length > 0 && not configuration.capabilities.parallelTools then
             root["tool_choice"] <- node [ "type", text "auto"; "disable_parallel_tool_use", boolean true ]
 
-        if configuration.capabilities.reasoningReplay <> ReasoningReplay.None then
+        if configuration.capabilities.adaptiveThinking then
             let thinking = node [ "type", text "adaptive" ]
 
             configuration.capabilities.reasoningSummary
@@ -180,8 +273,8 @@ module internal MessagesCodec =
             | "refusal" -> StopReason.Natural
             | "tool_use" -> StopReason.ToolUse
             | "model_context_window_exceeded" -> StopReason.ContextLimit
-            | "max_tokens"
-            | "pause_turn" -> StopReason.OutputLimit
+            | "max_tokens" -> StopReason.OutputLimit
+            | "pause_turn" -> raise (JsonValue.InvalidJson "Messages server-tool continuation is not supported.")
             | _ -> raise (JsonValue.InvalidJson "Unsupported Messages stop reason.")
 
         let response =
@@ -194,6 +287,10 @@ module internal MessagesCodec =
         if continuity.Count = 0 then
             response
         else
+            let prefixDigest = requestPrefix configuration request |> _.ToJsonString() |> digest
+            let _, prior = thinkingHistory configuration request prefixDigest
+            (nonNull continuity[0])["prefix"] <- text prefixDigest
+            (nonNull continuity[0])["prior"] <- text prior
             withEnvelope limits configuration request (continuity.ToJsonString()) response
 
     type private Block =
@@ -340,6 +437,12 @@ module internal MessagesCodec =
                 raise (JsonValue.InvalidJson "Messages stream ended before message_stop.")
 
             let root = current ()
+            let lastBlock = blocks.Values |> Seq.tryLast
+
+            let atLimit =
+                root["stop_reason"]
+                |> Option.ofObj
+                |> Option.exists (fun reason -> reason.ToJsonString() = "\"max_tokens\"")
 
             root["content"] <-
                 blocks.Values
@@ -347,7 +450,15 @@ module internal MessagesCodec =
                     for fragment in block.fragments do
                         block.value[fragment.Key] <- text (fragment.Value.ToString())
 
-                    if not block.closed && (nonNull block.value["type"]).GetValue<string>() <> "text" then
+                    let kind = (nonNull block.value["type"]).GetValue<string>()
+
+                    let truncatedPlaceholder =
+                        kind = "tool_use"
+                        && block.arguments.Length = 0
+                        && (lastBlock |> Option.exists (fun last -> Object.ReferenceEquals(block, last)))
+                        && atLimit
+
+                    if truncatedPlaceholder || (not block.closed && kind <> "text") then
                         node [ "type", text "invalid" ] :> JsonNode
                     else
                         block.value :> JsonNode)

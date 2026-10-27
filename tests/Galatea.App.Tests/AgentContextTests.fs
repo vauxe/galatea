@@ -199,6 +199,7 @@ let tests =
                             { session = second.session
                               binding = binding
                               callId = CallId.derive [ "dynamic-open" ] |> ok
+                              executionId = CallId.derive [ "dynamic-open" ] |> ok
 
 
                               deadline = Instant Int64.MaxValue
@@ -305,6 +306,7 @@ let tests =
                             { session = session.id
                               binding = session.binding
                               callId = CallId.derive [ "test" ] |> ok
+                              executionId = CallId.derive [ "test" ] |> ok
 
 
                               deadline = Instant Int64.MaxValue

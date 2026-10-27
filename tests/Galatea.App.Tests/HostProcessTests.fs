@@ -48,6 +48,8 @@ let private alive pid =
     with
     | :? FileNotFoundException
     | :? DirectoryNotFoundException -> false
+    // procfs can lose the process after opening stat but before reading it.
+    | :? IOException when not (Directory.Exists(Path.GetDirectoryName path)) -> false
 
 let private start dataDirectory work arguments =
     let info =
@@ -297,6 +299,7 @@ let private configure data (provider: Provider) =
                 {| kind = "openai-responses"
                    model = "fixture"
                    key_env = "GALATEA_FIXTURE_KEY"
+                   capabilities = {| websockets = false |}
                    max_tokens = 1024
                    base_url = $"http://127.0.0.1:%d{provider.Port}/v1" |} |}
     )

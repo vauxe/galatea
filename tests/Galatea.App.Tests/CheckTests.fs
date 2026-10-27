@@ -77,6 +77,7 @@ let private fixtureWithTools tools action =
             { session = admitted.session
               binding = binding
               callId = CallId.derive [ "check-fixture" ] |> ok
+              executionId = CallId.derive [ "check-fixture" ] |> ok
 
 
               deadline = Instant Int64.MaxValue

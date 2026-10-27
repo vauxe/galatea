@@ -362,13 +362,16 @@ type TextDelta =
       text: string }
 
 type OperationContext =
-    { session: SessionId
-      binding: SessionBinding
-      callId: CallId
-
-      deadline: Instant
-      stream: TextDelta -> unit
-      observeUsage: ModelUsage -> unit }
+    {
+        session: SessionId
+        binding: SessionBinding
+        callId: CallId
+        /// Initial invocation of this host-local response cycle, shared across model and tool steps.
+        executionId: CallId
+        deadline: Instant
+        stream: TextDelta -> unit
+        observeUsage: ModelUsage -> unit
+    }
 
 type ExecutionLimits =
     { maxRunningCalls: int

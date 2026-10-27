@@ -291,6 +291,12 @@ module CodexAuth =
                 | _ -> None
 
     let parse (json: string) : Tokens option =
+        let alternativeCredentials =
+            [ "personal_access_token"
+              "bedrock_api_key"
+              "bedrock_access_keys"
+              "OPENAI_API_KEY" ]
+
         try
             use document = JsonDocument.Parse json
             let root = document.RootElement
@@ -299,14 +305,10 @@ module CodexAuth =
                 root.ValueKind <> JsonValueKind.Object
                 || not (
                     modeledFieldsAreUnique
-                        (set
-                            [ "auth_mode"
-                              "OPENAI_API_KEY"
-                              "tokens"
-                              "last_refresh"
-                              "agent_identity"
-                              "personal_access_token"
-                              "bedrock_api_key" ])
+                        (set (
+                            [ "auth_mode"; "tokens"; "last_refresh"; "agent_identity" ]
+                            @ alternativeCredentials
+                        ))
                         root
                 )
             then
@@ -320,7 +322,7 @@ module CodexAuth =
                 | true, value when value.ValueKind = JsonValueKind.String -> JsonValue.tryString value = Some "chatgpt"
                 | true, value when value.ValueKind <> JsonValueKind.Null -> false
                 | _ ->
-                    [ "personal_access_token"; "bedrock_api_key"; "OPENAI_API_KEY" ]
+                    alternativeCredentials
                     |> List.forall (fun name ->
                         match root.TryGetProperty name with
                         | false, _ -> true

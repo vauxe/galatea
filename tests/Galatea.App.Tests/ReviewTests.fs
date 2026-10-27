@@ -253,6 +253,7 @@ let tests =
                                 { session = session
                                   binding = call.binding
                                   callId = call.id
+                                  executionId = call.id
 
                                   deadline = Instant Int64.MaxValue
                                   stream = ignore
@@ -533,6 +534,7 @@ let tests =
                                 { session = parent
                                   binding = call.binding
                                   callId = call.id
+                                  executionId = call.id
 
                                   deadline = Instant Int64.MaxValue
                                   stream = ignore
@@ -681,6 +683,7 @@ let tests =
                                     { session = session
                                       binding = call.binding
                                       callId = call.id
+                                      executionId = call.id
 
                                       deadline = Instant Int64.MaxValue
                                       stream = ignore

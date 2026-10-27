@@ -108,7 +108,7 @@
     <Compile Include="Model/MessagesCodec.fs" />
     <Compile Include="Model/ChatCodec.fs" />
     <Compile Include="Model/CodexAuth.fs" />
-    <Compile Include="Model/CodexTransport.fs" />
+    <Compile Include="Model/ResponsesTransport.fs" />
     <Compile Include="Model/ProviderFactory.fs" />
     <Compile Include="McpContracts.fs" />
     <Compile Include="McpStdioTransport.fs" />

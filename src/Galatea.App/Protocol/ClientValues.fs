@@ -478,7 +478,6 @@ type ProviderKind =
     | Chat
     | Anthropic
     | ChatGpt
-    | ChatGptLite
 
     member this.key =
         match this with
@@ -487,7 +486,6 @@ type ProviderKind =
         | ProviderKind.Chat -> "openai-chat"
         | ProviderKind.Anthropic -> "anthropic"
         | ProviderKind.ChatGpt -> "openai-chatgpt"
-        | ProviderKind.ChatGptLite -> "openai-chatgpt-lite"
 
     static member ofKey =
         function
@@ -495,8 +493,8 @@ type ProviderKind =
         | "openai-responses" -> ProviderKind.Responses
         | "openai-chat" -> ProviderKind.Chat
         | "anthropic" -> ProviderKind.Anthropic
-        | "openai-chatgpt" -> ProviderKind.ChatGpt
-        | "openai-chatgpt-lite" -> ProviderKind.ChatGptLite
+        | "openai-chatgpt"
+        | "openai-chatgpt-lite" -> ProviderKind.ChatGpt
         | _ -> invalidOp "Unknown ProviderKind."
 
 and ProviderKindConverter() =

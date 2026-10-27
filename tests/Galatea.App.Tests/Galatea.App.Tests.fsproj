@@ -22,6 +22,7 @@
     <Compile Include="LocalFileToolTests.fs" />
     <Compile Include="ProviderTests.fs" />
     <Compile Include="CodexTransportTests.fs" />
+    <Compile Include="ResponsesConnectionTests.fs" />
     <Compile Include="FileAdapterTests.fs" />
     <Compile Include="OwnedProcessTests.fs" />
     <Compile Include="McpTests.fs" />
