@@ -122,7 +122,10 @@ let main arguments =
         try
             match OwnedProcess.tryRun arguments with
             | Some result -> result
-            | None -> run arguments
+            | None ->
+                match Galatea.Avatar.WorkerProcess.tryRun arguments with
+                | Some result -> result
+                | None -> run arguments
         with error ->
             eprintfn "galatea: %s" error.Message
             2

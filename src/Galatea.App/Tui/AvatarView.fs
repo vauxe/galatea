@@ -329,29 +329,17 @@ type internal AvatarView
 
 module internal AvatarView =
     let create options invalidate =
-        AvatarOptions.validate options |> ignore
-        let model = Model.loadWithAssets options.Model options.Toons
-        let face = Camera.faceAnchor model
-        let bounds = Camera.fullBounds model
-
-        let renderer =
-            new StageRenderer.Renderer(
-                model,
-                ?gpu = options.Gpu,
-                studio = (options.Lighting = AvatarLighting.Studio),
-                ?materialProfile = options.Materials
-            )
+        let renderer = new WorkerRenderer(options)
 
         let adapter =
             { new IAvatarRenderer with
                 member _.Description = renderer.Description
-                member _.ModelHeight = model.Height
+                member _.ModelHeight = renderer.ModelHeight
 
-                member _.Render(request, token) =
-                    renderer.RenderFrame(request.State, request.Columns, request.Rows, token)
+                member _.Render(request, token) = renderer.Render(request, token)
 
                 member _.Pan(width, height, dx, dy, state) =
-                    Camera.pan face model.Height bounds width height dx dy state
+                    renderer.Pan(width, height, dx, dy, state)
 
                 member _.Dispose() = (renderer :> IDisposable).Dispose() }
 

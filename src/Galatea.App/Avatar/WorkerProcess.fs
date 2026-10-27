@@ -1,0 +1,373 @@
+namespace Galatea.Avatar
+
+open System
+open System.Diagnostics
+open System.IO
+open System.IO.Pipes
+open System.Text
+open System.Text.Json
+open System.Threading
+open System.Threading.Channels
+open System.Threading.Tasks
+open Galatea.App
+
+type internal IWorkerRenderer =
+    inherit IDisposable
+    abstract Camera: WorkerCamera
+    abstract Render: SceneState * int * int -> CellFrame
+
+type internal WorkerDeadlines =
+    { Startup: TimeSpan
+      Frame: TimeSpan
+      Shutdown: TimeSpan }
+
+module internal WorkerProcess =
+    let argument = "--avatar-worker"
+    let pipeOptions = PipeOptions.Asynchronous ||| PipeOptions.CurrentUserOnly
+
+    let deadlines =
+        { Startup = TimeSpan.FromSeconds 30.
+          Frame = TimeSpan.FromSeconds 10.
+          Shutdown = TimeSpan.FromSeconds 2. }
+
+    let observe (work: Task) =
+        work.ContinueWith((fun (finished: Task) -> finished.Exception |> ignore), TaskContinuationOptions.OnlyOnFaulted)
+        |> ignore
+
+    let private killSelf () =
+        use current = Process.GetCurrentProcess()
+        current.Kill()
+
+    /// The pipe reader remains active during native calls, including disposal.
+    /// Parent loss kills this dedicated process without running GPU cleanup.
+    let run pipeName (create: AvatarOptions -> IWorkerRenderer) =
+        task {
+            use pipe =
+                new NamedPipeClientStream(".", pipeName, PipeDirection.InOut, pipeOptions)
+
+            use startup = new CancellationTokenSource(deadlines.Startup)
+            do! pipe.ConnectAsync startup.Token
+            let! kind, body = WorkerProtocol.read pipe WorkerProtocol.controlLimit startup.Token
+
+            if kind <> WorkerProtocol.initialize then
+                raise (InvalidDataException "Expected avatar initialization.")
+
+            use json = JsonDocument.Parse(ReadOnlyMemory<byte> body)
+
+            let options =
+                AvatarOptions.parse json.RootElement
+                |> Option.defaultWith (fun () -> invalidOp "Missing avatar options.")
+
+            let requests =
+                Channel.CreateBounded<byte array>(BoundedChannelOptions(1, SingleReader = true, SingleWriter = true))
+
+            let completion =
+                TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let incoming =
+                task {
+                    let mutable stopping = false
+
+                    while true do
+                        let! kind, body = WorkerProtocol.read pipe 80 CancellationToken.None
+
+                        if kind = WorkerProtocol.stop && body.Length = 0 && not stopping then
+                            stopping <- true
+                            requests.Writer.TryComplete() |> ignore
+                        elif kind <> WorkerProtocol.render || stopping || not (requests.Writer.TryWrite body) then
+                            raise (InvalidDataException "Invalid or queued avatar request.")
+                }
+
+            observe incoming
+
+            let report (error: exn) =
+                try
+                    use timeout = new CancellationTokenSource(deadlines.Shutdown)
+                    let detail = error.Message.Substring(0, min error.Message.Length 1024)
+
+                    WorkerProtocol.write pipe WorkerProtocol.error (Encoding.UTF8.GetBytes detail) timeout.Token
+                    |> fun work -> work.GetAwaiter().GetResult()
+                with _ ->
+                    ()
+
+            let worker =
+                Thread(
+                    ThreadStart(fun () ->
+                        let mutable status = 0
+
+                        try
+                            use renderer = create options
+
+                            try
+                                WorkerProtocol.write
+                                    pipe
+                                    WorkerProtocol.camera
+                                    (WorkerProtocol.encodeCamera renderer.Camera)
+                                    CancellationToken.None
+                                |> fun work -> work.GetAwaiter().GetResult()
+
+                                while requests.Reader.WaitToReadAsync().AsTask().GetAwaiter().GetResult() do
+                                    let request = requests.Reader.ReadAsync().AsTask().GetAwaiter().GetResult()
+                                    let state, columns, rows = WorkerProtocol.decodeRequest request
+                                    use frame = renderer.Render(state, columns, rows)
+
+                                    WorkerProtocol.write
+                                        pipe
+                                        WorkerProtocol.frame
+                                        (WorkerProtocol.encodeFrame frame)
+                                        CancellationToken.None
+                                    |> fun work -> work.GetAwaiter().GetResult()
+                            with error ->
+                                status <- 2
+                                report error
+                        with error ->
+                            status <- 2
+                            report error
+
+                        completion.TrySetResult status |> ignore)
+                )
+
+            worker.IsBackground <- true
+            worker.Name <- "Avatar GPU"
+            worker.Start()
+            let! finished = Task.WhenAny(completion.Task :> Task, incoming :> Task)
+
+            if obj.ReferenceEquals(finished, completion.Task) then
+                return! completion.Task
+            else
+                // Do not join a thread that may be stuck inside the driver.
+                killSelf ()
+                return 2
+        }
+
+    let private create options =
+        let model = Model.loadWithAssets options.Model options.Toons
+        let face, bounds = Camera.faceAnchor model, Camera.fullBounds model
+
+        let renderer =
+            new StageRenderer.Renderer(
+                model,
+                ?gpu = options.Gpu,
+                studio = (options.Lighting = AvatarLighting.Studio),
+                ?materialProfile = options.Materials
+            )
+
+        { new IWorkerRenderer with
+            member _.Camera =
+                { Description = renderer.Description
+                  Face = face
+                  Height = model.Height
+                  Bounds = bounds }
+
+            member _.Render(state, columns, rows) =
+                renderer.RenderFrame(state, columns, rows)
+
+            member _.Dispose() = (renderer :> IDisposable).Dispose() }
+
+    let tryRun arguments =
+        match arguments with
+        | [| flag; pipe |] when flag = argument -> Some(run pipe create |> fun work -> work.GetAwaiter().GetResult())
+        | _ -> None
+
+/// Construction is pure; the render coordinator starts and initializes the child.
+/// The client process uses no native renderer, model loader, or GPU resource.
+type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessStartInfo, ?deadlines: WorkerDeadlines) =
+    do AvatarOptions.validate options |> ignore
+    let deadlines = defaultArg deadlines WorkerProcess.deadlines
+
+    let launch =
+        defaultArg launch (fun pipe -> HelperProcess.startInfo [ WorkerProcess.argument; pipe ])
+
+    let mutable metadata: WorkerCamera option = None
+    let mutable pipe: NamedPipeServerStream option = None
+    let mutable child: Process option = None
+    let mutable terminate: unit -> unit = ignore
+    let mutable releaseHandle: unit -> unit = ignore
+    let mutable cleanup: Task option = None
+    let mutable disposed = false
+
+    let close force =
+        match cleanup with
+        | Some work -> work
+        | None ->
+            let work =
+                Task.Run(
+                    Func<Task>(fun () ->
+                        task {
+                            try
+                                match child, pipe with
+                                | Some workerProcess, Some connection ->
+                                    if not force && metadata.IsSome then
+                                        let mutable stopped = false
+
+                                        try
+                                            use timeout = new CancellationTokenSource(deadlines.Shutdown)
+                                            do! WorkerProtocol.write connection WorkerProtocol.stop [||] timeout.Token
+                                            do! workerProcess.WaitForExitAsync(timeout.Token)
+                                            stopped <- true
+                                        with _ ->
+                                            ()
+
+                                        if stopped && workerProcess.ExitCode <> 0 then
+                                            raise (
+                                                IOException(
+                                                    sprintf
+                                                        "Avatar worker cleanup failed (exit %d)."
+                                                        workerProcess.ExitCode
+                                                )
+                                            )
+
+                                    connection.Dispose()
+
+                                    if not workerProcess.HasExited then
+                                        terminate ()
+
+                                    use exitDeadline = new CancellationTokenSource(deadlines.Shutdown)
+                                    do! workerProcess.WaitForExitAsync(exitDeadline.Token)
+                                | _ -> ()
+                            finally
+                                pipe |> Option.iter _.Dispose()
+                                releaseHandle ()
+                                child |> Option.iter _.Dispose()
+                        })
+                )
+
+            cleanup <- Some work
+            WorkerProcess.observe work
+            work
+
+    let receive (connection: Stream) expected limit token =
+        task {
+            let! kind, body = WorkerProtocol.read connection limit token
+
+            if kind = WorkerProtocol.error then
+                raise (IOException("Avatar worker: " + Encoding.UTF8.GetString body))
+
+            if kind <> expected then
+                raise (InvalidDataException "Unexpected avatar worker response.")
+
+            return body
+        }
+
+    let start (token: CancellationToken) =
+        task {
+            let name = "galatea-avatar-" + Guid.NewGuid().ToString("N")
+
+            let connection =
+                new NamedPipeServerStream(
+                    name,
+                    PipeDirection.InOut,
+                    1,
+                    PipeTransmissionMode.Byte,
+                    WorkerProcess.pipeOptions
+                )
+
+            pipe <- Some connection
+            let workerProcess = new Process(StartInfo = launch name)
+
+            try
+                if not (workerProcess.Start()) then
+                    invalidOp "Avatar worker did not start."
+            with error ->
+                workerProcess.Dispose()
+                raise error
+
+            child <- Some workerProcess
+
+            if OperatingSystem.IsLinux() then
+                match LinuxChildProcesses.capture workerProcess with
+                | Some handle ->
+                    terminate <- fun () -> LinuxChildProcesses.terminate handle
+                    releaseHandle <- handle.Dispose
+                | None -> raise (IOException "Avatar worker exited during startup.")
+            elif OperatingSystem.IsWindows() then
+                workerProcess.SafeHandle |> ignore
+                terminate <- workerProcess.Kill
+            // Other hosts use the child's pipe-loss watchdog; never signal a recycled PID.
+            workerProcess.StandardInput.Close()
+
+            workerProcess.StandardOutput.BaseStream.CopyToAsync(Stream.Null)
+            |> WorkerProcess.observe
+
+            workerProcess.StandardError.BaseStream.CopyToAsync(Stream.Null)
+            |> WorkerProcess.observe
+
+            use timeout = CancellationTokenSource.CreateLinkedTokenSource token
+            timeout.CancelAfter deadlines.Startup
+
+            try
+                do! connection.WaitForConnectionAsync timeout.Token
+
+                let body =
+                    AvatarOptions.toJson (Some options)
+                    |> fun json -> Encoding.UTF8.GetBytes(json.GetRawText())
+
+                if body.Length > WorkerProtocol.controlLimit then
+                    invalidOp "Avatar options exceed the worker message limit."
+
+                do! WorkerProtocol.write connection WorkerProtocol.initialize body timeout.Token
+                let! body = receive connection WorkerProtocol.camera WorkerProtocol.controlLimit timeout.Token
+                Volatile.Write(&metadata, Some(WorkerProtocol.decodeCamera body))
+            with :? OperationCanceledException when not token.IsCancellationRequested ->
+                raise (TimeoutException "Avatar worker initialization timed out.")
+        }
+
+    member _.Description =
+        Volatile.Read(&metadata)
+        |> Option.map _.Description
+        |> Option.defaultValue "Starting renderer"
+
+    member _.ModelHeight =
+        Volatile.Read(&metadata) |> Option.map _.Height |> Option.defaultValue 0.f
+
+    member _.Pan(width, height, dx, dy, state) =
+        match Volatile.Read(&metadata) with
+        | Some camera -> Camera.pan camera.Face camera.Height camera.Bounds width height dx dy state
+        | None -> state
+
+    member _.Render(request: FrameRequest, token: CancellationToken) =
+        ObjectDisposedException.ThrowIf(disposed || cleanup.IsSome, "WorkerRenderer")
+
+        let operation =
+            task {
+                try
+                    token.ThrowIfCancellationRequested()
+
+                    if metadata.IsNone then
+                        do! start token
+
+                    let connection = pipe.Value
+                    use timeout = CancellationTokenSource.CreateLinkedTokenSource token
+                    timeout.CancelAfter deadlines.Frame
+
+                    try
+                        do!
+                            WorkerProtocol.write
+                                connection
+                                WorkerProtocol.render
+                                (WorkerProtocol.encodeRequest request)
+                                timeout.Token
+
+                        let limit = max 4096 (WorkerProtocol.dimensions request.Columns request.Rows)
+                        let! body = receive connection WorkerProtocol.frame limit timeout.Token
+                        return WorkerProtocol.decodeFrame request.Columns request.Rows body
+                    with :? OperationCanceledException when not token.IsCancellationRequested ->
+                        return raise (TimeoutException "Avatar worker rendering timed out.")
+                with error ->
+                    close true |> ignore
+                    return raise error
+            }
+
+        operation.GetAwaiter().GetResult()
+
+    interface IDisposable with
+        member _.Dispose() =
+            if not disposed then
+                disposed <- true
+
+                close false
+                |> fun work ->
+                    work
+                        .WaitAsync(deadlines.Shutdown + deadlines.Shutdown + TimeSpan.FromSeconds 1.)
+                        .GetAwaiter()
+                        .GetResult()

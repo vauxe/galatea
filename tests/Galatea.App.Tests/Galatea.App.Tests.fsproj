@@ -85,6 +85,7 @@
     <Compile Include="ClientControlPanelTests.fs" />
     <Compile Include="ClientBrowserStateTests.fs" />
     <Compile Include="AvatarTests.fs" />
+    <Compile Include="AvatarWorkerTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

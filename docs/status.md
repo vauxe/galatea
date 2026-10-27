@@ -219,10 +219,15 @@ Native compilation and glyph reproduction have a separate Linux x64 CI job.
 - The PMX importer approximates SDEF and skips non-vertex Morphs; full MMD physics and animation import are absent.
 - Animation uses common Japanese MMD bone and expression names; alternate naming and automatic rest-pose retargeting remain unsupported.
 - Model-specific hair motion and fixed hand-pose files are removed. Material names no longer drive body-part rendering rules.
-- GPU submission and readback remain serial across frames. Selected snapshots and UI composition still allocate.
-- GPU driver destruction can block indefinitely; process isolation does not yet bound that failure.
+- GPU submission and readback remain serial across frames. Pipe transfers, selected snapshots, and UI composition still allocate.
+- A dedicated renderer process owns model loading and GPU resources; the client uses cancellable pipe requests and bounded cleanup waits.
+  Fault tests cover stuck initialization, rendering, and destruction, plus cancellation, child crashes, invalid responses, and abrupt client loss.
+  Nonzero exit during graceful shutdown reports a cleanup failure.
+  System-wide driver failures and operating system I/O remain outside these waiting bounds.
 - Native runtime qualification covers the current NVIDIA/WSL environment. Windows and macOS execution remain unqualified.
 - Main-client PTY checks cover a real local echo conversation, GPU output, camera drag, resize, retained drafts, and terminal restoration.
+  Process checks verify that only the child loads the GPU library and that client exit reaps the renderer.
+  Forced renderer termination preserves conversation input and replies.
   The migrated decoder produced identical RGBA pixels for all 31 checked model and Toon textures.
 
 - The terminal host exposes `AfterUpdate` for immutable worker-input publication and `FrameCompleted` for composition and write timing.
