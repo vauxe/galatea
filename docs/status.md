@@ -223,6 +223,7 @@ Native compilation and glyph reproduction have a separate Linux x64 CI job.
 - A dedicated renderer process owns model loading and GPU resources; the client uses cancellable pipe requests and bounded cleanup waits.
   Fault tests cover stuck initialization, rendering, and destruction, plus cancellation, child crashes, invalid responses, and abrupt client loss.
   Nonzero exit during graceful shutdown reports a cleanup failure.
+  WSL cleanup retains loaded D3D12 runtime code through native thread exit, preventing callbacks into an unloaded library.
   System-wide driver failures and operating system I/O remain outside these waiting bounds.
 - Native runtime qualification covers the current NVIDIA/WSL environment. Windows and macOS execution remain unqualified.
 - Main-client PTY checks cover a real local echo conversation, GPU output, camera drag, resize, retained drafts, and terminal restoration.

@@ -7,6 +7,14 @@
 #include <wsl/winadapter.h>
 #include <directx/dxcore_interface.h>
 
+extern "C" void avatar_wsl_retain_gpu_runtime(void) {
+  if (!getenv("WSL_DISTRO_NAME")) return;
+  // Mesa can unload D3D12 while pthread cleanup still holds its TLS destructor.
+  // Retain the code until process exit; GPU objects are still released normally.
+  void *library = dlopen("libd3d12core.so", RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+  if (library) dlclose(library);
+}
+
 extern "C" int avatar_wsl_choose_gpu(const char *selector, char *name,
                                       size_t capacity, int *discrete) {
   void *library = dlopen("libdxcore.so", RTLD_NOW | RTLD_LOCAL);

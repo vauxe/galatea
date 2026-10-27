@@ -183,11 +183,26 @@ The client limits its cleanup-task wait to five seconds and reports unsuccessful
 Linux uses a stable pidfd; Windows retains the process handle before authorizing initialization.
 Linux requires x64 or arm64 with pidfd support.
 
+On WSL, renderer cleanup retains an already-loaded D3D12 core library until process exit.
+Its thread-exit callbacks must remain callable after Mesa releases the graphics context.
+GPU objects are released normally; this changes no system files or environment settings.
+
 An independent child pipe reader remains active during native initialization, rendering, and disposal.
 Loss of the client connection terminates the child without waiting for GPU cleanup.
 Other hosts rely on this pipe-loss behavior instead of signaling a potentially reused process identifier.
 These deadlines bound managed waiting, not operating system I/O or recovery from a system-wide driver failure.
 The [process boundary](sandbox.md#avatar-renderer) defines the helper's authority.
+
+After building the native renderer, Linux contributors can check GPU destruction and native thread exit:
+
+```sh
+cmake -S src/Galatea.App/Avatar/Native -B artifacts/avatar-native/wgpu-build -DGALATEA_AVATAR_CHECKS=ON
+cmake --build artifacts/avatar-native/wgpu-build --target check-lifetime
+timeout 30s artifacts/avatar-native/wgpu-build/check-lifetime src/Galatea.App/Avatar/Assets/shaders
+```
+
+The check creates and destroys renderers on two successive native threads.
+Each join waits for thread-local destructors; renderer disposal alone cannot establish successful thread exit.
 
 ## Resources and builds
 

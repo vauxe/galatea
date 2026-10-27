@@ -28,3 +28,15 @@ if(APPLE)
 elseif(UNIX)
  set_target_properties(galatea-avatar-gpu PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN")
 endif()
+
+# Explicit hardware checks; ordinary builds and CI do not execute GPU workloads.
+option(GALATEA_AVATAR_CHECKS "Build optional GPU hardware checks" OFF)
+if(GALATEA_AVATAR_CHECKS)
+ if(UNIX)
+  find_package(Threads REQUIRED)
+  add_executable(check-lifetime ../../../../tools/Avatar/check-lifetime.c)
+  target_link_libraries(check-lifetime PRIVATE galatea-avatar-gpu "${WGPU_LIBRARY}" Threads::Threads)
+  add_custom_command(TARGET check-lifetime POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${WGPU_LIBRARY}" "$<TARGET_FILE_DIR:check-lifetime>")
+ endif()
+endif()
