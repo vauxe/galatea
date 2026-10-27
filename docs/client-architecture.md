@@ -462,7 +462,8 @@ neither state nor effects. Real terminal window acceptance has a separate record
 
 ## Rendering
 
-The optional [terminal avatar](avatar.md#ownership-and-frame-flow) runs inside App and publishes character frames to the existing terminal host.
+The optional [terminal avatar](avatar.md#ownership-and-frame-flow) uses a dedicated App helper process for assets and GPU work.
+The client receives bounded character frames and publishes them to the existing terminal host.
 It reads selected-conversation presentation state and cannot submit messages or alter Runtime execution.
 
 

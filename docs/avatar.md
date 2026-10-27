@@ -77,6 +77,8 @@ These ceilings do not specify physical screen refresh.
 Unknown or duplicate avatar fields fail preference loading.
 Missing assets or GPU initialization failures disable the avatar and report a client notice.
 The conversation remains available.
+The renderer starts in a separate process when the first visible frame is requested.
+Model loading and GPU initialization do not block conversation input.
 
 ## Interaction
 
@@ -111,6 +113,7 @@ Enter or Esc returns focus to the composer without sending its draft.
 
 The overlay shows framing, action, expression, render rate, and render duration.
 The rate counts GPU frames; it does not measure physical screen refresh.
+Render duration includes communication with the renderer process; the first frame also includes initialization.
 Set `GALATEA_FRAME_METRICS` to an output file before launch to record frame timing on exit.
 The recorder retains the last 4096 observations of newly selected avatar frames that produce terminal output.
 Its timestamps end at write completion, not physical presentation.
@@ -123,8 +126,9 @@ Switching Sessions updates the indicator without changing backend work.
 ## Ownership and frame flow
 
 `Avatar` is a module group inside `Galatea.App`; it has no Runtime dependency.
-`Tui.AvatarView` adapts client state to scene inputs and owns the renderer's lifetime.
+`Tui.AvatarView` adapts client state to scene inputs and owns a dedicated renderer process.
 The existing terminal host owns input, focus, layout, and ANSI output.
+The renderer process loads assets and owns all native GPU resources.
 
 These arrows show runtime data:
 
@@ -133,7 +137,11 @@ Client events -> selected conversation + camera state
                                 |
                         immutable render input
                                 |
-                     worker -> pose -> GPU passes
+                      private pipe request
+                                |
+                  renderer process -> pose -> GPU passes
+                                |
+                     private pipe cell response
                                 |
                       latest completed frame [1]
                                 |
@@ -144,10 +152,15 @@ Client events -> selected conversation + camera state
                   conversation layout -> ANSI writer
 ```
 
-The worker evaluates animation from monotonic time and uploads reusable pose buffers.
+The client captures animation time from a monotonic clock.
+The renderer evaluates the captured scene and uploads reusable pose buffers.
 GPU passes perform Morph and skinning, lighting, transparency composition, and character fitting.
 Only packed characters, colors, and picking data return to the CPU from GPU rendering.
-The bridge reads character frames asynchronously.
+The child sends these packed cells to the client through a private pipe restricted to the same user.
+Only one frame request can be outstanding; there is no frame request backlog.
+The client validates message lengths and cell values before presentation.
+
+Inside the renderer process, the bridge reads character frames asynchronously.
 Pending readback yields through cancellable one-millisecond waits and has a ten-second timeout.
 
 Replacing an unconsumed completed frame returns its pooled buffer.
@@ -155,8 +168,26 @@ The UI copies selected results into immutable images before releasing pooled own
 Discrete scene changes and viewport dimensions must match before selection.
 
 The [shared rendering contract](client-architecture.md#rendering) owns terminal queues, successful-frame commits, and run lifecycle.
-The worker stops before GPU resources are released.
 A render failure stops avatar production and displays a notice without stopping the conversation.
+The client does not restart a failed renderer automatically.
+
+## Renderer lifecycle
+
+Initialization allows 30 seconds after process launch; each frame response allows ten seconds.
+Client cancellation interrupts pipe waiting, including initialization.
+Timeouts, invalid responses, or child exit disable the avatar and initiate child cleanup.
+
+Shutdown cancels pending frame work before requesting renderer disposal.
+Graceful child exit allows two seconds; forced termination allows another two seconds of exit waiting.
+The client limits its cleanup-task wait to five seconds and reports unsuccessful cleanup as a failure.
+Linux uses a stable pidfd; Windows retains the process handle before authorizing initialization.
+Linux requires x64 or arm64 with pidfd support.
+
+An independent child pipe reader remains active during native initialization, rendering, and disposal.
+Loss of the client connection terminates the child without waiting for GPU cleanup.
+Other hosts rely on this pipe-loss behavior instead of signaling a potentially reused process identifier.
+These deadlines bound managed waiting, not operating system I/O or recovery from a system-wide driver failure.
+The [process boundary](sandbox.md#avatar-renderer) defines the helper's authority.
 
 ## Resources and builds
 

@@ -61,6 +61,24 @@ module internal LinuxChildProcesses =
         then
             raise (failure "Cannot signal an owned process")
 
+    /// Capture a directly started child's identity before authorizing its work.
+    let capture (child: Process) =
+        match RuntimeInformation.ProcessArchitecture with
+        | Architecture.X64
+        | Architecture.Arm64 -> ()
+        | _ -> invalidOp "Owned processes require Linux x64 or arm64 with pidfd support."
+
+        let handle = openProcess child.Id
+
+        if child.HasExited then
+            handle |> Option.iter _.Dispose()
+            None
+        else
+            handle
+
+    let terminate (handle: SafeFileHandle) =
+        signal (int (handle.DangerousGetHandle())) 9
+
     let enable () =
         match RuntimeInformation.ProcessArchitecture with
         | Architecture.X64

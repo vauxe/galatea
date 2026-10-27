@@ -42,6 +42,18 @@ Only the store owner publishes or removes discovery.
 Shared clients have bounded output queues and do not own scheduler lifetime.
 Slow or disconnected clients cannot block other clients or task work.
 
+## Avatar renderer
+
+The optional avatar uses a dedicated App helper under the client process account.
+The helper owns model loading and GPU resources; it initializes no Runtime, provider, or client connection.
+Its private pipe accepts validated avatar options, scene inputs, and shutdown requests.
+It returns bounded camera metadata, character frames, or errors.
+
+This boundary isolates renderer failures; it is not a security sandbox for untrusted assets.
+The helper retains the account's filesystem permissions and inherited environment.
+The client bounds response and cleanup waits; an independent child reader detects client loss during native calls.
+[Renderer lifecycle](avatar.md#renderer-lifecycle) defines deadlines, termination behavior, and operating system limits.
+
 ## Docker Sandbox shell
 
 The production shell uses a pre-created Docker Sandbox.

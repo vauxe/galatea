@@ -3,8 +3,7 @@ module Galatea.App.TestMain
 open Expecto
 open Galatea.TestSupport
 
-[<EntryPoint>]
-let main argv =
+let private run argv =
     usePhysicalTempRoot ()
 
     match validateKnownTestFilter argv with
@@ -16,6 +15,7 @@ let main argv =
             (testList
                 "Galatea.App"
                 [ AvatarTests.tests
+                  AvatarWorkerTests.tests
                   SessionListPanelTests.tests
                   StatusTests.tests
                   ClientWorkspaceTests.tests
@@ -82,3 +82,9 @@ let main argv =
                   AgentPluginsTests.tests
                   ToolDiscoveryTests.tests
                   McpHttpTests.tests ])
+
+[<EntryPoint>]
+let main argv =
+    match AvatarWorkerTests.tryRun argv with
+    | Some code -> code
+    | None -> run argv
