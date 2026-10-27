@@ -10,7 +10,13 @@ let private apply action state =
 let private requests effects =
     effects
     |> List.choose (function
-        | ClientEffect.Send request -> Some request
+        | ClientEffect.Send request ->
+            Expect.equal
+                (request |> ClientProtocol.encode |> Protocol.decode 65536)
+                (Ok request)
+                "emitted request satisfies the wire contract"
+
+            Some request
         | _ -> None)
 
 let tests =
@@ -20,7 +26,7 @@ let tests =
               "unit"
               [ testCase "mismatched responses preserve requests, feedback, and navigation"
                 <| fun () ->
-                    let initial = ClientState.create "/project" "draft"
+                    let initial = ClientState.create (TestPaths.absolutePath "/project") "draft"
 
                     let waiting, effects =
                         apply (WorkspaceResponseFixtures.query WorkspaceOperation.List [] initial) initial
@@ -64,7 +70,7 @@ let tests =
 
                 testCase "replaying a transition emits identical request IDs and bodies"
                 <| fun _ ->
-                    let state = ClientState.create "/project" "draft"
+                    let state = ClientState.create (TestPaths.absolutePath "/project") "draft"
                     let action = ClientAction.OpenPanel PanelKind.Sessions
                     let first, firstEffects = apply action state
                     let second, secondEffects = apply action state
@@ -81,7 +87,7 @@ let tests =
                     Expect.equal state.requestSequence 0L "input state unchanged"
                 testCase "sequential identical queries remain distinct and keep pending ownership"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (TestPaths.absolutePath "/project") "first"
 
                     let action = WorkspaceResponseFixtures.query WorkspaceOperation.List [] initial
 
@@ -94,7 +100,7 @@ let tests =
                     Expect.equal second.pending[firstId].target "first" "first request remains owned"
                 testCase "empty draft identifiers are replayable and unique across transitions"
                 <| fun _ ->
-                    let initial = ClientState.create "/project" "first"
+                    let initial = ClientState.create (TestPaths.absolutePath "/project") "first"
                     let first, _ = apply (ClientAction.NewSession "") initial
                     let replay, _ = apply (ClientAction.NewSession "") initial
                     let next, _ = apply (ClientAction.NewSession "") first
@@ -103,7 +109,7 @@ let tests =
                 testCase "independent client namespaces do not collide"
                 <| fun _ ->
                     let run () =
-                        ClientState.create "/project" "draft"
+                        ClientState.create (TestPaths.absolutePath "/project") "draft"
                         |> apply (ClientAction.OpenPanel PanelKind.Sessions)
                         |> snd
                         |> requests
