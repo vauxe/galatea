@@ -929,13 +929,19 @@ let tests =
                 testCase
                     "background updates preserve selection and late query responses do not reopen a dismissed panel"
                 <| fun _ ->
-                    let initial = ClientState.create "/tmp" "main"
+                    let initial = ClientState.create (TestPaths.absolutePath "/tmp") "main"
                     let opened, effects = act (ClientAction.OpenPanel PanelKind.Files) initial
 
                     let requestId =
                         effects
                         |> List.pick (function
-                            | ClientEffect.Send(WorkspaceRequest(id, _)) -> Some id
+                            | ClientEffect.Send(WorkspaceRequest(id, _) as request) ->
+                                Expect.equal
+                                    (request |> ClientProtocol.encode |> Protocol.decode 65536)
+                                    (Ok request)
+                                    "emitted workspace request satisfies the wire contract"
+
+                                Some id
                             | _ -> None)
 
                     let dismissed, _ = act ClientAction.ClosePanel opened
