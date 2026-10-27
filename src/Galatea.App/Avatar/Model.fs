@@ -57,8 +57,23 @@ type Model =
       Height: float32 }
 
 module Model =
+    // Picking stores material + 1 in one byte; zero identifies the background.
+    let maximumMaterials = int Byte.MaxValue
+
+    let textureBudget (model: Model) =
+        let budget = TextureBudget()
+
+        for texture in model.Textures do
+            budget.Reserve(int64 texture.Width * int64 texture.Height)
+
+        budget
+
     let loadWithAssets (path: string) toons =
         use stream = File.OpenRead path
+
+        if stream.Length > 128L * 1024L * 1024L then
+            invalidOp "PMX file exceeds 128 MiB."
+
         use r = new BinaryReader(stream)
 
         let count limit =
@@ -186,8 +201,13 @@ module Model =
 
         let mutable first = 0
 
+        let materialCount = r.ReadInt32()
+
+        if materialCount < 1 || materialCount > maximumMaterials then
+            failwithf "Avatar models require 1 to %d materials; found %d." maximumMaterials materialCount
+
         let materials =
-            Array.init (count 1024) (fun _ ->
+            Array.init materialCount (fun _ ->
                 let name = str ()
                 str () |> ignore
                 let diffuse = v4 ()
@@ -226,6 +246,9 @@ module Model =
 
                 str () |> ignore
                 let n = count indices.Length
+
+                if n % 3 <> 0 || n > indices.Length - first then
+                    failwith "Invalid PMX material triangle range."
 
                 let material =
                     { Name = name
@@ -296,13 +319,16 @@ module Model =
                   RotationSource = (if flags &&& 256 <> 0 then source else -1)
                   RotationWeight = weight })
 
+        let mutable remainingMorphEntries = 1000000
+
         let morphs =
             Array.init (count 10000) (fun _ ->
                 let name = str ()
                 str () |> ignore
                 r.ReadByte() |> ignore
                 let kind = r.ReadByte()
-                let n = count 1000000
+                let n = count remainingMorphEntries
+                remainingMorphEntries <- remainingMorphEntries - n
                 let offsets = ResizeArray<int * Vector3>()
 
                 for _ in 1..n do
@@ -352,8 +378,10 @@ module Model =
                 if i < 0 || i >= bones.Length then
                     failwith "Invalid skinning bone."
 
+        let budget = TextureBudget()
+
         let loadTexture (path: string) =
-            let image = TextureImage.load 8192 path
+            let image = TextureImage.load budget 8192 path
 
             { Width = image.Width
               Height = image.Height
@@ -432,17 +460,25 @@ module Model =
             |> Array.map (fun i ->
                 let original = textures[i]
 
-                let opaque =
-                    { original with
-                        Pixels = original.Pixels |> Array.map (fun p -> Rgba32(p.R, p.G, p.B, 255uy)) }
-
-                if baseTextures.Contains i then
-                    let index = textures.Count
-                    textures.Add opaque
-                    i, index
+                if original.Pixels |> Array.forall (fun p -> p.A = 255uy) then
+                    i, i
                 else
-                    textures[i] <- opaque
-                    i, i)
+                    let duplicate = baseTextures.Contains i
+
+                    if duplicate then
+                        budget.Reserve(int64 original.Width * int64 original.Height)
+
+                    let opaque =
+                        { original with
+                            Pixels = original.Pixels |> Array.map (fun p -> Rgba32(p.R, p.G, p.B, 255uy)) }
+
+                    if duplicate then
+                        let index = textures.Count
+                        textures.Add opaque
+                        i, index
+                    else
+                        textures[i] <- opaque
+                        i, i)
             |> Map.ofArray
 
         let mapIndex i =

@@ -148,6 +148,8 @@ The worker evaluates animation from monotonic time and uploads reusable pose buf
 GPU passes perform Morph and skinning, lighting, transparency composition, and character fitting.
 Only packed characters, colors, and picking data return to the CPU from GPU rendering.
 The bridge reads character frames asynchronously.
+Pending readback yields through cancellable one-millisecond waits and has a ten-second timeout.
+
 Replacing an unconsumed completed frame returns its pooled buffer.
 The UI copies selected results into immutable images before releasing pooled ownership.
 Discrete scene changes and viewport dimensions must match before selection.
@@ -167,6 +169,26 @@ Ordinary managed builds and tests do not require a GPU or a native build.
 Texture decoding uses StbImageSharp and produces RGBA pixels during asset loading.
 The loader checks dimensions before decoding and limits individual files to 128 MiB.
 Model textures allow at most 8192 by 8192 pixels; roughness maps allow 4096 by 4096.
+
+All model textures, shared Toon textures, retained color-map copies, and roughness maps share a 64 Mi-pixel budget.
+The loader reserves pixels before decoding or creating retained copies.
+Opaque textures shared by albedo and color maps reuse their storage.
+This budget counts base-level pixels; it does not measure total process memory or driver allocations.
+
+PMX files cannot exceed 128 MiB or contain more than one million Morph entries across all categories.
+Models require 1 to 255 materials because the picking buffer reserves one byte for material identity.
+Each material range must contain complete triangles; all ranges must cover the index buffer exactly.
+The loader checks these contracts before loading textures.
+
+PMX uses clockwise front faces.
+Single-sided materials reject backfaces in color, picking, and shadow passes.
+Double-sided materials retain both faces and reverse backface shading normals.
+
+Viewport targets and their compute buffers have a combined 512 MiB allocation budget.
+The native renderer checks this budget before allocating resized targets.
+Model assets, the fixed shadow map, and driver overhead are separate.
+Exceeding an asset or frame budget disables the avatar with a client notice.
+
 The PMX importer supports BDEF1, BDEF2, and BDEF4; SDEF uses linear-blend approximation.
 Unsupported skinning types fail loading.
 Procedural animation uses bones and vertex Morphs; other Morph categories are skipped.
@@ -188,4 +210,11 @@ Their notices are shipped with the avatar assets.
 Both avatar targets run inside the existing F# build tool and require no Python installation.
 The `avatar-native` target uses a committed or explicitly supplied archive hash.
 CI reproduces the glyph table and builds the Linux x64 bridge separately from managed checks.
+After building the bridge and Debug App, run the optional hardware checks:
+
+```sh
+dotnet fsi tools/Avatar/check-renderer.fsx
+```
+
+These checks use synthetic geometry to verify sidedness, transparency, lighting, picking, shadows, and frame-budget rejection.
 [Implementation status](status.md#terminal-rendering-and-performance) records platform qualification and remaining limits.

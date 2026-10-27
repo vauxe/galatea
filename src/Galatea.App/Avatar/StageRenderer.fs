@@ -35,16 +35,6 @@ module StageRenderer =
         let check () =
             ObjectDisposedException.ThrowIf(disposed, "StageRenderer.Renderer")
 
-        let validateSize columns rows =
-            if
-                columns < 1
-                || rows < 1
-                || columns > 1024
-                || rows > 1024
-                || int64 columns * int64 rows > 262144L
-            then
-                invalidArg "columns" "Invalid terminal grid size."
-
         let prepare state =
             check ()
 
@@ -80,7 +70,6 @@ module StageRenderer =
         member _.RenderFrame(state, columns, rows, ?cancellationToken: CancellationToken) =
             lock gate (fun () ->
                 check ()
-                validateSize columns rows
                 let token = defaultArg cancellationToken CancellationToken.None
                 token.ThrowIfCancellationRequested()
                 gpu.RenderFrame(state, prepare state, columns, rows, token))

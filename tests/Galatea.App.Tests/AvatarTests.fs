@@ -4,6 +4,7 @@ open System
 open System.Diagnostics
 open System.IO
 open System.Numerics
+open System.Text
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
@@ -65,6 +66,69 @@ let private temporary action =
         action root
     finally
         Directory.Delete(root, true)
+
+let private writePmx path (ranges: int list) (morphEntries: int list) (texture: string option) =
+    use writer = new BinaryWriter(File.Create path)
+
+    let text (value: string) =
+        let bytes = Encoding.UTF8.GetBytes value
+        writer.Write bytes.Length
+        writer.Write bytes
+
+    let floats values =
+        values |> List.iter (fun (value: float32) -> writer.Write value)
+
+    writer.Write(Encoding.ASCII.GetBytes "PMX ")
+    writer.Write 2.f
+    writer.Write 8uy
+    writer.Write [| 1uy; 0uy; 4uy; 4uy; 4uy; 4uy; 4uy; 4uy |]
+    [ "fixture"; ""; ""; "" ] |> List.iter text
+    writer.Write 3
+
+    for x, y in [ -1.f, 0.f; 0.f, 2.f; 1.f, 0.f ] do
+        floats [ x; y; 0.f; 0.f; 0.f; -1.f; 0.f; 0.f ]
+        writer.Write 0uy
+        writer.Write 0
+        writer.Write 1.f
+
+    [ 3; 0; 1; 2 ] |> List.iter writer.Write
+    writer.Write(if texture.IsSome then 1 else 0)
+    texture |> Option.iter text
+    writer.Write ranges.Length
+
+    for count in ranges do
+        text "material"
+        text ""
+        floats [ 1.f; 1.f; 1.f; 1.f; 0.f; 0.f; 0.f; 0.f; 0.f; 0.f; 0.f ]
+        writer.Write 1uy // Double-sided.
+        floats [ 0.f; 0.f; 0.f; 1.f; 1.f ]
+        writer.Write(if texture.IsSome then 0 else -1)
+        writer.Write -1
+        writer.Write 0uy
+        writer.Write 0uy
+        writer.Write(if texture.IsSome then 0 else -1) // Share albedo and Toon.
+        text ""
+        writer.Write count
+
+    writer.Write 1
+    text "root"
+    text ""
+    floats [ 0.f; 0.f; 0.f ]
+    writer.Write -1
+    writer.Write 0
+    writer.Write 0us
+    floats [ 0.f; 0.f; 0.f ]
+    writer.Write morphEntries.Length
+
+    for count in morphEntries do
+        text "group"
+        text ""
+        writer.Write 0uy
+        writer.Write 0uy
+        writer.Write count
+        writer.BaseStream.Seek(int64 count * 8L, SeekOrigin.Current) |> ignore
+
+    writer.Write 0 // Display frames; also completes sparse Morph data.
 
 type private FakeRenderer(?fail: bool) =
     let mutable disposed = false
@@ -212,6 +276,48 @@ let tests =
                         (defaults.RenderFps, defaults.OutputFps, defaults.Lighting)
                         (0., 0., AvatarLighting.Studio)
                         "prototype rate and lighting defaults"
+                testCase "texture budget admits the exact total and rejects additional maps"
+                <| fun () ->
+                    let budget = TextureBudget()
+                    budget.Reserve 33554432L
+                    budget.Reserve 33554432L
+                    Expect.throwsT<InvalidOperationException> (fun () -> budget.Reserve 1L) "combined pixel budget"
+                    Expect.throwsT<InvalidOperationException> (fun () -> budget.Reserve -1L) "negative allocation"
+                    budget.Reserve 0L
+                testCase "GPU completion observes readiness cancellation failure and timeout"
+                <| fun () ->
+                    let timeout = TimeSpan.FromSeconds 1.
+                    let mutable polls = 0
+
+                    GpuCompletion.wait
+                        (fun () ->
+                            polls <- polls + 1
+                            polls = 3)
+                        CancellationToken.None
+                        timeout
+
+                    Expect.equal polls 3 "pending readback eventually completes"
+                    use cancelled = new CancellationTokenSource()
+
+                    Expect.throwsT<OperationCanceledException>
+                        (fun () ->
+                            GpuCompletion.wait
+                                (fun () ->
+                                    cancelled.Cancel()
+                                    false)
+                                cancelled.Token
+                                timeout)
+                        "cancellation interrupts pending completion"
+
+                    Expect.throwsT<InvalidOperationException>
+                        (fun () ->
+                            GpuCompletion.wait (fun () -> invalidOp "device lost") CancellationToken.None timeout)
+                        "device failures propagate"
+
+                    Expect.throwsT<TimeoutException>
+                        (fun () ->
+                            GpuCompletion.wait (fun () -> false) CancellationToken.None (TimeSpan.FromMilliseconds 10.))
+                        "pending readback is bounded"
                 testCase "portrait anchor uses rest head or translated mesh bounds"
                 <| fun () ->
                     let position = Vector3(0.f, 8.f, 1.f)
@@ -346,17 +452,95 @@ let tests =
                         writer.Write([| 0uy; 0uy; 255uy; 255uy; 0uy; 0uy; 0uy; 0uy |])
                         writer.Flush()
                         output.Dispose()
-                        let image = TextureImage.load 8192 path
+                        let budget = TextureBudget()
+                        let image = TextureImage.load budget 8192 path
                         Expect.equal (image.Width, image.Height) (2, 1) "dimensions"
                         Expect.equal image.Pixels[0] (Rgba32(255uy, 0uy, 0uy, 255uy)) "red pixel"
                         Expect.equal image.Pixels[1] (Rgba32(0uy, 0uy, 255uy, 255uy)) "blue pixel"
 
                         Expect.throwsT<InvalidOperationException>
-                            (fun () -> TextureImage.load 1 path |> ignore)
+                            (fun () -> TextureImage.load budget 1 path |> ignore)
                             "dimension admission"
 
+                        budget.Reserve(67108864L - 2L)
+
+                        Expect.throwsT<InvalidOperationException>
+                            (fun () -> TextureImage.load budget 8192 path |> ignore)
+                            "all decoded maps share one budget"
+
+                        let modelPath = Path.Combine(root, "fixture.pmx")
+                        writePmx modelPath [ 3 ] [] (Some "two-pixels.bmp")
+                        let loaded = Model.load modelPath
+                        Expect.equal loaded.Textures.Length 1 "opaque Toon and albedo share storage"
+                        Expect.equal loaded.Materials[0].Texture loaded.Materials[0].ToonTexture "shared opaque index"
+
                         File.WriteAllBytes(path, [| 0uy; 1uy |])
-                        Expect.throws (fun () -> TextureImage.load 8192 path |> ignore) "invalid texture")
+
+                        Expect.throws
+                            (fun () -> TextureImage.load (TextureBudget()) 8192 path |> ignore)
+                            "invalid texture")
+                testCase "transparent albedo retains alpha while shared Toon uses a budgeted opaque copy"
+                <| fun () ->
+                    temporary (fun root ->
+                        let texturePath = Path.Combine(root, "transparent.tga")
+                        let header = Array.zeroCreate<byte> 18
+                        header[2] <- 2uy
+                        header[12] <- 1uy
+                        header[14] <- 1uy
+                        header[16] <- 32uy
+                        header[17] <- 8uy
+                        File.WriteAllBytes(texturePath, Array.append header [| 30uy; 20uy; 10uy; 128uy |])
+                        let path = Path.Combine(root, "fixture.pmx")
+                        writePmx path [ 3 ] [] (Some "transparent.tga")
+                        let loaded = Model.load path
+                        Expect.equal loaded.Textures.Length 2 "different alpha roles need distinct storage"
+                        let material = loaded.Materials[0]
+                        Expect.equal loaded.Textures[material.Texture].Pixels[0].A 128uy "albedo alpha"
+
+                        Expect.equal
+                            loaded.Textures[material.ToonTexture].Pixels[0]
+                            (Rgba32(10uy, 20uy, 30uy, 255uy))
+                            "opaque Toon"
+
+                        let budget = Model.textureBudget loaded
+                        budget.Reserve(67108864L - 2L)
+
+                        Expect.throwsT<InvalidOperationException>
+                            (fun () -> budget.Reserve 1L)
+                            "retained copy counts toward later profile budget")
+                testCase "PMX admission enforces picking capacity and complete material triangles before assets"
+                <| fun () ->
+                    temporary (fun root ->
+                        let path = Path.Combine(root, "fixture.pmx")
+                        writePmx path (3 :: List.replicate 254 0) [] None
+                        let loaded = Model.load path
+                        Expect.equal loaded.Materials.Length 255 "highest picking ID is supported"
+                        Expect.isTrue loaded.Materials[0].DoubleSided "authored sidedness survives import"
+
+                        for ranges, expected in
+                            [ [], "1 to 255"
+                              3 :: List.replicate 255 0, "1 to 255"
+                              [ 1; 2 ], "triangle range"
+                              [ 3; 3 ], "triangle range" ] do
+                            writePmx path ranges [] (Some "missing.png")
+                            let error = Expect.throwsC (fun () -> Model.load path |> ignore) id
+                            Expect.stringContains error.Message expected "reject before texture access")
+                testCase "PMX admission bounds total Morph entries and file size"
+                <| fun () ->
+                    temporary (fun root ->
+                        let path = Path.Combine(root, "fixture.pmx")
+                        writePmx path [ 3 ] [ 500000; 500000 ] None
+                        Expect.equal (Model.load path).Morphs.Length 2 "exact combined Morph limit"
+                        writePmx path [ 3 ] [ 500000; 500001 ] None
+                        let error = Expect.throwsC (fun () -> Model.load path |> ignore) id
+                        Expect.stringContains error.Message "PMX count" "combined Morph limit"
+                        use file = File.OpenWrite path
+                        file.SetLength(128L * 1024L * 1024L + 1L)
+                        file.Dispose()
+
+                        Expect.throwsT<InvalidOperationException>
+                            (fun () -> Model.load path |> ignore)
+                            "file admission")
                 testCase "avatar configuration survives unrelated preference saves"
                 <| fun () ->
                     temporary (fun root ->
