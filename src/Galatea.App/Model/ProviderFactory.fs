@@ -22,11 +22,8 @@ module internal ProviderFactory =
                     let! authorization = source.authorize (SessionId.toText session) cancellation
 
                     return
-                        if configuration.kind = ProviderKind.ChatGptLite then
-                            { authorization with
-                                headers = ("x-openai-internal-codex-responses-lite", "true") :: authorization.headers }
-                        else
-                            authorization
+                        { authorization with
+                            headers = ("x-openai-internal-codex-responses-lite", "true") :: authorization.headers }
                 }
         else
             fun _ _ ->
@@ -48,7 +45,7 @@ module internal ProviderFactory =
 
                     let headers =
                         if configuration.kind = ProviderKind.Anthropic then
-                            [ "x-api-key", key; "anthropic-version", "2023-06-01" ]
+                            [ "x-api-key", key; "anthropic-version", "2026-10-21" ]
                         else
                             [ "Authorization", "Bearer " + key ]
 
@@ -57,7 +54,13 @@ module internal ProviderFactory =
                           onUnauthorized = None }
                 }
 
-    let private createAdapter limits resolve (configuration: ProviderConfiguration) authorize =
+    let private createAdapter
+        (connections: ResponsesTransport.Pool)
+        limits
+        resolve
+        (configuration: ProviderConfiguration)
+        authorize
+        =
         if configuration.kind = ProviderKind.Stub then
             { turn =
                 fun context request _ ->
@@ -87,7 +90,7 @@ module internal ProviderFactory =
                                     outputTokens = Some 0L } }
                     ) }
         else
-            let subscription = ProviderKind.isCodex configuration.kind
+            let responses = ProviderKind.dialect configuration.kind = "responses"
 
 
             { turn =
@@ -97,7 +100,7 @@ module internal ProviderFactory =
                             let media =
                                 ProviderMedia.bounded limits.maxReferencedBytes (resolve request.session)
 
-                            let body, endpoint, receive, finish, isComplete, decode =
+                            let body, endpoint, receive, finish, isComplete, decode, continuation =
                                 match configuration.kind with
                                 | ProviderKind.Anthropic ->
                                     let stream = MessagesCodec.Stream(limits, configuration, request, context)
@@ -107,7 +110,8 @@ module internal ProviderFactory =
                                     stream.Receive,
                                     stream.Finish,
                                     MessagesCodec.isComplete,
-                                    MessagesCodec.decode limits configuration request
+                                    MessagesCodec.decode limits configuration request,
+                                    (fun () -> None)
                                 | ProviderKind.Chat ->
                                     let stream = ChatCodec.Stream(limits, configuration, request, context)
 
@@ -116,10 +120,10 @@ module internal ProviderFactory =
                                     stream.Receive,
                                     stream.Finish,
                                     ChatCodec.isComplete,
-                                    ChatCodec.decode limits configuration request
+                                    ChatCodec.decode limits configuration request,
+                                    (fun () -> None)
                                 | ProviderKind.Responses
-                                | ProviderKind.ChatGpt
-                                | ProviderKind.ChatGptLite ->
+                                | ProviderKind.ChatGpt ->
                                     let stream = ResponsesCodec.Stream(limits, configuration, request, context)
 
                                     ResponsesCodec.render configuration media request,
@@ -127,10 +131,12 @@ module internal ProviderFactory =
                                     stream.Receive,
                                     stream.Finish,
                                     ResponsesCodec.isComplete,
-                                    ResponsesCodec.decode limits configuration request
+                                    ResponsesCodec.decode limits configuration request,
+                                    (fun () -> stream.Continuation)
                                 | ProviderKind.Stub -> invalidOp "The stub provider does not use a native codec."
 
                             let mutable complete = None
+                            let mutable completeContinuation = None
 
                             let onData raw =
                                 if raw = "[DONE]" then
@@ -140,9 +146,19 @@ module internal ProviderFactory =
 
                                     // A provider can answer a streaming request with its complete reply.
                                     if isComplete value then
+                                        let usage =
+                                            match configuration.kind with
+                                            | ProviderKind.Anthropic -> MessagesCodec.usage value
+                                            | ProviderKind.Chat -> ChatCodec.usage value
+                                            | _ -> ResponsesCodec.usage value
+
+                                        context.observeUsage usage
                                         let response = decode value
-                                        context.observeUsage response.usage
                                         complete <- Some response
+
+                                        if responses then
+                                            completeContinuation <- ResponsesCodec.continuation configuration value
+
                                         false
                                     else
                                         receive raw
@@ -151,14 +167,17 @@ module internal ProviderFactory =
                                 ProviderHttp.withAuthorizationRecovery
                                     (authorize request.session)
                                     (fun authorization ->
-                                        if subscription then
-                                            CodexTransport.read
-                                                configuration
-                                                request.session
-                                                authorization
-                                                body
-                                                onData
+                                        if responses then
+                                            connections.Read(
+                                                configuration,
+                                                request.session,
+                                                CallId.toText context.executionId,
+                                                authorization,
+                                                body,
+                                                onData,
+                                                (fun () -> completeContinuation |> Option.orElseWith continuation),
                                                 cancellation
+                                            )
                                         else
                                             ProviderHttp.readSse
                                                 configuration.maxResponseBytes
@@ -173,8 +192,8 @@ module internal ProviderFactory =
                             return complete |> Option.defaultWith finish
                         }) }
 
-    let private bind limits resolve configuration authorize =
-        let adapter = createAdapter limits resolve configuration authorize
+    let private bind connections limits resolve configuration authorize =
+        let adapter = createAdapter connections limits resolve configuration authorize
 
         { adapter with
             turn =
@@ -197,7 +216,9 @@ module internal ProviderFactory =
 
     // A host owns this scope so response and compaction adapters share credential
     // rotation without retaining sources beyond that host's lifetime.
-    type Scope(createSource: int -> string -> string -> CodexAuth.Source option) =
+    type Scope(createSource: int -> string -> string -> CodexAuth.Source option, maximumIdleConnections: int) =
+        let connections = new ResponsesTransport.Pool(maximumIdleConnections)
+
         let comparer =
             if OperatingSystem.IsWindows() then
                 StringComparer.OrdinalIgnoreCase
@@ -229,16 +250,23 @@ module internal ProviderFactory =
                     sources.Add(path, source)
                     source)
 
-        new() = Scope(CodexAuth.createSource)
+        new() = new Scope(CodexAuth.createSource, ExecutionLimits.defaults.maxProviderTurns)
+
+        new(createSource) = new Scope(createSource, ExecutionLimits.defaults.maxProviderTurns)
+
+        new(maximumIdleConnections: int) = new Scope(CodexAuth.createSource, maximumIdleConnections)
+
+        member _.ForgetSession session = connections.ForgetSession session
 
         member _.Create limits resolve configuration =
-            bind limits resolve configuration (createAuthorizer sourceFor configuration)
+            bind connections limits resolve configuration (createAuthorizer sourceFor configuration)
 
         member _.Family limits resolve configuration =
             let authorize = createAuthorizer sourceFor configuration
 
             fun (binding: SessionBinding) ->
                 bind
+                    connections
                     limits
                     resolve
                     { configuration with
@@ -246,8 +274,11 @@ module internal ProviderFactory =
                         reasoningEffort = binding.reasoningEffort }
                     authorize
 
+        interface IDisposable with
+            member _.Dispose() = (connections :> IDisposable).Dispose()
+
     let create limits resolve configuration =
-        Scope().Create limits resolve configuration
+        (new Scope(CodexAuth.createSource, 0)).Create limits resolve configuration
 
     let family limits resolve configuration =
-        Scope().Family limits resolve configuration
+        (new Scope(CodexAuth.createSource, 0)).Family limits resolve configuration

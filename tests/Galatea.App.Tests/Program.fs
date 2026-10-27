@@ -72,6 +72,7 @@ let main argv =
                   LocalFileToolTests.tests
                   ProviderTests.tests
                   CodexTransportTests.tests
+                  ResponsesConnectionTests.tests
                   FileAdapterTests.tests
                   OwnedProcessTests.tests
                   McpTests.tests

@@ -15,7 +15,10 @@ type ReasoningReplay =
     | Always
 
 type ProviderCapabilities =
-    { parallelTools: bool
+    { websockets: bool
+      legacyChat: bool
+      adaptiveThinking: bool
+      parallelTools: bool
       strictSchema: bool
       reasoningReplay: ReasoningReplay
       reasoningField: string option
@@ -32,8 +35,7 @@ module internal ProviderKind =
 
     let isCodex =
         function
-        | ProviderKind.ChatGpt
-        | ProviderKind.ChatGptLite -> true
+        | ProviderKind.ChatGpt -> true
         | ProviderKind.Stub
         | ProviderKind.Responses
         | ProviderKind.Chat
@@ -43,15 +45,13 @@ module internal ProviderKind =
         function
         | ProviderKind.Stub -> "stub"
         | ProviderKind.Responses
-        | ProviderKind.ChatGpt
-        | ProviderKind.ChatGptLite -> "responses"
+        | ProviderKind.ChatGpt -> "responses"
         | ProviderKind.Anthropic -> "messages"
         | ProviderKind.Chat -> "chat"
 
     let defaultBaseUrl =
         function
-        | ProviderKind.ChatGpt
-        | ProviderKind.ChatGptLite -> "https://chatgpt.com/backend-api/codex"
+        | ProviderKind.ChatGpt -> "https://chatgpt.com/backend-api/codex"
         | ProviderKind.Anthropic -> "https://api.anthropic.com/v1"
         | ProviderKind.Stub
         | ProviderKind.Responses
@@ -61,7 +61,10 @@ module internal ProviderKind =
         let chat = kind = ProviderKind.Chat
         let reasoning = not chat && kind <> ProviderKind.Stub
 
-        { parallelTools = not chat
+        { websockets = kind = ProviderKind.Responses || isCodex kind
+          legacyChat = false
+          adaptiveThinking = false
+          parallelTools = not chat && not (isCodex kind)
           strictSchema = not chat
           reasoningReplay =
             if reasoning then
@@ -147,14 +150,39 @@ module internal ProviderJson =
     let sourceText source body =
         InputSource.header source + "\n" + Content.preview body
 
+    let private strictKeywords =
+        set
+            [ "type"
+              "properties"
+              "required"
+              "additionalProperties"
+              "items"
+              "anyOf"
+              "enum"
+              "const"
+              "title"
+              "description"
+              "format"
+              "minItems" ]
+
+    let private strictOpenAiKeywords =
+        set
+            [ "pattern"
+              "minimum"
+              "maximum"
+              "exclusiveMinimum"
+              "exclusiveMaximum"
+              "multipleOf"
+              "maxItems" ]
+
     // Strict mode may only constrain generation when it preserves the declared contract.
     // In particular, do not invent null semantics for optional fields on external tools.
-    let rec supportsStrict (schema: JsonNode | null) =
+    let rec private strictNode dialect (schema: JsonNode | null) =
         match schema with
         | :? JsonObject as value ->
             let nested (keyword: string) =
                 match value[keyword] with
-                | :? JsonArray as values -> values |> Seq.forall supportsStrict
+                | :? JsonArray as values -> values |> Seq.forall (strictNode dialect)
                 | null -> true
                 | _ -> false
 
@@ -164,7 +192,9 @@ module internal ProviderJson =
                     let required =
                         match value["required"] with
                         | :? JsonArray as values ->
-                            values |> Seq.map (fun item -> (nonNull item).GetValue<string>()) |> Set.ofSeq
+                            values
+                            |> Seq.map (fun item -> if isNull item then "" else (nonNull item).ToJsonString())
+                            |> Set.ofSeq
                         | _ -> Set.empty
 
                     let closed =
@@ -173,21 +203,117 @@ module internal ProviderJson =
                         | _ -> false
 
                     closed
-                    && required = (properties |> Seq.map _.Key |> Set.ofSeq)
-                    && properties |> Seq.forall (fun property -> supportsStrict property.Value)
+                    && required = (properties
+                                   |> Seq.map (fun property -> JsonSerializer.Serialize property.Key)
+                                   |> Set.ofSeq)
+                    && properties |> Seq.forall (fun property -> strictNode dialect property.Value)
                 | _ ->
                     match value["type"] with
                     | :? JsonValue as kind when kind.ToJsonString() = "\"object\"" -> false
+                    | :? JsonArray as kinds when
+                        kinds
+                        |> Seq.exists (fun kind -> not (isNull kind) && (nonNull kind).ToJsonString() = "\"object\"")
+                        ->
+                        false
                     | _ -> true
 
             objects
             && nested "anyOf"
-            && isNull value["oneOf"]
-            && isNull value["allOf"]
-            && isNull value["$ref"]
+            && value
+               |> Seq.forall (fun property ->
+                   Set.contains property.Key strictKeywords
+                   || (dialect <> "messages" && Set.contains property.Key strictOpenAiKeywords))
+            && (match value["enum"] with
+                | null -> true
+                | :? JsonArray as values -> values |> Seq.forall (fun item -> isNull item || item :? JsonValue)
+                | _ -> false)
+            && (isNull value["const"] || value["const"] :? JsonValue)
+            && (match value["format"] with
+                | null -> true
+                | :? JsonValue as format ->
+                    [ "date-time"
+                      "time"
+                      "date"
+                      "duration"
+                      "email"
+                      "hostname"
+                      "ipv4"
+                      "ipv6"
+                      "uuid"
+                      if dialect = "messages" then
+                          "uri" ]
+                    |> List.exists (fun supported -> format.ToJsonString() = JsonSerializer.Serialize supported)
+                | _ -> false)
+            && (dialect <> "messages"
+                || (match value["minItems"] with
+                    | null -> true
+                    | value -> value.ToJsonString() = "0" || value.ToJsonString() = "1"))
             && (match value["items"] with
                 | null -> true
-                | item -> supportsStrict item)
+                | item -> strictNode dialect item)
+        | _ -> false
+
+    // OpenAI applies aggregate limits in addition to the supported schema subset.
+    let private withinOpenAiLimits schema =
+        let mutable properties = 0
+        let mutable enumValues = 0
+        let mutable characters = 0
+        let mutable allowed = true
+
+        let stringLength (value: JsonNode | null) =
+            match value with
+            | :? JsonValue as value ->
+                match value.TryGetValue<string>() with
+                | true, text -> (nonNull text).Length
+                | _ -> 0
+            | _ -> 0
+
+        let rec visit depth (schema: JsonNode | null) =
+            match schema with
+            | :? JsonObject as value ->
+                let objectDepth =
+                    match value["properties"] with
+                    | :? JsonObject -> depth + 1
+                    | _ -> depth
+
+                allowed <- allowed && objectDepth <= 10
+
+                match value["properties"] with
+                | :? JsonObject as fields ->
+                    properties <- properties + fields.Count
+
+                    for field in fields do
+                        characters <- characters + field.Key.Length
+                        visit objectDepth field.Value
+                | _ -> ()
+
+                match value["enum"] with
+                | :? JsonArray as values ->
+                    let length = values |> Seq.sumBy stringLength
+                    enumValues <- enumValues + values.Count
+                    characters <- characters + length
+                    allowed <- allowed && (values.Count <= 250 || length <= 15000)
+                | _ -> ()
+
+                characters <- characters + stringLength value["const"]
+                visit objectDepth value["items"]
+
+                match value["anyOf"] with
+                | :? JsonArray as choices -> choices |> Seq.iter (visit objectDepth)
+                | _ -> ()
+            | _ -> ()
+
+        visit 0 schema
+        allowed && properties <= 5000 && enumValues <= 1000 && characters <= 120000
+
+    let supportsStrict dialect (schema: JsonNode | null) =
+        match schema with
+        | :? JsonObject as root ->
+            not (isNull root["type"])
+            && (nonNull root["type"]).ToJsonString() = "\"object\""
+            && isNull root["anyOf"]
+            && strictNode dialect root
+            && (dialect = "messages" || withinOpenAiLimits root)
         | _ -> false
 
     let dialect configuration = ProviderKind.dialect configuration.kind
@@ -234,3 +360,34 @@ module internal ProviderJson =
             | ReasoningReplay.None -> false
             | ReasoningReplay.SameModel -> envelope.model = configuration.model
             | ReasoningReplay.Always -> true)
+
+    // A client-tool loop can span several assistant messages. Its reasoning is
+    // protocol state until an assistant message without tool calls ends the loop.
+    let reasoningReplay configuration (request: TurnRequest) =
+        let assistant =
+            function
+            | TranscriptItem.AssistantText _
+            | TranscriptItem.ToolCall _ -> true
+            | _ -> false
+
+        let rec toolLoop remaining indices =
+            let remaining = remaining |> List.skipWhile (snd >> assistant >> not)
+            let group = remaining |> List.takeWhile (snd >> assistant)
+
+            if
+                group
+                |> List.exists (function
+                    | _, TranscriptItem.ToolCall _ -> true
+                    | _ -> false)
+            then
+                toolLoop (List.skip group.Length remaining) (Set.union indices (group |> List.map fst |> Set.ofList))
+            else
+                indices
+
+        let required = toolLoop (request.conversation |> List.indexed |> List.rev) Set.empty
+
+        fun (envelope: NativeEnvelope) ->
+            reusable configuration request envelope
+            || (envelope.dialect = dialect configuration
+                && envelope.model = configuration.model
+                && Set.contains envelope.startIndex required)

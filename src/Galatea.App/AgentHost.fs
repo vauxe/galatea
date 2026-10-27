@@ -239,7 +239,7 @@ module internal AgentHost =
                                 )
                             | _ -> Error "Media is unavailable or outside this Session's content access."
 
-                        let providers = ProviderFactory.Scope()
+                        use providers = new ProviderFactory.Scope(config.limits.maxProviderTurns)
                         let model = providers.Family limits resolveMedia config.model
 
                         let mutable publishSession: SessionId -> unit = ignore
@@ -454,7 +454,16 @@ module internal AgentHost =
                         publishSession <-
                             sessionPublisher
                                 publicationGate
-                                (fun id -> store.Session id |> Failures.require |> Option.map snapshot)
+                                (fun id ->
+                                    store.Session id
+                                    |> Failures.require
+                                    |> Option.map (fun session ->
+                                        let current = snapshot session
+
+                                        if current.state = SessionRunState.Ended then
+                                            providers.ForgetSession id
+
+                                        current))
                                 (Notification.Session >> publish)
 
                         let cleanHistory () =

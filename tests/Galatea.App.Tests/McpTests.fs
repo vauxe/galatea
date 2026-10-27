@@ -360,6 +360,7 @@ let ``a closed MCP mount reconnects with a fresh handshake`` () =
               readScope = []
               writeScope = [] }
           callId = CallId.derive [ "mcp" ] |> requireOk "call"
+          executionId = CallId.derive [ "mcp" ] |> requireOk "call"
 
 
           deadline = Instant Int64.MaxValue
@@ -497,6 +498,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
             { session = receipt.session
               binding = binding
               callId = CallId.derive [ "mcp" ] |> requireOk "call"
+              executionId = CallId.derive [ "mcp" ] |> requireOk "call"
 
 
               deadline = Instant Int64.MaxValue
@@ -692,6 +694,7 @@ let private invocation root name =
           readScope = []
           writeScope = [] }
       callId = CallId.derive [ "lifecycle" ] |> requireOk "call"
+      executionId = CallId.derive [ "lifecycle" ] |> requireOk "call"
 
       deadline = Instant Int64.MaxValue
       stream = ignore

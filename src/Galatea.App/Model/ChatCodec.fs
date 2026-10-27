@@ -10,9 +10,17 @@ open JsonValue
 open ProviderJson
 
 module internal ChatCodec =
+    let private toolCalls value =
+        field value "tool_calls"
+        |> Option.filter (fun value -> value.ValueKind <> JsonValueKind.Null)
+        |> Option.map items
+        |> Option.defaultValue []
+
     let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let messages = JsonArray()
-        messages.Add(node [ "role", text "system"; "content", text (Content.preview request.prefix) ])
+        let legacy = configuration.capabilities.legacyChat
+        let role = if legacy then "system" else "developer"
+        messages.Add(node [ "role", text role; "content", text (Content.preview request.prefix) ])
         let mutable assistant: JsonObject option = None
         let images = ResizeArray<JsonObject>()
 
@@ -101,7 +109,7 @@ module internal ChatCodec =
             request.tools
             |> List.map (fun tool ->
                 let schema = JsonNode.Parse(ExactText.value tool.inputSchema)
-                let strict = configuration.capabilities.strictSchema && supportsStrict schema
+                let strict = configuration.capabilities.strictSchema && supportsStrict "chat" schema
 
                 let definition =
                     node
@@ -119,13 +127,15 @@ module internal ChatCodec =
             node
                 [ "model", text configuration.model
                   "messages", messages
-                  "tools", tools
-                  "max_tokens", number configuration.maxOutputTokens
+                  (if legacy then "max_tokens" else "max_completion_tokens"), number configuration.maxOutputTokens
                   "stream", boolean true
                   "stream_options", node [ "include_usage", boolean true ] ]
 
-        if configuration.capabilities.parallelTools then
-            root["parallel_tool_calls"] <- boolean true
+        if tools.Count > 0 then
+            root["tools"] <- tools
+
+            if not legacy || configuration.capabilities.parallelTools then
+                root["parallel_tool_calls"] <- boolean configuration.capabilities.parallelTools
 
         configuration.reasoningEffort
         |> Option.iter (fun effort -> root["reasoning_effort"] <- text effort)
@@ -141,7 +151,9 @@ module internal ChatCodec =
               cacheReadTokens =
                 optionalObject value "prompt_tokens_details"
                 |> Option.bind (fun details -> count details "cached_tokens")
-              cacheWriteTokens = None }
+              cacheWriteTokens =
+                optionalObject value "prompt_tokens_details"
+                |> Option.bind (fun details -> count details "cache_write_tokens") }
 
     /// A non-streaming reply arrives as one complete chat.completion object.
     let isComplete (value: JsonElement) =
@@ -168,7 +180,7 @@ module internal ChatCodec =
         optionalString message "refusal"
         |> Option.iter (fun value -> result.Add(ModelItem.Text(content limits value)))
 
-        for call in field message "tool_calls" |> Option.map items |> Option.defaultValue [] do
+        for call in toolCalls message do
             try
                 if stringField call "type" <> "function" then
                     raise (JsonValue.InvalidJson "Unsupported Chat tool type.")
@@ -231,10 +243,12 @@ module internal ChatCodec =
     type private ToolParts =
         { id: StringBuilder
           name: StringBuilder
-          arguments: StringBuilder }
+          arguments: StringBuilder
+          mutable supported: bool }
 
     type Stream(limits, configuration, request, context: OperationContext) =
         let visible = StringBuilder()
+        let refusal = StringBuilder()
         let reasoning = StringBuilder()
         let summary = StringBuilder()
         let calls = Collections.Generic.SortedDictionary<int, ToolParts>()
@@ -256,8 +270,15 @@ module internal ChatCodec =
                     context.observeUsage observed
                 | _ -> ()
 
-                for choice in field event "choices" |> Option.map items |> Option.defaultValue [] do
+                for choice in
+                    field event "choices"
+                    |> Option.filter (fun value -> value.ValueKind <> JsonValueKind.Null)
+                    |> Option.map items
+                    |> Option.defaultValue [] do
                     if (requiredField choice "index" |> asInt32) = 0 then
+                        if stop.IsSome then
+                            raise (JsonValue.InvalidJson "Chat choice continued after its finish reason.")
+
                         optionalString choice "finish_reason"
                         |> Option.iter (fun reason -> stop <- Some reason)
 
@@ -277,6 +298,11 @@ module internal ChatCodec =
                                 visible.Append value |> ignore
                                 emit false value)
 
+                            optionalString delta "refusal"
+                            |> Option.iter (fun value ->
+                                refusal.Append value |> ignore
+                                emit false value)
+
                             configuration.capabilities.reasoningSummary
                             |> Option.bind (optionalString delta)
                             |> Option.iter (fun value ->
@@ -287,7 +313,7 @@ module internal ChatCodec =
                             |> Option.bind (optionalString delta)
                             |> Option.iter (fun value -> reasoning.Append value |> ignore)
 
-                            for item in field delta "tool_calls" |> Option.map items |> Option.defaultValue [] do
+                            for item in toolCalls delta do
                                 let index = requiredField item "index" |> asInt32
 
                                 if index < 0 then
@@ -300,10 +326,15 @@ module internal ChatCodec =
                                         let parts =
                                             { id = StringBuilder()
                                               name = StringBuilder()
-                                              arguments = StringBuilder() } in
+                                              arguments = StringBuilder()
+                                              supported = true } in
 
                                         calls[index] <- parts
                                         parts
+
+                                parts.supported <-
+                                    parts.supported
+                                    && (optionalString item "type" |> Option.forall ((=) "function"))
 
                                 optionalString item "id"
                                 |> Option.iter (fun value -> parts.id.Append value |> ignore)
@@ -330,7 +361,7 @@ module internal ChatCodec =
                 |> Seq.map (fun parts ->
                     node
                         [ "id", text (parts.id.ToString())
-                          "type", text "function"
+                          "type", text (if parts.supported then "function" else "invalid")
                           "function",
                           node
                               [ "name", text (parts.name.ToString())
@@ -343,6 +374,9 @@ module internal ChatCodec =
                     [ "role", text "assistant"
                       "content", text (visible.ToString())
                       "tool_calls", tools ]
+
+            if refusal.Length > 0 then
+                message["refusal"] <- text (refusal.ToString())
 
             configuration.capabilities.reasoningField
             |> Option.iter (fun field -> message[field] <- text (reasoning.ToString()))

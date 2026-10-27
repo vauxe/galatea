@@ -71,7 +71,7 @@ The verification section records test scope; outstanding acceptance remains expl
 | scheduling | Round-robin Session admission into shared operation capacity; one owner coordinates recovery and commits; request files prepare asynchronously | [Session loop](../ARCHITECTURE.md#from-input-to-result) |
 | resource control | Root budgets shared with children, unknown-usage reservations, model and tool capacity, operation timeouts, and bounded goal continuation allowances | [Budgets and limits](../ARCHITECTURE.md#budgets-and-limits) |
 | context | Native history, recorded Goal and brief presentations, compaction, history reads, retention, and conservative token estimates | [Context and memory](memory.md) |
-| providers | Responses, Messages, Chat Completions, and Codex HTTP/WebSocket adapters; native replay, visible reasoning, streaming, usage, images, and context-limit recovery | [Provider boundary](providers.md) |
+| providers | Public and subscription Responses HTTP/WebSocket adapters, Messages, and Chat Completions; native replay, reasoning, streaming, usage, images, and context-limit recovery | [Provider boundary](providers.md) |
 | tools | Scoped files, version-checked patches, Docker Sandbox shell, installed Skills and supported plugin components, reconnecting MCP mounts, discovery, and configured checks | [Tool interface](tool-interface.md) |
 | delegation and goals | Ordinary assignments with optional Goals; guarded decisions, local messages, capacity-limited final reports, bounded continuation, and model-selected snapshot reviews | [Delegation](subagents.md) |
 | clients | Foreground standalone ownership, explicit shared hosting, direct or HTTP client operations, script EOF policies, and the Protocol/Terminal-based TUI | [Protocol](client.md), [terminal interactions](terminal-client.md) |
@@ -91,9 +91,41 @@ The verification section records test scope; outstanding acceptance remains expl
 
 ### Tools and providers
 
+- GPT-6 subscriptions use one `openai-chatgpt` adapter with Responses Lite. The legacy Lite name is accepted at the parsing boundary.
+- Public and subscription Responses adapters share Session connections, confirmed-response deltas, bounded idle caching, and Session-scoped HTTP fallback.
+  Subscription adapters add namespaced tools and private routing metadata. Public adapters retain the public protocol fields.
+  Runtime supplies a temporary execution identity across tool loops, output repair, and compaction. Subscription routing uses that identity instead of individual Call identities.
+  Requests retain full local history for reconnect and compaction. Tests cover protocol fixtures, isolation, credential changes, cancellation, and shutdown.
+  These checks do not establish acceptance by live provider backends.
+- Chat Completions uses modern instruction and token-limit fields. An explicit legacy option supports older compatible endpoints.
+- Messages separates adaptive thinking generation from optional reasoning replay. Current client-tool exchanges preserve thinking while its bound prefix remains unchanged.
+  Prefix edits and compaction invalidate dependent signatures; new thinking binds to the corrected history.
+  Server-tool continuation through `pause_turn` is unsupported and fails explicitly.
 - The Docker Sandbox shell can write the whole workspace, including `.git`. The [deployment checklist](../SECURITY.md#deployment-checklist) states the mitigation.
 - Built-in tools validate arguments in code beside their declared JSON schema. The schema does not express per-operation fields.
 - The selected Codex `auth.json` has a single-writer contract. A concurrent Codex CLI refresh makes Galatea fail closed with a `codex login` instruction.
+
+#### Protocol audit
+
+The 2026-10-27 audit compared the supported adapter surface with the official references below and local Codex revision `c587d6e54`.
+Fixtures cover refusal streaming, reasoning dependencies, truncated tools, nullable fields, invalid identities, strict schema limits, and routing after connection eviction.
+Session termination releases transport state. Routing metadata accepts case-insensitive headers and array values; WebSocket errors accept both status field names.
+Messages requests select API version `2026-10-21`; emitted requests omit its removed sampling parameters.
+Messages enforces request-wide strict limits and binds thinking to the rendered prefix, including configuration-dependent strict decisions.
+Chat rejects malformed tool types and post-finish choice content, and retains reported cache-write usage.
+Native OpenAI overload events use temporary-refusal accounting. Codex credential selection recognizes Bedrock access-key mode.
+
+| adapter | reference contracts reviewed |
+|---|---|
+| Responses | [Requests](https://developers.openai.com/api/reference/resources/responses/methods/create), [stream events](https://developers.openai.com/api/reference/resources/responses/streaming-events), [reasoning](https://developers.openai.com/api/docs/guides/reasoning), and [function calls](https://developers.openai.com/api/docs/guides/function-calling) |
+| Responses transport | [WebSocket continuation and errors](https://developers.openai.com/api/docs/guides/websocket-mode) and [Codex client](https://github.com/openai/codex/blob/c587d6e54/codex-rs/core/src/client.rs) |
+| Chat Completions | [Requests](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create), [stream events](https://developers.openai.com/api/reference/resources/chat/subresources/completions/streaming-events), and [strict schemas](https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas) |
+| Messages | [Version migration](https://platform.claude.com/docs/en/api/migration-2026-10-21), [stream events](https://platform.claude.com/docs/en/build-with-claude/streaming), [thinking](https://platform.claude.com/docs/en/build-with-claude/thinking), [caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), [schemas](https://platform.claude.com/docs/en/build-with-claude/structured-outputs), and [errors](https://platform.claude.com/docs/en/api/errors) |
+
+The audit covers text, images, client function tools, reasoning, usage, errors, and the configured HTTP/WebSocket transports.
+Optional server tools, Responses multiplexing, and `generate=false` prewarming remain unimplemented.
+Transport retries remain bounded by the [project failure contract](providers.md#failure-and-retry), including explicit resume after uncertain outcomes.
+Protocol fixtures do not establish live-provider acceptance or complete API feature parity.
 
 ## Client architecture
 
@@ -222,10 +254,8 @@ These callbacks run outside the state gate; write completion does not establish 
 
 ## Verification
 
-On 2026-10-27, validation passed 1,177 tests; one was ignored.
-Validation included locked restore, dependency audit, formatting, analyzers, build, unit, integration, and e2e checks.
-One PTY assertion required a shorter checkout name because the status row truncated the longer name.
-That assertion passed after shortening the checkout name; all remaining tests passed.
+On 2026-10-27, the final `check` run passed: 1,222 tests passed, one was ignored, and none failed or errored.
+The run included locked restore, dependency audit, formatting, analyzers, build, unit, integration, and e2e checks.
 
 Resource regressions cover stored subscriptions, full execution capacity, and configured tool aliases.
 Alias regressions cover all delegation operations, captured and current grants, cancellation, and original Call identity.
@@ -270,7 +300,7 @@ They do not establish real-provider or Docker acceptance, or an improvement in t
 | boundary | evidence |
 |---|---|
 | Runtime and storage | [Runtime tests](../tests/Galatea.Runtime.Tests) cover admission, redelivery, concurrency, cancellation, budgets, recovery, compaction, retention, goals, invalid observation references, reviews, and backup. |
-| Model protocols | [Provider tests](../tests/Galatea.App.Tests/ProviderTests.fs) and [Codex transport tests](../tests/Galatea.App.Tests/CodexTransportTests.fs) cover native pairing, replay, malformed output, usage, transport failures, and bounded credential refresh. |
+| Model protocols | [Provider tests](../tests/Galatea.App.Tests/ProviderTests.fs), [connection tests](../tests/Galatea.App.Tests/ResponsesConnectionTests.fs), and [Codex transport tests](../tests/Galatea.App.Tests/CodexTransportTests.fs) cover native pairing, replay, malformed output, usage, transport failures, and credential refresh. |
 | Tools | [MCP tests](../tests/Galatea.App.Tests/McpTests.fs), [MCP HTTP tests](../tests/Galatea.App.Tests/McpHttpTests.fs), [file tests](../tests/Galatea.App.Tests/FileAdapterTests.fs), [shell tests](../tests/Galatea.App.Tests/ShellTests.fs), and [check tests](../tests/Galatea.App.Tests/CheckTests.fs) cover tool authority and recovery. Coverage includes protected directory names, deadlines, reconnection, concurrent HTTP session replacement, and cancellation ordering and isolation. |
 | Backend lifecycle | [Host tests](../tests/Galatea.App.Tests/HostProcessTests.fs), [native tests](../tests/Galatea.App.Tests/NativeTests.fs), and [transport tests](../tests/Galatea.App.Tests/ClientTransportTests.fs) cover standalone EOF, interruption, explicit hosting, multiple clients, disconnection, failure, and shutdown. |
 | Local HTTP | [Discovery tests](../tests/Galatea.App.Tests/BackendDiscoveryTests.fs), [HTTP tests](../tests/Galatea.App.Tests/HttpInputTests.fs), and [connection tests](../tests/Galatea.App.Tests/ConnectionTests.fs) cover private discovery, authentication, bounds, subscription, and response matching. |

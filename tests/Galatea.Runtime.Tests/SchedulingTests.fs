@@ -198,7 +198,181 @@ let tests =
         "scheduling"
         [ testList
               "e2e"
-              [ testCase "storage failure inside a tool stops dispatch without recording a refusal"
+              [ testCase "model and tool steps share an execution until the final response"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+                        let seen = ResizeArray<OperationContext>()
+                        let mutable models = 0
+
+                        let receipt =
+                            store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                        let model =
+                            { turn =
+                                fun context _ _ ->
+                                    seen.Add context
+                                    models <- models + 1
+
+                                    if models = 3 then
+                                        store.AdmitMessage(contentLimits, message directory "second" "new task")
+                                        |> ok
+                                        |> ignore
+
+                                    let items =
+                                        if models <= 2 then
+                                            [ toolCall (string models) ]
+                                        else
+                                            [ ModelItem.Text(body "done") ]
+
+                                    Task.FromResult(CallOutcome.Returned(response items)) }
+
+                        let adapter =
+                            tool (fun _ _ -> Ok(CallResources.execution None)) (fun context _ _ ->
+                                seen.Add context
+
+                                if models = 1 then
+                                    store.AdmitMessage(contentLimits, message directory "steering" "also check this")
+                                    |> ok
+                                    |> ignore
+
+                                Task.FromResult(CallOutcome.Returned(ToolOutput.Content(Some(body "result")))))
+
+                        let execution = Execution(store, settings [ adapter ] model)
+                        execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                        Expect.equal seen.Count 6 "tool cycle and a queued new response"
+                        let first = seen[0].executionId
+                        Expect.equal first seen[0].callId "the first invocation anchors the execution"
+
+                        Expect.all
+                            (seen |> Seq.take 5)
+                            (fun context -> context.executionId = first)
+                            "steering and tool results stay in the same execution"
+
+                        Expect.equal
+                            (seen |> Seq.map _.callId |> Seq.distinct |> Seq.length)
+                            6
+                            "invocations keep distinct identities"
+
+                        Expect.notEqual seen[5].executionId first "a final reply closes the previous execution"
+                        Expect.equal seen[5].executionId seen[5].callId "a new invocation anchors the next execution")
+                testCase "cancellation and observed pause close execution while old tools finish"
+                <| fun () ->
+                    for control in [ SessionControl.Cancel; SessionControl.Pause ] do
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+                            let seen = ResizeArray<OperationContext>()
+                            let started, release = gates (), gates ()
+                            let mutable models = 0
+
+                            let model =
+                                { turn =
+                                    fun context _ _ ->
+                                        seen.Add context
+                                        models <- models + 1
+
+                                        Task.FromResult(
+                                            CallOutcome.Returned(
+                                                response (if models = 1 then [ toolCall "work" ] else [])
+                                            )
+                                        ) }
+
+                            let adapter =
+                                tool (fun _ _ -> Ok(CallResources.execution None)) (fun _ _ _ ->
+                                    task {
+                                        started.SetResult()
+                                        do! release.Task
+                                        return CallOutcome.Returned(ToolOutput.Content(Some(body "result")))
+                                    })
+
+                            let receipt =
+                                store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                            let execution = Execution(store, settings [ adapter ] model)
+
+                            pump execution receipt.session (fun () -> started.Task.IsCompleted)
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                            store.ApplyControl(contentLimits, receipt.session, "stop", source, control, now ())
+                            |> ok
+                            |> ignore
+
+                            if control = SessionControl.Pause then
+                                execution.Step(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                                |> ignore
+
+                            store.ApplyControl(
+                                contentLimits,
+                                receipt.session,
+                                "resume",
+                                source,
+                                SessionControl.Resume,
+                                now ()
+                            )
+                            |> ok
+                            |> ignore
+
+                            store.AdmitMessage(contentLimits, message directory "continue" "continue")
+                            |> ok
+                            |> ignore
+
+                            release.SetResult()
+
+                            pump execution receipt.session (fun () -> seen.Count = 2)
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                            execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                            Expect.equal seen.Count 2 "one model step before and after resume"
+
+                            Expect.notEqual
+                                seen[0].executionId
+                                seen[1].executionId
+                                "resume cannot inherit the old execution")
+                testCase "output repair keeps execution but a failed model step closes it"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+                        let seen = ResizeArray<OperationContext>()
+
+                        let model =
+                            { turn =
+                                fun context _ _ ->
+                                    seen.Add context
+
+                                    let outcome =
+                                        match seen.Count with
+                                        | 1 ->
+                                            CallOutcome.Returned
+                                                { response [] with
+                                                    stopReason = StopReason.OutputLimit }
+                                        | 2 -> CallOutcome.Failed(Problem.create (body "provider failure"))
+                                        | _ -> CallOutcome.Returned(response [])
+
+                                    Task.FromResult outcome }
+
+                        let receipt =
+                            store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
+
+                        let execution = Execution(store, settings [] model)
+                        execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                        Expect.equal seen.Count 2 "failure suspends the repair loop"
+                        Expect.equal seen[0].executionId seen[1].executionId "repair stays in the current execution"
+
+                        store.ApplyControl(
+                            contentLimits,
+                            receipt.session,
+                            "resume",
+                            source,
+                            SessionControl.Resume,
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                        Expect.equal seen.Count 3 "explicit resume starts a new request"
+                        Expect.notEqual seen[2].executionId seen[1].executionId "failure retired the old execution")
+                testCase "storage failure inside a tool stops dispatch without recording a refusal"
                 <| fun () ->
                     temporary (fun directory ->
                         use store = Store.openDirectory directory |> ok

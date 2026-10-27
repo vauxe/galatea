@@ -112,6 +112,7 @@ let private context (call: Call) (_observation: CallObservation) =
     { session = call.session
       binding = call.binding
       callId = call.id
+      executionId = call.id
 
       deadline = Instant Int64.MaxValue
       stream = ignore

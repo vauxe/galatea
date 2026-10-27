@@ -226,7 +226,11 @@ User-level `~/.galatea` also contains the runtime state listed above.
 | `openai-responses` | `key_env` | `https://api.openai.com/v1` |
 | `openai-chat` | `key_env` | `https://api.openai.com/v1` |
 | `anthropic` | `key_env` | `https://api.anthropic.com/v1` |
-| `openai-chatgpt`, `openai-chatgpt-lite` | `auth_file` | `https://chatgpt.com/backend-api/codex` |
+| `openai-chatgpt` | `auth_file` | `https://chatgpt.com/backend-api/codex` |
+
+The subscription adapter targets GPT-6 models and always uses Responses Lite.
+The legacy name `openai-chatgpt-lite` is accepted as an alias for `openai-chatgpt`.
+Settings output uses the canonical name `openai-chatgpt`.
 
 API keys come only from the named environment variable.
 Subscription adapters use an absolute `auth_file`, defaulting to the selected Codex `auth.json` under `$CODEX_HOME` or `$HOME/.codex`.
@@ -245,16 +249,36 @@ Token and turn limits must be positive integers.
 `max_tokens` must leave room for input in the context window.
 
 Runtime uses it to reserve output tokens before each model request.
-The API adapters also send `max_tokens` as the provider's output limit.
-`openai-chatgpt` and `openai-chatgpt-lite` do not send an output limit.
+API adapters send the configured limit in the dialect's output-token field.
+Responses uses `max_output_tokens`; Chat Completions uses `max_completion_tokens`; Messages uses `max_tokens`.
+`openai-chatgpt` does not send an output limit.
 
-For those adapters, this setting reserves budget and context space but does not cap the response.
+For this adapter, this setting reserves budget and context space but does not cap the response.
 Observed usage above the reservation still counts against the root budget.
 
-`capabilities` accepts `parallel_tool_calls`, `strict_schema`, `reasoning_replay` (`none`, `same_model`, `always`), `reasoning_field` (`reasoning`, `reasoning_content`), and `reasoning_summary` (`none` disables it).
+`capabilities` accepts the following fields:
+
+| field | meaning |
+|---|---|
+| `websockets` | Responses providers default to `true`. Set `false` for an HTTP-only endpoint. Other dialects reject this field. |
+| `legacy_chat` | Chat Completions defaults to `false`. Set `true` for endpoints requiring `system` and `max_tokens`. Other dialects reject this field. |
+| `adaptive_thinking` | Messages defaults to `false`, which omits `thinking`. Set `true` only for models supporting adaptive thinking. Other dialects reject this field. |
+| `parallel_tool_calls` | Enable parallel tool generation where supported. |
+| `strict_schema` | Enable strict tool schemas under the [provider eligibility rules](providers.md#dialects). |
+| `reasoning_replay` | Accepts `none`, `same_model`, or `always` for optional replay. Current tool loops follow the [dialect replay rules](providers.md#envelope-validity). |
+| `reasoning_field` | Accepts `reasoning` or `reasoning_content`. |
+| `reasoning_summary` | Selects the displayable reasoning field; `none` disables it. |
+
+Chat Completions sends developer instructions by default.
+Modern Chat requests explicitly set `parallel_tool_calls` when tools exist.
+Legacy Chat omits this field unless the capability is enabled.
+Both modes omit empty tool catalogs.
 Chat Completions defaults to conservative capabilities.
 Its reasoning replay requires a field name.
-Other native adapters enable parallel tools and strict schemas by default, with reasoning replay restricted to the same model.
+Messages reasoning replay controls retained thinking, independently of `adaptive_thinking` generation.
+The subscription adapter disables parallel tool calls.
+Other native adapters enable parallel tools by default.
+Responses and Messages adapters enable strict schemas by default, with reasoning replay restricted to the same model.
 If strict mode preserves the tool's original schema, the adapter can use it.
 
 ## Context and compaction

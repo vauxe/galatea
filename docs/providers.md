@@ -24,6 +24,7 @@ Native envelopes satisfy [Envelope validity](#envelope-validity).
 
 The adapter assembles complete response items.
 During streaming, it sends text and displayable reasoning deltas to the sink as they arrive.
+OpenAI refusal deltas also produce visible text and remain in the completed response.
 These deltas remain provisional until the turn commits.
 Complete responses use the same commit contract without streamed deltas.
 
@@ -61,6 +62,11 @@ HTTP fallback shares this one-retry allowance.
 If recovery fails or another 401 arrives, the adapter returns `Refused`.
 Other failed WebSocket handshakes use the same HTTP status and retry-delay rules.
 A late rejection of an older credential cannot clear the current credential's rejection.
+
+An explicit WebSocket 401 before output uses that same credential-recovery allowance.
+Before output, `previous_response_not_found` or `websocket_connection_limit_reached` permits one reconnect with the complete local request.
+An uncertain transport failure does not resend the current request.
+It retires the connection and selects HTTP for later requests in that Session.
 
 ## Visible reasoning
 
@@ -118,12 +124,15 @@ Runtime reports that problem on the next turn.
 It does not refuse the entire response.
 
 A malformed call never passes admission.
+Chat streams retain unsupported tool types as invalid items and reject choice content after its finish reason.
+The final usage chunk can still arrive with an empty choices array.
 If two calls share a provider identity but have different arguments, both are malformed.
 Runtime records the problem and presents it to the model.
 Without a valid, unique call identity, diagnostics render as attributed host context.
 Runtime does not fabricate native tool results for those diagnostics.
 
 Runtime records available usage per provider request, including retries and interrupted requests.
+The adapter observes complete-response usage before decoding output or classifying a terminal error.
 It merges observed usage with final response usage.
 If a `Returned` response has a valid merged input/output total, Runtime settles that charge.
 A confirmed rejection before billable execution releases its reservation when no usage was reported.
@@ -231,15 +240,27 @@ Existing Sessions retain their saved settings after restart.
 Credential rotation preserves conversation continuity.
 Each request authorizes through its configured credential source.
 
-For the next request, the adapter reuses only data permitted by its declared replay rule:
+For optional reasoning in the next request, the adapter applies its declared replay rule:
 
 - The adapter never merges a piece from another dialect.
 - The adapter merges a piece from another model only under `reasoning_replay: always`.
 - If the prefix digest changes, the adapter drops reasoning bound to that prefix.
-- If compaction removes predecessor items, the adapter drops dependent reasoning, such as Messages thinking blocks.
+- If compaction removes predecessor items, the adapter drops optional dependent reasoning.
+
+Responses preserves reasoning throughout an unfinished client-tool loop on the same model, including after prefix changes or context removal.
+A later assistant message without tool calls ends the loop. Ordinary replay rules then apply again.
+See the [Responses reasoning guide](https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context).
+
+Messages preserves current tool-loop thinking only while its bound prefix remains unchanged.
+A prefix change or removed predecessor invalidates that thinking and later signatures that depend on it.
+Envelopes bind thinking to the rendered system/tools prefix, including strict decisions, and a digest of preceding retained thinking.
+Configuration changes are checked against that rendered prefix after restart.
+Envelopes without the rendered-prefix digest cannot establish signed thinking continuity; neutral history remains available.
+New thinking can bind to the corrected history. Neutral tool calls and results remain available.
+See the [Messages prefix-binding contract](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking).
 
 For the same model, Responses message and function-call metadata can survive prefix changes or disabled reasoning replay.
-These changes discard reasoning, not assistant phase or native message boundaries.
+These changes discard optional reasoning, not assistant phase or native message boundaries.
 The same separation applies to safe metadata in retained compaction spans.
 
 Discarding a piece removes continuity data from the next request.
@@ -256,14 +277,18 @@ Additional adapters implement the same turn contract.
 | `model.kind` | dialect | credential | intended use |
 |---|---|---|---|
 | `openai-responses` | OpenAI Responses | API key | OpenAI models and Responses-compatible endpoints |
-| `openai-chatgpt`, `openai-chatgpt-lite` | OpenAI Responses | Codex `auth.json` | ChatGPT and Codex subscriptions |
+| `openai-chatgpt` | OpenAI Responses Lite | Codex `auth.json` | GPT-6 models through ChatGPT and Codex subscriptions |
 | `anthropic` | Anthropic Messages | API key | Anthropic models and Messages-compatible endpoints |
-| `openai-chat` | OpenAI Chat Completions | API key | Third-party endpoints that offer only Chat Completions |
+| `openai-chat` | OpenAI Chat Completions | API key | OpenAI and compatible Chat Completions endpoints |
 | `stub` | none | none | Deterministic tests |
 
 `base_url` selects a compatible endpoint.
 Responses is the default OpenAI adapter for reasoning continuity.
 An explicitly selected compatible dialect is also valid.
+
+The subscription adapter always uses Responses Lite.
+It sends tools and instructions as developer input items and requests reasoning across all turns.
+It disables parallel tool calls and sends the Lite marker through HTTP and WebSocket transports.
 
 App configures each adapter's native capabilities.
 Runtime consumes the common turn contract.
@@ -271,11 +296,18 @@ It does not branch on provider names.
 
 | capability | Responses | Responses over Codex | Messages | Chat Completions |
 |---|---|---|---|---|
-| reasoning replay | Requests set `store=false` and `include: reasoning.encrypted_content`. The adapter resends items under the replay rule. | The same rules apply. The adapter omits unprefixed item identities on resend. Lite requests reasoning across all turns. | The adapter resends thinking blocks unchanged. It drops them after a prefix change or removal of predecessor items. | Replay uses `none` or the endpoint's configured field and declared replay rule. |
-| reasoning summary | Requests select `reasoning.summary`. The adapter streams summary deltas to the sink. | The same rules apply. | Requests select `thinking.display: summarized`. The adapter streams thinking deltas to the sink. | The adapter reads the configured displayable field from complete responses or streaming deltas. The default is `none`. |
-| prompt caching | Caching is automatic. `prompt_cache_key` is a stable hash of the Session identity. | The same rules apply. | The adapter sets explicit `cache_control` after system content and the last conversation item. | Caching is automatic where the endpoint supports it. |
-| multiple tool calls | Requests allow multiple tool calls; Runtime controls execution order. | Ordinary Responses allows multiple calls. Lite disables this option. | Requests allow multiple tool calls; Runtime controls execution order. | Endpoint capabilities determine support. |
+| reasoning replay | Requests use `store=false`. They request encrypted reasoning when tools or optional replay need it. Current tool loops preserve reasoning. | The same replay rules apply. The adapter omits unprefixed item identities on resend. | Current client-tool exchanges retain thinking while its bound prefix remains unchanged. Earlier thinking follows the optional replay rule. | Replay uses `none` or the endpoint's configured field and declared replay rule. |
+| reasoning summary | Requests select `reasoning.summary`. The adapter streams summary deltas to the sink. | The same rules apply. | Explicit adaptive thinking requests select `thinking.display: summarized`. The adapter streams returned thinking deltas. | The adapter reads the configured displayable field from complete responses or streaming deltas. The default is `none`. |
+| prompt caching | Caching is automatic. `prompt_cache_key` is a stable hash of the Session identity. | The same rules apply. | The adapter marks nonempty system content and the last cacheable conversation block. Thinking and empty text never receive cache markers. | Caching is automatic where the endpoint supports it. |
+| multiple tool calls | Requests allow multiple tool calls; Runtime controls execution order. | Requests disable parallel tool calls. | Requests allow multiple tool calls; Runtime controls execution order. | Endpoint capabilities determine support. |
 | strict tool schema | The adapter enables strict mode only when the capability is enabled and the declared schema qualifies. | The same rules apply. | The adapter enables strict mode only when the capability is enabled and the declared schema qualifies. | Endpoint capabilities determine support. The default is off. |
+
+OpenAI strict eligibility also checks total properties, nesting depth, enum counts, and string budgets.
+An oversized schema keeps its declared contract and uses non-strict generation.
+These OpenAI limits do not constrain Messages schemas.
+Messages enables strict mode in declaration order, within request limits of 20 strict tools and 16 union parameters.
+A tool that exceeds either remaining limit stays non-strict with its original schema.
+See the [Messages schema limits](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#schema-complexity-limits).
 
 Provider-managed state and compaction can optimize an adapter.
 History must retain the inputs, outputs, and continuity data needed for conversation continuity.
@@ -286,20 +318,95 @@ An optimization cannot silently discard source history.
 [Configuration](layout-and-config.md#model-providers) defines defaults and accepted fields.
 
 The host shares one Codex credential source per selected authentication file.
-Response and compaction adapters use that source.
+Response and compaction adapters use that source and the host's connection pool.
 Refresh changes the shared credential without changing the Session identity.
 
 Codex requests use the durable Session identity in `session-id` and `thread-id` headers.
 They also use it in WebSocket metadata.
 Responses Lite includes its WebSocket marker.
 Lite puts tool declarations and instructions in developer input items with stable identities.
-It does not use top-level tools and instructions for those values.
+Function declarations use the `functions` namespace. Returned calls must use that namespace or omit it.
+The adapter preserves local tool names and rejects other namespaces.
+Empty tool declarations and top-level tools and instructions are omitted.
+WebSocket requests retain `stream=true` and explicitly select `tool_choice=auto`.
+
+Public Responses uses flat tools and developer instructions in input.
+Its WebSocket payload omits `stream`, subscription metadata, and the Lite marker.
+Its HTTP payload uses `stream=true` without subscription compression or routing headers.
+The [public WebSocket protocol](https://developers.openai.com/api/docs/guides/websocket-mode) defines this transport distinction.
+
+Chat Completions uses developer instructions and `max_completion_tokens` by default.
+The explicit legacy option selects `system` and `max_tokens` for older compatible endpoints.
+The [Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) defines the modern fields.
+Model-specific tool support still applies. GPT-6 Astra and GPT-6.1 Sol require Responses for function calling, as the [function-calling guide](https://developers.openai.com/api/docs/guides/function-calling) specifies.
+
+Strict publication uses a conservative allowlist of schema keywords without rewriting tool parameters.
+Unsupported composition and open objects keep best-effort mode.
+Messages additionally excludes numeric bounds and unsupported array or string constraints.
+The [OpenAI schema subset](https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas)
+and [Messages schema subset](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations) define their different constraints.
+
+Messages keeps thinking generation independent of reasoning replay.
+By default, it omits `thinking` and leaves generation policy to the selected model.
+An explicit capability enables adaptive thinking for a model that supports it.
+Older models can reject adaptive thinking; the adapter does not infer support from a model-name pattern.
+The [thinking contract](https://platform.claude.com/docs/en/build-with-claude/thinking) defines model-dependent behavior.
+Messages requests select API version `2026-10-21` and omit the removed sampling parameters.
+The [version migration guide](https://platform.claude.com/docs/en/api/migration-2026-10-21) defines this contract.
+
+Messages publishes client tools only.
+The adapter rejects `pause_turn`, which requires a server-tool continuation contract.
+It does not interpret that response as a token limit or append automatic repair guidance.
+The [stop-reason contract](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons) distinguishes these outcomes.
+
+### Responses connection lifetime
+
+The host owns and closes one Responses connection pool for public and subscription adapters.
+Connections belong to the provider kind, endpoint, credential selector, and durable Session identity.
+Concurrent requests lease separate connections. They cannot interleave frames on one socket.
+Idle connections are retained up to `model.max_concurrent_turns`, with the least recently used connection evicted first.
+An ended Session releases its cached connection, routing metadata, and fallback decision.
+A released active lease cannot return to the idle cache.
+Host shutdown aborts active and idle connections.
+
+Each connection retains only its last complete request and confirmed response for continuation.
+An incremental request requires unchanged request properties and an exact prefix match against previous input followed by accepted output.
+It sends `previous_response_id` and only the remaining input items.
+Equal input permits an empty delta.
+History rewrites, compaction, changed properties, or missing response identity require a full request.
+Native history remains sufficient to construct that full request without the connection cache.
+
+Credential changes, cancellation, protocol failures, eviction, and reconnect discard the connection's continuation state.
+Completed item events provide the baseline when terminal metadata omits the output array.
+HTTP 426 selects HTTP for later requests in that Session, even after idle-cache eviction.
+Public endpoints can also reject an upgrade with HTTP 404 or 405.
+Those rejections select HTTP before sending model input.
+The pool partitions fallback decisions using the same connection identity.
+An explicit capability setting can select HTTP directly.
+
+Subscription routing state from `x-codex-turn-state` belongs to one response cycle, identified by `OperationContext.executionId`.
+Runtime anchors that identity to the cycle's first dispatched invocation.
+Tool steps, output repair, and compaction retain it while that response continues.
+New guidance received during a tool loop joins the current cycle.
+A final response closes the cycle, even when another message is already pending.
+
+Failure, cancellation, observed suspension, recovery, and host shutdown retire the execution identity.
+The next cycle receives a new identity without a database record or schema change.
+Individual invocations retain their own `callId` for history, usage, and streaming.
+Connections and confirmed-response caches have separate lifetimes and can remain reusable across cycles.
+
+The adapter reads it from response headers or WebSocket `response.metadata` events.
+The pool retains routing separately from idle sockets, so eviction preserves the current execution's token.
+It preserves the token across model steps and permitted retries, and clears it before a different execution or credential.
+HTTP requests return it in a header; WebSocket requests return it in `client_metadata`.
+
+### Request parts
 
 Adapters render request parts as follows:
 
 | part | Responses | Messages | Chat Completions |
 |---|---|---|---|
-| prefix | The adapter sends `instructions` and `tools`. Lite uses developer input items. | The adapter sends `tools`, then `system` with a cache breakpoint. | The adapter sends a system message and `tools`. |
+| prefix | The adapter sends developer instructions and flat `tools`. Lite uses developer input items for both. | The adapter sends `tools`, then `system` with a cache breakpoint. | The adapter sends developer instructions and `tools`. Legacy mode uses `system`. |
 | conversation | The adapter sends ordered items with valid envelopes merged back. | The adapter sends ordered messages with valid envelopes merged back. | The adapter sends ordered messages. |
 | results and other Inputs | The adapter sends call output items, then user items. | The adapter sends one trailing user message with `tool_result` blocks first. | The adapter sends tool messages, then one user message. |
 

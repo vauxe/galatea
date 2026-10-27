@@ -3000,12 +3000,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             rows.Add(
                 buttons (
-                    [ "stub"
-                      "openai-responses"
-                      "openai-chat"
-                      "openai-chatgpt"
-                      "openai-chatgpt-lite"
-                      "anthropic" ]
+                    [ "stub"; "openai-responses"; "openai-chat"; "openai-chatgpt"; "anthropic" ]
                     |> List.map (fun kind -> button kind (fun () -> editDefault SettingField.Kind kind))
                 )
             )

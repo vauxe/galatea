@@ -31,7 +31,7 @@ The client shows credential or endpoint failures as problems.
 An existing Session keeps its saved model selection.
 To test the new default, use `/clear` to start a new conversation.
 
-For a ChatGPT subscription, use `openai-chatgpt` or `openai-chatgpt-lite` and the selected Codex authentication file.
+For GPT-6 models through a ChatGPT subscription, use `openai-chatgpt` and the selected Codex authentication file.
 Other providers and credential fields are listed in [model configuration](layout-and-config.md#model-providers).
 Keep raw keys out of configuration and version control.
 

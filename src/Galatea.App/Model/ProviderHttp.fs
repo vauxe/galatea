@@ -63,6 +63,10 @@ module ProviderHttp =
                     message.Equals("prompt is too long", StringComparison.OrdinalIgnoreCase)
                     || message.StartsWith("prompt is too long:", StringComparison.OrdinalIgnoreCase))))
 
+    let responseStatus root =
+        ProviderJson.count root "status"
+        |> Option.orElseWith (fun () -> ProviderJson.count root "status_code")
+
     let checkResponseError root =
         errorObject root
         |> Option.iter (fun error ->
@@ -76,11 +80,15 @@ module ProviderHttp =
             elif
                 List.contains
                     (JsonValue.optionalString error "type" |> Option.defaultValue "")
-                    [ "overloaded_error"; "api_error"; "rate_limit_error"; "server_error" ]
+                    [ "overloaded_error"
+                      "api_error"
+                      "rate_limit_error"
+                      "server_error"
+                      "service_unavailable_error" ]
                 || List.contains
                     (JsonValue.optionalString error "code" |> Option.defaultValue "")
-                    [ "rate_limit_exceeded"; "server_error"; "slow_down" ]
-                || (ProviderJson.count root "status"
+                    [ "rate_limit_exceeded"; "server_error"; "slow_down"; "server_is_overloaded" ]
+                || (responseStatus root
                     |> Option.exists (fun status ->
                         status = 408L
                         || status = 425L
@@ -271,12 +279,13 @@ module ProviderHttp =
                 return raise (OperationCanceledException cancellation)
         }
 
-    let readSse
+    let readSseWithHeaders
         maxResponseBytes
         url
         (authorization: RequestAuthorization)
         body
         compress
+        onHeaders
         onData
         (cancellation: Threading.CancellationToken)
         =
@@ -291,9 +300,14 @@ module ProviderHttp =
                     compress
                     cancellation
 
+            onHeaders response
+
             match response.Content.Headers.ContentType |> Option.ofObj with
             | Some contentType when contentType.MediaType = "application/json" ->
                 let! body = HttpBody.readUtf8 maxResponseBytes response.Content cancellation
                 onData body |> ignore
             | _ -> do! HttpBody.readSse maxResponseBytes response.Content onData cancellation
         }
+
+    let readSse maxResponseBytes url authorization body compress onData cancellation =
+        readSseWithHeaders maxResponseBytes url authorization body compress ignore onData cancellation

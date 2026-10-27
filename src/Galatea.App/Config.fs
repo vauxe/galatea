@@ -163,7 +163,10 @@ module Config =
                 | None -> defaults
                 | Some value ->
                     fields
-                        [ "parallel_tool_calls"
+                        [ "websockets"
+                          "legacy_chat"
+                          "adaptive_thinking"
+                          "parallel_tool_calls"
                           "strict_schema"
                           "reasoning_replay"
                           "reasoning_field"
@@ -194,7 +197,19 @@ module Config =
                     if chat && replay <> ReasoningReplay.None && field.IsNone then
                         invalidOp "Chat reasoning replay requires its field name."
 
-                    { parallelTools = flag value "parallel_tool_calls" defaults.parallelTools
+                    if (optional value "websockets").IsSome && not defaults.websockets then
+                        invalidOp "websockets is only supported by Responses providers."
+
+                    if (optional value "legacy_chat").IsSome && not chat then
+                        invalidOp "legacy_chat is only supported by Chat Completions."
+
+                    if (optional value "adaptive_thinking").IsSome && kind <> ProviderKind.Anthropic then
+                        invalidOp "adaptive_thinking is only supported by Messages."
+
+                    { websockets = flag value "websockets" defaults.websockets
+                      legacyChat = flag value "legacy_chat" defaults.legacyChat
+                      adaptiveThinking = flag value "adaptive_thinking" defaults.adaptiveThinking
+                      parallelTools = flag value "parallel_tool_calls" defaults.parallelTools
                       strictSchema = flag value "strict_schema" defaults.strictSchema
                       reasoningReplay = replay
                       reasoningField = field

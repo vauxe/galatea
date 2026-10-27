@@ -133,7 +133,7 @@ let private fallbackRecovery secondHttpStatus =
             ProviderHttp.withAuthorizationRecovery
                 (source.authorize (SessionId.toText session))
                 (fun authorization ->
-                    CodexTransport.read
+                    ResponsesTransport.read
                         { configuration with
                             baseUrl = endpoint }
                         session
@@ -256,7 +256,7 @@ let tests =
 
                     try
                         let scope =
-                            ProviderFactory.Scope(fun _ selected originator ->
+                            new ProviderFactory.Scope(fun _ selected originator ->
                                 creations <- creations + 1
                                 let source = CodexAuth.createSourceWith refresh selected originator
                                 captured <- source
@@ -283,8 +283,7 @@ let tests =
                             limits
                             noMedia
                             { config with
-                                model = "compaction-model"
-                                kind = ProviderKind.ChatGptLite }
+                                model = "compaction-model" }
                         |> ignore
 
                         Expect.equal creations 1 "both adapters hold the same source and refresh lock"
@@ -318,7 +317,7 @@ let tests =
                         Expect.equal refreshes 1 "compaction does not refresh the old credential again"
 
                         let independent =
-                            ProviderFactory.Scope(fun _ selected originator ->
+                            new ProviderFactory.Scope(fun _ selected originator ->
                                 creations <- creations + 1
                                 CodexAuth.createSourceWith refresh selected originator)
 
@@ -476,7 +475,7 @@ let tests =
                             ProviderHttp.captureOutcome limits deadline.Token (fun () ->
                                 task {
                                     do!
-                                        CodexTransport.read
+                                        ResponsesTransport.read
                                             { config with baseUrl = endpoint }
                                             session
                                             authorization
@@ -542,9 +541,9 @@ let tests =
                                 "response.create"
                                 "one generation frame is sent"
 
-                            Expect.isFalse
-                                (body.RootElement.TryGetProperty("stream") |> fst)
-                                "WebSocket has no HTTP stream field"
+                            Expect.isTrue
+                                (body.RootElement.GetProperty("stream").GetBoolean())
+                                "WebSocket preserves the Responses streaming contract"
 
                             let bytes =
                                 Encoding.UTF8.GetBytes
@@ -564,7 +563,7 @@ let tests =
 
                     let frames = ResizeArray<string>()
 
-                    CodexTransport.read
+                    ResponsesTransport.read
                         { configuration with
                             baseUrl = endpoint }
                         (SessionId.derive [ "codex-transport" ] |> ok)
@@ -634,7 +633,7 @@ let tests =
                             }
 
                         let configuration =
-                            Config.parse "{\"model\":{\"kind\":\"openai-chatgpt-lite\",\"model\":\"fixture-model\"}}"
+                            Config.parse "{\"model\":{\"kind\":\"openai-chatgpt\",\"model\":\"fixture-model\"}}"
                             |> ok
                             |> _.model
 
@@ -683,6 +682,7 @@ let tests =
                                 { session = session
                                   binding = binding
                                   callId = CallId.derive [ "codex-lite"; SessionId.toText session ] |> ok
+                                  executionId = CallId.derive [ "codex-lite"; SessionId.toText session ] |> ok
 
 
                                   deadline = Instant Int64.MaxValue
@@ -736,7 +736,7 @@ let tests =
                         Expect.notEqual expected[0] expected[1] "distinct sessions keep distinct transport identities"
                     finally
                         File.Delete authPath
-                testCase "Codex adapter replays native calls and results over successive WebSockets"
+                testCase "Codex host scope reuses a connection and sends only new inputs after native output"
                 <| fun () ->
                     let authPath =
                         Path.Combine(Path.GetTempPath(), "galatea-auth-" + Guid.NewGuid().ToString("N") + ".json")
@@ -756,18 +756,62 @@ let tests =
                         let received = ResizeArray<string>()
 
                         let response =
-                            """{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","id":"r1","encrypted_content":"cipher","summary":[]},{"type":"function_call","id":"f1","call_id":"native-call","name":"sum","arguments":"{\"value\":1}","status":"completed"}],"usage":{"input_tokens":7,"output_tokens":3}}}"""
+                            """{"type":"response.completed","response":{"id":"resp_first","status":"completed","output":[{"type":"reasoning","id":"r1","encrypted_content":"cipher","summary":[]},{"type":"function_call","id":"f1","call_id":"native-call","name":"sum","arguments":"{\"value\":1}","status":"completed"}],"usage":{"input_tokens":7,"output_tokens":3}}}"""
 
                         let server =
                             task {
-                                for _ in 1..2 do
-                                    let! incoming = listener.GetContextAsync().WaitAsync deadline.Token
-                                    let! accepted = incoming.AcceptWebSocketAsync(null)
-                                    use socket = accepted.WebSocket
+                                let! incoming = listener.GetContextAsync().WaitAsync deadline.Token
+                                let! accepted = incoming.AcceptWebSocketAsync(null)
+                                use socket = accepted.WebSocket
+
+                                for index in 0..2 do
                                     let buffer = Array.zeroCreate<byte> 8192
                                     let! frame = socket.ReceiveAsync(buffer.AsMemory(), deadline.Token)
                                     received.Add(Encoding.UTF8.GetString(buffer, 0, frame.Count))
-                                    let bytes = Encoding.UTF8.GetBytes response
+                                    use wire = JsonDocument.Parse(received[index])
+
+                                    let route =
+                                        JsonValue.optionalString
+                                            (wire.RootElement.GetProperty "client_metadata")
+                                            "x-codex-turn-state"
+
+                                    Expect.equal
+                                        route
+                                        (if index = 1 then Some "sticky-route" else None)
+                                        "routing follows execution identity across model calls"
+
+                                    do!
+                                        socket.SendAsync(
+                                            (Utf8.encode
+                                                """{"type":"response.metadata","headers":{"x-codex-turn-state":"sticky-route"}}""")
+                                                .AsMemory(),
+                                            WebSocketMessageType.Text,
+                                            true,
+                                            deadline.Token
+                                        )
+
+                                    let responseNode = System.Text.Json.Nodes.JsonNode.Parse(response) |> nonNull
+                                    let result = responseNode["response"] |> nonNull
+                                    let output = (result["output"] |> nonNull).AsArray()
+
+                                    for index in 0 .. output.Count - 1 do
+                                        let doneEvent =
+                                            "{\"type\":\"response.output_item.done\",\"output_index\":"
+                                            + string index
+                                            + ",\"item\":"
+                                            + (output[index] |> nonNull).ToJsonString()
+                                            + "}"
+
+                                        do!
+                                            socket.SendAsync(
+                                                (Encoding.UTF8.GetBytes doneEvent).AsMemory(),
+                                                WebSocketMessageType.Text,
+                                                true,
+                                                deadline.Token
+                                            )
+
+                                    result.AsObject().Remove("output") |> ignore
+                                    let bytes = Encoding.UTF8.GetBytes(responseNode.ToJsonString())
 
                                     do!
                                         socket.SendAsync(
@@ -827,6 +871,7 @@ let tests =
                             { session = session
                               binding = first.binding
                               callId = CallId.derive [ "codex" ] |> ok
+                              executionId = CallId.derive [ "codex" ] |> ok
 
 
                               deadline = Instant Int64.MaxValue
@@ -836,17 +881,23 @@ let tests =
                         let resolve (_: SessionId) (_: ExactContentRef) : Result<byte[], string> =
                             Error "No media in this fixture."
 
-                        let model = ProviderFactory.create limits resolve config
+                        use providers = new ProviderFactory.Scope()
+                        let family = providers.Family limits resolve config
 
-                        let result turn =
+                        let result execution (turn: TurnRequest) =
+                            let observation =
+                                { observation with
+                                    callId = CallId.derive [ Guid.NewGuid().ToString() ] |> ok
+                                    executionId = CallId.derive [ execution ] |> ok }
+
                             match
-                                model.turn observation turn deadline.Token
+                                (family turn.binding).turn observation turn deadline.Token
                                 |> fun work -> work.GetAwaiter().GetResult()
                             with
                             | CallOutcome.Returned value -> value
                             | other -> failtestf "Unexpected Codex outcome %A" other
 
-                        let firstResponse = result first
+                        let firstResponse = result "first-execution" first
 
                         let following =
                             { first with
@@ -857,27 +908,31 @@ let tests =
                                         TranscriptItem.Input(source, content "continue") ]
                                 envelopes = firstResponse.envelope |> Option.toList }
 
-                        result following |> ignore
+                        result "first-execution" following |> ignore
+                        result "next-execution" following |> ignore
                         server.GetAwaiter().GetResult()
-                        Expect.equal received.Count 2 "each turn creates one socket request"
+                        Expect.equal received.Count 3 "three calls reuse one socket across two executions"
                         use second = JsonDocument.Parse received[1]
                         let wire = second.RootElement
+
                         let input = wire.GetProperty("input").EnumerateArray() |> Seq.toArray
 
-                        Expect.equal (wire.GetProperty("type").GetString()) "response.create" "Codex native frame"
+                        Expect.equal
+                            (wire.GetProperty("previous_response_id").GetString())
+                            "resp_first"
+                            "confirmed response is the baseline"
+
+                        Expect.equal input.Length 2 "reasoning and calls already on the socket are not resent"
 
                         Expect.equal
-                            (input[1].GetProperty("encrypted_content").GetString())
-                            "cipher"
-                            "encrypted reasoning replays"
-
-                        Expect.isFalse (input[1].TryGetProperty("id") |> fst) "Codex omits prior item identity"
-                        Expect.equal (input[2].GetProperty("call_id").GetString()) "native-call" "call identity replays"
-
-                        Expect.equal
-                            (input[3].GetProperty("call_id").GetString())
+                            (input[0].GetProperty("call_id").GetString())
                             "native-call"
-                            "result identity matches"
+                            "new result matches the retained call"
+
+                        Expect.equal
+                            (input[1].GetProperty("role").GetString())
+                            "user"
+                            "new user input follows the result"
                     finally
                         File.Delete authPath
                 testCase "Codex falls back to HTTP SSE with retained native pairs after compaction"
@@ -1000,6 +1055,7 @@ let tests =
                             { session = session
                               binding = turn.binding
                               callId = CallId.derive [ "codex-fallback" ] |> ok
+                              executionId = CallId.derive [ "codex-fallback" ] |> ok
 
 
                               deadline = Instant Int64.MaxValue
@@ -1021,7 +1077,13 @@ let tests =
 
                         let sent = server.GetAwaiter().GetResult()
                         use wire = JsonDocument.Parse sent
-                        let input = wire.RootElement.GetProperty("input").EnumerateArray() |> Seq.toArray
+
+                        // Lite prepends the tool declaration and developer instructions.
+                        let input =
+                            wire.RootElement.GetProperty("input").EnumerateArray()
+                            |> Seq.skip 2
+                            |> Seq.toArray
+
                         Expect.equal (input[0].GetProperty("role").GetString()) "user" "summary is first"
 
                         Expect.equal
@@ -1114,7 +1176,7 @@ let tests =
                             }
 
                         let configuration =
-                            Config.parse "{\"model\":{\"kind\":\"openai-chatgpt-lite\",\"model\":\"fixture\"}}"
+                            Config.parse "{\"model\":{\"kind\":\"openai-chatgpt\",\"model\":\"fixture\"}}"
                             |> ok
                             |> _.model
 
@@ -1136,7 +1198,7 @@ let tests =
                         ProviderHttp.withAuthorizationRecovery
                             authorize
                             (fun authorization ->
-                                CodexTransport.read
+                                ResponsesTransport.read
                                     { configuration with
                                         baseUrl = endpoint }
                                     session
@@ -1227,7 +1289,7 @@ let tests =
                             ProviderHttp.withAuthorizationRecovery
                                 (source.authorize (SessionId.toText session))
                                 (fun authorization ->
-                                    CodexTransport.read
+                                    ResponsesTransport.read
                                         { configuration with
                                             baseUrl = endpoint }
                                         session
