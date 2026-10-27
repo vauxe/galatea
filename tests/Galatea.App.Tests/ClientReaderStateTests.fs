@@ -637,6 +637,8 @@ let tests =
                                     [ 0L, current.settings
                                       1L,
                                       { owner = current.selected
+                                        tree = DirectoryTree.empty
+                                        searchSource = None
                                         name = PanelKind.Notice
                                         request = None
                                         data = None

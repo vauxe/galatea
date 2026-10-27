@@ -171,6 +171,8 @@ module internal ClientRequests =
                         { panel with
                             request = None
                             data = None
+                            tree = DirectoryTree.empty
+                            searchSource = None
                             notice = Some "Workspace changed. Refresh to browse." }
                     else
                         panel)
@@ -230,11 +232,7 @@ module internal ClientRequests =
                             else
                                 StringComparison.Ordinal
                         )
-                    | _ ->
-                        match purpose, previous.purpose with
-                        | PendingPurpose.SettingsRead _, PendingPurpose.SettingsRead _ ->
-                            previous.target = target && view.IsSome && previous.view = view
-                        | _ -> requestOwner previous = owner
+                    | _ -> previous.view = view && requestOwner previous = owner
 
             let order =
                 match request with

@@ -121,7 +121,49 @@ let tests =
         "workspace response contract"
         [ testList
               "unit"
-              [ testCase "diff rejects absent fields and invalid types instead of defaulting coordinates"
+              [ testCase "disconnect retires visible and covered reader requests while preserving loaded content"
+                <| fun () ->
+                    let loaded = first ()
+                    let oldId, loading = continuation loaded
+                    let second = act (ClientAction.NewSession "other") loading
+
+                    let previewId, second =
+                        request WorkspaceOperation.Preview [ "path", json "a.fs" ] second
+
+                    let disconnected =
+                        ClientTransition.update 100 40 (ClientEvent.Disconnected "lost") second |> fst
+
+                    let original = disconnected.conversations["draft"].reader.Value
+                    let other = disconnected.conversations["other"].reader.Value
+                    Expect.isNone original.request "covered reader no longer waits"
+                    Expect.isNone other.request "visible reader no longer waits"
+                    Expect.equal original.data loaded.conversations["draft"].reader.Value.data "keep the loaded slice"
+                    Expect.isSome original.notice "interrupted continuation is explained"
+                    Expect.isSome other.notice "interrupted first read is explained"
+                    Expect.isFalse (disconnected.pending.ContainsKey oldId) "old continuation retired"
+                    Expect.isFalse (disconnected.pending.ContainsKey previewId) "old preview retired"
+
+                    let reconnected, effects =
+                        ClientTransition.update 100 40 ClientEvent.Reconnected disconnected
+
+                    Expect.isEmpty effects "reconnect does not silently repeat reads"
+                    let late = receive oldId (diff 3L 6L 6L "好") reconnected
+
+                    Expect.equal
+                        late.conversations["draft"].reader
+                        (Some original)
+                        "late output cannot update the reader"
+
+                    let id, retry = request WorkspaceOperation.Preview [ "path", json "a.fs" ] late
+                    let completed = receive id (preview 0L 3L 3L "new") retry
+
+                    Expect.isNone
+                        completed.conversations["other"].reader.Value.notice
+                        "explicit retry clears the interruption"
+
+                    Expect.isNone completed.conversations["other"].reader.Value.request "retry completes"
+
+                testCase "diff rejects absent fields and invalid types instead of defaulting coordinates"
                 <| fun () ->
                     let valid = diff 0L 3L 6L "你"
 
@@ -240,7 +282,7 @@ let tests =
                         "late duplicate ignored"
 
                     Expect.isEmpty
-                        (ClientState.panelModel completed).browserData
+                        (ClientState.panelModel completed).savedBrowsers
                         "diff does not replace browser results"
 
                 testCase "diff continuation rejects mismatched identity version total comparison and offset"
@@ -459,6 +501,65 @@ let tests =
                         (context.GetRawText())
                         (source.GetRawText())
                         "context and reader use the same provenance"
+                testCase "covered Changes continuation validates against its own page"
+                <| fun () ->
+                    for newestFirst in [ false; true ] do
+                        let opened =
+                            act
+                                (ClientAction.OpenPanel PanelKind.Changes)
+                                (ClientState.create (absolutePath "/project") "draft")
+
+                        let oldPage = opened.activePanel.Value
+
+                        let loaded =
+                            receive opened.panel.Value.request.Value (statusPage "v1" "next" 2 [ "a.fs" ]) opened
+
+                        let oldRequest, loading =
+                            request WorkspaceOperation.GitStatus [ "cursor", json "next" ] loaded
+
+                        let newer =
+                            loading
+                            |> act (ClientAction.OpenPanel PanelKind.Status)
+                            |> act (ClientAction.OpenPanel PanelKind.Changes)
+
+                        let newRequest = newer.panel.Value.request.Value
+                        Expect.isTrue newer.pending[oldRequest].current "new page cannot supersede covered continuation"
+
+                        let replies =
+                            [ oldRequest, statusPage "v1" "" 2 [ "b.fs" ]
+                              newRequest, statusPage "v2" "" 1 [ "c.fs" ] ]
+
+                        let replies = if newestFirst then List.rev replies else replies
+
+                        let completed =
+                            (newer, replies) ||> List.fold (fun state (id, page) -> receive id page state)
+
+                        Expect.equal
+                            completed.panel.Value.gitStatus.Value.source_version
+                            "v2"
+                            "new page retains its version"
+
+                        Expect.equal
+                            completed.panel.Value.gitStatus.Value.entries.Length
+                            1
+                            "new page retains its own entries"
+
+                        let returned =
+                            completed |> act ClientAction.ClosePanel |> act ClientAction.ClosePanel
+
+                        Expect.equal returned.activePanel (Some oldPage) "restore the covered page"
+                        Expect.isNone returned.panel.Value.notice "valid covered continuation is accepted"
+
+                        Expect.equal
+                            returned.panel.Value.gitStatus.Value.source_version
+                            "v1"
+                            "covered version remains intact"
+
+                        Expect.equal
+                            returned.panel.Value.gitStatus.Value.entries.Length
+                            2
+                            "covered page accumulated both responses"
+
                 testCase "Changes pages survive Back and duplicate receipts"
                 <| fun () ->
                     let opened =
@@ -476,7 +577,7 @@ let tests =
                     let completed = receive id (statusPage "v1" "" 2 [ "b.fs" ]) loading
                     let covered = act (ClientAction.OpenPanel PanelKind.Status) completed
                     let returned = act ClientAction.ClosePanel covered
-                    Expect.equal (ClientState.panelModel returned).gitStatusEntries.Count 2 "Back retains all pages"
+                    Expect.equal returned.panel.Value.gitStatusEntries.Count 2 "Back retains all pages"
                     let duplicate = receive id (statusPage "v1" "" 2 [ "b.fs" ]) returned
 
                     Expect.equal
@@ -517,12 +618,9 @@ let tests =
 
                         let loaded = receive filesId (directoryPage "" [ "a.fs" ]) afterStale
 
-                        Expect.equal
-                            (ClientState.panelModel loaded).directoryRoot
-                            (absolutePath "/project")
-                            "Files retains its root"
+                        Expect.equal loaded.panel.Value.tree.root (absolutePath "/project") "Files retains its root"
 
-                        Expect.equal (ClientState.panelModel loaded).directories.Count 1 "only Files response applied"
+                        Expect.equal loaded.panel.Value.tree.pages.Count 1 "only Files response applied"
 
                 testCase "closed picker cannot set the root of a newly opened Files browser"
                 <| fun () ->
@@ -543,12 +641,12 @@ let tests =
                         |> receive files.panel.Value.request.Value (directoryPage "" [ "a.fs" ])
 
                     Expect.equal
-                        (ClientState.panelModel loaded).directoryRoot
+                        loaded.panel.Value.tree.root
                         (absolutePath "/project")
                         "late picker response cannot choose Files root"
 
                     Expect.isFalse
-                        ((ClientState.panelModel loaded).directories.ContainsKey(absolutePath "/project/sub"))
+                        (loaded.panel.Value.tree.pages.ContainsKey(absolutePath "/project/sub"))
                         "retired response is discarded"
 
                 testCase "leaving directory panels retires reads for every navigation exit"
@@ -585,12 +683,12 @@ let tests =
                             |> receive files.panel.Value.request.Value (directoryPage "" [ "a.fs" ])
 
                         Expect.equal
-                            (ClientState.panelModel loaded).directoryRoot
+                            loaded.panel.Value.tree.root
                             (absolutePath "/project")
                             "old picker cannot choose Files root"
 
                         Expect.isFalse
-                            ((ClientState.panelModel loaded).directories.ContainsKey(absolutePath "/project/sub"))
+                            (loaded.panel.Value.tree.pages.ContainsKey(absolutePath "/project/sub"))
                             "late success is ignored"
 
                         let failed, _ =
@@ -634,10 +732,7 @@ let tests =
 
                         let loaded = receive id (directoryPage "" [ "a.fs" ]) restored
 
-                        Expect.equal
-                            (ClientState.panelModel loaded).directories.Count
-                            1
-                            "restored picker accepts response"
+                        Expect.equal loaded.panel.Value.tree.pages.Count 1 "restored picker accepts response"
 
                         let abandoned = act ClientAction.ShowConversation covered
 
@@ -675,8 +770,7 @@ let tests =
                                 (refreshed, replies)
                                 ||> List.fold (fun state (id, name) -> receive id (directoryPage "" [ name ]) state)
 
-                            let entries =
-                                (ClientState.panelModel loaded).directories[(absolutePath "/project")].items
+                            let entries = loaded.panel.Value.tree.pages[(absolutePath "/project")].items
 
                             Expect.equal
                                 (entries |> List.map _.name)
@@ -732,9 +826,7 @@ let tests =
                             else
                                 received
 
-                        Expect.isEmpty
-                            (ClientState.panelModel visible).gitStatusEntries
-                            "changing back does not revive old requests"
+                        Expect.isEmpty visible.panel.Value.gitStatusEntries "changing back does not revive old requests"
 
                         Expect.isNone visible.panel.Value.request "saved panel no longer waits for retired request"
                         Expect.isNone visible.panel.Value.data "saved panel cannot restore stale results"
@@ -744,8 +836,7 @@ let tests =
                             receive refreshed.panel.Value.request.Value (statusPage "v2" "" 1 [ "new.fs" ]) refreshed
 
                         Expect.isTrue
-                            ((ClientState.panelModel loaded)
-                                .gitStatusEntries.ContainsKey(absolutePath "/project/new.fs"))
+                            (loaded.panel.Value.gitStatusEntries.ContainsKey(absolutePath "/project/new.fs"))
                             "new binding can refresh"
 
                 testCase "workdir changes clear workspace readers and retire captures"
@@ -786,7 +877,7 @@ let tests =
                     let loaded = receive id (directoryPage "next" [ "a.fs" ]) covered
 
                     Expect.equal
-                        ((ClientState.panelModel loaded).directories[(absolutePath "/project")].items
+                        (loaded.panels[opened.activePanel.Value].tree.pages[(absolutePath "/project")].items
                          |> List.length)
                         1
                         "covered owner receives page"
@@ -798,8 +889,7 @@ let tests =
                     let returned = act ClientAction.ClosePanel completed
 
                     Expect.equal
-                        ((ClientState.panelModel returned).directories[(absolutePath "/project")].items
-                         |> List.length)
+                        (returned.panel.Value.tree.pages[(absolutePath "/project")].items |> List.length)
                         2
                         "Back retains both pages"
 
@@ -827,8 +917,8 @@ let tests =
                         let failed = receive id data loading
 
                         Expect.equal
-                            (ClientState.panelModel failed).gitStatusEntries
-                            (ClientState.panelModel loaded).gitStatusEntries
+                            failed.panel.Value.gitStatusEntries
+                            loaded.panel.Value.gitStatusEntries
                             "failed page cannot replace accepted entries"
 
                         Expect.isSome failed.panel.Value.notice "failure stays with panel"
@@ -852,10 +942,7 @@ let tests =
                         let id, loading = request WorkspaceOperation.List [] loaded
                         let failed = receive id (change name (Some value) (directoryPage "" [])) loading
 
-                        Expect.equal
-                            (ClientState.panelModel failed).directories
-                            (ClientState.panelModel loaded).directories
-                            "keep accepted listing"
+                        Expect.equal failed.panel.Value.tree.pages loaded.panel.Value.tree.pages "keep accepted listing"
 
                         Expect.isSome failed.notice "invalid response fails"
                         Expect.isFalse (failed.pending.ContainsKey id) "failed request retires"
@@ -872,7 +959,7 @@ let tests =
 
                     let loaded = receive opened.panel.Value.request.Value response opened
                     Expect.isNone loaded.panel.Value.notice "equivalent directory is accepted"
-                    Expect.equal (ClientState.panelModel loaded).directories.Count 1 "listing is installed"
+                    Expect.equal loaded.panel.Value.tree.pages.Count 1 "listing is installed"
 
                 testCase "directory continuation requires its originating cursor"
                 <| fun () ->
@@ -887,10 +974,7 @@ let tests =
                     let id, loading = request WorkspaceOperation.List [ "cursor", json "other" ] loaded
                     let failed = receive id (directoryPage "" [ "b.fs" ]) loading
 
-                    Expect.equal
-                        (ClientState.panelModel failed).directories
-                        (ClientState.panelModel loaded).directories
-                        "no mismatched merge"
+                    Expect.equal failed.panel.Value.tree.pages loaded.panel.Value.tree.pages "no mismatched merge"
 
                     Expect.isSome failed.notice "cursor mismatch is visible"
 

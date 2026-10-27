@@ -451,12 +451,127 @@ module ConversationItems =
                     |> List.map (fun id -> if id = oldId then newId else id)
                     |> List.distinct }
 
+type DirectoryTree =
+    { root: string
+      pages: Map<string, DirectoryPage>
+      expanded: Set<string> }
+
+module DirectoryTree =
+    let empty =
+        { root = ""
+          pages = Map.empty
+          expanded = Set.empty }
+
+[<RequireQualifiedAccess>]
+type DirectoryAction =
+    | Expand of string
+    | Collapse of string
+    | Clear
+    | SetRoot of string
+
 type ClientPanel =
     { owner: string
       name: PanelKind
       request: string option
       data: ClientPanelData option
+      tree: DirectoryTree
+      searchSource: (string * string) option
       notice: string option }
+
+    member this.sessionPage = this.data |> Option.bind ClientPanelData.sessions
+
+    member this.sessionRows =
+        this.sessionPage
+        |> Option.map (fun page ->
+            page.entries
+            |> List.map (fun entry -> entry.snapshot.session, entry)
+            |> Map.ofList)
+        |> Option.defaultValue Map.empty
+
+    member this.gitStatus =
+        this.data
+        |> Option.bind ClientPanelData.workspace
+        |> Option.bind (function
+            | WorkspaceReply.GitStatus page -> Some page
+            | _ -> None)
+
+    member this.gitStatusEntries =
+        this.gitStatus
+        |> Option.map (fun page -> page.entries |> List.map (fun entry -> entry.path, entry) |> Map.ofList)
+        |> Option.defaultValue Map.empty
+
+module ClientPanel =
+    let create owner name data =
+        { owner = owner
+          name = name
+          request = None
+          data = data
+          tree = DirectoryTree.empty
+          searchSource = None
+          notice = None }
+
+    /// The page owns both accumulated entries and their continuation cursor.
+    let applyResponse request data (panel: ClientPanel) =
+        match request, data with
+        | Request.Sessions(_, query), ClientPanelData.Sessions page ->
+            let previous =
+                if query.cursor.IsSome then
+                    panel.sessionPage |> Option.map _.entries |> Option.defaultValue []
+                else
+                    []
+
+            let entries =
+                previous @ page.entries
+                |> List.rev
+                |> List.distinctBy _.snapshot.session
+                |> List.rev
+
+            { panel with
+                data = Some(ClientPanelData.Sessions { page with entries = entries }) }
+        | Request.Workspace(_, { action = WorkspaceAction.List(_, cursor, _, _) }),
+          ClientPanelData.Workspace(WorkspaceReply.List page) ->
+            let previous =
+                if cursor.IsSome then
+                    panel.tree.pages.TryFind page.path
+                    |> Option.map _.items
+                    |> Option.defaultValue []
+                else
+                    []
+
+            let page =
+                { page with
+                    items = previous @ page.items |> List.distinctBy _.path }
+
+            { panel with
+                data = None
+                searchSource = None
+                tree =
+                    { panel.tree with
+                        root = if panel.tree.root = "" then page.path else panel.tree.root
+                        pages = panel.tree.pages.Add(page.path, page) } }
+        | Request.Workspace(_, { action = WorkspaceAction.GitStatus(_, cursor, _) }),
+          ClientPanelData.Workspace(WorkspaceReply.GitStatus page) ->
+            let previous =
+                if cursor.IsSome then
+                    panel.gitStatus |> Option.map _.entries |> Option.defaultValue []
+                else
+                    []
+
+            { panel with
+                data =
+                    Some(
+                        ClientPanelData.Workspace(
+                            WorkspaceReply.GitStatus
+                                { page with
+                                    entries = previous @ page.entries }
+                        )
+                    ) }
+        | Request.Workspace(_, { action = WorkspaceAction.Search(path, query, _, _, _) }),
+          ClientPanelData.Workspace(WorkspaceReply.Search _) ->
+            { panel with
+                data = Some data
+                searchSource = Some(query, path) }
+        | _ -> { panel with data = Some data }
 
 [<RequireQualifiedAccess>]
 type GoalEdit =
@@ -594,12 +709,9 @@ type TerminalPanelModel =
     { defaultsDraft: ConfigurationDraft option
       fields: Map<PanelField, TextEditor>
       listSelections: Map<PanelListKey, string>
-      browserData: Map<PanelKind, ClientPanelData>
+      savedBrowsers: Map<PanelKind, ClientPanel>
       browserScrolls: Map<PanelKind, int>
       expandedSessions: Set<string>
-      directories: Map<string, DirectoryPage>
-      expandedDirectories: Set<string>
-      directoryRoot: string
       workspaceOwner: (string * string) option
       focusedSessionId: string option
       contextText: string
@@ -613,7 +725,6 @@ type TerminalPanelModel =
       stateFilter: SessionRunState option
       fileSearch: string
       fileSearchDirectory: string
-      fileSearchResult: (string * string) option
       showIgnored: bool
       workspaceOptions: bool
       staged: bool
@@ -621,33 +732,6 @@ type TerminalPanelModel =
       selectedCall: string
       settingsScope: SettingsScope
       goalEdit: GoalEdit }
-
-    member this.sessionPage =
-        this.browserData.TryFind PanelKind.Sessions
-        |> Option.bind ClientPanelData.sessions
-
-    member this.sessionRows =
-        this.sessionPage
-        |> Option.map (fun page ->
-            page.entries
-            |> List.map (fun entry -> entry.snapshot.session, entry)
-            |> Map.ofList)
-        |> Option.defaultValue Map.empty
-
-    member this.gitStatus =
-        this.browserData.TryFind PanelKind.Changes
-        |> Option.bind ClientPanelData.workspace
-        |> Option.bind (function
-            | WorkspaceReply.GitStatus page -> Some page
-            | _ -> None)
-
-    member this.gitStatusEntries =
-        this.gitStatus
-        |> Option.map (fun page -> page.entries |> List.map (fun entry -> entry.path, entry) |> Map.ofList)
-        |> Option.defaultValue Map.empty
-
-    member this.gitStatusCursor =
-        this.gitStatus |> Option.bind _.cursor |> Option.defaultValue ""
 
     member this.editor field fallback =
         this.fields.TryFind field |> Option.defaultWith (fun () -> TextEditor fallback)
@@ -693,11 +777,6 @@ type TerminalPanelAction =
     | SetShowIgnored of bool
     | SetFocusedSession of string option
     | ToggleExpandedSession of string
-    | ClearSessions
-    | ExpandDirectory of string
-    | CollapseDirectory of string
-    | ClearDirectories
-    | SetDirectoryRoot of string
     | SetFileSearch of query: string * directory: string
 
 module TerminalPanelModel =
@@ -705,12 +784,9 @@ module TerminalPanelModel =
         { defaultsDraft = None
           fields = Map.empty
           listSelections = Map.empty
-          browserData = Map.empty
+          savedBrowsers = Map.empty
           browserScrolls = Map.empty
           expandedSessions = Set.empty
-          directories = Map.empty
-          expandedDirectories = Set.empty
-          directoryRoot = ""
           workspaceOwner = None
           focusedSessionId = None
           contextText = ""
@@ -723,7 +799,6 @@ module TerminalPanelModel =
           stateFilter = None
           fileSearch = ""
           fileSearchDirectory = "."
-          fileSearchResult = None
           showIgnored = false
           workspaceOptions = false
           staged = false
@@ -826,18 +901,6 @@ module TerminalPanelModel =
                         model.expandedSessions.Remove id
                     else
                         model.expandedSessions.Add id }
-        | TerminalPanelAction.ExpandDirectory path ->
-            { model with
-                expandedDirectories = model.expandedDirectories.Add path
-                directories = model.directories.Remove path }
-        | TerminalPanelAction.CollapseDirectory path ->
-            { model with
-                expandedDirectories = model.expandedDirectories.Remove path }
-        | TerminalPanelAction.ClearSessions ->
-            { model with
-                browserData = model.browserData.Remove PanelKind.Sessions }
-        | TerminalPanelAction.ClearDirectories -> { model with directories = Map.empty }
-        | TerminalPanelAction.SetDirectoryRoot path -> { model with directoryRoot = path }
         | TerminalPanelAction.SetFileSearch(query, directory) ->
             { model with
                 fileSearch = query
@@ -846,98 +909,20 @@ module TerminalPanelModel =
     let private resetWorkspace owner model =
         { model with
             workspaceOwner = Some owner
-            browserData = model.browserData.Remove(PanelKind.Files).Remove(PanelKind.Changes)
+            savedBrowsers = model.savedBrowsers.Remove(PanelKind.Files).Remove(PanelKind.Changes)
             browserScrolls = Map.empty
             listSelections =
                 model.listSelections
                 |> Map.filter (fun key _ -> key.panel <> PanelKind.Files && key.panel <> PanelKind.Changes)
-            directories = Map.empty
-            expandedDirectories = Set.empty
-            directoryRoot = ""
             fields = model.fields.Remove PanelField.Path
             fileSearch = ""
-            fileSearchDirectory = "."
-            fileSearchResult = None }
+            fileSearchDirectory = "." }
 
     let ensureWorkspace owner model =
         if model.workspaceOwner = Some owner then
             model
         else
             resetWorkspace owner model
-
-    /// Called once for an accepted response. Paging intent belongs to its request.
-    let applyResponse panelName request data model =
-        let model =
-            match panelName, data with
-            | Some(PanelKind.Files | PanelKind.Changes as name),
-              ClientPanelData.Workspace(WorkspaceReply.Search _ as reply) ->
-                { model with
-                    browserData = model.browserData.Add(name, ClientPanelData.Workspace reply) }
-            | _ -> model
-
-        match request, data with
-        | Request.Sessions(_, query), ClientPanelData.Sessions data when panelName = Some PanelKind.Sessions ->
-            let previous = if query.cursor.IsSome then model.sessionRows else Map.empty
-
-            let rows =
-                (previous, data.entries)
-                ||> List.fold (fun current item -> current.Add(item.snapshot.session, item))
-
-            { model with
-                browserData =
-                    model.browserData.Add(
-                        PanelKind.Sessions,
-                        ClientPanelData.Sessions
-                            { data with
-                                entries = rows |> Map.values |> Seq.toList }
-                    ) }
-        | Request.Workspace(_, { action = WorkspaceAction.List(_, cursor, _, _) }),
-          ClientPanelData.Workspace(WorkspaceReply.List page) ->
-            let previous =
-                if cursor.IsSome then
-                    model.directories.TryFind page.path
-                    |> Option.map _.items
-                    |> Option.defaultValue []
-                else
-                    []
-
-            let items = previous @ page.items |> List.distinctBy _.path
-
-            { model with
-                directoryRoot =
-                    if model.directoryRoot = "" then
-                        page.path
-                    else
-                        model.directoryRoot
-                directories = model.directories.Add(page.path, { page with items = items })
-                browserData =
-                    if panelName = Some PanelKind.Files then
-                        model.browserData.Remove PanelKind.Files
-                    else
-                        model.browserData }
-        | Request.Workspace(_, { action = WorkspaceAction.GitStatus(_, cursor, _) }),
-          ClientPanelData.Workspace(WorkspaceReply.GitStatus page) ->
-            let previous = if cursor.IsSome then model.gitStatusEntries else Map.empty
-
-            let entries =
-                (previous, page.entries)
-                ||> List.fold (fun current item -> current.Add(item.path, item))
-
-            { model with
-                browserData =
-                    model.browserData.Add(
-                        PanelKind.Changes,
-                        ClientPanelData.Workspace(
-                            WorkspaceReply.GitStatus
-                                { page with
-                                    entries = entries |> Map.values |> Seq.toList }
-                        )
-                    ) }
-        | Request.Workspace(_, { action = WorkspaceAction.Search(path, query, _, _, _) }),
-          ClientPanelData.Workspace(WorkspaceReply.Search _) ->
-            { model with
-                fileSearchResult = Some(query, path) }
-        | _ -> model
 
 type RecordRead =
     { source: RetainedEntry
@@ -1174,6 +1159,7 @@ type ClientSnapshot =
 
 [<RequireQualifiedAccess>]
 type ClientAction =
+    | UpdateDirectory of page: int64 * action: DirectoryAction
     | NewSession of string
     | SelectSession of string
     | VisitSession of session: string * destination: ClientAction
@@ -1294,17 +1280,24 @@ module internal ClientPanels =
     let openPanel name data (state: ClientSnapshot) =
         let id = state.viewSequence + 1L
 
+        let model =
+            state.panelModels.TryFind state.selected
+            |> Option.defaultValue TerminalPanelModel.empty
+
         let panel =
-            { owner = state.selected
-              name = name
-              request = None
-              data = data
-              notice = None }
+            model.savedBrowsers.TryFind name
+            |> Option.defaultWith (fun () -> ClientPanel.create state.selected name data)
 
         { state with
             viewSequence = id
             activePanel = Some id
-            panels = state.panels.Add(id, panel) }
+            panels = state.panels.Add(id, panel)
+            panelModels =
+                state.panelModels.Add(
+                    state.selected,
+                    { model with
+                        savedBrowsers = model.savedBrowsers.Remove name }
+                ) }
 
     let map transform (state: ClientSnapshot) =
         { state with
@@ -1347,10 +1340,37 @@ module internal ClientPanels =
               | None -> () ]
             |> Set.ofList
 
+        let retained, dismissed =
+            state.panels |> Map.partition (fun id _ -> live.Contains id)
+
+        let owners =
+            retained
+            |> Map.values
+            |> Seq.map (fun panel -> panel.owner, panel.name)
+            |> Set.ofSeq
+
+        let models =
+            (state.panelModels, dismissed)
+            ||> Map.fold (fun models _ panel ->
+                if
+                    TerminalLayout.isBrowser panel.name
+                    && not (owners.Contains(panel.owner, panel.name))
+                then
+                    let model =
+                        models.TryFind panel.owner |> Option.defaultValue TerminalPanelModel.empty
+
+                    models.Add(
+                        panel.owner,
+                        { model with
+                            savedBrowsers = model.savedBrowsers.Add(panel.name, { panel with request = None }) }
+                    )
+                else
+                    models)
+
         { state with
+            panelModels = models
             panels =
-                state.panels
-                |> Map.filter (fun id _ -> live.Contains id)
+                retained
                 |> Map.map (fun _ panel ->
                     { panel with
                         request = panel.request |> Option.filter state.pending.ContainsKey }) }

@@ -66,6 +66,8 @@ let private withSessionPanel entries check =
 
         let panel =
             { owner = "draft"
+              tree = DirectoryTree.empty
+              searchSource = None
               name = PanelKind.Sessions
               request = None
               data = Some(ClientPanelData.Sessions(panelResponse entries))
@@ -75,15 +77,8 @@ let private withSessionPanel entries check =
             activePanel = Some 1L
             viewSequence = 1L
             panels = initial.panels.Add(1L, panel)
-            panelModels =
-                Map.ofList
-                    [ "draft",
-                      TerminalPanelModel.empty
-                      |> TerminalPanelModel.ensureWorkspace ("draft", "/project")
-                      |> TerminalPanelModel.applyResponse
-                          (Some PanelKind.Sessions)
-                          (Request.Sessions("fixture", SessionsQuery.empty))
-                          (ClientPanelData.Sessions(panelResponse entries)) ] }
+            panelModels = Map.ofList [ "draft", TerminalPanelModel.empty ] }
+
 
     let mutable invalidate = ignore
 
@@ -133,19 +128,6 @@ let private withSessionPanel entries check =
                             { panel with
                                 request = None
                                 data = Some(ClientPanelData.Sessions(panelResponse nextEntries)) })) }
-
-        let model = ClientState.panelModel state
-
-        let next =
-            TerminalPanelModel.applyResponse
-                (Some PanelKind.Sessions)
-                (Request.Sessions("fixture", SessionsQuery.empty))
-                (ClientPanelData.Sessions(panelResponse nextEntries))
-                model
-
-        state <-
-            { state with
-                panelModels = state.panelModels.Add("draft", next) }
 
         app.Invalidate()
 
@@ -316,6 +298,8 @@ let tests =
                                         [ 0L, initial.settings
                                           1L,
                                           { owner = initial.selected
+                                            tree = DirectoryTree.empty
+                                            searchSource = None
                                             name = name
                                             request = None
                                             data = None
@@ -508,7 +492,7 @@ let tests =
                             (ClientEvent.Received(Notification.Sessions(firstId, first)))
                             opened
 
-                    Expect.equal (ClientState.panelModel loaded).sessionRows.Count 1 "first page is reconciled"
+                    Expect.equal loaded.panel.Value.sessionRows.Count 1 "first page is reconciled"
 
                     let request =
                         ClientAction.QuerySessions
@@ -525,7 +509,7 @@ let tests =
                             pending
 
                     Expect.equal
-                        ((ClientState.panelModel appended).sessionRows |> Map.toList |> List.map fst)
+                        (appended.panel.Value.sessionRows |> Map.toList |> List.map fst)
                         [ "one"; "two" ]
                         "second page joins first"
 
@@ -549,7 +533,7 @@ let tests =
                     let returned, _ =
                         ClientTransition.update 100 40 (ClientEvent.Act ClientAction.ClosePanel) covered
 
-                    Expect.equal (ClientState.panelModel returned).sessionRows.Count 2 "Back retains both Session pages"
+                    Expect.equal returned.panel.Value.sessionRows.Count 2 "Back retains both Session pages"
 
                 testCase "late Session page stays with its original selector"
                 <| fun () ->
@@ -572,8 +556,10 @@ let tests =
 
                     Expect.equal received.selected "b" "late query does not change selection"
 
+                    Expect.isNone received.panel "late query does not open a panel"
+
                     Expect.isEmpty
-                        (ClientState.panelModel received).sessionRows
+                        (ClientState.panelModel received).savedBrowsers
                         "late query does not enter B's panel cache"
 
                 testCase "reader response updates its cache under an open picker"
@@ -727,6 +713,8 @@ let tests =
                                     [ 0L, initial.settings
                                       1L,
                                       { owner = initial.selected
+                                        tree = DirectoryTree.empty
+                                        searchSource = None
                                         name = PanelKind.Model
                                         request = None
                                         data = Some(ClientPanelData.Settings(SettingsFixtures.snapshot data))

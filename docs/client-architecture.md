@@ -207,6 +207,12 @@ Pending requests store that identity. Read responses update the matching page, w
 A dismissed page cannot receive data or be restored through its old identity.
 Reopening allocates a new identity; refreshing the visible page keeps its identity.
 
+Each browser page owns its results, continuation cursors, and directory tree.
+Rendering and continuation validation read that same page, including while another page covers it.
+Closing the last page of a browser kind can retain its snapshot for that conversation.
+Reopening transfers the snapshot to a new page and removes the saved copy.
+Saved snapshots contain no pending requests and cannot receive replies for dismissed pages.
+
 Configuration writes belong to pending operations, not a panel's read slot.
 A successful write updates saved settings and confirmation notices in all current and covered configuration panels.
 It retires outstanding editor reads and resolves their failures, including failures from closed views.
@@ -259,6 +265,9 @@ Directory reads use their captured conversation, page identity, and normalized p
 Different pages retain independent reads. Closing a page releases its directory reads; covered pages retain theirs.
 Superseded receipts still retire their requests.
 They cannot replace current query results or feedback.
+
+Disconnection retires pending workspace reads and clears the matching reader request identities across conversations.
+Readers retain loaded content and show an interruption notice. Explicit refresh starts a new read after reconnection.
 
 Feedback stores unresolved conditions. Each condition retains a separate occurrence identity for dismissal and repeated reports.
 Capability loading and recovered-message admission use explicit states.

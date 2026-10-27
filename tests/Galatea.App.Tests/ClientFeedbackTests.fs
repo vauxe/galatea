@@ -103,6 +103,8 @@ let tests =
                                     [ 0L, ready.settings
                                       1L,
                                       { owner = ready.selected
+                                        tree = DirectoryTree.empty
+                                        searchSource = None
                                         name = PanelKind.Status
                                         request = None
                                         data = None

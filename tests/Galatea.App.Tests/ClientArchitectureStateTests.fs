@@ -128,9 +128,7 @@ let tests =
 
                     let restored = late |> step (ClientEvent.Act ClientAction.ClosePanel)
 
-                    Expect.isEmpty
-                        (ClientState.panelModel restored).gitStatusEntries
-                        "late result cannot repopulate workspace cache"
+                    Expect.isEmpty restored.panel.Value.gitStatusEntries "late result cannot repopulate workspace cache"
 
                     Expect.isNone restored.panel.Value.request "covered request is cleared"
                     Expect.isNone restored.panel.Value.data "Back cannot restore old binding data"
@@ -2000,7 +1998,7 @@ let tests =
                     let restored = step ClientAction.ClosePanel received
 
                     Expect.isTrue
-                        ((ClientState.panelModel restored).sessionRows.ContainsKey "retained-session")
+                        (restored.panel.Value.sessionRows.ContainsKey "retained-session")
                         "return reconciles the accepted background page"
 
                     Expect.equal
@@ -2068,7 +2066,7 @@ let tests =
                         "the earlier return stack survives"
 
                     Expect.isTrue
-                        ((ClientState.panelModel restored).sessionRows.ContainsKey "retained-session")
+                        (restored.panel.Value.sessionRows.ContainsKey "retained-session")
                         "deeply covered browser accepts its response once"
 
                     Expect.isEmpty restored.interaction.navigation "all return frames were consumed"

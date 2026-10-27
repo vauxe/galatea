@@ -556,17 +556,20 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let listSelections = panelState.listSelections
 
         let sessionRows =
-            panelState.sessionPage |> Option.map _.entries |> Option.defaultValue []
+            panel.sessionPage |> Option.map _.entries |> Option.defaultValue []
 
         let expandedSessions = panelState.expandedSessions
-        let directories = panelState.directories
+        let directories = panel.tree.pages
 
         let gitStatusEntries =
-            panelState.gitStatus |> Option.map _.entries |> Option.defaultValue []
+            panel.gitStatus |> Option.map _.entries |> Option.defaultValue []
 
-        let expandedDirectories = panelState.expandedDirectories
-        let directoryRoot = panelState.directoryRoot
-        let gitStatusCursor = panelState.gitStatusCursor
+        let expandedDirectories = panel.tree.expanded
+        let directoryRoot = panel.tree.root
+
+        let gitStatusCursor =
+            panel.gitStatus |> Option.bind _.cursor |> Option.defaultValue ""
+
         let contextText = panelState.contextText
         let contextId = panelState.contextId
         let contextSelected = panelState.contextSelected
@@ -579,7 +582,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let referenceQuery = panelState.referenceQuery
         let fileSearch = panelState.fileSearch
         let fileSearchDirectory = panelState.fileSearchDirectory
-        let fileSearchResult = panelState.fileSearchResult
+        let fileSearchResult = panel.searchSource
         let showIgnored = panelState.showIgnored
         let workspaceOptions = panelState.workspaceOptions
         let staged = panelState.staged
@@ -819,7 +822,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 | WorkspaceReply.Capture capture -> Some capture
                 | _ -> None)
 
-        let sessionPage = panelState.sessionPage
+        let sessionPage = panel.sessionPage
 
 
         let defaultDraftControls () =
@@ -2082,7 +2085,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                 if
                     id <> ""
-                    && (model.sessionPage
+                    && (latest.panel
+                        |> Option.bind _.sessionPage
                         |> Option.exists (fun page ->
                             page.entries |> List.exists (fun entry -> entry.snapshot.session = id)))
                     && currentFocus = Some id
@@ -2345,11 +2349,15 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             let candidateSlot = rows.Count
 
+            let changeDirectory action =
+                state.activePanel
+                |> Option.iter (fun id -> dispatch (ClientAction.UpdateDirectory(id, action)))
+
             let directory name cursor =
                 workspace (WorkspaceAction.List(name, cursor, 128, showIgnored))
 
             let openDirectory name =
-                change (TerminalPanelAction.ExpandDirectory name)
+                changeDirectory (DirectoryAction.Expand name)
                 directory name None
 
             if not reading && not readerActions then
@@ -2409,11 +2417,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             [ button "Refresh" refresh
                               button (if showIgnored then "Hide ignored" else "Show ignored") (fun () ->
                                   change (TerminalPanelAction.SetShowIgnored(not (model ()).showIgnored))
-                                  change TerminalPanelAction.ClearDirectories
+                                  changeDirectory DirectoryAction.Clear
                                   openDirectory (if directoryRoot = "" then "." else directoryRoot))
 
                               button "Browse path" (fun () ->
-                                  change (TerminalPanelAction.SetDirectoryRoot "")
+                                  changeDirectory (DirectoryAction.SetRoot "")
 
                                   openDirectory (
                                       if panel.name = PanelKind.Reference then
@@ -2623,8 +2631,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                     change (TerminalPanelAction.SetFieldText(PanelField.Path, file))
 
                                     if isDirectory then
-                                        if (model ()).expandedDirectories.Contains file then
-                                            change (TerminalPanelAction.CollapseDirectory file)
+                                        if
+                                            (current ()).panel
+                                            |> Option.exists (fun panel -> panel.tree.expanded.Contains file)
+                                        then
+                                            changeDirectory (DirectoryAction.Collapse file)
                                         else
                                             openDirectory file
                                     elif panel.name = PanelKind.Reference then

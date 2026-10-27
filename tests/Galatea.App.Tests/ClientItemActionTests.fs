@@ -61,6 +61,8 @@ let private withItemMenu source selected contextText code check =
 
     let panel =
         { owner = "draft"
+          tree = DirectoryTree.empty
+          searchSource = None
           name = PanelKind.Item
           request = None
           data = None
