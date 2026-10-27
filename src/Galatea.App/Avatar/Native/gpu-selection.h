@@ -31,6 +31,9 @@ extern "C" {
  * Names are complete, nul-terminated driver descriptions. No environment writes. */
 int avatar_wsl_choose_gpu(const char *selector, char *name, size_t capacity,
                           int *discrete);
+/* Keep already-loaded WSL runtime code valid for thread-exit callbacks.
+ * This loads no library and changes no environment settings. */
+void avatar_wsl_retain_gpu_runtime(void);
 #ifdef __cplusplus
 }
 #endif

@@ -257,6 +257,9 @@ static void clear_targets(Renderer *r) {
 API void avatar_gpu_destroy(Renderer *r) {
   if (!r)
     return;
+#ifdef __linux__
+  avatar_wsl_retain_gpu_runtime();
+#endif
   device_state_close(&r->lifecycle);
   if (!r->device) r->device = r->lifecycle.requested_device;
   r->lifecycle.requested_device = NULL;
