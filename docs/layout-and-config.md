@@ -117,7 +117,6 @@ Publication restricts the application directory and discovery file to the curren
 Clients validate ownership, access restrictions, and the loopback endpoint before connecting.
 
 Normal shutdown removes that instance's discovery record.
-[Implementation status](status.md#design-transition) records the planned replacement of this lifecycle.
 
 Each event stream has an 8 MiB output queue, including the current write.
 A full queue or a write that takes more than ten seconds disconnects that client.

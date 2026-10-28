@@ -4,7 +4,7 @@ Workspace browser and capture rules apply only when those optional features are 
 
 This document defines how people compose messages, read output, inspect work,
 and control Sessions in the terminal client. It is an interaction design contract.
-[Implementation status](status.md#client-architecture) identifies implemented behavior and acceptance in real terminal windows.
+[Implementation status](status.md#client-architecture) records client gaps and real-terminal acceptance limits.
 
 Start with the [user journey](#user-journey) and [screen](#screen) for the
 overall interface, or [keys and commands](#keys-and-commands) for keyboard

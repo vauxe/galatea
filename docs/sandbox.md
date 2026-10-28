@@ -37,7 +37,7 @@ All local clients act for the same user.
 The private discovery record supplies a per-instance access key for all Session controls.
 The backend records all client input with the `user` source.
 Only the store owner publishes or removes discovery.
-[Implementation status](status.md#design-transition) records remaining lifecycle and recovery gaps.
+[Implementation status](status.md#runtime-and-storage) records remaining lifecycle and recovery gaps.
 
 Shared clients have bounded output queues and do not own scheduler lifetime.
 Slow or disconnected clients cannot block other clients or task work.

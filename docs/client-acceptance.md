@@ -4,7 +4,7 @@ This document defines automated checks and complete interaction journeys.
 It also defines responsiveness measurements and acceptance in real terminal windows.
 It records the sources used for interaction design.
 Verification follows the [terminal scope](terminal-client.md#scope).
-[Implementation status](status.md#verification) records completed evidence and outstanding work.
+[Implementation status](status.md#verification) records verification boundaries and outstanding acceptance.
 
 Use [Client protocol](client.md) for wire contracts, [Client
 architecture](client-architecture.md) for state and rendering rules, and
@@ -38,7 +38,7 @@ Test targets, pending states, outcomes, and recovery with pure-transition unit
 cases and fake-protocol e2e journeys. Test categories and runners follow
 [AGENTS.md](../AGENTS.md#build-test-and-run). The following are requirements,
 not a list of completed acceptance; [Status](status.md#verification) records
-evidence.
+current verification boundaries.
 
 | boundary | required cases |
 |---|---|
@@ -152,7 +152,10 @@ They do not measure when pixels appear in a terminal window.
 Label that boundary explicitly.
 
 For a measured performance requirement, establish regression budgets from a reproducible baseline on the supported environment.
-Record the workload, budgets, and results in [implementation status](status.md).
+Record the workload, source revision, environment, budgets, and results in a reproducible report.
+Local reports may use ignored `artifacts/`.
+Before citing a report in shared documentation, commit it or publish it as an accessible CI artifact.
+Update [implementation status](status.md#verification) when the qualification boundary changes.
 A faster machine, different sample workload, or relaxed assertion does not by
 itself demonstrate an improvement. Keep network and model latency separate.
 For transport measurements, record receipt latency, event delivery, input response during streaming, CPU use, and memory allocations.

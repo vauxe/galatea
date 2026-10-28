@@ -67,6 +67,5 @@ effects, and rendering, and the [terminal client](../../../docs/terminal-client.
 for interaction rules. The [client protocol](../../../docs/client.md) defines wire
 messages. [Client testing and acceptance](../../../docs/client-acceptance.md)
 defines the required regression cases and terminal checks. [Implementation
-status](../../../docs/status.md#client-architecture) records verification and
-remaining gaps. [Galatea.App.fsproj](../Galatea.App.fsproj) lists compilation order
+status](../../../docs/status.md#client-architecture) records remaining client gaps. [Galatea.App.fsproj](../Galatea.App.fsproj) lists compilation order
 and dependencies.

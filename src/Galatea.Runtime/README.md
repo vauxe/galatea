@@ -31,7 +31,7 @@ Host shutdown preserves unfinished cleanup instead of approving closure.
 The retained `CallObservation` record holds observations and usage, with at most one record per invocation.
 It has no retry sequence or dispatch lifecycle.
 `startedAt` records the Runtime operation start. Cancellation while a tool is queued leaves it empty.
-The [implementation status](../../docs/status.md#design-transition) records the remaining migration.
+The [implementation status](../../docs/status.md#runtime-and-storage) records Runtime and storage limits.
 
 Runtime saves each tool result when it arrives.
 The next model request waits for all initial tool results from the previous response.

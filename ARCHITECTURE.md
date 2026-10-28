@@ -325,7 +325,7 @@ Record missing evidence explicitly; do not fabricate an external result.
 
 Restore pauses Sessions and treats copied process handles as historical evidence, never as authority to signal or resume processes.
 Remote operations can remain active; a backup does not snapshot or terminate them.
-[Implementation status](docs/status.md#design-transition) records the current shell backup restriction.
+[Implementation status](docs/status.md#runtime-and-storage) records backup and external-process limits.
 
 The model uses active context, summaries, ordinary file tools, and authorized content reads.
 A dedicated history-search model tool is not part of the baseline.
@@ -465,4 +465,4 @@ Evaluate new model versions with simpler prompts and fewer special paths.
 Delete strategies and switches that no longer improve measured task outcomes.
 
 [Evaluation](docs/evaluation.md) defines task comparisons and boundary tests.
-[Implementation status](docs/status.md#design-transition) records implemented boundaries, compatibility breaks, and remaining work.
+[Implementation status](docs/status.md) records compatibility limits, implementation gaps, and verification boundaries.
