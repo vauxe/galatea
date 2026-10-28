@@ -2,7 +2,7 @@
 
 This document defines tool execution and its observation limits.
 [Architecture](../ARCHITECTURE.md) owns the Session loop and Goal policy.
-[Implementation status](status.md#design-transition) records migration and current behavior.
+[Implementation status](status.md#tools-and-providers) records tool and provider gaps.
 
 ## Operation design
 
@@ -402,7 +402,6 @@ reject the mount. With prefix `remote`, server tool `echo` becomes `remote_echo`
 A failed mount publishes no tools and reports its unavailable status and reason.
 Other mounts, local tools, history, and conversations remain available.
 Only a mount explicitly configured as `required` prevents host startup after failed discovery.
-The target default is optional; [Implementation status](status.md#design-transition) records the current startup behavior.
 
 MCP mounts grant root Sessions access to the configured service's capabilities.
 The service or process enforces its resource boundary; local file scopes cannot narrow that boundary.

@@ -479,6 +479,6 @@ They cover prefix and envelope continuity, result ordering and pairing, malforme
 They also cover complete and streamed visible reasoning, interrupted streams, and exclusion of opaque data from display text.
 The stub uses deterministic tests.
 
-[Implementation status](status.md) records verification results and unqualified endpoints.
+[Implementation status](status.md#verification) records verification boundaries and unqualified endpoints.
 Real-provider checks require separate authorization.
 These checks belong to `live` and do not run in CI.

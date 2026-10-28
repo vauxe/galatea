@@ -4,7 +4,7 @@ Galatea is a local model harness for conversations, tools, and continued tasks.
 It saves conversation and action history for inspection and recovery.
 The execution loop records native model tool calls and their results.
 [Architecture](ARCHITECTURE.md) defines the target design.
-[Implementation status](docs/status.md) lists current capabilities, deployment limits, and the design transition.
+[Implementation status](docs/status.md) lists implementation gaps, compatibility limits, and verification boundaries.
 The quick start and operational guides describe the running code.
 
 ## Quick start

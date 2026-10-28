@@ -4,7 +4,7 @@ Delegation creates another Session running the same model loop.
 The parent supplies a task description, selected context, and an authority ceiling.
 Agents communicate through sourced messages; each retains its own context and execution state.
 [Architecture](../ARCHITECTURE.md#sessions) defines Session behavior.
-[Implementation status](status.md#design-transition) records the implementation gaps.
+[Implementation status](status.md#runtime-and-storage) records the implementation gaps.
 
 ## Starting a child
 

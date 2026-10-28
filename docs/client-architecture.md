@@ -1,8 +1,7 @@
 # Client architecture
 
 This document defines shared interface operations, interface responsibilities, state ownership, and terminal rendering.
-[Implementation status](status.md#client-architecture) records the implementation
-and remaining gaps.
+[Implementation status](status.md#client-architecture) records remaining client gaps.
 
 For transition changes, read [state ownership](#state-and-module-responsibilities).
 For new I/O, read [effects](#event-processing-and-effects).
