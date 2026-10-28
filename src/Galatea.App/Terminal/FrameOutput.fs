@@ -39,26 +39,26 @@ module ColorPalette =
     // The xterm defaults: terminal themes vary, so these are only a reference
     // for choosing the nearest named color.
     let private named =
-        [| 0, 0, 0
-           205, 0, 0
-           0, 205, 0
-           205, 205, 0
-           0, 0, 238
-           205, 0, 205
-           0, 205, 205
-           229, 229, 229
-           127, 127, 127
-           255, 0, 0
-           0, 255, 0
-           255, 255, 0
-           92, 92, 255
-           255, 0, 255
-           0, 255, 255
-           255, 255, 255 |]
+        [| struct (0, 0, 0)
+           struct (205, 0, 0)
+           struct (0, 205, 0)
+           struct (205, 205, 0)
+           struct (0, 0, 238)
+           struct (205, 0, 205)
+           struct (0, 205, 205)
+           struct (229, 229, 229)
+           struct (127, 127, 127)
+           struct (255, 0, 0)
+           struct (0, 255, 0)
+           struct (255, 255, 0)
+           struct (92, 92, 255)
+           struct (255, 0, 255)
+           struct (0, 255, 255)
+           struct (255, 255, 255) |]
 
     let private cube = [| 0; 95; 135; 175; 215; 255 |]
 
-    let private distance (r1: int, g1: int, b1: int) (r2: int, g2: int, b2: int) =
+    let private distance struct (r1: int, g1: int, b1: int) struct (r2: int, g2: int, b2: int) =
         let dr, dg, db = r1 - r2, g1 - g2, b1 - b2
         2 * dr * dr + 4 * dg * dg + 3 * db * db
 
@@ -69,25 +69,32 @@ module ColorPalette =
             named[index]
         elif index < 232 then
             let value = index - 16
-            cube[value / 36], cube[value / 6 % 6], cube[value % 6]
+            struct (cube[value / 36], cube[value / 6 % 6], cube[value % 6])
         else
             let level = 8 + 10 * (index - 232)
-            level, level, level
+            struct (level, level, level)
 
     /// The RGB value of a 256-color palette index.
     let rgbOfIndex index =
-        let r, g, b = rgbValue index
+        let struct (r, g, b) = rgbValue index
         byte r, byte g, byte b
 
     let private nearestCube channel =
-        cube
-        |> Array.mapi (fun index level -> index, abs (level - channel))
-        |> Array.minBy snd
-        |> fst
+        let mutable best = 0
+        let mutable difference = abs (cube[0] - channel)
+
+        for index = 1 to cube.Length - 1 do
+            let candidate = abs (cube[index] - channel)
+
+            if candidate < difference then
+                best <- index
+                difference <- candidate
+
+        best
 
     /// The nearest entry in the 6×6×6 cube or the gray ramp (16–255).
     let to256 (red: byte, green: byte, blue: byte) =
-        let rgb = int red, int green, int blue
+        let rgb = struct (int red, int green, int blue)
         let r, g, b = nearestCube (int red), nearestCube (int green), nearestCube (int blue)
         let cubeIndex = 16 + 36 * r + 6 * g + b
         let average = (int red + int green + int blue) / 3
@@ -100,20 +107,33 @@ module ColorPalette =
 
     /// The nearest named color (0–15).
     let to16 (red: byte, green: byte, blue: byte) =
-        let rgb = int red, int green, int blue
+        let rgb = struct (int red, int green, int blue)
 
-        named
-        |> Array.mapi (fun index value -> index, distance rgb value)
-        |> Array.minBy snd
-        |> fst
-        |> byte
+        let mutable best = 0
+        let mutable difference = distance rgb named[0]
+
+        for index = 1 to named.Length - 1 do
+            let candidate = distance rgb named[index]
+
+            if candidate < difference then
+                best <- index
+                difference <- candidate
+
+        byte best
 
 /// Writes frames as terminal output, sending only the cells that changed.
 module FrameOutput =
     let private escape = "\u001b"
 
+    // Color channels and common cursor coordinates recur in every frame.
+    let private numbers =
+        Array.init 256 (fun value -> value.ToString(CultureInfo.InvariantCulture))
+
     let private invariant (value: int) =
-        value.ToString(CultureInfo.InvariantCulture)
+        if uint value < uint numbers.Length then
+            numbers[value]
+        else
+            value.ToString(CultureInfo.InvariantCulture)
 
     /// Reject hyperlink targets that could end or extend the OSC sequence.
     let private safeLink (target: string) =
@@ -190,6 +210,40 @@ module FrameOutput =
 
         builder.Append('m') |> ignore
 
+    let private appendStyleChange options (builder: StringBuilder) (previous: Style) (next: Style) =
+        if
+            previous.Attributes = next.Attributes
+            && previous.Underline = next.Underline
+            && previous.UnderlineColor = next.UnderlineColor
+        then
+            let foreground = reduce options.ColorDepth next.Foreground
+            let background = reduce options.ColorDepth next.Background
+
+            let foregroundChanged = foreground <> reduce options.ColorDepth previous.Foreground
+
+            let backgroundChanged = background <> reduce options.ColorDepth previous.Background
+
+            if foregroundChanged || backgroundChanged then
+                builder.Append(escape).Append('[') |> ignore
+                let start = builder.Length
+
+                let append ground color =
+                    if color = Default then
+                        builder.Append(';').Append(if ground = 38 then "39" else "49") |> ignore
+                    else
+                        appendColor builder ground color
+
+                if foregroundChanged then
+                    append 38 foreground
+
+                if backgroundChanged then
+                    append 48 background
+
+                // appendColor prefixes parameters with a separator; no reset is needed.
+                builder.Remove(start, 1).Append('m') |> ignore
+        else
+            appendStyle options builder next
+
     let private appendLink (builder: StringBuilder) (target: string) =
         builder.Append(escape).Append("]8;;").Append(target).Append(escape).Append('\\')
         |> ignore
@@ -259,7 +313,11 @@ module FrameOutput =
                     let visible = { cell.Style with Link = "" }
 
                     if not styled || visible <> style then
-                        appendStyle options body visible
+                        if styled then
+                            appendStyleChange options body style visible
+                        else
+                            appendStyle options body visible
+
                         style <- visible
                         styled <- true
 

@@ -208,6 +208,40 @@ let tests =
                     screen.Apply(FrameOutput.render full ValueNone next)
                     screen.ShouldShow(next, "separate cells stay separate")
 
+                testCase "color deltas retain attributes and independently restore default colors"
+                <| fun () ->
+                    let baseStyle =
+                        { Style.Default with
+                            Foreground = Rgb(10uy, 20uy, 30uy)
+                            Background = Rgb(40uy, 50uy, 60uy)
+                            Attributes = TextAttributes.Bold ||| TextAttributes.Underline
+                            Underline = UnderlineStyle.Curly
+                            UnderlineColor = Indexed 3uy
+                            Link = "https://example.test/" }
+
+                    let cells =
+                        written
+                            5
+                            1
+                            [ 0, 0, "a", baseStyle
+                              1, 0, "b", { baseStyle with Foreground = Default }
+                              2, 0, "c", { baseStyle with Background = Default }
+                              3,
+                              0,
+                              "d",
+                              { baseStyle with
+                                  Foreground = Default
+                                  Background = Default }
+                              4, 0, "e", Style.Default ]
+
+                    let next = frame cells ValueNone
+                    let output = FrameOutput.render full ValueNone next
+                    let screen = Screen(5, 1)
+                    screen.Apply output
+                    screen.ShouldShow(next, "colors change without losing attributes or links")
+                    Expect.stringContains output "\u001b[39mb" "foreground alone returns to default"
+                    Expect.stringContains output "\u001b[38;2;10;20;30;49mc" "background returns independently"
+
                 testCase "palette terminals receive the nearest indexed colors"
                 <| fun () ->
                     Expect.equal (ColorPalette.to256 (255uy, 0uy, 0uy)) 196uy "pure red is in the color cube"
