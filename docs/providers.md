@@ -29,7 +29,7 @@ These deltas remain provisional until the turn commits.
 Complete responses use the same commit contract without streamed deltas.
 
 The Responses adapter assembles completed output items and terminal metadata.
-A Codex terminal event need not repeat the output array.
+A Responses terminal event need not repeat the output array.
 Completed item events supply the final encrypted reasoning.
 
 The adapter maps provider responses to common outcomes:
@@ -277,7 +277,7 @@ Additional adapters implement the same turn contract.
 | `model.kind` | dialect | credential | intended use |
 |---|---|---|---|
 | `openai-responses` | OpenAI Responses | API key | OpenAI models and Responses-compatible endpoints |
-| `openai-chatgpt` | OpenAI Responses Lite | Codex `auth.json` | GPT-6 models through ChatGPT and Codex subscriptions |
+| `openai-chatgpt` | OpenAI Responses | Galatea SIWC registration | Eligible requests using the user's ChatGPT plan |
 | `anthropic` | Anthropic Messages | API key | Anthropic models and Messages-compatible endpoints |
 | `openai-chat` | OpenAI Chat Completions | API key | OpenAI and compatible Chat Completions endpoints |
 | `stub` | none | none | Deterministic tests |
@@ -286,20 +286,21 @@ Additional adapters implement the same turn contract.
 Responses is the default OpenAI adapter for reasoning continuity.
 An explicitly selected compatible dialect is also valid.
 
-The subscription adapter always uses Responses Lite.
-It sends tools and instructions as developer input items and requests reasoning across all turns.
-It disables parallel tool calls and sends the Lite marker through HTTP and WebSocket transports.
+The subscription adapter uses Sign in with ChatGPT (SIWC) with explicit ChatGPT plan permission.
+It sends namespaced tools and instructions as developer input items.
+It uses the public Responses endpoint and defaults to HTTP streaming.
+The [SIWC contract](https://developers.openai.com/siwc/token-sharing-open-source) defines registration, permission, and inference requirements.
 
 App configures each adapter's native capabilities.
 Runtime consumes the common turn contract.
 It does not branch on provider names.
 
-| capability | Responses | Responses over Codex | Messages | Chat Completions |
+| capability | Responses | ChatGPT plan | Messages | Chat Completions |
 |---|---|---|---|---|
-| reasoning replay | Requests use `store=false`. They request encrypted reasoning when tools or optional replay need it. Current tool loops preserve reasoning. | The same replay rules apply. The adapter omits unprefixed item identities on resend. | Current client-tool exchanges retain thinking while its bound prefix remains unchanged. Earlier thinking follows the optional replay rule. | Replay uses `none` or the endpoint's configured field and declared replay rule. |
+| reasoning replay | Requests use `store=false`. They request encrypted reasoning when tools or optional replay need it. Current tool loops preserve reasoning. | The same replay rules apply. The adapter preserves replayable native item identities. | Current client-tool exchanges retain thinking while its bound prefix remains unchanged. Earlier thinking follows the optional replay rule. | Replay uses `none` or the endpoint's configured field and declared replay rule. |
 | reasoning summary | Requests select `reasoning.summary`. The adapter streams summary deltas to the sink. | The same rules apply. | Explicit adaptive thinking requests select `thinking.display: summarized`. The adapter streams returned thinking deltas. | The adapter reads the configured displayable field from complete responses or streaming deltas. The default is `none`. |
 | prompt caching | Caching is automatic. `prompt_cache_key` is a stable hash of the Session identity. | The same rules apply. | The adapter marks nonempty system content and the last cacheable conversation block. Thinking and empty text never receive cache markers. | Caching is automatic where the endpoint supports it. |
-| multiple tool calls | Requests allow multiple tool calls; Runtime controls execution order. | Requests disable parallel tool calls. | Requests allow multiple tool calls; Runtime controls execution order. | Endpoint capabilities determine support. |
+| multiple tool calls | Requests allow multiple tool calls; Runtime controls execution order. | Requests follow the configured parallel-tool capability. | Requests allow multiple tool calls; Runtime controls execution order. | Endpoint capabilities determine support. |
 | strict tool schema | The adapter enables strict mode only when the capability is enabled and the declared schema qualifies. | The same rules apply. | The adapter enables strict mode only when the capability is enabled and the declared schema qualifies. | Endpoint capabilities determine support. The default is off. |
 
 OpenAI strict eligibility also checks total properties, nesting depth, enum counts, and string budgets.
@@ -317,23 +318,56 @@ An optimization cannot silently discard source history.
 `model.capabilities` overrides capabilities for compatible endpoints.
 [Configuration](layout-and-config.md#model-providers) defines defaults and accepted fields.
 
-The host shares one Codex credential source per selected authentication file.
+The host shares one ChatGPT credential source per selected registration file.
 Response and compaction adapters use that source and the host's connection pool.
-Refresh changes the shared credential without changing the Session identity.
+Each source binds the issued client ID and verified subject at activation.
+Changing either identity requires restarting the host.
 
-Codex requests use the durable Session identity in `session-id` and `thread-id` headers.
-They also use it in WebSocket metadata.
-Responses Lite includes its WebSocket marker.
-Lite puts tool declarations and instructions in developer input items with stable identities.
-Function declarations use the `functions` namespace. Returned calls must use that namespace or omit it.
+Galatea owns the OAuth authorization-code flow with PKCE, state, and an OIDC nonce.
+It verifies the ID-token signature, issuer, audience, expiry, and nonce before saving a registration.
+The signing algorithms are restricted to RS256 and ES256.
+Authentication metadata in access tokens remains opaque.
+A valid sign-in without `chatgpt.tokens.use.direct` cannot authorize inference.
+A malformed, disconnected, or idle loopback connection does not end the pending sign-in.
+A validated callback remains accepted if the browser disconnects before receiving its reply.
+User cancellation and the overall sign-in deadline still stop the listener.
+
+Credential files use owner-only Unix permissions or a protected Windows access-control list from creation.
+Windows files do not inherit read access from their parent directory.
+Reads reject grants to other users, except Windows SYSTEM and Administrators.
+Writes reject directories that other untrusted users can modify.
+Temporary files and authentication sidecars follow the same creation rules.
+
+A stable sidecar lock serializes credential reads, refreshes, and atomic writes across Galatea processes.
+Once a rotating grant starts, its bounded exchange and save finish independently of request cancellation.
+A refresh journal prevents reuse after an uncertain exchange or failed save.
+Terminal refresh errors clear tokens while preserving the registration.
+Temporary explicit refusals preserve credentials; uncertain rotation requires explicit sign-in recovery.
+
+Sign-out attempts renewable-session revocation before clearing local tokens.
+It retains the issued client ID, identity mapping, and host identifier.
+Unconfirmed remote revocation is reported explicitly.
+Account files remain separate, including registrations with the same email address.
+[Authentication operations](operations.md#use-a-chatgpt-plan) explains selection and recovery.
+
+Subscription function declarations use the `functions` namespace.
+Returned calls must use that namespace or omit it.
 The adapter preserves local tool names and rejects other namespaces.
 Empty tool declarations and top-level tools and instructions are omitted.
-WebSocket requests retain `stream=true` and explicitly select `tool_choice=auto`.
+API-key Responses uses flat tools and developer instructions in input.
 
-Public Responses uses flat tools and developer instructions in input.
-Its WebSocket payload omits `stream`, subscription metadata, and the Lite marker.
-Its HTTP payload uses `stream=true` without subscription compression or routing headers.
-The [public WebSocket protocol](https://developers.openai.com/api/docs/guides/websocket-mode) defines this transport distinction.
+Both transports omit private Codex routing headers, metadata, and Lite markers.
+HTTP requests use `store=false`, `stream=true`, and complete local history without `previous_response_id`.
+WebSocket continuation stays within the same authenticated connection.
+Its payload omits the HTTP `stream` field.
+The [public WebSocket protocol](https://developers.openai.com/api/docs/guides/websocket-mode) defines this transport.
+
+ChatGPT plan inference succeeds only after a `response.completed` event.
+An incomplete response, plain JSON reply, or interrupted stream cannot establish subscription success.
+Subscription errors preserve their code and parameter when supplied.
+HTTP errors retain status, bounded response details, and request ID when available.
+A usage-limit error directs the user to ChatGPT usage settings.
+A subscription 401 requires account or permission diagnosis; it does not automatically rotate credentials or switch billing.
 
 Chat Completions uses developer instructions and `max_completion_tokens` by default.
 The explicit legacy option selects `system` and `max_tokens` for older compatible endpoints.
@@ -406,7 +440,7 @@ Adapters render request parts as follows:
 
 | part | Responses | Messages | Chat Completions |
 |---|---|---|---|
-| prefix | The adapter sends developer instructions and flat `tools`. Lite uses developer input items for both. | The adapter sends `tools`, then `system` with a cache breakpoint. | The adapter sends developer instructions and `tools`. Legacy mode uses `system`. |
+| prefix | The adapter sends developer instructions and flat `tools`. ChatGPT plan requests use developer input items for both. | The adapter sends `tools`, then `system` with a cache breakpoint. | The adapter sends developer instructions and `tools`. Legacy mode uses `system`. |
 | conversation | The adapter sends ordered items with valid envelopes merged back. | The adapter sends ordered messages with valid envelopes merged back. | The adapter sends ordered messages. |
 | results and other Inputs | The adapter sends call output items, then user items. | The adapter sends one trailing user message with `tool_result` blocks first. | The adapter sends tool messages, then one user message. |
 

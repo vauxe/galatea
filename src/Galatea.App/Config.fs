@@ -109,7 +109,7 @@ module Config =
                 required model "kind" |> ProviderKind.parse |> Result.defaultWith invalidOp
 
             let stub = kind = ProviderKind.Stub
-            let subscription = ProviderKind.isCodex kind
+            let subscription = ProviderKind.isSubscription kind
 
             let key =
                 if stub || subscription then
@@ -127,7 +127,7 @@ module Config =
 
             let auth =
                 if subscription then
-                    Some(text model "auth_file" |> Option.defaultWith CodexAuth.defaultAuthPath)
+                    Some(text model "auth_file" |> Option.defaultWith ChatGptCredentials.defaultAuthPath)
                 else
                     None
 
@@ -154,6 +154,10 @@ module Config =
                 || uri.Fragment <> ""
             then
                 invalidOp "base_url must be an HTTP(S) endpoint without credentials, query, or fragment."
+
+            if subscription && baseUrl.TrimEnd('/') <> ChatGptOAuth.resource then
+                invalidOp
+                    "openai-chatgpt requires https://api.openai.com/v1; private Codex and custom endpoints are not supported."
 
             let chat = kind = ProviderKind.Chat
             let defaults = ProviderKind.defaultCapabilities kind
@@ -197,7 +201,7 @@ module Config =
                     if chat && replay <> ReasoningReplay.None && field.IsNone then
                         invalidOp "Chat reasoning replay requires its field name."
 
-                    if (optional value "websockets").IsSome && not defaults.websockets then
+                    if (optional value "websockets").IsSome && ProviderKind.dialect kind <> "responses" then
                         invalidOp "websockets is only supported by Responses providers."
 
                     if (optional value "legacy_chat").IsSome && not chat then

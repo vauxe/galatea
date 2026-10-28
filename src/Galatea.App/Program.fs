@@ -99,6 +99,8 @@ let private run arguments =
             2
 
     match arguments with
+    | [| "auth"; action |] -> AuthCommands.run action None
+    | [| "auth"; action; path |] -> AuthCommands.run action (Some path)
     | [| "backup"; destination |] -> Maintenance.backup (AgentDirectory.defaultPath ()) destination |> complete
     | [| "restore"; source |] -> Maintenance.restore (AgentDirectory.defaultPath ()) source |> complete
     | [||] -> host false
@@ -111,7 +113,9 @@ let private run arguments =
             Error "Automatic detachment and idle exit are no longer supported. Run galatea serve in the foreground."
         )
     | _ ->
-        eprintfn "Usage: galatea [open | serve | backup <destination> | restore <source>]"
+        eprintfn
+            "Usage: galatea [open | serve | backup <destination> | restore <source> | auth <login|consent|status|models|logout> [absolute-auth-file]]"
+
         1
 
 [<EntryPoint>]

@@ -72,7 +72,7 @@ let private run argv =
                   ProjectConfigurationTests.tests
                   LocalFileToolTests.tests
                   ProviderTests.tests
-                  CodexTransportTests.tests
+                  ChatGptAuthTests.tests
                   ResponsesConnectionTests.tests
                   FileAdapterTests.tests
                   OwnedProcessTests.tests

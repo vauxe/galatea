@@ -39,8 +39,7 @@ let private assistant value =
 
 let private request input =
     let value =
-        parse
-            """{"model":"gpt-6.1-sol","stream":true,"store":false,"tool_choice":"auto","parallel_tool_calls":false,"reasoning":{"context":"all_turns"}}"""
+        parse """{"model":"gpt-6.1-sol","stream":true,"store":false,"tool_choice":"auto","parallel_tool_calls":false}"""
 
     value["input"] <- JsonArray(input |> List.map (fun (item: JsonNode) -> item.DeepClone()) |> List.toArray)
     value
@@ -65,16 +64,14 @@ let private fixture () =
     listener.Start()
 
     let config =
-        (Config.parse """{"model":{"kind":"openai-chatgpt","model":"gpt-6.1-sol"}}"""
+        (Config.parse """{"model":{"kind":"openai-responses","model":"gpt-6.1-sol","key_env":"UNUSED"}}"""
          |> ok)
             .model
 
     listener, { config with baseUrl = endpoint }
 
 let private authorization token : ProviderHttp.RequestAuthorization =
-    { headers =
-        [ "Authorization", "Bearer " + token
-          "x-openai-internal-codex-responses-lite", "true" ]
+    { headers = [ "Authorization", "Bearer " + token ]
       onUnauthorized = None }
 
 let private receive (socket: WebSocket) (token: CancellationToken) =
@@ -106,7 +103,7 @@ let private invoke (pool: ResponsesTransport.Pool) config session turn auth (bod
             let value = ProviderJson.parse raw
 
             if JsonValue.optionalString value "type" = Some "response.completed" then
-                completed <- ResponsesCodec.continuation config (value.GetProperty "response")
+                completed <- ResponsesCodec.continuation (value.GetProperty "response")
                 false
             else
                 ProviderHttp.checkResponseError value
@@ -128,104 +125,6 @@ let private invoke (pool: ResponsesTransport.Pool) config session turn auth (bod
 let private run (work: CancellationToken -> Task<unit>) =
     use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
     work deadline.Token |> fun pending -> pending.GetAwaiter().GetResult()
-
-let private routingMetadata () =
-    run (fun token ->
-        task {
-            let listener, config = fixture ()
-            use listener = listener
-            use pool = new ResponsesTransport.Pool(1)
-
-            let server =
-                task {
-                    let! incoming = listener.GetContextAsync().WaitAsync token
-                    let! accepted = incoming.AcceptWebSocketAsync(null)
-                    use socket = accepted.WebSocket
-
-                    for index in 0..2 do
-                        let! wire = receive socket token
-                        let metadata = field "client_metadata" wire
-
-                        let route =
-                            metadata["x-codex-turn-state"]
-                            |> Option.ofObj
-                            |> Option.map (fun value -> value.GetValue<string>())
-
-                        Expect.equal
-                            route
-                            (if index = 1 then Some "route" else None)
-                            "routing metadata belongs to an execution"
-
-                        do!
-                            send
-                                socket
-                                """{"type":"response.metadata","headers":{"X-Codex-Turn-State":["route","ignored"]}}"""
-                                token
-
-                        do! send socket (response ("resp_" + string index) []) token
-                }
-
-            do! invoke pool config "one" "call1" (authorization "a") (request []) token
-            do! invoke pool config "one" "call1" (authorization "a") (request []) token
-            do! invoke pool config "one" "call2" (authorization "a") (request []) token
-            do! server
-        })
-
-let private routingAfterEviction () =
-    run (fun token ->
-        task {
-            for execution, credential, expected in [ "call", "a", Some "route"; "next", "a", None; "call", "b", None ] do
-                let listener, config = fixture ()
-                use listener = listener
-                use pool = new ResponsesTransport.Pool(1)
-
-                let server =
-                    task {
-                        let! incoming = listener.GetContextAsync().WaitAsync token
-                        let! accepted = incoming.AcceptWebSocketAsync(null)
-                        use first = accepted.WebSocket
-                        let! _ = receive first token
-
-                        do!
-                            send
-                                first
-                                """{"type":"response.metadata","headers":{"x-codex-turn-state":"route"}}"""
-                                token
-
-                        do! send first (response "resp_first" []) token
-                        let! incoming = listener.GetContextAsync().WaitAsync token
-                        Expect.isNull incoming.Request.Headers["x-codex-turn-state"] "another Session has no route"
-                        let! accepted = incoming.AcceptWebSocketAsync(null)
-                        use second = accepted.WebSocket
-                        let! _ = receive second token
-                        do! send second (response "resp_second" []) token
-                        let! incoming = listener.GetContextAsync().WaitAsync token
-
-                        Expect.equal
-                            (Option.ofObj incoming.Request.Headers["x-codex-turn-state"])
-                            expected
-                            "route follows execution and credential across eviction"
-
-                        let! accepted = incoming.AcceptWebSocketAsync(null)
-                        use reopened = accepted.WebSocket
-                        let! wire = receive reopened token
-                        let metadata = field "client_metadata" wire
-
-                        let route =
-                            metadata["x-codex-turn-state"]
-                            |> Option.ofObj
-                            |> Option.map (fun value -> value.GetValue<string>())
-
-                        Expect.equal route expected "request metadata uses the same route as the handshake"
-                        Expect.isNull wire["previous_response_id"] "new socket has no continuation baseline"
-                        do! send reopened (response "resp_new" []) token
-                    }
-
-                do! invoke pool config "first" "call" (authorization "a") (request []) token
-                do! invoke pool config "other" "call" (authorization "a") (request []) token
-                do! invoke pool config "first" execution (authorization credential) (request []) token
-                do! server
-        })
 
 let private uncertainResponse () =
     run (fun token ->
@@ -706,9 +605,7 @@ let tests =
                                         use socket = accepted.WebSocket
                                         let! wire = receive socket token
 
-                                        Expect.isNull
-                                            (field "client_metadata" wire).["x-codex-turn-state"]
-                                            "forgotten routes cannot reappear"
+                                        Expect.isNull wire["client_metadata"] "forgotten routes cannot reappear"
 
                                         Expect.isNull
                                             wire["previous_response_id"]
@@ -739,8 +636,6 @@ let tests =
                 testCase "public endpoints can select SSE or reject WebSocket upgrades" publicHttpFallback
                 testCase "a later explicit request uses HTTP after an uncertain WebSocket failure" fallbackAfterFailure
                 testCase "Session HTTP fallback survives idle cache eviction" fallbackAfterEviction
-                testCase "WebSocket routing metadata does not cross executions" routingMetadata
-                testCase "routing survives socket eviction within its execution and credential" routingAfterEviction
                 testCase "uncertain or partially streamed requests are never silently resent" uncertainResponse
                 testCase "idle sockets are bounded and eviction discards continuation" eviction
                 testCase "incremental requests require matching properties and the complete confirmed prefix"
@@ -908,14 +803,14 @@ let tests =
                                     upgrade.Response.StatusCode <- 426
                                     upgrade.Response.Close()
 
-                                    for index in 0..2 do
+                                    for _ in 0..2 do
                                         let! incoming = listener.GetContextAsync().WaitAsync token
                                         Expect.isFalse incoming.Request.IsWebSocketRequest "fallback remains HTTP"
 
                                         Expect.equal
                                             (incoming.Request.Headers["x-codex-turn-state"] |> Option.ofObj)
-                                            (if index = 1 then Some "route" else None)
-                                            "routing belongs to one model call"
+                                            None
+                                            "private routing headers are never replayed"
 
                                         incoming.Response.Headers.Add("x-codex-turn-state", "route")
                                         incoming.Response.ContentType <- "text/event-stream"

@@ -31,9 +31,53 @@ The client shows credential or endpoint failures as problems.
 An existing Session keeps its saved model selection.
 To test the new default, use `/clear` to start a new conversation.
 
-For GPT-6 models through a ChatGPT subscription, use `openai-chatgpt` and the selected Codex authentication file.
+For ChatGPT subscription access, follow [Use a ChatGPT plan](#use-a-chatgpt-plan).
 Other providers and credential fields are listed in [model configuration](layout-and-config.md#model-providers).
 Keep raw keys out of configuration and version control.
+
+## Use a ChatGPT plan
+
+Stop the backend before changing registrations or signing out.
+Run these commands from the repository root:
+
+```sh
+dotnet run --project src/Galatea.App -- auth login
+dotnet run --project src/Galatea.App --no-build -- auth models
+```
+
+The login command opens **Continue with ChatGPT** in your browser.
+If browser launch fails, open the displayed local URL on the same computer.
+The callback listens only on `127.0.0.1` and expires after five minutes.
+The model command lists model identifiers and display names for the selected account.
+It does not perform paid inference.
+
+Set the model section in your application configuration:
+
+```json
+{"model":{"kind":"openai-chatgpt","model":"your-model-id"}}
+```
+
+Replace `your-model-id` with an identifier from `auth models`.
+Restart Galatea after saving the configuration.
+Eligible requests use your ChatGPT plan and its applicable limits.
+[ChatGPT usage settings](https://chatgpt.com/settings/usage) shows plan usage and app-specific limits.
+
+Use `auth status` to inspect the selected account and plan permission.
+If plan permission is disabled, run `auth consent` to request it explicitly.
+Use `auth logout` to revoke the selected renewable session and clear its local tokens.
+If revocation cannot be confirmed, disconnect Galatea in ChatGPT Settings.
+An interrupted refresh can require `auth login` to recover.
+
+Each authentication command accepts an optional absolute registration-file path.
+For another account or workspace, run `auth login /absolute/path/account.json`.
+Set `model.auth_file` to that path to select the registration for inference.
+Without a path, commands select the configured subscription file or the documented default.
+Keep registration files private; never place them in a repository.
+
+For migration, remove the old private `base_url` and Codex `auth_file` settings.
+Then complete `auth login` to create a Galatea registration.
+Galatea does not use, refresh, or import Codex credentials.
+The legacy `openai-chatgpt-lite` name selects the same official subscription adapter.
 
 ## Give the agent local file access
 

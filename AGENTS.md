@@ -169,7 +169,8 @@ rerun those tests outside that sandbox.
 ## Secrets and configuration
 
 API keys come only from environment variables named by `key_env`.
-`openai-chatgpt` and `openai-chatgpt-lite` use the selected Codex `auth.json`.
+`openai-chatgpt` and its legacy alias use Galatea-owned Sign in with ChatGPT registrations.
+Never reuse or refresh Codex credentials for this provider.
 See [Layout and configuration](docs/layout-and-config.md#model-providers).
 
 Configuration and data locations follow [Layout and configuration](docs/layout-and-config.md).

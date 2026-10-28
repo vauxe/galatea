@@ -225,18 +225,22 @@ User-level `~/.galatea` also contains the runtime state listed above.
 | `openai-responses` | `key_env` | `https://api.openai.com/v1` |
 | `openai-chat` | `key_env` | `https://api.openai.com/v1` |
 | `anthropic` | `key_env` | `https://api.anthropic.com/v1` |
-| `openai-chatgpt` | `auth_file` | `https://chatgpt.com/backend-api/codex` |
+| `openai-chatgpt` | `auth_file` | `https://api.openai.com/v1` |
 
-The subscription adapter targets GPT-6 models and always uses Responses Lite.
+The subscription adapter uses the official Sign in with ChatGPT flow.
+Use `galatea auth models` to list models available to the selected account.
 The legacy name `openai-chatgpt-lite` is accepted as an alias for `openai-chatgpt`.
 Settings output uses the canonical name `openai-chatgpt`.
 
 API keys come only from the named environment variable.
-Subscription adapters use an absolute `auth_file`, defaulting to the selected Codex `auth.json` under `$CODEX_HOME` or `$HOME/.codex`.
+Subscription adapters use an absolute `auth_file`, defaulting to `chatgpt/default.json` under the selected application directory.
+Each file holds one Galatea registration; Codex authentication files are rejected.
+The stable host identifier lives separately at `chatgpt/host-id` under that directory.
 At activation, subscription adapters bind the credential's principal.
 To change accounts, restart Galatea.
 Configuration never contains raw credentials.
-`base_url` overrides an HTTP(S) endpoint without embedded credentials, a query, or a fragment.
+For API-key providers, `base_url` overrides an HTTP(S) endpoint without embedded credentials, a query, or a fragment.
+`openai-chatgpt` requires `https://api.openai.com/v1`.
 
 App rejects unknown `kind` values.
 Every real provider requires `model.model`.
@@ -259,7 +263,7 @@ Observed usage above the reservation still counts against the root budget.
 
 | field | meaning |
 |---|---|
-| `websockets` | Responses providers default to `true`. Set `false` for an HTTP-only endpoint. Other dialects reject this field. |
+| `websockets` | API-key Responses defaults to `true`; ChatGPT plan requests default to `false`. Other dialects reject this field. |
 | `legacy_chat` | Chat Completions defaults to `false`. Set `true` for endpoints requiring `system` and `max_tokens`. Other dialects reject this field. |
 | `adaptive_thinking` | Messages defaults to `false`, which omits `thinking`. Set `true` only for models supporting adaptive thinking. Other dialects reject this field. |
 | `parallel_tool_calls` | Enable parallel tool generation where supported. |
@@ -275,8 +279,7 @@ Both modes omit empty tool catalogs.
 Chat Completions defaults to conservative capabilities.
 Its reasoning replay requires a field name.
 Messages reasoning replay controls retained thinking, independently of `adaptive_thinking` generation.
-The subscription adapter disables parallel tool calls.
-Other native adapters enable parallel tools by default.
+Responses and Messages enable parallel tools by default.
 Responses and Messages adapters enable strict schemas by default, with reasoning replay restricted to the same model.
 If strict mode preserves the tool's original schema, the adapter can use it.
 
