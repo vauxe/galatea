@@ -84,6 +84,7 @@
     <Compile Include="ClientBottomPaneTests.fs" />
     <Compile Include="ClientControlPanelTests.fs" />
     <Compile Include="ClientBrowserStateTests.fs" />
+    <Compile Include="GlyphAtlasTests.fs" />
     <Compile Include="AvatarTests.fs" />
     <Compile Include="AvatarWorkerTests.fs" />
     <Compile Include="Program.fs" />
@@ -95,7 +96,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Galatea.App\Galatea.App.fsproj" />
-    <ProjectReference Include="..\..\src\Galatea.Runtime\Galatea.Runtime.fsproj" />
     <ProjectReference Include="..\..\src\Galatea.Runtime\Galatea.Runtime.fsproj" />
   </ItemGroup>
 

@@ -1,125 +1,74 @@
 module AvatarGlyphs
 
 open System
-open System.Collections.Generic
 open System.IO
-open System.Numerics
+open System.Text
 open System.Text.Json
-open System.Text.RegularExpressions
+open Galatea.Avatar
+open Galatea.Terminal
 
-// Build-time geometric templates; no installed fonts or runtime font discovery.
-// Chafa-derived templates retain the notices shipped with the avatar assets.
-let generate repo =
-    let source = Path.Combine(repo, "tools", "Avatar")
-    let hex (value: string) = Convert.ToInt32(value, 16)
+let private invalid message = raise (InvalidDataException message)
 
-    let extensions =
-        File.ReadLines(Path.Combine(source, "glyph-extensions.txt"))
-        |> Seq.filter (fun line -> line <> "" && not (line.StartsWith('#')))
-        |> Seq.map hex
-        |> Set.ofSeq
+/// Compile selected 8x16 templates without changing their coverage or repertoire.
+let compile (path: string) =
+    if FileInfo(path).Length > int64 (GlyphAtlas.MaximumBytes * 8) then
+        invalid "Glyph source exceeds 8 MiB."
 
-    let selected cp =
-        extensions.Contains cp
-        || cp = 32
-        || (cp >= 0x2580 && cp <= 0x2590)
-        || (cp >= 0x2594 && cp <= 0x259f)
-        || (cp >= 0x1cd00 && cp <= 0x1cde5)
-        || (cp >= 0x1fb3c && cp <= 0x1fb6f)
-        || List.contains cp [ 0x2500; 0x2502; 0x256d; 0x256e; 0x256f; 0x2570; 0x2571; 0x2572 ]
+    use document = JsonDocument.Parse(File.ReadAllText path)
+    let root = document.RootElement
 
-    let glyphs = SortedDictionary<int, uint64>()
-    glyphs[32] <- 0UL
+    if
+        root.GetProperty("version").GetInt32() <> 2
+        || root.GetProperty("width").GetInt32() <> 8
+        || root.GetProperty("height").GetInt32() <> 16
+    then
+        invalid "Glyph source requires version 2 and an 8x16 grid."
 
-    let mask pixel =
-        seq { 0..63 }
-        |> Seq.fold (fun bits i -> if pixel (i % 8) (i / 8) then bits ||| (1UL <<< i) else bits) 0UL
+    let source = root.GetProperty("source").GetString() |> nonNull
 
-    let blocks = File.ReadAllText(Path.Combine(source, "chafa-symbols-block.h"))
+    if String.IsNullOrWhiteSpace source then
+        invalid "Glyph source requires attribution."
 
-    for entry in
-        Regex.Matches(blocks, @"\b(0x[0-9a-fA-F]+),\s*CHAFA_SYMBOL_OUTLINE_8X8\s*\((.*?)\)", RegexOptions.Singleline) do
-        let cp = hex entry.Groups[1].Value
+    let entries = root.GetProperty("glyphs")
 
-        if selected cp then
-            let outline =
-                Regex.Matches(entry.Groups[2].Value, "\"([^\"]*)\"")
-                |> Seq.map (fun row -> row.Groups[1].Value)
-                |> String.concat ""
+    if entries.GetArrayLength() > (GlyphAtlas.MaximumBytes - 16) / GlyphAtlas.Stride then
+        invalid "Glyph source exceeds the atlas resource budget."
 
-            if outline.Length <> 64 then
-                invalidOp $"Invalid Chafa template: U+{cp:X4}"
-
-            glyphs[cp] <- mask (fun x y -> outline[y * 8 + x] <> ' ')
-
-    for line in File.ReadLines(Path.Combine(source, "octant-mapping.txt")) do
-        let fields = line.Split(';')
-
-        let octants =
-            fields[1].Split('-')[1] |> Seq.map (fun c -> int c - int '1') |> Set.ofSeq
-
-        glyphs[hex fields[0]] <- mask (fun x y -> octants.Contains((y / 2) * 2 + x / 4))
-
-    let corner =
-        [| "        "
-           "        "
-           "        "
-           "     XXX"
-           "    X   "
-           "   X    "
-           "   X    "
-           "   X    " |]
-
-    for cp, flipX, flipY in
-        [ 0x256d, false, false
-          0x256e, true, false
-          0x256f, true, true
-          0x2570, false, true ] do
-        glyphs[cp] <- mask (fun x y -> corner[if flipY then 7 - y else y][if flipX then 7 - x else x] = 'X')
-
-    for name in [ "double-line-templates.json"; "supplemental-geometric-templates.json" ] do
-        use document = JsonDocument.Parse(File.ReadAllText(Path.Combine(source, name)))
-
-        for entry in document.RootElement.EnumerateObject() do
-            let cp = hex entry.Name
-
-            let rows =
-                entry.Value.EnumerateArray()
-                |> Seq.map (fun row -> row.GetString() |> nonNull)
-                |> Seq.toArray
+    let glyphs =
+        entries.EnumerateArray()
+        |> Seq.map (fun entry ->
+            let cp = Convert.ToInt32(entry.GetProperty("codepoint").GetString() |> nonNull, 16)
 
             if
-                rows.Length <> 8
-                || rows
-                   |> Array.exists (fun row -> row.Length <> 8 || row |> Seq.exists (fun c -> c <> ' ' && c <> '#'))
+                not (GlyphAtlas.isIndependentScalar cp)
+                || Rune.GetUnicodeCategory(Rune cp) = Globalization.UnicodeCategory.PrivateUse
+                || TextWidth.measure (Char.ConvertFromUtf32 cp) <> 1
             then
-                invalidOp $"Invalid geometric template: U+{cp:X4}"
+                invalid (sprintf "Glyph U+%04X is not admitted." cp)
 
-            if glyphs.ContainsKey cp then
-                invalidOp $"Duplicate geometric template: U+{cp:X4}"
+            let values = entry.GetProperty("coverage")
 
-            if selected cp then
-                glyphs[cp] <- mask (fun x y -> rows[y][x] = '#')
+            if values.GetArrayLength() <> GlyphAtlas.Samples then
+                invalid "Glyph coverage requires 128 samples."
 
-    let expected = seq { 0..0x1fbff } |> Seq.filter selected |> Set.ofSeq
+            let coverage =
+                values.EnumerateArray() |> Seq.map (fun value -> value.GetByte()) |> Seq.toArray
 
-    if Set.ofSeq glyphs.Keys <> expected || glyphs.Count > 512 then
-        invalidOp "Glyph coverage differs from the selected set or exceeds the 512-template GPU limit."
+            if cp <> 32 && Array.forall ((=) 0uy) coverage then
+                invalid "Only the space baseline may have empty coverage."
 
-    use output = new MemoryStream()
-    use writer = new BinaryWriter(output)
+            { GlyphAtlas.Codepoint = cp
+              GlyphAtlas.Imported = cp <> 32
+              GlyphAtlas.Coverage = coverage })
+        |> Seq.toArray
 
-    // Little-endian vec4<u32>: codepoint, low mask, high mask, foreground count.
-    for KeyValue(cp, bits) in glyphs do
-        writer.Write(uint32 cp)
-        writer.Write(uint32 bits)
-        writer.Write(uint32 (bits >>> 32))
-        writer.Write(uint32 (BitOperations.PopCount bits))
+    // Encoding validates ordering, uniqueness, the empty-space baseline, and file size.
+    GlyphAtlas.encode glyphs
 
-    writer.Flush()
-    output.ToArray()
-
+/// Reproduce the runtime atlas from the manually selected source.
 let export repo =
-    let bytes = generate repo
-    File.WriteAllBytes(Path.Combine(repo, "src/Galatea.App/Avatar/Assets/shaders/glyphs.bin"), bytes)
-    printfn "%d geometric glyphs exported" (bytes.Length / 16)
+    let bytes = compile (Path.Combine(repo, "tools/Avatar/curated-font-samples.json"))
+    let directory = Path.Combine(repo, "src/Galatea.App/Avatar/Assets/shaders")
+    Directory.CreateDirectory directory |> ignore
+    File.WriteAllBytes(Path.Combine(directory, "glyphs.bin"), bytes)
+    printfn "Coverage atlas exported (%d bytes)" bytes.Length

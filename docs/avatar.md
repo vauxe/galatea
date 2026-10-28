@@ -17,6 +17,7 @@ Linux also requires a C++17 compiler for WSL adapter discovery.
 The build verifies the pinned Linux x64 archive hash before extraction.
 For another host, set `GALATEA_WGPU_SHA256` to a reviewed official archive hash.
 Downloads, extracted dependencies, and binaries stay under `artifacts/avatar-native/`.
+This directory is ignored by Git; the build recreates it from the declared dependencies.
 The build installs no system components.
 
 2. Build App after building the native renderer:
@@ -117,6 +118,9 @@ Render duration includes communication with the renderer process; the first fram
 Set `GALATEA_FRAME_METRICS` to an output file before launch to record frame timing on exit.
 The recorder retains the last 4096 observations of newly selected avatar frames that produce terminal output.
 Its timestamps end at write completion, not physical presentation.
+It reports median, P95, P99, and maximum durations, including intervals between completed writes.
+`writtenFramesPerSecond` counts distinct avatar writes across the entire observation interval, including pauses and hidden periods.
+Input timing starts when a render-input snapshot is published, rather than at the physical input event.
 
 Mouth animation follows provisional assistant text in the selected conversation.
 Reasoning and tool output do not trigger it.
@@ -243,24 +247,94 @@ Animation adds no rotations specific to fingers or hair; these bones retain mode
 Portrait framing targets the rest-position head bone, or estimates a target from mesh bounds when that bone is absent.
 Material names do not classify body parts or change outlines, lighting, or framing.
 
-The `avatar-glyphs` build target reproduces the committed glyph table from retained source and geometric templates:
+The `avatar-glyphs` build target reproduces the default 8×16 coverage atlas from `tools/Avatar/curated-font-samples.json`:
 
 ```sh
 dotnet run --project tools/Build -- --target avatar-glyphs
 ```
 
-Chafa-derived templates retain their LGPL notices; the application does not load Chafa or GLib.
+The default contains 802 manually selected Fairfax HD characters and an empty U+0020 baseline.
+The source snapshot preserves all selected coverage values, font attribution, and the font hash.
+The renderer samples eight columns and sixteen rows per cell, with a physical cell ratio of 1:2.
+The matching grid therefore uses square samples.
+Reproduction requires no installed font, image corpus, Python, or C compiler.
+Fairfax HD notices ship in `avatar/licenses/Fairfax-HD-OFL.txt`.
+The reference font does not establish agreement with terminal font fallback or built-in glyph drawing.
+
+The committed source is the sole repertoire definition; generation does not discover or add characters.
+Its selected characters were manually checked in the user's terminal configuration.
+Scalar and width validation cannot detect missing glyphs in another terminal or font configuration.
+
 The native renderer uses pinned wgpu-native and retained DirectX declaration headers.
 Their notices are shipped with the avatar assets.
 
-Both avatar targets run inside the existing F# build tool and require no Python installation.
+The avatar build targets run inside the existing F# build tool.
 The `avatar-native` target uses a committed or explicitly supplied archive hash.
-CI reproduces the glyph table and builds the Linux x64 bridge separately from managed checks.
-After building the bridge and Debug App, run the optional hardware checks:
+CI reproduces the atlas, then builds the Linux x64 bridge separately from managed checks.
+`Galatea.Build.Tests` references the Build project to verify source admission and atlas reproduction.
+`Galatea.App.Tests` verifies the runtime format and frame admission.
+Optional hardware regression checks live under `tests/Avatar`.
+After building the bridge and Debug App, run the renderer checks:
 
 ```sh
-dotnet fsi tools/Avatar/check-renderer.fsx
+dotnet fsi tests/Avatar/check-renderer.fsx
 ```
 
 These checks use synthetic geometry to verify sidedness, transparency, lighting, picking, shadows, and frame-budget rejection.
 [Implementation status](status.md#terminal-rendering-and-performance) records platform qualification and remaining limits.
+
+## Character fitting
+
+The atlas describes foreground coverage within one terminal cell.
+The renderer predicts each sample as `coverage * foreground + (1 - coverage) * background`.
+Colors use the resolved RGB24 domain consistently for fitting, quantization, and error measurement.
+The default templates were sampled from Fairfax HD in a 64×128 cell at a 128-pixel font size.
+FreeType rendered unhinted grayscale with baseline 96; area averaging produced 8×16 coverage.
+Runtime rendering requires no font scanning or calibration.
+
+The GPU searches every template in the curated atlas directly.
+Equal fitting scores select the lowest atlas index; no runtime deduplication table is required.
+Equal horizontal coverage runs merge vertically into rectangles before upload.
+Integral-image sums evaluate these rectangles exactly; coverage samples and the fitting objective remain unchanged.
+Binary templates use exact integer region statistics.
+Other templates use bounded two-color least squares, including all four color-domain boundaries.
+Candidate colors are rounded to RGB24 before ranking.
+Floating-point score evaluation can affect near ties.
+The optional oracle compares these results with an independent integer-color search.
+
+Temporal selection compares reconstructed samples, including foreground and background colors.
+Small source changes permit bounded reuse of the previous output or a fresh fit of its character.
+Large source changes remove that allowance; scene resets discard history.
+This decision does not depend only on character identity.
+
+`glyphs.bin` uses little-endian words and a versioned header.
+The header contains magic `0x414C5447`, version `2`, record count, and record stride `144`.
+Each record contains a Unicode scalar, origin (`0` geometric, `1` imported), width `8`, and height `16`.
+Its remaining 128 bytes contain row-major coverage.
+Both managed and native readers reject other atlas versions and grid dimensions.
+Records have strictly increasing codepoints; the first record is an empty U+0020 template.
+The one-MiB file budget bounds allocation and search work; GPU buffer limits also apply.
+
+Managed admission rejects control, format, combining, unassigned, and non-single-column characters.
+Width checks use the same rule as terminal layout.
+Frame decoding accepts only codepoints from the admitted atlas.
+An invalid atlas disables the avatar through the normal renderer failure path.
+
+To update the repertoire, edit `tools/Avatar/curated-font-samples.json`, then run `avatar-glyphs` and rebuild App.
+Restart clients that loaded an earlier atlas.
+The source requires version `2`, width `8`, height `16`, nonempty source attribution, and a `glyphs` array.
+Each glyph supplies a hexadecimal `codepoint` and exactly 128 integer coverage values between 0 and 255.
+Records must be ordered and unique, starting with an all-zero U+0020 baseline.
+Other records must contain nonzero coverage and pass scalar, width, and private-use checks.
+Generation fails on invalid input; it does not resample or filter the selected templates.
+Keep font attribution and license notices with derived coverage data.
+
+For hardware fitting checks, configure the native build with `-DGALATEA_AVATAR_CHECKS=ON` and build the `check-glyphs` target.
+Run that executable with the shader directory and an optional GPU selector:
+
+```sh
+artifacts/avatar-native/wgpu-build/check-glyphs src/Galatea.App/Avatar/Assets/shaders
+```
+
+The check exercises every template against synthetic samples, including saturated, flat, low-contrast, diagonal, and random colors.
+It uses the production loader and shader, with an independent CPU oracle for quantized color fitting.

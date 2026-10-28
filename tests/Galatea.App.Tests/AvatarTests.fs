@@ -763,13 +763,35 @@ let tests =
                             metrics.Select { frame with Sequence = 2L }
                             metrics.Clear()
                             metrics.Observe timing
+                            metrics.Select { frame with Sequence = 3L }
+                            metrics.Observe { timing with OutputCharacters = 0 }
+
+                            metrics.Observe
+                                { timing with
+                                    WrittenAt = now + Stopwatch.Frequency / 10L }
 
                         use document = JsonDocument.Parse(File.ReadAllText path)
 
                         Expect.equal
                             (document.RootElement.GetProperty("completedFrames").GetInt32())
-                            1
-                            "only newly written visible frames counted")
+                            2
+                            "only newly written visible frames counted"
+
+                        Expect.equal
+                            (document.RootElement.GetProperty("writtenFramesPerSecond").GetDouble())
+                            10.
+                            "frame rate measures distinct completed writes"
+
+                        let interval =
+                            document.RootElement.GetProperty("metrics").EnumerateArray()
+                            |> Seq.find (fun metric -> metric.GetProperty("name").GetString() = "writtenFrameInterval")
+
+                        Expect.equal (interval.GetProperty("samples").GetInt32()) 1 "the first frame has no interval"
+
+                        Expect.equal
+                            (interval.GetProperty("p99Ms").GetDouble())
+                            100.
+                            "write interval uses monotonic time")
                 testCase "cancellation during layout does not turn focus notification into failure"
                 <| fun () ->
                     temporary (fun root ->

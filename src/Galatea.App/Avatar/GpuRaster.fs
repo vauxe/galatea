@@ -143,6 +143,7 @@ module GpuRaster =
         |> Option.defaultValue "Unknown GPU error."
 
     let private create (model: Model) selection =
+        GlyphCatalog.validate ()
         NativeLibraries.initialize ()
         let error = StringBuilder(4096)
 
@@ -408,7 +409,7 @@ module GpuRaster =
                     invalidArg "columns" "Terminal grids require positive dimensions and at most 262144 cells."
 
                 token.ThrowIfCancellationRequested()
-                let parameters = prepare state pose (columns * 8) (rows * 8) 0.5f
+                let parameters = prepare state pose (columns * 8) (rows * 16) 1.f
                 let frame = new CellFrame(columns, rows)
 
                 try
