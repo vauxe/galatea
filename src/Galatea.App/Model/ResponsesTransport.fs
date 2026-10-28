@@ -16,27 +16,6 @@ open Galatea.Core
 module internal ResponsesTransport =
     type Continuation = string * JsonNode list
 
-    let rec private headerValue (value: JsonElement) =
-        match value.ValueKind with
-        | JsonValueKind.String -> Some(value.GetString() |> nonNull)
-        | JsonValueKind.Array -> value.EnumerateArray() |> Seq.tryHead |> Option.bind headerValue
-        | _ -> None
-
-    let private turnHeader (headers: JsonElement) =
-        if headers.ValueKind = JsonValueKind.Object then
-            headers.EnumerateObject()
-            |> Seq.tryFind (fun entry -> entry.Name.Equals("x-codex-turn-state", StringComparison.OrdinalIgnoreCase))
-            |> Option.bind (fun entry -> headerValue entry.Value)
-        else
-            None
-
-    let private metadata session =
-        let value = JsonObject()
-        let id = SessionId.toText session
-        value["session_id"] <- ProviderJson.text id
-        value["thread_id"] <- ProviderJson.text id
-        value
-
     let private properties (request: JsonObject) =
         let value = JsonObject()
 
@@ -70,21 +49,9 @@ module internal ResponsesTransport =
         else
             None
 
-    // Routing belongs to an execution, not to the socket that first received it.
-    type private TurnState() =
-        let gate = obj ()
-        let mutable value: string option = None
-        member _.Value = lock gate (fun () -> value)
-
-        member _.Remember token =
-            lock gate (fun () ->
-                if value.IsNone then
-                    value <- Some token)
-
     type private SessionState =
         { headers: (string * string) list
-          mutable httpOnly: bool
-          mutable turn: (string * TurnState) option }
+          mutable httpOnly: bool }
 
     /// A leased connection has one reader and one writer. A completed response is its only continuation baseline.
     type private Session() =
@@ -107,10 +74,8 @@ module internal ResponsesTransport =
         member _.Read
             (
                 configuration: ProviderConfiguration,
-                session,
                 authorization: ProviderHttp.RequestAuthorization,
                 state: SessionState,
-                turnState: TurnState,
                 body: string,
                 onData: string -> bool,
                 completed: unit -> Continuation option,
@@ -118,7 +83,6 @@ module internal ResponsesTransport =
             ) =
             task {
                 cancellation.ThrowIfCancellationRequested()
-                let subscription = ProviderKind.isCodex configuration.kind
 
                 lock gate (fun () ->
                     ObjectDisposedException.ThrowIf(disposed, typeof<Session>)
@@ -130,25 +94,7 @@ module internal ResponsesTransport =
                     if not configuration.capabilities.websockets then
                         reset ())
 
-                let receiveHeaders (values: seq<KeyValuePair<string, IEnumerable<string>>>) =
-                    if subscription then
-                        values
-                        |> Seq.tryFind (fun pair ->
-                            pair.Key.Equals("x-codex-turn-state", StringComparison.OrdinalIgnoreCase))
-                        |> Option.bind (fun pair -> pair.Value |> Seq.tryHead)
-                        |> Option.iter turnState.Remember
-
-                let routedAuthorization () =
-                    match turnState.Value with
-                    | Some value ->
-                        { authorization with
-                            headers = ("x-codex-turn-state", value) :: authorization.headers }
-                    | None -> authorization
-
                 let full = (JsonNode.Parse(body) |> nonNull).AsObject()
-
-                if subscription then
-                    full["client_metadata"] <- metadata session
 
                 let attempt canRecover =
                     task {
@@ -164,14 +110,8 @@ module internal ResponsesTransport =
                                         let value = new ClientWebSocket()
                                         value.Options.CollectHttpResponseDetails <- true
 
-                                        for name, valueText in (routedAuthorization ()).headers do
+                                        for name, valueText in authorization.headers do
                                             value.Options.SetRequestHeader(name, valueText)
-
-                                        if subscription then
-                                            value.Options.SetRequestHeader(
-                                                "OpenAI-Beta",
-                                                "responses_websockets=2026-02-06"
-                                            )
 
                                         socket <- Some value
                                         value)
@@ -182,13 +122,11 @@ module internal ResponsesTransport =
 
                                 try
                                     do! current.ConnectAsync(builder.Uri, ProviderHttp.http, cancellation)
-                                    current.HttpResponseHeaders |> Option.ofObj |> Option.iter receiveHeaders
                                 with :? WebSocketException as failure ->
                                     if
                                         current.HttpStatusCode = HttpStatusCode.UpgradeRequired
-                                        || (not subscription
-                                            && (current.HttpStatusCode = HttpStatusCode.NotFound
-                                                || current.HttpStatusCode = HttpStatusCode.MethodNotAllowed))
+                                        || current.HttpStatusCode = HttpStatusCode.NotFound
+                                        || current.HttpStatusCode = HttpStatusCode.MethodNotAllowed
                                     then
                                         lock gate reset
                                         state.httpOnly <- true
@@ -206,13 +144,11 @@ module internal ResponsesTransport =
 
                         if state.httpOnly || not configuration.capabilities.websockets then
                             do!
-                                ProviderHttp.readSseWithHeaders
+                                ProviderHttp.readSse
                                     configuration.maxResponseBytes
                                     (configuration.baseUrl.TrimEnd('/') + "/responses")
-                                    (routedAuthorization ())
+                                    authorization
                                     (full.ToJsonString())
-                                    subscription
-                                    (fun response -> receiveHeaders response.Headers)
                                     onData
                                     cancellation
 
@@ -222,18 +158,7 @@ module internal ResponsesTransport =
                             let request = properties full
                             request["type"] <- ProviderJson.text "response.create"
 
-                            if subscription then
-                                let clientMetadata = metadata session
-                                request["client_metadata"] <- clientMetadata
-
-                                clientMetadata["ws_request_header_x_openai_internal_codex_responses_lite"] <-
-                                    ProviderJson.text "true"
-
-                                turnState.Value
-                                |> Option.iter (fun value ->
-                                    clientMetadata["x-codex-turn-state"] <- ProviderJson.text value)
-                            else
-                                request.Remove "stream" |> ignore
+                            request.Remove "stream" |> ignore
 
                             match
                                 previous
@@ -282,11 +207,6 @@ module internal ResponsesTransport =
                                     let value = ProviderJson.parse payload
                                     let kind = JsonValue.optionalString value "type" |> Option.defaultValue ""
 
-                                    if subscription && kind = "response.metadata" then
-                                        JsonValue.field value "headers"
-                                        |> Option.bind turnHeader
-                                        |> Option.iter turnState.Remember
-
                                     let code =
                                         JsonValue.field value "error"
                                         |> Option.bind (fun error -> JsonValue.optionalString error "code")
@@ -305,9 +225,14 @@ module internal ResponsesTransport =
                                         && kind = "error"
                                         && ProviderHttp.responseStatus value = Some 401L
                                     then
+                                        if ProviderKind.isSubscription configuration.kind then
+                                            ProviderHttp.checkResponseError value
+
                                         raise (
-                                            ProviderHttp.ProviderUnauthorized
-                                                "Responses rejected the request credential."
+                                            ProviderHttp.ProviderUnauthorized(
+                                                "Responses rejected the request credential: "
+                                                + UnicodeText.prefixScalars 250 payload
+                                            )
                                         )
                                     else
                                         outputObserved <-
@@ -386,7 +311,7 @@ module internal ResponsesTransport =
             (
                 configuration: ProviderConfiguration,
                 session,
-                execution,
+                _execution,
                 authorization: ProviderHttp.RequestAuthorization,
                 body,
                 onData,
@@ -403,7 +328,7 @@ module internal ResponsesTransport =
                     configuration.keyEnvironment,
                     session
 
-                let connection, state, turnState =
+                let connection, state =
                     lock gate (fun () ->
                         ObjectDisposedException.ThrowIf(disposed, typeof<Pool>)
 
@@ -413,21 +338,12 @@ module internal ResponsesTransport =
                             | _ ->
                                 let state =
                                     { headers = authorization.headers
-                                      httpOnly = false
-                                      turn = None }
+                                      httpOnly = false }
 
                                 if maximumIdle > 0 then
                                     states[key] <- state
 
                                 state
-
-                        let turnState =
-                            match state.turn with
-                            | Some(owner, route) when owner = execution -> route
-                            | _ ->
-                                let route = TurnState()
-                                state.turn <- Some(execution, route)
-                                route
 
                         let selected = idle |> Seq.tryFind (fun (owner, _) -> owner = key)
 
@@ -439,21 +355,10 @@ module internal ResponsesTransport =
                             | None -> new Session()
 
                         active.Add value |> ignore
-                        value, state, turnState)
+                        value, state)
 
                 try
-                    do!
-                        connection.Read(
-                            configuration,
-                            session,
-                            authorization,
-                            state,
-                            turnState,
-                            body,
-                            onData,
-                            completed,
-                            cancellation
-                        )
+                    do! connection.Read(configuration, authorization, state, body, onData, completed, cancellation)
                 finally
                     lock gate (fun () ->
                         active.Remove connection |> ignore

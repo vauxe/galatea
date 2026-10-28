@@ -33,13 +33,15 @@ See [layout and configuration](layout-and-config.md) for supported settings and 
 
 See [provider contracts](providers.md) and the [tool interface](tool-interface.md) for supported behavior.
 
-- Live-provider acceptance remains unqualified, including the subscription Responses Lite endpoint.
+- Live-provider acceptance remains unqualified, including SIWC browser login, account eligibility, and subscription inference.
   Protocol fixtures do not establish backend acceptance or complete API feature parity.
 - Messages server-tool continuation through `pause_turn` is unsupported and fails explicitly.
   Optional server tools, Responses multiplexing, and `generate=false` prewarming remain unimplemented.
 - Built-in tools validate arguments beside their declared JSON schema; the schema does not express per-operation fields.
-- The selected Codex `auth.json` requires a single writer.
-  Concurrent Codex CLI refresh makes Galatea fail closed with a `codex login` instruction.
+- SIWC account selection, consent, model discovery, and sign-out use CLI commands and explicit registration files.
+  Integrated TUI account controls and automatic model pickers remain unimplemented.
+- SIWC credential transfer to self-hosted VMs has no dedicated import command.
+  Browser sign-in requires a callback reachable on the browser's own computer.
 
 ## Client architecture
 
@@ -98,6 +100,7 @@ Linux PTY checks exercise the real client with fixtures; they do not establish h
 | boundary | current qualification |
 |---|---|
 | Process and full-suite checks | Linux fixtures. Windows and macOS require execution on their own platforms. |
+| SIWC credential permissions | Unix exercised. Windows ACL creation and rejection tests require Windows execution. |
 | Discovery permissions | Linux tested; Windows and macOS paths need platform acceptance. |
 | Terminal output cancellation | Unix exercised; Windows synchronous I/O cancellation remains unqualified. |
 | Native avatar | Local NVIDIA RTX 4090 through WSL/D3D12. Windows and macOS execution remain unqualified. |

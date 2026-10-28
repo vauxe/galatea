@@ -58,8 +58,7 @@
           "Markdig": "[1.4.0, )",
           "StbImageSharp": "[2.30.16, )",
           "Wcwidth": "[4.0.1, )",
-          "YamlDotNet": "[18.1.0, )",
-          "ZstdSharp.Port": "[0.8.8, )"
+          "YamlDotNet": "[18.1.0, )"
         }
       },
       "galatea.runtime": {
@@ -129,12 +128,6 @@
         "requested": "[18.1.0, )",
         "resolved": "18.1.0",
         "contentHash": "5K+9KFg2TdTl7VXv88Qzi/0lqK6JFoNP3lRuImPYGRV7K/QYklDyTrj4+A+KAki1JsQi6qKY+hDyY7d6WRqjrw=="
-      },
-      "ZstdSharp.Port": {
-        "type": "CentralTransitive",
-        "requested": "[0.8.8, )",
-        "resolved": "0.8.8",
-        "contentHash": "UIDFkA5DC3en3tOJ3Mof11yBx9kUQLsaeo/oFdvN6Bbkr9E9+VCqfIadHci8cu+I51K2Sl7XYWVl2R/mA75NBQ=="
       }
     }
   }

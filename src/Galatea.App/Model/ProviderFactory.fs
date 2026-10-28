@@ -14,17 +14,10 @@ module internal ProviderFactory =
         sourceFor
         (configuration: ProviderConfiguration)
         : SessionId -> ProviderHttp.RequestAuthorizer =
-        if ProviderKind.isCodex configuration.kind then
-            let source: CodexAuth.Source = sourceFor configuration
+        if ProviderKind.isSubscription configuration.kind then
+            let source: ChatGptAuth.Source = sourceFor configuration
 
-            fun session cancellation ->
-                task {
-                    let! authorization = source.authorize (SessionId.toText session) cancellation
-
-                    return
-                        { authorization with
-                            headers = ("x-openai-internal-codex-responses-lite", "true") :: authorization.headers }
-                }
+            fun _ -> source.authorize
         else
             fun _ _ ->
                 task {
@@ -146,6 +139,12 @@ module internal ProviderFactory =
 
                                     // A provider can answer a streaming request with its complete reply.
                                     if isComplete value then
+                                        if ProviderKind.isSubscription configuration.kind then
+                                            raise (
+                                                JsonValue.InvalidJson
+                                                    "ChatGPT plan requests require a response.completed stream event."
+                                            )
+
                                         let usage =
                                             match configuration.kind with
                                             | ProviderKind.Anthropic -> MessagesCodec.usage value
@@ -157,7 +156,7 @@ module internal ProviderFactory =
                                         complete <- Some response
 
                                         if responses then
-                                            completeContinuation <- ResponsesCodec.continuation configuration value
+                                            completeContinuation <- ResponsesCodec.continuation value
 
                                         false
                                     else
@@ -184,7 +183,6 @@ module internal ProviderFactory =
                                                 (configuration.baseUrl + endpoint)
                                                 authorization
                                                 body
-                                                false
                                                 onData
                                                 cancellation)
                                     cancellation
@@ -216,7 +214,7 @@ module internal ProviderFactory =
 
     // A host owns this scope so response and compaction adapters share credential
     // rotation without retaining sources beyond that host's lifetime.
-    type Scope(createSource: int -> string -> string -> CodexAuth.Source option, maximumIdleConnections: int) =
+    type Scope(createSource: string -> ChatGptAuth.Source option, maximumIdleConnections: int) =
         let connections = new ResponsesTransport.Pool(maximumIdleConnections)
 
         let comparer =
@@ -225,36 +223,31 @@ module internal ProviderFactory =
             else
                 StringComparer.Ordinal
 
-        let sources = Dictionary<string, CodexAuth.Source>(comparer)
+        let sources = Dictionary<string, ChatGptAuth.Source>(comparer)
 
         let sourceFor configuration =
             let path =
                 configuration.authFile
-                |> Option.defaultWith CodexAuth.defaultAuthPath
+                |> Option.defaultWith ChatGptCredentials.defaultAuthPath
                 |> Path.GetFullPath
-
-            let path =
-                match File.ResolveLinkTarget(path, true) with
-                | null -> path
-                | target -> target.FullName
 
             lock sources (fun () ->
                 match sources.TryGetValue path with
                 | true, source -> source
                 | _ ->
                     let source =
-                        createSource configuration.maxResponseBytes path "galatea"
+                        createSource path
                         |> Option.defaultWith (fun () ->
-                            invalidOp "The selected Codex authentication file is unavailable.")
+                            invalidOp "The selected ChatGPT registration is unavailable. Run galatea auth login.")
 
                     sources.Add(path, source)
                     source)
 
-        new() = new Scope(CodexAuth.createSource, ExecutionLimits.defaults.maxProviderTurns)
+        new() = new Scope(ChatGptAuth.createSource, ExecutionLimits.defaults.maxProviderTurns)
 
         new(createSource) = new Scope(createSource, ExecutionLimits.defaults.maxProviderTurns)
 
-        new(maximumIdleConnections: int) = new Scope(CodexAuth.createSource, maximumIdleConnections)
+        new(maximumIdleConnections: int) = new Scope(ChatGptAuth.createSource, maximumIdleConnections)
 
         member _.ForgetSession session = connections.ForgetSession session
 
@@ -278,7 +271,7 @@ module internal ProviderFactory =
             member _.Dispose() = (connections :> IDisposable).Dispose()
 
     let create limits resolve configuration =
-        (new Scope(CodexAuth.createSource, 0)).Create limits resolve configuration
+        (new Scope(ChatGptAuth.createSource, 0)).Create limits resolve configuration
 
     let family limits resolve configuration =
-        (new Scope(CodexAuth.createSource, 0)).Family limits resolve configuration
+        (new Scope(ChatGptAuth.createSource, 0)).Family limits resolve configuration

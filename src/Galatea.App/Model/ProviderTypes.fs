@@ -33,7 +33,7 @@ module internal ProviderKind =
         with :? InvalidOperationException ->
             Error "Unknown model dialect."
 
-    let isCodex =
+    let isSubscription =
         function
         | ProviderKind.ChatGpt -> true
         | ProviderKind.Stub
@@ -51,20 +51,20 @@ module internal ProviderKind =
 
     let defaultBaseUrl =
         function
-        | ProviderKind.ChatGpt -> "https://chatgpt.com/backend-api/codex"
         | ProviderKind.Anthropic -> "https://api.anthropic.com/v1"
         | ProviderKind.Stub
         | ProviderKind.Responses
+        | ProviderKind.ChatGpt
         | ProviderKind.Chat -> "https://api.openai.com/v1"
 
     let defaultCapabilities kind =
         let chat = kind = ProviderKind.Chat
         let reasoning = not chat && kind <> ProviderKind.Stub
 
-        { websockets = kind = ProviderKind.Responses || isCodex kind
+        { websockets = kind = ProviderKind.Responses
           legacyChat = false
           adaptiveThinking = false
-          parallelTools = not chat && not (isCodex kind)
+          parallelTools = not chat
           strictSchema = not chat
           reasoningReplay =
             if reasoning then

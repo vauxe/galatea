@@ -35,7 +35,7 @@ let private json value =
 
 let private configuration kind =
     let source =
-        if kind |> ProviderKind.parse |> ok |> ProviderKind.isCodex then
+        if kind |> ProviderKind.parse |> ok |> ProviderKind.isSubscription then
             JsonSerializer.Serialize
                 {| model =
                     {| kind = kind
@@ -229,29 +229,25 @@ let private serve status (headers: (string * string) list) contentType responseB
     let sent = server.GetAwaiter().GetResult()
     value, sent
 
-let private codexAuth =
-    let claims =
-        "{\"https://api.openai.com/auth\":{\"chatgpt_user_id\":\"fixture-user\",\"chatgpt_plan_type\":\"plus\"}}"
+let private chatGptRegistration: ChatGptOAuth.Registration =
+    { clientId = "oaiapp_fixture"
+      subject = "fixture-user"
+      email = None
+      tokens =
+        Some
+            { accessToken = "fixture-access"
+              refreshToken = Some "fixture-refresh"
+              idToken = "fixture-id"
+              expiresAt = DateTimeOffset.UtcNow.AddHours 1.
+              scopes = [ ChatGptOAuth.permission ] } }
 
-    let token =
-        "header."
-        + Convert.ToBase64String(Encoding.UTF8.GetBytes claims).TrimEnd('=').Replace('+', '-').Replace('/', '_')
-        + ".signature"
+let private serveSubscription status (headers: (string * string) list) responseBody action =
+    let authDirectory =
+        Path.Combine(Path.GetTempPath(), "galatea-auth-" + Guid.NewGuid().ToString("N"))
 
-    JsonSerializer.Serialize
-        {| auth_mode = "chatgpt"
-           last_refresh = DateTimeOffset.UtcNow.ToString("O")
-           tokens =
-            {| id_token = token
-               access_token = "fixture-access"
-               refresh_token = "fixture-refresh"
-               account_id = "fixture-account" |} |}
+    let authPath = Path.Combine(authDirectory, "account.json")
 
-let private serveCodex status (headers: (string * string) list) responseBody action =
-    let authPath =
-        Path.Combine(Path.GetTempPath(), "galatea-auth-" + Guid.NewGuid().ToString("N") + ".json")
-
-    File.WriteAllText(authPath, codexAuth)
+    ChatGptCredentials.write authPath chatGptRegistration
 
     try
         use port = new TcpListener(IPAddress.Loopback, 0)
@@ -266,35 +262,17 @@ let private serveCodex status (headers: (string * string) list) responseBody act
 
         let server =
             task {
-                let! upgrade = listener.GetContextAsync().WaitAsync deadline.Token
-
-                Expect.equal
-                    (upgrade.Request.RawUrl |> Option.ofObj |> Option.defaultValue "")
-                    "/responses"
-                    "Codex WebSocket endpoint"
-
-                upgrade.Response.StatusCode <- 426
-                upgrade.Response.Close()
                 let! incoming = listener.GetContextAsync().WaitAsync deadline.Token
-                Expect.equal incoming.Request.HttpMethod "POST" "Codex fallback request"
+                Expect.equal incoming.Request.HttpMethod "POST" "subscription uses public HTTP"
 
-                let liteHeader = incoming.Request.Headers["x-openai-internal-codex-responses-lite"]
+                Expect.isNull
+                    incoming.Request.Headers["x-openai-internal-codex-responses-lite"]
+                    "no private Lite header"
 
-                Expect.equal (liteHeader |> Option.ofObj) (Some "true") "Codex subscriptions use Lite"
-
-                Expect.equal
-                    (incoming.Request.Headers["Content-Encoding"] |> Option.ofObj)
-                    (Some "zstd")
-                    "Codex fallback request is compressed"
-
-                use compressed = new MemoryStream()
-                do! incoming.Request.InputStream.CopyToAsync(compressed, deadline.Token)
-                use decompressor = new ZstdSharp.Decompressor()
-
-                let decompressed =
-                    decompressor.Unwrap(ReadOnlySpan<byte>(compressed.ToArray())).ToArray()
-
-                let payload = Encoding.UTF8.GetString decompressed
+                Expect.isNull incoming.Request.Headers["Content-Encoding"] "no private compression"
+                Expect.equal incoming.Request.Headers["Authorization"] "Bearer fixture-access" "own OAuth grant"
+                use reader = new StreamReader(incoming.Request.InputStream)
+                let! payload = reader.ReadToEndAsync(deadline.Token)
                 incoming.Response.StatusCode <- status
 
                 incoming.Response.ContentType <-
@@ -322,11 +300,11 @@ let private serveCodex status (headers: (string * string) list) responseBody act
         let value = action endpoint authPath deadline.Token
         value, server.GetAwaiter().GetResult()
     finally
-        File.Delete authPath
+        Directory.Delete(authDirectory, true)
 
 let private serveAdapter status headers payload (config: ProviderConfiguration) (turn: TurnRequest) observe =
-    if ProviderKind.isCodex config.kind then
-        serveCodex status headers payload (fun endpoint authPath token ->
+    if ProviderKind.isSubscription config.kind then
+        serveSubscription status headers payload (fun endpoint authPath token ->
             let selected =
                 { config with
                     baseUrl = endpoint
@@ -629,33 +607,6 @@ let tests =
                         match outcome with
                         | CallOutcome.Refused _ -> ()
                         | other -> failtestf "Expected refusal, got %A" other
-                testCase "Codex implicit auth mode rejects other selected credentials including Bedrock access keys"
-                <| fun () ->
-                    for credential, value in
-                        [ "personal_access_token", "\"fixture\""
-                          "bedrock_api_key", """{"api_key":"fixture","region":"us-east-1"}"""
-                          "bedrock_access_keys", """{"access_key_id":"fixture","secret_access_key":"fixture"}"""
-                          "OPENAI_API_KEY", "\"fixture\"" ] do
-                        for nullMode in [ false; true ] do
-                            let root = System.Text.Json.Nodes.JsonNode.Parse(codexAuth) |> nonNull
-
-                            if nullMode then
-                                root["auth_mode"] <- null
-                            else
-                                root.AsObject().Remove("auth_mode") |> ignore
-
-                            Expect.isSome
-                                (CodexAuth.parse (root.ToJsonString()))
-                                "legacy ChatGPT credentials remain supported"
-
-                            root[credential] <- System.Text.Json.Nodes.JsonNode.Parse value
-
-                            Expect.isNone
-                                (CodexAuth.parse (root.ToJsonString()))
-                                "another active credential prevents implicit ChatGPT selection"
-
-                            root["auth_mode"] <- ProviderJson.text "chatgpt"
-                            Expect.isSome (CodexAuth.parse (root.ToJsonString())) "explicit mode takes precedence"
                 testCase "Chat accepts nullable tool calls in complete replies and stream deltas"
                 <| fun () ->
                     let config = configuration "openai-chat"
@@ -770,7 +721,7 @@ let tests =
                             "semantic content survives invalid metadata"
 
                         Expect.isNone
-                            (ResponsesCodec.continuation config (json raw))
+                            (ResponsesCodec.continuation (json raw))
                             "invalid IDs cannot establish continuation"
 
                         let following = next input result
@@ -982,16 +933,8 @@ let tests =
                           "openai-responses", ProviderKind.Responses, "responses", "https://api.openai.com/v1", true
                           "openai-chat", ProviderKind.Chat, "chat", "https://api.openai.com/v1", true
                           "anthropic", ProviderKind.Anthropic, "messages", "https://api.anthropic.com/v1", true
-                          "openai-chatgpt",
-                          ProviderKind.ChatGpt,
-                          "responses",
-                          "https://chatgpt.com/backend-api/codex",
-                          false
-                          "openai-chatgpt-lite",
-                          ProviderKind.ChatGpt,
-                          "responses",
-                          "https://chatgpt.com/backend-api/codex",
-                          false ] do
+                          "openai-chatgpt", ProviderKind.ChatGpt, "responses", "https://api.openai.com/v1", false
+                          "openai-chatgpt-lite", ProviderKind.ChatGpt, "responses", "https://api.openai.com/v1", false ] do
                         let source =
                             if apiKey then
                                 JsonSerializer.Serialize
@@ -1027,18 +970,15 @@ let tests =
                         Expect.equal
                             configured.authFile
                             (if name = "openai-chatgpt" || name = "openai-chatgpt-lite" then
-                                 Some(CodexAuth.defaultAuthPath ())
+                                 Some(ChatGptCredentials.defaultAuthPath ())
                              else
                                  None)
-                            (name + " preserves the Codex credential source")
+                            (name + " preserves the ChatGPT credential source")
 
                         let chat = name = "openai-chat"
                         let reasoning = name <> "stub" && not chat
 
-                        Expect.equal
-                            configured.capabilities.parallelTools
-                            (not chat && expectedKind <> ProviderKind.ChatGpt)
-                            (name + " parallel tools")
+                        Expect.equal configured.capabilities.parallelTools (not chat) (name + " parallel tools")
 
                         Expect.equal configured.capabilities.strictSchema (not chat) (name + " strict schema")
 
@@ -1750,9 +1690,10 @@ let tests =
                         Expect.isError (Config.parse source) "unsupported settings fail at configuration boundary"
 
                     for kind in [ "openai-responses"; "openai-chatgpt" ] do
-                        Expect.isTrue
+                        Expect.equal
                             (ProviderKind.defaultCapabilities (ProviderKind.parse kind |> ok)).websockets
-                            "Responses defaults to reusable sockets"
+                            (kind = "openai-responses")
+                            "subscription defaults to HTTP; API Responses uses sockets"
                 testCase "a changed model binding is refused before credential lookup or network access"
                 <| fun () ->
                     let config = configuration "openai-responses"
@@ -1895,7 +1836,7 @@ let tests =
                         Expect.equal call.providerCallId "native-call" "valid tool remains admitted"
                         Expect.stringContains detail "max_model_envelope_bytes" "omission is reported explicitly"
                     | other -> failtestf "Unexpected admissions %A" other
-                testCase "Codex subscriptions use Lite with stable developer input items"
+                testCase "ChatGPT subscriptions use namespaced tools with stable developer input items"
                 <| fun () ->
                     let config = configuration "openai-chatgpt"
 
@@ -1934,7 +1875,12 @@ let tests =
                     Expect.equal (input.[0].GetProperty("role").GetString()) "developer" "tool declaration authority"
                     let declarations = input.[0].GetProperty("tools")
                     Expect.equal (declarations.GetArrayLength()) 1 "one default namespace"
-                    Expect.equal (declarations.[0].GetProperty("type").GetString()) "namespace" "Codex Lite namespace"
+
+                    Expect.equal
+                        (declarations.[0].GetProperty("type").GetString())
+                        "namespace"
+                        "subscription tool namespace"
+
                     Expect.equal (declarations.[0].GetProperty("name").GetString()) "functions" "default namespace"
                     Expect.equal (declarations.[0].GetProperty("tools").GetArrayLength()) 1 "exact offered declarations"
 
@@ -1943,12 +1889,13 @@ let tests =
                         "instructions"
                         "developer instructions"
 
-                    Expect.isFalse (wire.GetProperty("parallel_tool_calls").GetBoolean()) "Lite protocol preference"
+                    Expect.isTrue
+                        (wire.GetProperty("parallel_tool_calls").GetBoolean())
+                        "subscription respects the tool capability"
 
-                    Expect.equal
-                        (wire.GetProperty("reasoning").GetProperty("context").GetString())
-                        "all_turns"
-                        "Lite persisted reasoning"
+                    Expect.isFalse
+                        (wire.GetProperty("reasoning").TryGetProperty("context") |> fst)
+                        "no private Lite reasoning mode"
 
                     let following =
                         render
@@ -1979,7 +1926,104 @@ let tests =
                         first.conversation.Length
                         "no empty prefix items"
 
-                testCase "Codex function namespaces preserve local tool identity and reject foreign namespaces"
+                testCase "HTTP failures preserve structured fields after a long message"
+                <| fun () ->
+                    for status in [ 400; 401; 429; 503 ] do
+                        for code in
+                            [ "subscription_sharing_unsupported_capability"
+                              "subscription_sharing_usage_limit_exceeded" ] do
+                            use response =
+                                new System.Net.Http.HttpResponseMessage(enum<System.Net.HttpStatusCode> status)
+
+                            let requestId = String('r', 100)
+                            response.Headers.Add("x-request-id", requestId)
+
+                            let detail =
+                                "{\"error\":{\"message\":\""
+                                + String('x', 2000)
+                                + "\",\"code\":\""
+                                + code
+                                + "\",\"param\":\"temperature\"}}"
+
+                            let outcome =
+                                ProviderHttp.captureOutcome limits CancellationToken.None (fun () ->
+                                    Task.FromException<TurnResponse>(ProviderHttp.statusFailure response detail))
+                                |> fun pending -> pending.GetAwaiter().GetResult()
+
+                            match outcome with
+                            | CallOutcome.Refused problem ->
+                                let text = Content.preview problem.detail
+                                Expect.stringContains text (sprintf "HTTP %d" status) "status retained"
+                                Expect.stringContains text ("request_id=" + requestId) "request ID retained"
+                                Expect.stringContains text ("code=" + code) "code retained"
+                                Expect.stringContains text "param=temperature" "parameter retained"
+                                Expect.isLessThan text.Length 1025 "bounded diagnostic"
+
+                                if code = "subscription_sharing_usage_limit_exceeded" then
+                                    Expect.stringContains text ChatGptOAuth.usageUrl "usage recovery retained"
+                            | outcome -> failtestf "HTTP failure returned %A" outcome
+
+                testCase "subscription requires completed inference and preserves late usage errors"
+                <| fun () ->
+                    let make () =
+                        ResponsesCodec.Stream(
+                            limits,
+                            configuration "openai-chatgpt",
+                            request "responses",
+                            context ignore ignore
+                        )
+
+                    for event in
+                        [ """{"type":"response.incomplete","response":{"status":"incomplete","output":[]}}"""
+                          """{"type":"response.completed","response":{"status":"failed","output":[]}}""" ] do
+                        let stream = make ()
+                        Expect.throws (fun () -> stream.Receive event |> ignore) "non-completion cannot succeed"
+
+                    let interrupted = make ()
+
+                    interrupted.Receive """{"type":"response.output_text.delta","delta":"provisional"}"""
+                    |> ignore
+
+                    Expect.throws (fun () -> interrupted.Finish() |> ignore) "partial output cannot succeed"
+
+                    for code in
+                        [ "subscription_sharing_usage_limit_exceeded"
+                          "subscription_sharing_user_not_eligible"
+                          "subscription_sharing_usage_unavailable"
+                          "subscription_sharing_unsupported_capability" ] do
+                        let outcome =
+                            ProviderHttp.captureOutcome limits CancellationToken.None (fun () ->
+                                task {
+                                    let stream = make ()
+
+                                    stream.Receive """{"type":"response.output_text.delta","delta":"provisional"}"""
+                                    |> ignore
+
+                                    let failure =
+                                        JsonSerializer.Serialize
+                                            {| ``type`` = "response.failed"
+                                               response =
+                                                {| error =
+                                                    {| code = code
+                                                       param = "model"
+                                                       message = "Request stopped." |} |} |}
+
+                                    stream.Receive failure |> ignore
+                                    return stream.Finish()
+                                })
+                            |> fun pending -> pending.GetAwaiter().GetResult()
+
+                        match outcome with
+                        | CallOutcome.Refused problem ->
+                            let detail = Content.preview problem.detail
+                            Expect.stringContains detail code "machine-readable code retained"
+                            Expect.stringContains detail "param=model" "parameter retained"
+
+                            if code = "subscription_sharing_usage_limit_exceeded" then
+                                Expect.stringContains detail ChatGptOAuth.usageUrl "usage action retained"
+                        | outcome -> failtestf "Late subscription error returned %A" outcome
+
+                testCase "ChatGPT function namespaces preserve local tool identity and reject foreign namespaces"
                 <| fun () ->
                     let config = configuration "openai-chatgpt"
                     let first = request "responses"

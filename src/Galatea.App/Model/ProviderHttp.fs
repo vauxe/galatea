@@ -67,15 +67,40 @@ module ProviderHttp =
         ProviderJson.count root "status"
         |> Option.orElseWith (fun () -> ProviderJson.count root "status_code")
 
+    // Bound fields separately so a long message cannot hide code, parameter, or usage recovery.
+    let private errorDetail error =
+        let fields =
+            [ "code"; "type"; "param" ]
+            |> List.choose (fun name ->
+                JsonValue.optionalString error name
+                |> Option.map (fun value -> name + "=" + UnicodeText.prefixScalars 128 value))
+            |> String.concat " "
+
+        let usage =
+            if JsonValue.optionalString error "code" = Some "subscription_sharing_usage_limit_exceeded" then
+                " Manage usage: https://chatgpt.com/settings/usage."
+            else
+                ""
+
+        let message =
+            JsonValue.optionalString error "message"
+            |> Option.defaultValue "Provider returned an error."
+            |> UnicodeText.prefixScalars 300
+
+        fields + usage + ": " + message
+
     let checkResponseError root =
         errorObject root
         |> Option.iter (fun error ->
-            let detail =
-                JsonValue.optionalString error "message"
-                |> Option.defaultValue "Provider returned an error."
-                |> UnicodeText.prefixScalars 300
+            let detail = errorDetail error
+            let code = JsonValue.optionalString error "code" |> Option.defaultValue ""
 
-            if contextError error then
+            if
+                code.StartsWith("subscription_sharing_", StringComparison.Ordinal)
+                || code.StartsWith("chatpass_v2_", StringComparison.Ordinal)
+            then
+                raise (ProviderHttpRefused detail)
+            elif contextError error then
                 raise (ProviderTooLarge detail)
             elif
                 List.contains
@@ -99,15 +124,6 @@ module ProviderHttp =
             else
                 raise (JsonValue.InvalidJson detail))
 
-    let private isContextFailure details =
-        try
-            use parsed = JsonDocument.Parse(details: string)
-            errorObject parsed.RootElement |> Option.exists contextError
-        with
-        | :? JsonException
-        | :? InvalidOperationException
-        | JsonValue.InvalidJson _ -> false
-
     let captureOutcome
         (limits: ContentLimits)
         (cancellation: Threading.CancellationToken)
@@ -115,7 +131,7 @@ module ProviderHttp =
         : Task<CallOutcome<TurnResponse>> =
         let problem value =
             Problem.create (
-                Content.text limits (UnicodeText.prefixScalars 300 value)
+                Content.text limits (UnicodeText.prefixScalars 1024 value)
                 |> ProviderJson.require
             )
 
@@ -188,11 +204,6 @@ module ProviderHttp =
 
         observation true
 
-    let private compressZstd value =
-        use compressor = new ZstdSharp.Compressor 3
-        // Wrap returns a span into a pooled buffer. Copy it before disposing the compressor.
-        (compressor.Wrap(ReadOnlySpan<byte>(Utf8.encode value))).ToArray()
-
     let private retryDelay (response: HttpResponseMessage) =
         match response.Headers.RetryAfter |> Option.ofObj with
         | Some retry when retry.Delta.HasValue -> max TimeSpan.Zero retry.Delta.Value
@@ -215,17 +226,34 @@ module ProviderHttp =
     let internal statusFailure (response: HttpResponseMessage) details =
         let code = int response.StatusCode
 
-        let message =
-            if String.IsNullOrWhiteSpace details then
-                sprintf "provider HTTP %d" code
-            else
-                let bounded = UnicodeText.prefixScalars 300 details
+        let requestId =
+            [ "x-request-id"; "openai-request-id" ]
+            |> List.tryPick (fun name ->
+                match response.Headers.TryGetValues name with
+                | true, values -> nonNull values |> Seq.tryHead
+                | _ -> None)
+            |> Option.map (fun value -> " request_id=" + UnicodeText.prefixScalars 100 value)
+            |> Option.defaultValue ""
 
-                sprintf "provider HTTP %d: %s" code bounded
+        let fallback () =
+            UnicodeText.prefixScalars 300 details, false
+
+        let detail, tooLarge =
+            try
+                use parsed = JsonDocument.Parse(details: string)
+
+                match errorObject parsed.RootElement with
+                | Some error -> errorDetail error, contextError error
+                | None -> fallback ()
+            with
+            | :? JsonException
+            | JsonValue.InvalidJson _ -> fallback ()
+
+        let message = sprintf "provider HTTP %d%s: %s" code requestId detail
 
         if code = 401 then
             ProviderUnauthorized message
-        elif code = 413 || (code = 400 && isContextFailure details) then
+        elif code = 413 || (code = 400 && tooLarge) then
             ProviderTooLarge message
         elif code = 408 || code = 425 || code = 429 || (code >= 500 && code <= 599) then
             ProviderHttpRetryAfter(retryDelay response, message)
@@ -237,19 +265,10 @@ module ProviderHttp =
         (url: string)
         (authorization: RequestAuthorization)
         body
-        compress
         (cancellation: Threading.CancellationToken)
         =
-        let content: HttpContent =
-            if compress then
-                let compressed = new ByteArrayContent(compressZstd body)
-                compressed.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
-                compressed.Headers.ContentEncoding.Add "zstd"
-                compressed
-            else
-                let plain = new ByteArrayContent(Utf8.encode body)
-                plain.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
-                plain
+        let content = new ByteArrayContent(Utf8.encode body)
+        content.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
 
         task {
             try
@@ -279,13 +298,11 @@ module ProviderHttp =
                 return raise (OperationCanceledException cancellation)
         }
 
-    let readSseWithHeaders
+    let readSse
         maxResponseBytes
         url
         (authorization: RequestAuthorization)
         body
-        compress
-        onHeaders
         onData
         (cancellation: Threading.CancellationToken)
         =
@@ -297,10 +314,8 @@ module ProviderHttp =
                     { authorization with
                         headers = ("Accept", "text/event-stream") :: authorization.headers }
                     body
-                    compress
                     cancellation
 
-            onHeaders response
 
             match response.Content.Headers.ContentType |> Option.ofObj with
             | Some contentType when contentType.MediaType = "application/json" ->
@@ -308,6 +323,3 @@ module ProviderHttp =
                 onData body |> ignore
             | _ -> do! HttpBody.readSse maxResponseBytes response.Content onData cancellation
         }
-
-    let readSse maxResponseBytes url authorization body compress onData cancellation =
-        readSseWithHeaders maxResponseBytes url authorization body compress ignore onData cancellation

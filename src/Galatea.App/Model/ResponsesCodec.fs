@@ -13,18 +13,6 @@ module internal ResponsesCodec =
     let private digest value =
         value |> Utf8.encode |> ContentDigest.compute |> ContentDigest.toText
 
-    let normalizeCodexItem (item: JsonNode) =
-        match item["id"] with
-        | null -> ()
-        | id ->
-            let value = id.GetValue<string>()
-            let separator = value.IndexOf('_')
-
-            if separator <= 0 || separator = value.Length - 1 then
-                item.AsObject().Remove("id") |> ignore
-
-        item
-
     let private replayable (item: JsonElement) =
         item.ValueKind = JsonValueKind.Object
         && match field item "id" with
@@ -33,7 +21,7 @@ module internal ResponsesCodec =
 
 
     /// Only completed responses can establish a WebSocket continuation.
-    let continuation (configuration: ProviderConfiguration) (response: JsonElement) =
+    let continuation (response: JsonElement) =
         if optionalString response "status" = Some "completed" then
             field response "id"
             |> Option.filter (fun id -> id.ValueKind = JsonValueKind.String)
@@ -43,17 +31,7 @@ module internal ResponsesCodec =
                 let output = requiredField response "output" |> items
 
                 if List.forall replayable output then
-                    Some(
-                        id,
-                        output
-                        |> List.map (fun item ->
-                            let value = JsonNode.Parse(item.GetRawText()) |> nonNull
-
-                            if ProviderKind.isCodex configuration.kind then
-                                normalizeCodexItem value
-                            else
-                                value)
-                    )
+                    Some(id, output |> List.map (fun item -> JsonNode.Parse(item.GetRawText()) |> nonNull))
                 else
                     None)
         else
@@ -97,9 +75,6 @@ module internal ResponsesCodec =
             |> List.sumBy (fun (saved, length) ->
                 let item = JsonNode.Parse(saved.GetRawText()) |> nonNull
 
-                if ProviderKind.isCodex configuration.kind then
-                    normalizeCodexItem item |> ignore
-
                 transcript.Add item
                 length)
 
@@ -124,7 +99,7 @@ module internal ResponsesCodec =
                         | TranscriptItem.ToolCall call ->
                             node
                                 [ "type", text "function_call"
-                                  if ProviderKind.isCodex configuration.kind then
+                                  if ProviderKind.isSubscription configuration.kind then
                                       "namespace", text "functions"
                                   "call_id", text call.providerCallId
                                   "name", text call.name
@@ -156,7 +131,7 @@ module internal ResponsesCodec =
                 :> JsonNode)
             |> array
 
-        let lite = ProviderKind.isCodex configuration.kind
+        let subscription = ProviderKind.isSubscription configuration.kind
         let session = SessionId.toText request.session
         // The API limits cache keys to 64 characters; derived Session IDs are longer.
         let cacheKey = digest session
@@ -168,7 +143,7 @@ module internal ResponsesCodec =
                   "stream", boolean true
                   "store", boolean false
                   "tool_choice", text "auto"
-                  "parallel_tool_calls", boolean (configuration.capabilities.parallelTools && not lite)
+                  "parallel_tool_calls", boolean (configuration.capabilities.parallelTools)
                   "prompt_cache_key", text cacheKey ]
 
         let instructions = Content.preview request.prefix
@@ -178,7 +153,7 @@ module internal ResponsesCodec =
 
         let mutable prefixLength = 0
 
-        if lite then
+        if subscription then
             if tools.Count > 0 then
                 let declarations =
                     array
@@ -222,9 +197,6 @@ module internal ResponsesCodec =
             root["include"] <- array [ text "reasoning.encrypted_content" ]
 
         let reasoning = JsonObject()
-
-        if lite then
-            reasoning["context"] <- text "all_turns"
 
         configuration.reasoningEffort
         |> Option.iter (fun effort -> reasoning["effort"] <- text effort)
@@ -279,7 +251,7 @@ module internal ResponsesCodec =
                         | _ -> result.Add(ModelItem.Invalid "Unsupported response content item.")
                 | "function_call" ->
                     let expectedNamespace =
-                        if ProviderKind.isCodex configuration.kind then
+                        if ProviderKind.isSubscription configuration.kind then
                             Some "functions"
                         else
                             None
@@ -355,7 +327,7 @@ module internal ResponsesCodec =
         else
             withEnvelope limits configuration request (continuity.ToJsonString()) response
 
-    type Stream(limits, configuration, request, context: OperationContext) =
+    type Stream(limits, configuration: ProviderConfiguration, request, context: OperationContext) =
         let mutable terminal = None
         let mutable lastResponse = None
         let completed = Collections.Generic.SortedDictionary<int, JsonElement>()
@@ -400,6 +372,17 @@ module internal ResponsesCodec =
             | "response.completed"
             | "response.incomplete" as terminalEvent ->
                 let response = requiredField event "response" |> asObject
+
+                if ProviderKind.isSubscription configuration.kind then
+                    if terminalEvent <> "response.completed" then
+                        raise (
+                            JsonValue.InvalidJson
+                                "ChatGPT plan inference was incomplete; no completed response was received."
+                        )
+
+                    if optionalString response "status" |> Option.exists ((<>) "completed") then
+                        raise (JsonValue.InvalidJson "ChatGPT completion event has a conflicting status.")
+
                 let root = objectNode response
                 let assembled = Collections.Generic.SortedDictionary<int, JsonElement>()
 
@@ -407,7 +390,7 @@ module internal ResponsesCodec =
                 | Some output -> output |> items |> List.iteri (fun index item -> assembled[index] <- item)
                 | None -> ()
 
-                // Done items carry the final encrypted reasoning; a Codex terminal
+                // Done items carry the final encrypted reasoning; a Responses terminal
                 // event may contain only response metadata rather than repeat output.
                 for pair in completed do
                     assembled[pair.Key] <- pair.Value
@@ -434,7 +417,7 @@ module internal ResponsesCodec =
                 terminal <- Some decoded
 
                 if terminalEvent = "response.completed" then
-                    lastResponse <- continuation configuration document.RootElement
+                    lastResponse <- continuation document.RootElement
             | "response.failed"
             | "error" -> raise (JsonValue.InvalidJson "Provider returned a failed response.")
             | _ -> ()
