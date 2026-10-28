@@ -12,14 +12,9 @@ For frame changes, read [rendering](#rendering).
 
 ## Project boundary
 
-Tui is an internal App module that owns terminal interaction and rendering.
-Its responsibility boundary does not require a separate Tui project.
-Keep text editing, terminal decoding, layout, and frame output in separate internal modules.
-These modules do not depend on backend execution or persistence.
+[Architecture](../ARCHITECTURE.md#responsibilities-and-dependencies) defines assembly and module ownership.
+Tui owns conversation presentation and interaction; Terminal supplies independent input, editing, layout, and frame output.
 App supplies typed operations to Tui and owns script serialization.
-
-Keep script codecs and client operations in App until a separate shared consumer justifies another project.
-A module boundary does not require another assembly or lifecycle.
 
 ## Interface operations
 

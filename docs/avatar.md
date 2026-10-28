@@ -271,16 +271,27 @@ Their notices are shipped with the avatar assets.
 The avatar build targets run inside the existing F# build tool.
 The `avatar-native` target uses a committed or explicitly supplied archive hash.
 CI reproduces the atlas, then builds the Linux x64 bridge separately from managed checks.
+These targets are not included in `check`.
+For glyph-source or generator changes, run `avatar-glyphs` and review the generated `glyphs.bin` diff.
+When no asset change is intended, verify a clean diff after running `avatar-glyphs`:
+
+```sh
+git diff --exit-code -- src/Galatea.App/Avatar/Assets/shaders/glyphs.bin
+```
+
+For native code or build changes, run `avatar-native`.
 `Galatea.Build.Tests` references the Build project to verify source admission and atlas reproduction.
 `Galatea.App.Tests` verifies the runtime format and frame admission.
 Optional hardware regression checks live under `tests/Avatar`.
-After building the bridge and Debug App, run the renderer checks:
+For rendering or shader changes, build the bridge and Debug App.
+Then run the renderer checks on a compatible GPU:
 
 ```sh
 dotnet fsi tests/Avatar/check-renderer.fsx
 ```
 
 These checks use synthetic geometry to verify sidedness, transparency, lighting, picking, shadows, and frame-budget rejection.
+For ownership or shutdown changes, also run the [renderer lifetime check](#renderer-lifecycle).
 [Implementation status](status.md#terminal-rendering-and-performance) records platform qualification and remaining limits.
 
 ## Character fitting

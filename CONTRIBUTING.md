@@ -9,6 +9,10 @@ Do not report vulnerability details in a public issue.
 
 ## Local development credentials
 
+The default echo model and ordinary test suites need no provider credentials.
+For ChatGPT access, follow [the login procedure](docs/operations.md#use-a-chatgpt-plan).
+For local API-key development:
+
 1. Copy `.env.example` to `.env` in the repository root.
 2. Set the variables required by your configured provider.
 
@@ -21,7 +25,6 @@ With [uv](https://docs.astral.sh/uv/) installed, run this command from the repos
 uv run --no-project --env-file .env -- dotnet run --project src/Galatea.App
 ```
 
-The command uses uv to load the environment file.
 Append `-- open` or `-- serve` for those modes.
 After a credential change, restart the backend.
 A new client cannot change the environment of a running backend.
@@ -37,7 +40,7 @@ A small fix can go directly to a pull request.
 
 ## Open a pull request
 
-Keep the pull request limited to one reviewable purpose.
+Keep pull requests focused.
 Update code and its owning documentation together.
 Include this information:
 
@@ -51,6 +54,6 @@ Do not include credentials, authentication files, user application configuration
 
 ## Prepare commits
 
-- Use a conventional subject such as `feat(...)`, `fix(...)`, `refactor(...)`, `test(...)`, or `docs(...)`.
-- Keep commits focused.
+- Follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
+- Make atomic commits.
 - Stage only the reviewed scope.

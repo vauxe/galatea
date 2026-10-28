@@ -217,7 +217,7 @@ A competing host must fail without taking over or terminating the existing host.
 
 Runtime serializes accepted messages and controls for each Session.
 Concurrent submissions receive a committed history order; each retains its request identity and source.
-Goal edits check the revision seen by the submitting client.
+Goal edits use optimistic concurrency control with the client's observed revision.
 Any authorized client can request cancellation or resume under the same Session rules.
 Viewing the Session in another window does not create another execution loop.
 
@@ -324,7 +324,8 @@ If local writers cannot stop, refuse the snapshot and identify the active resour
 Record missing evidence explicitly; do not fabricate an external result.
 
 Restore pauses Sessions and treats copied process handles as historical evidence, never as authority to signal or resume processes.
-Remote operations can remain active; a backup does not snapshot or terminate them.
+Backups exclude workspace files, remote service state, and running processes.
+Remote operations can remain active after backup or restore.
 [Implementation status](docs/status.md#runtime-and-storage) records backup and external-process limits.
 
 The model uses active context, summaries, ordinary file tools, and authorized content reads.
@@ -335,7 +336,7 @@ Storage failures stop new dispatch rather than pretending that an outcome was re
 
 For an identical request identity and payload, redelivery returns the saved admission receipt.
 Reuse with different content is rejected.
-This property applies to admission within the same store and authority boundary.
+Admission idempotency is scoped to the store and authority boundary.
 It does not imply deduplication at an external service.
 
 Record an invocation before external execution and its observation afterward.
@@ -351,8 +352,6 @@ Automatic retries require a concrete contract that permits them.
 A user can supply a new observation or request another action.
 Such input retains its source and cannot rewrite an unknown external result as a confirmed tool return.
 
-Backups preserve stored history and referenced content under the storage contract.
-They do not snapshot shared workspaces, remote services, or running processes.
 The storage owner coordinates content retention and backup with active references.
 Restore and schema changes require the Runtime host to stop and release store ownership.
 [Layout and configuration](docs/layout-and-config.md#store-and-backup) describes executable storage commands.
@@ -410,39 +409,37 @@ Use bounded in-memory queues; restart rebuilds eligible work only after explicit
 
 ## Responsibilities and dependencies
 
-Use modules for responsibilities before introducing additional projects.
-Tui is an internal App module for terminal interaction, not a required separate project.
-The dependency direction describes responsibilities:
+App and Runtime are the production assemblies.
+Core belongs to Runtime; Protocol, Terminal, Tui, and Avatar belong to App.
+Compile-time dependencies point inward:
 
 ```text
-Clients -> App operations -> Runtime
-Runtime -> model and tool operations supplied by App
+Galatea.App -> Galatea.Runtime
+App.Tui -> App.Protocol
+App.Tui -> App.Terminal
+App.Tui -> App.Avatar
+Runtime execution -> Runtime.Core
 ```
 
-| owner | responsibility |
+| source path | responsibility |
 |---|---|
-| Runtime | Session loop, Goal policy, context construction, admission, history, and resource accounting |
-| App | Configuration, model interfaces, tool implementations, provider credentials, foreground lifecycle, and process composition |
-| Tui module in App | Client state, interaction, rendering, and internal terminal primitives |
+| `src/Galatea.Runtime/Core` | Semantic types, native item validation, pure rules, and model-context construction |
+| `src/Galatea.Runtime` | Session execution, Goal policy, persistence, admission, capacity, scheduling, recovery, history, retention, and backup |
+| `src/Galatea.App` | Configuration, providers, credentials, tools, packages, processes, networks, host lifetime, and client operations |
+| `src/Galatea.App/Protocol` | Client wire types, codecs, and bounded framing |
+| `src/Galatea.App/Terminal` | Input, editing, layout, cell drawing, frame output, and local process primitives |
+| `src/Galatea.App/Tui` | Client state, conversation presentation, and interaction |
+| `src/Galatea.App/Avatar` | Optional character assets, animation, GPU rendering, and renderer process ownership |
 
-Pure domain rules remain ordinary Runtime modules with direct tests.
-Terminal input, editing, and drawing remain internal Tui modules with independent tests.
-App owns script decoding, local client transport, and interface operations adapted from Runtime.
-Tui depends on injected operations and display values, not Runtime execution or persistence.
+Terminal has no Runtime, client-protocol, or conversation dependencies.
+Tui uses injected App operations, Protocol values, and Terminal primitives without accessing Runtime execution or persistence.
+[Client architecture](docs/client-architecture.md) owns client state and rendering contracts; [Terminal avatar](docs/avatar.md) owns renderer contracts.
+Introduce another assembly only for an independent consumer, packaging requirement, or dependency constraint that justifies its cost.
 
-Separate assemblies need an independent consumer, packaging requirement, or dependency constraint that justifies their cost.
-Core, Terminal, and protocol codecs can remain internal modules of their responsible owners.
-An existing Runtime project can enforce the execution boundary; a fixed project count is not an acceptance requirement.
-UI and execution remain decoupled through operations and state ownership, regardless of assembly layout.
-
-Runtime accepts explicit provider and tool operations from App.
+App supplies Runtime's provider and tool operations through dependency injection.
 These operations return typed observations and accept cancellation.
 [Tool operation design](docs/tool-interface.md#operation-design) defines when a separate operation and its resource contract are justified.
-They do not expose a generic workflow engine, adapter fingerprint scheduler, or global reconciliation service.
-
-Interfaces own their drafts, navigation, and display state.
 Standalone clients call App operations directly; attached clients reach the same operations through the local transport.
-[Client architecture](docs/client-architecture.md) defines state and rendering boundaries.
 
 ## Guarantees and limits
 
