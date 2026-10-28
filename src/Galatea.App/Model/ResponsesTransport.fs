@@ -150,7 +150,7 @@ module internal ResponsesTransport =
                 if subscription then
                     full["client_metadata"] <- metadata session
 
-                let rec attempt canRecover : Task<unit> =
+                let attempt canRecover =
                     task {
                         if not state.httpOnly && configuration.capabilities.websockets then
                             let current =
@@ -200,9 +200,9 @@ module internal ResponsesTransport =
                                                 response.Headers.TryAddWithoutValidation(header.Key, header.Value)
                                                 |> ignore
 
-                                        return raise (ProviderHttp.statusFailure response "")
+                                        raise (ProviderHttp.statusFailure response "")
                                     else
-                                        return raise failure
+                                        raise failure
 
                         if state.httpOnly || not configuration.capabilities.websockets then
                             do!
@@ -215,6 +215,8 @@ module internal ResponsesTransport =
                                     (fun response -> receiveHeaders response.Headers)
                                     onData
                                     cancellation
+
+                            return false
                         else
                             let current = socket.Value
                             let request = properties full
@@ -319,13 +321,18 @@ module internal ResponsesTransport =
 
                             if retry then
                                 lock gate reset
-                                do! attempt false
                             else
                                 previous <- completed () |> Option.map (fun response -> full, response)
+
+                            return retry
                     }
 
                 try
-                    do! attempt true
+                    let! retry = attempt true
+
+                    if retry then
+                        let! _ = attempt false
+                        ()
                 with failure ->
                     match failure with
                     | :? WebSocketException
