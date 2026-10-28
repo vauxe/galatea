@@ -84,6 +84,8 @@ type Screen(width: int, height: int) =
                         Underline = enum<UnderlineStyle> (parseInt (value.Substring 2)) }
             | "7" -> add TextAttributes.Reverse
             | "9" -> add TextAttributes.Strikethrough
+            | "39" -> style <- { style with Foreground = Default }
+            | "49" -> style <- { style with Background = Default }
             | "38" ->
                 style <-
                     { style with
