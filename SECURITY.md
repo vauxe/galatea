@@ -41,27 +41,21 @@ prompt injection.
 
 [Instruction trust and precedence](docs/layout-and-config.md#instruction-trust-and-precedence) defines workspace instruction loading and intended conflict handling.
 
-Before an adapter executes an invocation, Runtime saves its identity and start observation.
-The same identity associates the request, result, and usage.
 A timeout or client interruption does not prove that the external action stopped.
 Interrupted external operations are not replayed.
 After restart, unfinished Sessions wait for explicit resume.
-
-Further inspection uses a new authorized invocation.
-Its observation does not replace the original unknown outcome.
-See the [adapter contract](docs/tool-interface.md#adapter-contract) and
-[recovery transition](docs/status.md#design-transition).
+See [unknown outcomes](docs/operations.md#inspect-unknown-outcomes) for inspection and recovery.
 
 ## Credentials and provider data
 
-API-key providers read the environment variable named by `key_env` when they
-authorize a request. They send its value to the configured `base_url`.
+Configure credentials and endpoints through [model configuration](docs/layout-and-config.md#model-providers).
+Trust the selected endpoint before supplying credentials or conversation data.
 Use HTTP only for a trusted loopback endpoint. Use HTTPS for other endpoints.
 
-ChatGPT providers use the selected Codex `auth.json`. Token refresh replaces
-that file atomically. Protect the file from unauthorized access and retain
-write permission. While Galatea runs, allow only one process to write the file.
-Configuration stores credential names and paths, not credential values.
+Keep credentials out of configuration and version control.
+Restrict authentication files and their directories to trusted operating-system identities.
+Use the [ChatGPT authentication commands](docs/operations.md#use-a-chatgpt-plan) to manage Galatea registrations.
+The [provider contract](docs/providers.md#dialects) defines credential protection and refresh coordination.
 
 Provider clients disable redirects and cookies. For each model request, the
 selected provider receives instructions, conversation, selected tool definitions,
@@ -70,29 +64,14 @@ and use for training.
 
 ## Stored data
 
-The application data directory can contain the following data:
-
-| data | contents |
-|---|---|
-| instructions and state | identity instructions and Session state |
-| retained history | Input and invocation records |
-| model and tool data | provider envelopes, tool arguments, and tool results |
-| referenced content | content files addressed by retained references |
-| shell state | durable shell-session records |
-
-A Session holds a conversation and its work. An Input records content admitted
-to a Session. A provider envelope holds native provider metadata.
-Protect the application data directory and backups with filesystem and storage
-access controls.
-
-A file lock allows one process to own the store, schedule work, and recover
-interrupted work. SQLite constraints and exact schema validation protect
-structural consistency. Digest verification checks that referenced content
-matches its recorded hash.
+The [application data directory](docs/layout-and-config.md#application-data) contains configuration, authentication files, conversation history, and tool data.
+Tool arguments, results, and referenced content can contain sensitive information.
+Protect this directory and backups with filesystem and storage access controls.
+Use the [backup procedure](docs/layout-and-config.md#store-and-backup) to preserve consistent history and referenced content.
 
 ## Deployment checklist
 
-- Run Galatea under an operating-system account with only the required rights.
+- Apply least privilege to the host account.
 - Protect the application data directory, backups, and authentication files.
 - Pass only the credentials that the selected provider needs.
 - Select local roots, exclusions, packages, MCP servers, and child tool lists

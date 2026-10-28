@@ -1,7 +1,6 @@
 # Galatea agent guide
 
-This file defines contributor and agent workflow. It is not a design
-specification.
+This file defines development workflow. [CONTRIBUTING.md](CONTRIBUTING.md) defines proposal, pull request, and commit requirements.
 
 ## Read before changing code
 
@@ -22,45 +21,27 @@ specification.
 | client wire messages and transports | [Client protocol](docs/client.md) |
 | client state, effects, and rendering | [Client architecture](docs/client-architecture.md) |
 | terminal interaction | [Terminal client](docs/terminal-client.md) |
+| avatar assets, rendering, lifecycle, and native builds | [Terminal avatar](docs/avatar.md) |
 | client regression tests and terminal acceptance | [Client testing and acceptance](docs/client-acceptance.md) |
 | the gap between design and code | [Implementation status](docs/status.md) |
 | task evaluation and strategy comparisons | [Evaluation](docs/evaluation.md) |
 | process, network, and deployment authority | [Process and network boundary](docs/sandbox.md) |
 
-## Code ownership
-
-| path | responsibility |
-|---|---|
-| `src/Galatea.Runtime/Core` | semantic types, native item validation, pure rules, and model-context construction |
-| `src/Galatea.Runtime` | persistence, admission, capacity, scheduling, invocation observations, recovery, history, retention, and backup |
-| `src/Galatea.App` | configuration, providers, tools, packages, processes, networks, and backend client operations |
-| `src/Galatea.App/Protocol` | client wire types, codecs, and bounded framing |
-| `src/Galatea.App/Terminal` | terminal input, text editing, layout, cell grid, and frame output; no Runtime or conversation dependencies |
-| `src/Galatea.App/Tui` | terminal rendering, interaction, and client-side state |
-| `docs/` | detailed subsystem contracts |
-
-Production assemblies are App and Runtime. Other source groups are modules within their owner.
-Dependencies point inward:
-
-```text
-Galatea.App -> Galatea.Runtime
-App.Tui -> App.Protocol
-App.Tui -> App.Terminal
-Runtime execution -> Runtime.Core
-```
+[Architecture](ARCHITECTURE.md#responsibilities-and-dependencies) owns module boundaries.
+The [source maps](README.md#documentation) identify implementation files.
 
 ## Documentation rules
 
 - Give each document one primary job.
-  README explains how to start. Architecture explains design choices.
-  Subsystem documents define exact contracts. Security defines trust and vulnerability reporting policy.
+  README owns first launch and navigation; AGENTS owns development workflow; CONTRIBUTING owns contribution procedure; SECURITY owns security policy.
+  Architecture explains design choices. Subsystem documents own exact contracts and procedures.
 - Apply the writing rules in [ASD-STE100 Issue 9](https://www.asd-ste100.org/assets/files/ASD-STE100_ISSUE9.pdf).
   Limit procedural sentences to 20 words and descriptive sentences to 25 words.
   Give one instruction per sentence. Put a necessary condition before the instruction.
   Use active voice and complete sentences.
   Keep each paragraph on one topic, with no more than six sentences.
-- Preserve technical detail when you divide long sentences.
-- Use consistent technical nouns and verbs.
+- Use established technical terms consistently.
+  Preserve technical detail when dividing long sentences.
   Before claiming full STE compliance, check general words for their approved meaning and part of speech.
   Sentence-length checks alone do not establish compliance.
   Chinese translations use the same clarity principles, with natural Chinese grammar.
@@ -70,13 +51,13 @@ Runtime execution -> Runtime.Core
   Keep real type and field names in code style. Explain their meaning in ordinary language.
   In Chinese translations, retain English terms when they are clearer than a literal translation.
   Distinguish hashes from text summaries.
-- Put each fact in its owning document. Link to it instead of copying detailed
-  configuration, limits, or lifecycle rules into several files.
+- Use a single source of truth for each contract; link to its owning document.
+  When changing a contract, check its root-document summaries and links for stale statements.
 - Architecture and the subsystem design documents define intended behavior.
   These include Context and memory, Provider boundary, Tool interface, Delegation, and Evaluation.
   Client protocol, Client architecture, Terminal client, and Client testing and acceptance also define intended behavior.
 - Operational documents describe the running code.
-  These include the README quick start, Layout and configuration, Common operations, Durable shell, Process and network boundary, and Security.
+  These include the README quick start, Layout and configuration, Common operations, Durable shell, Process and network boundary, Terminal avatar, and Security.
   Only `docs/status.md` records gaps between design and implementation.
   When code or design changes a gap, update that page in the same change.
 - English documents are the committed source. Optional `*.zh-CN.md`
@@ -91,40 +72,42 @@ Runtime execution -> Runtime.Core
 
 ## Build, test, and run
 
+Use the SDK in `global.json` and the FAKE build project in `tools/Build`:
+
 ```sh
 dotnet run --project tools/Build -- --target check
-dotnet run --project tools/Build -- --target unit
-dotnet run --project tools/Build -- --target full
-dotnet run --project src/Galatea.App
-dotnet run --project src/Galatea.App -- serve
-dotnet run --project src/Galatea.App -- open
 ```
 
-Local development and CI use the FAKE build project in `tools/Build`.
-Its dependencies use central package versions and a committed lock file.
-Implicit restore runs in locked mode. Use `-- --list` to list targets.
+| target | scope |
+|---|---|
+| `build` | Locked restore and solution build |
+| `unit` | Build and unit suites |
+| `full` | Build, integration, and e2e suites |
+| `lint` | Tool restore, formatting check, locked restore, dependency audit, and F# analyzers |
+| `check` | `lint`, `unit`, and `full`; shared dependencies run once |
+| `format` | Tool restore and Fantomas formatting of `src`, `tests`, and `tools` |
 
-`check` runs lint, one solution build, and the unit, integration, and e2e suites used by CI.
-Shared target dependencies run once.
-`unit` and `full` each restore locked packages and build before running their suites.
-`full` covers integration and e2e. CI runs unit tests separately.
-
-Tests for Unix behavior do not run on other platforms.
-Optional tools under ignored `eval/` are outside the solution, build targets, and CI.
-
-The build reads test projects from `galatea.slnx`.
-The analyzer target runs on projects with the analyzer package reference.
-Keep test projects in the solution's `tests/` folder.
-This includes new projects in the checks.
-
-Use `build` for locked restore and the solution graph build.
-During an edit loop, build the owning project.
-The build includes its referenced projects:
+Use `dotnet run --project tools/Build -- --list` to list all targets.
+See [README](README.md#quick-start) for first launch and [commands](docs/layout-and-config.md#commands) for host and client modes.
+During an edit loop, build the owning project and run its affected tests:
 
 ```sh
 dotnet build src/Galatea.App/Galatea.App.fsproj --no-restore -v quiet -m:1
 dotnet build tests/Galatea.App.Tests/Galatea.App.Tests.fsproj --no-restore -v quiet -m:1
 ```
+
+Choose verification for the changed contract:
+
+| change | verification |
+|---|---|
+| Documentation only | Check local links, anchors, and agreement with owning documents and code. A full application build is unnecessary. |
+| Managed code or build configuration | Run affected tests during editing and `check` before handoff. |
+| Avatar native code, shaders, or glyph assets | Also run the relevant [avatar build and hardware checks](docs/avatar.md#resources-and-builds). |
+| Terminal interaction | Also follow [client acceptance](docs/client-acceptance.md). |
+
+`check` excludes `avatar-glyphs` and `avatar-native`.
+[CI](.github/workflows/ci.yml) runs native builds and glyph reproduction separately; platform jobs do not establish hardware or live-provider acceptance.
+Report checks that were not run and their effect on acceptance.
 
 | test kind | scope |
 |---|---|
@@ -133,52 +116,32 @@ dotnet build tests/Galatea.App.Tests/Galatea.App.Tests.fsproj --no-restore -v qu
 | `e2e` | fully wired Runtime with a scripted or fake model adapter |
 | `live` | separately authorized real-provider checks; none belong to the ordinary suite |
 
-Every test must belong to a list whose name includes its test kind so CI
-filters select it.
-Core properties use FsCheck within the existing Expecto runner.
+Keep test projects in the solution's `tests/` folder; the build discovers them through `galatea.slnx`.
+Every test must belong to a list whose name includes its test kind so CI filters select it.
+
+Use property-based testing for Core contracts with FsCheck and Expecto.
 Bound case counts and generated input sizes.
 Preserve shrinking and failure replay diagnostics.
-Add properties for contracts, not implementation steps.
 Keep specific interruption and recovery cases as example tests.
 
-Shell tests use Unix commands and are skipped elsewhere. Shell resolution
-remains platform-aware. Full App tests bind loopback fake servers. If a
-restricted sandbox causes `TcpListener` to report `SocketException (13)`,
-rerun those tests outside that sandbox.
+Tests for Unix behavior are skipped elsewhere; shell resolution remains platform-aware.
+Full App tests bind loopback fake servers.
+If sandbox restrictions cause `TcpListener` to report `SocketException (13)`, rerun those tests with the required permissions.
+Optional tools under ignored `eval/` are outside the solution and CI.
 
 ## Formatting and CI
 
-- `global.json` pins the .NET 10 SDK.
 - `Directory.Build.props` treats compiler warnings as errors.
-- Committed `packages.lock.json` files support locked restore.
-- `dotnet run --project tools/Build -- --target lint` restores tools, checks formatting,
-  restores locked packages, audits application and build dependencies, and
-  runs analyzers.
-- Fantomas is pinned in `.config/dotnet-tools.json`. Use
-  `dotnet run --project tools/Build -- --target format` to format `src`, `tests`,
-  and `tools`.
-- G-Research F# analyzers run through the pinned `fsharp-analyzers` CLI.
-  Production projects include analyzers-only package references with `GeneratePathProperty`.
-  `Directory.Build.targets` uses the package path generated by NuGet.
-  It never searches the cache or reads `project.assets.json`.
-  After restoring tools and locked packages, run the analyzer alone with
-  `dotnet msbuild galatea.slnx -t:AnalyzeFSharpProject -v:quiet -m:1`.
-- CI promotes `GRA-STRING-001` and `GRA-STRING-002` to errors. Other analyzer
-  findings remain warnings.
+- Application and build dependencies use NuGet Central Package Management and committed `packages.lock.json` files.
+  The Build project restores itself in locked mode.
+- `.config/dotnet-tools.json` pins Fantomas and the F# analyzer CLI.
+  `Directory.Build.targets` selects analyzer-enabled projects and promotes `GRA-STRING-001` and `GRA-STRING-002` to errors.
+  After restoring tools and locked packages, run analyzers alone with `dotnet msbuild galatea.slnx -t:AnalyzeFSharpProject -v:quiet -m:1`.
 
 ## Secrets and configuration
 
-API keys come only from environment variables named by `key_env`.
-`openai-chatgpt` and its legacy alias use Galatea-owned Sign in with ChatGPT registrations.
-Never reuse or refresh Codex credentials for this provider.
-See [Layout and configuration](docs/layout-and-config.md#model-providers).
-
-Configuration and data locations follow [Layout and configuration](docs/layout-and-config.md).
-Backend configuration comes only from the selected user application directory.
-The selected workspace's `.galatea/config.json` supplies only documented defaults for new local Sessions.
-Do not search parent directories for this file.
-Do not use project files as provider or authority configuration.
+Follow [credential policy](SECURITY.md#credentials-and-provider-data) and [model configuration](docs/layout-and-config.md#model-providers).
+Preserve the [workspace configuration boundary](docs/layout-and-config.md#project-configuration); project files cannot grant provider or tool authority.
 
 Keep development caches and generated workspace copies under `artifacts/`, outside project `.galatea`.
-`config.json` contains credential names or paths, never raw secrets.
 Do not commit application data, authentication files, or a generated store.
