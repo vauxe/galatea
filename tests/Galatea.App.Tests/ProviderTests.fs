@@ -2201,7 +2201,7 @@ let tests =
 
                     let blocks =
                         compacted.GetProperty("messages").EnumerateArray()
-                        |> Seq.collect (fun message -> message.GetProperty("content").EnumerateArray())
+                        |> Seq.collect (fun message -> message.GetProperty("content").EnumerateArray() |> Seq.toArray)
                         |> Seq.toList
 
                     Expect.equal
