@@ -10,6 +10,7 @@
 #include <webgpu/wgpu.h>
 #include "gpu-selection.h"
 #include "gpu-device.h"
+#include "glyph-atlas.h"
 #ifdef _WIN32
 #include <windows.h>
 #define API __declspec(dllexport)
@@ -74,7 +75,7 @@ typedef struct {
   WGPUComputePipeline resolve, adaptive, skinning;
   WGPUBuffer rest_vertices, morphs, pose;
   WGPUBindGroup skinning_group;
-  int bone_count, morph_count, pose_count, pose_ready;
+  int bone_count, pose_count, pose_ready;
   WGPUPipelineLayout adaptive_layout;
   WGPUBuffer vertices, indices, uniform, options, glyphs, cells, anchors,
       resolved, staging;
@@ -88,9 +89,9 @@ typedef struct {
   Texture color, picking, depth, geometry, accumulation, revealage;
   Texture color_msaa, depth_msaa, accumulation_msaa, revealage_msaa;
   int texture_count, material_count, vertex_count, index_count, width, height,
-      history, glyph_count, search_count;
+      history;
   WGPULimits limits;
-  size_t staging_size;
+  size_t staging_size, glyph_bytes;
   Readback *readback;
   float anisotropy;
   DeviceState lifecycle;
@@ -548,7 +549,8 @@ API Renderer *avatar_gpu_create_selected(const char *directory, int textures,
     if (info.backendType != WGPUBackendType_OpenGL &&
         info.backendType != WGPUBackendType_OpenGLES)
       score += score < 0 ? 0 : 5;
-    if (limits.maxComputeInvocationsPerWorkgroup < 64 ||
+    if (limits.maxComputeInvocationsPerWorkgroup < 128 || limits.maxComputeWorkgroupSizeX < 128 ||
+        limits.maxComputeWorkgroupStorageSize < 12288 ||
         limits.maxStorageBuffersPerShaderStage < 4 ||
         limits.maxColorAttachmentBytesPerSample < 16)
       score = -1;
@@ -637,99 +639,20 @@ API Renderer *avatar_gpu_create_selected(const char *directory, int textures,
   unsigned char *glyphs = file_data(r, directory, "glyphs.bin", &glyph_size);
   if (!glyphs)
     goto failed;
-  if (!glyph_size || glyph_size % 16 || glyph_size > 512 * 16) {
-    free(glyphs);
-    fail(r, "Expected between 1 and 512 geometric templates.");
+  uint32_t *geometry = glyph_atlas_decode(glyphs, glyph_size, &r->glyph_bytes);
+  free(glyphs);
+  if (!geometry) {
+    fail(r, "Invalid or unsupported avatar glyph atlas.");
     goto failed;
   }
-  r->glyph_count = (int)(glyph_size / 16);
-  for (size_t g = 0; g < glyph_size / 16; g++) {
-    uint32_t words[4];
-    memcpy(words, glyphs + g * 16, 16);
-    unsigned bits = 0;
-    for (unsigned k = 0; k < 64; k++)
-      bits += (words[1 + k / 32] >> (k % 32)) & 1u;
-    uint32_t cp = words[0];
-    int allowed = cp == 32 || (cp >= 0x2580 && cp <= 0x2590) ||
-                  (cp >= 0x2594 && cp <= 0x259f) ||
-                  (cp >= 0x1cd00 && cp <= 0x1cde5) ||
-                  (cp >= 0x1fb3c && cp <= 0x1fb6f) || cp == 0x2500 ||
-                  cp == 0x2502 || (cp >= 0x256d && cp <= 0x2572) ||
-                  cp == 0x2501 || cp == 0x2503 || cp == 0x2578 || cp == 0x2579 || cp == 0x257a || cp == 0x257b || cp == 0x257c || cp == 0x257d || cp == 0x257e || cp == 0x257f || cp == 0x1fb70 || cp == 0x1fb71 || cp == 0x1fb74 || cp == 0x1fb75 || cp == 0x1fb76 || cp == 0x1fb77 || cp == 0x1fb7a || cp == 0x1fb7b || cp == 0x1fb7c || cp == 0x1fb7d || cp == 0x1fb7e || cp == 0x1fb7f || cp == 0x1fb9a ||
-                  cp == 0x250c || cp == 0x250f || cp == 0x2510 || cp == 0x2513 || cp == 0x2514 || cp == 0x2517 || cp == 0x2518 || cp == 0x251b || cp == 0x251c || cp == 0x2524 || cp == 0x252c || cp == 0x2534 || cp == 0x253c || cp == 0x2573 || cp == 0x2574 || cp == 0x2575 || cp == 0x2576 || cp == 0x2577 ||
-                  cp == 0x250d || cp == 0x250e || cp == 0x2511 || cp == 0x2512 || cp == 0x2515 || cp == 0x2516 || cp == 0x2519 || cp == 0x251a || cp == 0x2550 || cp == 0x2551 || cp == 0x2554 || cp == 0x2557 || cp == 0x255a || cp == 0x255d || cp == 0x2560 || cp == 0x2563 || cp == 0x2566 || cp == 0x2569 || cp == 0x256c || (cp >= 0x254c && cp <= 0x254f) ||
-                  cp == 0x2504 || cp == 0x2505 || cp == 0x2506 || cp == 0x2507 || cp == 0x2508 ||
-                  cp == 0x2509 || cp == 0x250a || cp == 0x250b || cp == 0x251d || cp == 0x251e ||
-                  cp == 0x251f || cp == 0x2520 || cp == 0x2521 || cp == 0x2522 || cp == 0x2523 ||
-                  cp == 0x2525 || cp == 0x2526 || cp == 0x2527 || cp == 0x2528 || cp == 0x2529 ||
-                  cp == 0x252a || cp == 0x252b || cp == 0x252d || cp == 0x252e || cp == 0x252f ||
-                  cp == 0x2530 || cp == 0x2531 || cp == 0x2532 || cp == 0x2533 || cp == 0x2535 ||
-                  cp == 0x2536 || cp == 0x2537 || cp == 0x2538 || cp == 0x2539 || cp == 0x253a ||
-                  cp == 0x253b || cp == 0x253d || cp == 0x253e || cp == 0x253f || cp == 0x2540 ||
-                  cp == 0x2541 || cp == 0x2542 || cp == 0x2543 || cp == 0x2544 || cp == 0x2545 ||
-                  cp == 0x2546 || cp == 0x2547 || cp == 0x2548 || cp == 0x2549 || cp == 0x254a ||
-                  cp == 0x254b || cp == 0x2552 || cp == 0x2553 || cp == 0x2555 || cp == 0x2556 ||
-                  cp == 0x2558 || cp == 0x2559 || cp == 0x255b || cp == 0x255c || cp == 0x255e ||
-                  cp == 0x255f || cp == 0x2561 || cp == 0x2562 || cp == 0x2564 || cp == 0x2565 ||
-                  cp == 0x2567 || cp == 0x2568 || cp == 0x256a || cp == 0x256b || cp == 0x25a0 ||
-                  cp == 0x25a1 || cp == 0x25a3 || cp == 0x25ac || cp == 0x25ae || cp == 0x25af ||
-                  cp == 0x25b0 || cp == 0x25b1 || cp == 0x25b2 || cp == 0x25b3 || cp == 0x25b7 ||
-                  cp == 0x25bc || cp == 0x25bd || cp == 0x25c1 || cp == 0x25c6 || cp == 0x25c7 ||
-                  cp == 0x25cb || cp == 0x25cf || cp == 0x25d0 || cp == 0x25d1 || cp == 0x25d2 ||
-                  cp == 0x25d3 || cp == 0x25d6 || cp == 0x25d7 || cp == 0x25e0 || cp == 0x25e1 ||
-                  cp == 0x25e2 || cp == 0x25e3 || cp == 0x25e4 || cp == 0x25e5 || cp == 0x25e6 ||
-                  cp == 0x1fb00 || cp == 0x1fb01 || cp == 0x1fb04 || cp == 0x1fb05 || cp == 0x1fb06 ||
-                  cp == 0x1fb08 || cp == 0x1fb09 || cp == 0x1fb0a || cp == 0x1fb0c || cp == 0x1fb0d ||
-                  cp == 0x1fb0f || cp == 0x1fb10 || cp == 0x1fb11 || cp == 0x1fb12 || cp == 0x1fb13 ||
-                  cp == 0x1fb14 || cp == 0x1fb15 || cp == 0x1fb16 || cp == 0x1fb17 || cp == 0x1fb18 ||
-                  cp == 0x1fb19 || cp == 0x1fb1a || cp == 0x1fb1b || cp == 0x1fb1c || cp == 0x1fb1d ||
-                  cp == 0x1fb72 || cp == 0x1fb78 || cp == 0x1fb80;
-    if (!allowed || bits != words[3]) {
-      free(glyphs);
-      fail(r, "Invalid geometric template data.");
-      goto failed;
-    }
+  if (r->glyph_bytes > r->limits.maxStorageBufferBindingSize || r->glyph_bytes > r->limits.maxBufferSize) {
+    free(geometry);
+    fail(r, "Avatar glyph atlas exceeds GPU buffer limits.");
+    goto failed;
   }
-  // Keep original mask headers, then append exact rectangular decompositions.
-  // Any binary 8x8 mask needs at most 32 disjoint row-run rectangles.
-  uint32_t *geometry = calloc(glyph_size, 10);
-  if (!geometry) { free(glyphs); fail(r,"Glyph geometry allocation failed."); goto failed; }
-  memcpy(geometry,glyphs,glyph_size);
-  for (unsigned g=0;g<(unsigned)r->glyph_count;g++) {
-    uint64_t mask=(uint64_t)geometry[g*4+1] | ((uint64_t)geometry[g*4+2]<<32);
-    uint32_t *rectangles=geometry+r->glyph_count*4+g*36;
-    // Equivalent masks reconstruct identical pixels after exchanging fg/bg.
-    // Preserve the lowest index for deterministic ties in the local shortlist.
-    rectangles[35]=g;
-    for (unsigned prior=0;prior<g;prior++) {
-      uint64_t other=(uint64_t)geometry[prior*4+1] | ((uint64_t)geometry[prior*4+2]<<32);
-      if (mask==other || mask==~other) { rectangles[35]=prior; break; }
-    }
-    if (rectangles[35] == g) {
-      // Words 33 and 34 follow the maximum 32 row-run rectangles.
-      // Pack original indices into word 33 of consecutive metadata records.
-      geometry[r->glyph_count*4 + r->search_count*36 + 33] = g;
-      r->search_count++;
-    }
-    for (unsigned y=0;y<8;) {
-      unsigned row=(unsigned)((mask>>(y*8))&255u),y1=y+1;
-      while(y1<8 && ((mask>>(y1*8))&255u)==row) y1++;
-      for (unsigned x=0;x<8;) {
-        if (!((row>>x)&1u)) { x++; continue; }
-        unsigned x0=x;
-        while(x<8 && ((row>>x)&1u)) x++;
-        unsigned a=y*9+x0,b=y*9+x,c=y1*9+x0,d=y1*9+x;
-        rectangles[++rectangles[0]]=a|(b<<8)|(c<<16)|(d<<24);
-      }
-      y=y1;
-    }
-  }
-  // Record zero owns the compact table length; aliases keep word 35.
-  geometry[r->glyph_count*4 + 34] = (uint32_t)r->search_count;
-  r->glyphs = buffer(r, r->glyph_count*160,
+  r->glyphs = buffer(r, r->glyph_bytes,
                      WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst, geometry);
   free(geometry);
-  free(glyphs);
   module = shader(r, directory, "adaptive.wgsl");
   if (!module || atomic_load(&r->lifecycle.failed)) {
     DROP(ShaderModule, module);
@@ -746,15 +669,12 @@ API Renderer *avatar_gpu_create_selected(const char *directory, int textures,
   module = shader(r, directory, "resolve.wgsl");
   if (!module || atomic_load(&r->lifecycle.failed)) { DROP(ShaderModule,module); goto failed; }
   compute.compute.module=module;
-  compute.compute.entryPoint=S("main");
-  compute.compute.constantCount=0;compute.compute.constants=NULL;
   r->resolve=wgpuDeviceCreateComputePipeline(r->device,&compute);
   DROP(ShaderModule,module);
   module = shader(r, directory, "skinning.wgsl");
   if (!module || atomic_load(&r->lifecycle.failed)) { DROP(ShaderModule,module); goto failed; }
   compute.layout = NULL;
   compute.compute.module = module;
-  compute.compute.entryPoint = S("main");
   r->skinning = wgpuDeviceCreateComputePipeline(r->device, &compute);
   DROP(ShaderModule,module);
   if (atomic_load(&r->lifecycle.failed)) goto failed;
@@ -871,7 +791,7 @@ API int avatar_gpu_skinning(Renderer *r, const uint32_t *rest, int vertex_count,
   WGPUBindGroupDescriptor desc=WGPU_BIND_GROUP_DESCRIPTOR_INIT;
   desc.layout=layout;desc.entryCount=4;desc.entries=bindings;
   r->skinning_group=wgpuDeviceCreateBindGroup(r->device,&desc);DROP(BindGroupLayout,layout);
-  r->bone_count=bones;r->morph_count=morph_count;r->pose_count=(int)(pose_size/4);r->pose_ready=0;
+  r->bone_count=bones;r->pose_count=(int)(pose_size/4);r->pose_ready=0;
   return !atomic_load(&r->lifecycle.failed);
 }
 API int avatar_gpu_pose(Renderer *r,const float *pose,int count) {
@@ -1102,18 +1022,18 @@ API int avatar_gpu_surface(Renderer *r, int index, const float *surface) {
 
 static int resize(Renderer *r, int width, int height) {
   size_t pixels = (size_t)width * height,
-         bytes = pixels / 64 * 20;
+         bytes = pixels / 128 * 20;
   if (width == r->width && height == r->height && r->staging_size == bytes)
     return 1;
   // 38 bytes of single-sample targets, 88 of MSAA, 12 of compute storage,
   // and two packed cell buffers. Driver overhead and model assets are separate.
   if (pixels * 138 + bytes * 2 > 512u * 1024u * 1024u)
     return fail(r, "Avatar frame targets exceed the 512 MiB budget.");
-  if (width < 8 || height < 8 || width % 8 || height % 8 ||
+  if (width < 8 || height < 16 || width % 8 || height % 16 ||
       width > (int)r->limits.maxTextureDimension2D ||
       height > (int)r->limits.maxTextureDimension2D ||
       pixels * 8 > r->limits.maxStorageBufferBindingSize)
-    return fail(r, "Frame exceeds GPU limits or is not an 8x8 cell grid.");
+    return fail(r, "Frame exceeds GPU limits or is not an 8x16 cell grid.");
   clear_targets(r);
   r->color = texture(r, width, height, 1, WGPUTextureFormat_RGBA16Float,
                      WGPUTextureUsage_RenderAttachment |
@@ -1133,7 +1053,7 @@ static int resize(Renderer *r, int width, int height) {
   r->accumulation_msaa = texture_samples(r,width,height,1,WGPUTextureFormat_RGBA16Float,WGPUTextureUsage_RenderAttachment,4);
   r->revealage_msaa = texture_samples(r,width,height,1,WGPUTextureFormat_R16Float,WGPUTextureUsage_RenderAttachment,4);
   r->depth_msaa = texture_samples(r,width,height,1,WGPUTextureFormat_Depth32Float,WGPUTextureUsage_RenderAttachment,4);
-  r->cells = buffer(r, pixels / 64 * 20,
+  r->cells = buffer(r, pixels / 128 * 20,
                     WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, NULL);
   r->anchors = buffer(r, pixels * 4, WGPUBufferUsage_Storage, NULL);
   r->resolved = buffer(r, pixels * 8, WGPUBufferUsage_Storage, NULL);
@@ -1148,11 +1068,11 @@ static int resize(Renderer *r, int width, int height) {
   entries[0].textureView = r->color.view;
   entries[1].textureView = r->picking.view;
   entries[2].buffer = r->glyphs;
-  entries[2].size = r->glyph_count * 160;
+  entries[2].size = r->glyph_bytes;
   entries[3].buffer = r->options;
   entries[3].size = 16;
   entries[4].buffer = r->cells;
-  entries[4].size = pixels / 64 * 20;
+  entries[4].size = pixels / 128 * 20;
   entries[5].buffer = r->anchors;
   entries[5].size = pixels * 4;
   entries[6].buffer = r->resolved;
@@ -1213,7 +1133,7 @@ static int submit(Renderer *r, int width, int height, const float *p) {
     frame[20] = -0.4f; frame[21] = 0.7f; frame[22] = -0.6f;
     frame[31] = 1.f;
   }
-  uint32_t options[4] = {(uint32_t)width / 8, (uint32_t)height / 8,
+  uint32_t options[4] = {(uint32_t)width / 8, (uint32_t)height / 16,
                          (uint32_t)!r->history, 0};
   if (!r->skinning_group || !r->pose_ready)
     return fail(r,"A complete pose is required before rendering.");
@@ -1320,7 +1240,7 @@ static int submit(Renderer *r, int width, int height, const float *p) {
   wgpuComputePassEncoderSetBindGroup(compute, 0, r->adaptive_group, 0, NULL);
   wgpuComputePassEncoderDispatchWorkgroups(compute,width/8,height/8,1);
   wgpuComputePassEncoderSetPipeline(compute, r->adaptive);
-  wgpuComputePassEncoderDispatchWorkgroups(compute, width / 8, height / 8, 1);
+  wgpuComputePassEncoderDispatchWorkgroups(compute, width / 8, height / 16, 1);
   wgpuComputePassEncoderEnd(compute);
   DROP(ComputePassEncoder, compute);
   wgpuCommandEncoderCopyBufferToBuffer(encoder,
@@ -1359,5 +1279,5 @@ API int avatar_gpu_submit_cells(Renderer *r, const float *vertices, int columns,
     return fail(r, "Invalid terminal grid dimensions.");
   // Keep the active C ABI; CPU vertex uploads are no longer supported.
   if (vertices) return fail(r, "CPU vertex uploads are unsupported.");
-  return submit(r, columns * 8, rows * 8, p);
+  return submit(r, columns * 8, rows * 16, p);
 }

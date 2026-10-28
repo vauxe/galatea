@@ -99,7 +99,7 @@ let private fake mode marker _ =
 
             for index in 0 .. columns * rows - 1 do
                 let offset = index * 5
-                frame.Buffer[offset] <- if mode = "invalid" then UInt32.MaxValue else uint32 'X'
+                frame.Buffer[offset] <- if mode = "invalid" then UInt32.MaxValue else 0x2580u
                 frame.Buffer[offset + 1] <- 0xffffffu
                 frame.Buffer[offset + 2] <- 0u
                 frame.Buffer[offset + 3] <- 1u
@@ -214,7 +214,7 @@ let tests =
                         Expect.isFalse (File.Exists marker) "construction starts no child"
                         use frame = renderer.Render(request, CancellationToken.None)
                         let pid = workerPid marker
-                        Expect.equal frame.Buffer[0] (uint32 'X') "packed cell copied"
+                        Expect.equal frame.Buffer[0] 0x2580u "packed cell copied"
                         Expect.equal renderer.Description "Process fixture" "child metadata"
 
                         Expect.notEqual
@@ -224,7 +224,7 @@ let tests =
 
                         (renderer :> IDisposable).Dispose()
                         waitFor "graceful worker exit" (fun () -> exited pid)
-                        Expect.equal frame.Buffer[0] (uint32 'X') "selected frame outlives the worker")
+                        Expect.equal frame.Buffer[0] 0x2580u "selected frame outlives the worker")
                 testCase "startup and render hangs time out and release the worker"
                 <| fun () ->
                     for mode in [ "startup"; "render" ] do

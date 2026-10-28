@@ -33,6 +33,12 @@
           "Fake.Core.Trace": "6.1.4"
         }
       },
+      "Wcwidth": {
+        "type": "Direct",
+        "requested": "[4.0.1, )",
+        "resolved": "4.0.1",
+        "contentHash": "PMU8u3pGf9nUkee39KMrB8qqId7u7kyGWaZpOh9E4Mal3xChq+relS/hHQOicGAswyzi7F5DjXjac0mTnRBX8Q=="
+      },
       "Fake.Core.CommandLineParsing": {
         "type": "Transitive",
         "resolved": "6.1.4",

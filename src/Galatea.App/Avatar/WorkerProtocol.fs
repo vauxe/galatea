@@ -4,6 +4,7 @@ open System
 open System.Buffers.Binary
 open System.IO
 open System.Numerics
+open System.Runtime.InteropServices
 open System.Text
 open System.Threading
 
@@ -200,8 +201,11 @@ module internal WorkerProtocol =
     let encodeFrame (value: CellFrame) =
         let bytes = Array.zeroCreate<byte> (dimensions value.Columns value.Rows)
 
-        for index in 0 .. bytes.Length / 4 - 1 do
-            BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(index * 4, 4), value.Buffer[index])
+        if BitConverter.IsLittleEndian then
+            MemoryMarshal.AsBytes(value.Words).CopyTo(bytes)
+        else
+            for index in 0 .. bytes.Length / 4 - 1 do
+                BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(index * 4, 4), value.Buffer[index])
 
         bytes
 
@@ -210,23 +214,26 @@ module internal WorkerProtocol =
             raise (InvalidDataException "Avatar frame size does not match its request.")
 
         let result = new CellFrame(columns, rows)
+        let buffer = result.Buffer
 
         try
-            for index in 0 .. bytes.Length / 4 - 1 do
-                result.Buffer[index] <- BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(index * 4, 4))
+            if BitConverter.IsLittleEndian then
+                MemoryMarshal.Cast<byte, uint32>(bytes.AsSpan()).CopyTo(buffer)
+            else
+                for index in 0 .. bytes.Length / 4 - 1 do
+                    buffer[index] <- BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(index * 4, 4))
 
             for index in 0 .. columns * rows - 1 do
                 let offset = index * 5
-                let cp = result.Buffer[offset]
+                let cp = buffer[offset]
 
                 if
-                    cp > 0x10ffffu
-                    || not (Rune.IsValid(int cp))
-                    || Rune.IsControl(Rune(int cp))
-                    || result.Buffer[offset + 1] > 0xffffffu
-                    || result.Buffer[offset + 2] > 0xffffffu
-                    || result.Buffer[offset + 3] > 255u
-                    || not (Single.IsFinite(BitConverter.UInt32BitsToSingle result.Buffer[offset + 4]))
+                    // The validated atlas admits only independent, one-column Unicode scalars.
+                    not (GlyphCatalog.contains cp)
+                    || buffer[offset + 1] > 0xffffffu
+                    || buffer[offset + 2] > 0xffffffu
+                    || buffer[offset + 3] > 255u
+                    || not (Single.IsFinite(BitConverter.UInt32BitsToSingle buffer[offset + 4]))
                 then
                     raise (InvalidDataException "Invalid avatar cell data.")
 

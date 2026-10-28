@@ -5,6 +5,8 @@
     <RestoreLockedMode>true</RestoreLockedMode>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../src/Galatea.App/Avatar/GlyphAtlas.fs" Link="GlyphAtlas.fs" />
+    <Compile Include="../../src/Galatea.App/Terminal/TextWidth.fs" Link="TextWidth.fs" />
     <Compile Include="AvatarGlyphs.fs" />
     <Compile Include="AvatarNative.fs" />
     <Compile Include="Program.fs" />
@@ -12,5 +14,6 @@
   <ItemGroup>
     <PackageReference Include="Fake.Core.Process" />
     <PackageReference Include="Fake.Core.Target" />
+    <PackageReference Include="Wcwidth" />
   </ItemGroup>
 </Project>

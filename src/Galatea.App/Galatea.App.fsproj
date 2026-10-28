@@ -41,6 +41,8 @@
     <Compile Include="Terminal/UiApp.fs" />
     <Compile Include="Terminal/TerminalDevice.fs" />
     <Compile Include="Avatar/NativeLibraries.fs" />
+    <Compile Include="Avatar/GlyphAtlas.fs" />
+    <Compile Include="Avatar/GlyphCatalog.fs" />
     <Compile Include="Avatar/TextureImage.fs" />
     <Compile Include="Avatar/Model.fs" />
     <Compile Include="Avatar/SceneState.fs" />

@@ -123,3 +123,16 @@ let checkBudget () =
     check "frame budget rejects excessive targets before allocation" rejected
 
 checkBudget ()
+
+let checkHistory () =
+    use renderer = new StageRenderer.Renderer(model true 1.f false)
+    use first = renderer.RenderFrame(state, 80, 24)
+    use repeated = renderer.RenderFrame(state, 80, 24)
+    check "unchanged input retains identical characters and colors" (first.Words.ToArray() = repeated.Words.ToArray())
+    renderer.Reset()
+    use reset = renderer.RenderFrame(state, 80, 24)
+    check "history reset reproduces the independent fit" (first.Words.ToArray() = reset.Words.ToArray())
+    use changed = renderer.RenderFrame({ state with Yaw = state.Yaw + 0.5f }, 80, 24)
+    check "camera changes replace historical output" (first.Words.ToArray() <> changed.Words.ToArray())
+
+checkHistory ()
