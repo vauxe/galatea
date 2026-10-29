@@ -4,6 +4,13 @@ open System
 open System.IO
 open System.Numerics
 open System.Text
+open System.Security.Cryptography
+
+[<Struct>]
+type Sdef =
+    { Center: Vector3
+      Radius0: Vector3
+      Radius1: Vector3 }
 
 [<Struct>]
 type Vertex =
@@ -11,7 +18,8 @@ type Vertex =
       Normal: Vector3
       UV: Vector2
       Bones: int array
-      Weights: float32 array }
+      Weights: float32 array
+      Sdef: Sdef option }
 
 type Texture =
     { Width: int
@@ -48,6 +56,7 @@ type Morph =
 
 type Model =
     { Name: string
+      SourceSha256: string option
       Vertices: Vertex array
       Indices: int array
       Textures: Texture array
@@ -74,6 +83,8 @@ module Model =
         if stream.Length > 128L * 1024L * 1024L then
             invalidOp "PMX file exceeds 128 MiB."
 
+        let sourceSha256 = Convert.ToHexString(SHA256.HashData stream)
+        stream.Position <- 0L
         use r = new BinaryReader(stream)
 
         let count limit =
@@ -141,6 +152,7 @@ module Model =
                 let position, normal, uv = v3 (), v3 (), v2 ()
                 skip (16 * int globals[1])
                 let kind = r.ReadByte()
+                let mutable sdef = None
 
                 let bones, weights =
                     match kind with
@@ -151,7 +163,20 @@ module Model =
                         let weight = r.ReadSingle()
 
                         if kind = 3uy then
-                            skip 36 // SDEF uses linear blending in this importer.
+                            let center, r0, r1 = v3 (), v3 (), v3 ()
+
+                            for value in [ center.X; center.Y; center.Z; r0.X; r0.Y; r0.Z; r1.X; r1.Y; r1.Z; weight ] do
+                                if not (Single.IsFinite value) then
+                                    failwith "Non-finite SDEF input."
+
+                            if weight < 0.f || weight > 1.f then
+                                failwith "Invalid SDEF weight."
+
+                            sdef <-
+                                Some
+                                    { Center = center
+                                      Radius0 = r0
+                                      Radius1 = r1 }
 
                         [| a; b |], [| weight; 1.f - weight |]
                     | 2uy -> Array.init 4 (fun _ -> index 5 false), Array.init 4 (fun _ -> r.ReadSingle())
@@ -163,7 +188,8 @@ module Model =
                   Normal = normal
                   UV = uv
                   Bones = bones
-                  Weights = weights })
+                  Weights = weights
+                  Sdef = sdef })
 
         let indices = Array.init (count 3000000) (fun _ -> index 2 true)
 
@@ -492,6 +518,7 @@ module Model =
                     SphereTexture = mapIndex m.SphereTexture })
 
         { Name = name
+          SourceSha256 = Some sourceSha256
           Vertices = vertices
           Indices = indices
           Textures = textures.ToArray()

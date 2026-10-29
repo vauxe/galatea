@@ -17,9 +17,11 @@ let model doubleSided alpha reverse =
           Normal = -Vector3.UnitZ
           UV = Vector2.Zero
           Bones = [| 0 |]
-          Weights = [| 1.f |] }
+          Weights = [| 1.f |]
+          Sdef = None }
 
     { Name = "clockwise PMX triangle"
+      SourceSha256 = None
       Vertices = [| vertex -1.f 0.f; vertex 0.f 2.f; vertex 1.f 0.f |]
       Indices = if reverse then [| 2; 1; 0 |] else [| 0; 1; 2 |]
       Textures = [||]
@@ -136,3 +138,664 @@ let checkHistory () =
     check "camera changes replace historical output" (first.Words.ToArray() <> changed.Words.ToArray())
 
 checkHistory ()
+
+let checkCapture () =
+    use renderer = new StageRenderer.Renderer(model true 1.f false)
+    use baseline = renderer.RenderFrame(state, 80, 24)
+    renderer.Reset()
+    let capture = renderer.CaptureFrame(state, 80, 24)
+    check "diagnostic capture preserves fitted cells" (baseline.Words.ToArray() = capture.Cells)
+    check "diagnostic capture includes every resolved sample" (capture.Samples.Length = 80 * 24 * 128 * 2)
+
+    check
+        "diagnostic capture retains source material identity"
+        (capture.Samples
+         |> Array.indexed
+         |> Array.exists (fun (i, value) -> i % 2 = 0 && value >>> 24 = 1u))
+
+    let repeated = renderer.CaptureFrame(state, 80, 24)
+    check "diagnostic capture is deterministic" (capture.Samples = repeated.Samples && capture.Cells = repeated.Cells)
+    use pixels = renderer.RenderPixels(state, 640, 384)
+    check "pixel output matches diagnostic source samples" (pixels.Words.ToArray() = capture.Samples)
+    use ordinary = renderer.RenderFrame(state, 80, 24)
+    check "ordinary rendering works after capture" (ordinary.Words.ToArray() = capture.Cells)
+    use cancelled = new System.Threading.CancellationTokenSource()
+    cancelled.Cancel()
+
+    let rejected =
+        try
+            renderer.CaptureFrame(state, 80, 24, cancelled.Token) |> ignore
+            false
+        with :? System.OperationCanceledException ->
+            true
+
+    check "capture observes cancellation" rejected
+
+checkCapture ()
+
+let checkCaptureBudget () =
+    use renderer = new StageRenderer.Renderer(model true 1.f false)
+
+    let rejected =
+        try
+            renderer.CaptureFrame(state, 512, 512) |> ignore
+            false
+        with :? InvalidOperationException as error ->
+            error.Message.Contains("512 MiB", StringComparison.Ordinal)
+
+    check "diagnostic capture obeys the frame allocation budget" rejected
+
+checkCaptureBudget ()
+
+let checkPixelOwnership () =
+    use renderer = new StageRenderer.Renderer(model true 1.f false)
+    let frame = renderer.RenderPixels(state, 640, 384)
+    (frame :> IDisposable).Dispose()
+    (frame :> IDisposable).Dispose()
+
+    let disposed =
+        try
+            frame.Words.Length |> ignore
+            false
+        with :? ObjectDisposedException ->
+            true
+
+    check "disposed pixel frames reject access" disposed
+    use resized = renderer.RenderPixels(state, 320, 192)
+    check "pixel viewport resizing returns exact sample dimensions" (resized.Words.Length = 320 * 192 * 2)
+
+    let rejected =
+        try
+            renderer.RenderPixels(state, 321, 192) |> ignore
+            false
+        with :? ArgumentException ->
+            true
+
+    check "unaligned pixel viewports fail before submission" rejected
+
+checkPixelOwnership ()
+
+// A sloped, smooth-shaded surface must not shadow itself across the filter footprint.
+let checkSlopedReceiver () =
+    let fixture = model true 1.f false
+
+    let profile =
+        System.IO.Path.Combine(System.IO.Path.GetTempPath(), "avatar-shadow-" + Guid.NewGuid().ToString("N") + ".json")
+
+    try
+        for slope in [ -1.2f; 0.f; 1.2f ] do
+            let source =
+                { fixture with
+                    Vertices =
+                        fixture.Vertices
+                        |> Array.map (fun v ->
+                            { v with
+                                Position = Vector3(v.Position.X, v.Position.Y, v.Position.X * slope)
+                                Normal = Vector3.Normalize(Vector3(0.3f, 0.1f, -1.f)) }) }
+
+            let pixels shadow =
+                System.IO.File.WriteAllText(
+                    profile,
+                    System.Text.Json.JsonSerializer.Serialize
+                        {| model = source.Name
+                           lighting =
+                            {| direction = [| -0.35f; 0.45f; -0.82f |]
+                               key = 1.2f
+                               fill = 0.32f
+                               rim = 0.f
+                               shadow = shadow
+                               exposure = 1.f |}
+                           materials =
+                            {| surface =
+                                {| roughness = 0.6f
+                                   metalness = 0.f
+                                   reflectance = 0.03f
+                                   wrap = 0.f
+                                   authoredBlend = 0.f |} |} |}
+                )
+
+                use renderer = new StageRenderer.Renderer(source, materialProfile = profile)
+                use frame = renderer.RenderPixels(state, 640, 384)
+                frame.Words.ToArray()
+
+            let unshadowed, shadowed = pixels 0.f, pixels 1.f
+            let mutable changed, total = 0, 0
+
+            for i in 0..2 .. unshadowed.Length - 2 do
+                if unshadowed[i] >>> 24 <> 0u then
+                    total <- total + 1
+
+                    if
+                        [ 0; 8; 16 ]
+                        |> List.exists (fun shift ->
+                            abs (
+                                int ((unshadowed[i] >>> shift) &&& 255u)
+                                - int ((shadowed[i] >>> shift) &&& 255u)
+                            ) > 2)
+                    then
+                        changed <- changed + 1
+
+            check
+                (sprintf "sloped receiver has no widespread self-shadow acne (%g, %d/%d)" slope changed total)
+                (total > 100 && float changed / float total < 0.005)
+    finally
+        System.IO.File.Delete profile
+
+checkSlopedReceiver ()
+
+let checkSdef () =
+    let original = model true 1.f false
+
+    let bones =
+        [| { original.Bones[0] with
+               Name = "頭"
+               Position = Vector3(0.f, 1.f, 0.f) }
+           original.Bones[0] |]
+
+    let state =
+        { Scene.initial with
+            Zoom = 0.16f
+            Pan = Vector3(0.f, -0.5f, 0.f) }
+
+    for weight, angle in [ 0.f, 1.1f; 1.f, 1.1f; 0.5f, 1.1f; 0.25f, 1.1f; 0.5f, 3.12f ] do
+        let control =
+            { Center = Vector3(0.1f, 0.5f, 0.f)
+              Radius0 = Vector3(-0.2f, 0.f, 0.f)
+              Radius1 = Vector3(0.2f, 1.f, 0.f) }
+
+        let source =
+            { original with
+                Bones = bones
+                Vertices =
+                    original.Vertices
+                    |> Array.map (fun v ->
+                        { v with
+                            Bones = [| 0; 1 |]
+                            Weights = [| weight; 1.f - weight |]
+                            Sdef = Some control })
+                Morphs =
+                    [| { Name = "test"
+                         Offsets = [| 0, Vector3(0.05f, 0.02f, 0.f) |] } |] }
+
+        let matrices =
+            [| Matrix4x4.CreateRotationZ angle; Matrix4x4.CreateRotationZ(-angle) |]
+
+        let skinning = Skinning.Evaluator(matrices)
+
+        let expected =
+            { source with
+                Morphs = [||]
+                Vertices =
+                    source.Vertices
+                    |> Array.mapi (fun i v ->
+                        let p = v.Position + (if i = 0 then Vector3(0.05f, 0.02f, 0.f) else Vector3.Zero)
+                        let position, normal = skinning.Transform(v, p)
+
+                        { v with
+                            Position = position
+                            Normal = Vector3.Normalize normal
+                            Sdef = None
+                            Bones = [| 0 |]
+                            Weights = [| 1.f |] }) }
+
+        use gpu = new GpuRaster.Renderer(source, studio = false)
+
+        use actual =
+            gpu.RenderPixels(
+                state,
+                { Matrices = matrices
+                  MorphWeights = [| 1.f |] },
+                640,
+                384
+            )
+
+        use oracle = new GpuRaster.Renderer(expected, studio = false)
+
+        use reference =
+            oracle.RenderPixels(
+                state,
+                { Matrices = Array.create 2 Matrix4x4.Identity
+                  MorphWeights = [||] },
+                640,
+                384
+            )
+
+        let a = actual.Words.ToArray()
+        let b = reference.Words.ToArray()
+        let mutable changed, total = 0, 0
+
+        for i in 0..2 .. a.Length - 2 do
+            if (a[i] >>> 24) <> 0u || (b[i] >>> 24) <> 0u then
+                total <- total + 1
+
+                if
+                    (a[i] >>> 24) <> (b[i] >>> 24)
+                    || [ 0; 8; 16 ]
+                       |> List.exists (fun shift ->
+                           abs (int ((a[i] >>> shift) &&& 255u) - int ((b[i] >>> shift) &&& 255u)) > 2)
+                then
+                    changed <- changed + 1
+
+        check
+            (sprintf
+                "SDEF GPU matches CPU pose and Morph oracle (weight %g, angle %g; changed %d/%d)"
+                weight
+                angle
+                changed
+                total)
+            (total > 100 && float changed / float total < 0.005)
+
+checkSdef ()
+
+// Independent lighting fixtures isolate reflection energy and shadow softness.
+let checkStudioLighting () =
+    let profile =
+        System.IO.Path.Combine(System.IO.Path.GetTempPath(), "avatar-studio-" + Guid.NewGuid().ToString("N") + ".json")
+
+    let fingerprint = String.replicate 64 "A"
+
+    let sampledPixels samples source reflection radius roughness shadow key =
+        let source =
+            { source with
+                SourceSha256 = Some fingerprint }
+
+        System.IO.File.WriteAllText(
+            profile,
+            System.Text.Json.JsonSerializer.Serialize
+                {| version = 2
+                   model = source.Name
+                   modelSha256 = fingerprint
+                   lighting =
+                    {| direction = [| -0.35f; 0.45f; -0.82f |]
+                       key = key
+                       fill = 0.f
+                       rim = 0.f
+                       shadow = shadow
+                       exposure = 1.f
+                       reflection = reflection
+                       sourceRadius = radius
+                       shadowSamples = samples |}
+                   materials =
+                    source.Materials
+                    |> Array.mapi (fun index material ->
+                        {| index = index
+                           name = material.Name
+                           role = "generic"
+                           roughness = roughness
+                           metalness = 0.f
+                           reflectance = 0.08f
+                           authoredBlend = 0.f |}) |}
+        )
+
+        use renderer = new StageRenderer.Renderer(source, materialProfile = profile)
+        use frame = renderer.RenderPixels(state, 640, 384)
+        frame.Words.ToArray()
+
+    let pixels = sampledPixels 0
+
+    let rgb word =
+        [| for shift in [ 0; 8; 16 ] -> int ((word >>> shift) &&& 255u) |] |> Array.sum
+
+    try
+        let fixture = model true 1.f false
+        let dark = pixels fixture 0.f 0.f 0.3f 0.f 0.f
+        let reflected = pixels fixture 1.f 0.f 0.3f 0.f 0.f
+        let rough = pixels fixture 1.f 0.f 0.9f 0.f 0.f
+
+        let indices =
+            [| for i in 0..2 .. dark.Length - 2 do
+                   if dark[i] >>> 24 = 1u then
+                       yield i |]
+
+        let energy (words: uint32 array) =
+            indices |> Array.sumBy (fun i -> rgb words[i])
+
+        check
+            "HDR environment lights a material with all direct lights disabled"
+            (indices.Length > 100 && energy reflected > energy dark + indices.Length * 20)
+
+        check
+            "roughness changes prefiltered reflection response"
+            (abs (energy reflected - energy rough) > indices.Length * 10)
+
+        check "studio reflections reproduce identical fixed inputs" (reflected = pixels fixture 1.f 0.f 0.3f 0.f 0.f)
+        let source = receiverScene true false false
+        let unshadowed = pixels source 0.f 0.2f 0.6f 0.f 1.2f
+        let hard = pixels source 0.f 0.f 0.6f 1.f 1.2f
+        let soft = pixels source 0.f 0.2f 0.6f 1.f 1.2f
+
+        let receiver =
+            [| for i in 0..2 .. soft.Length - 2 do
+                   if soft[i] >>> 24 = 2u then
+                       yield i |]
+
+        let changed (a: uint32 array) (b: uint32 array) =
+            receiver
+            |> Array.filter (fun i -> abs (rgb a[i] - rgb b[i]) > 6)
+            |> Array.length
+
+        check "soft shadows retain occluder visibility" (changed unshadowed soft > 100)
+        check "angular source radius changes the shadow transition" (changed hard soft > 20)
+        check "soft shadows reproduce identical fixed inputs" (soft = pixels source 0.f 0.2f 0.6f 1.f 1.2f)
+
+        let transition (words: uint32 array) =
+            receiver
+            |> Array.filter (fun i ->
+                let reference = float (rgb unshadowed[i])
+                let value = float (rgb words[i])
+                value > reference * 0.15 && value < reference * 0.85)
+            |> Array.length
+
+        check
+            (sprintf
+                "soft shadows widen the partial-visibility transition (%d > %d)"
+                (transition soft)
+                (transition hard))
+            (transition soft > transition hard)
+
+        for samples in [ 8; 16 ] do
+            let area = sampledPixels samples source 0.f 0.2f 0.6f 1.f 1.2f
+            check (sprintf "area %d retains a real occluder" samples) (changed unshadowed area > 100)
+            check (sprintf "area %d widens the shadow transition" samples) (transition area > transition hard)
+
+            check
+                (sprintf "area %d reproduces fixed inputs" samples)
+                (area = sampledPixels samples source 0.f 0.2f 0.6f 1.f 1.2f)
+
+            check
+                (sprintf "area %d with zero radius preserves point lighting" samples)
+                (hard = sampledPixels samples source 0.f 0.f 0.6f 1.f 1.2f)
+
+            let empty =
+                sampledPixels samples (receiverScene false false true) 0.f 0.2f 0.6f 1.f 1.2f
+
+            let back =
+                sampledPixels samples (receiverScene false true false) 0.f 0.2f 0.6f 1.f 1.2f
+
+            check (sprintf "area %d rejects single-sided backfaces" samples) (empty = back)
+
+            let doubleBack =
+                sampledPixels samples (receiverScene true true false) 0.f 0.2f 0.6f 1.f 1.2f
+
+            check (sprintf "area %d retains double-sided occlusion" samples) (changed empty doubleBack > 100)
+
+        for slope in [ -1.2f; 0.f; 1.2f ] do
+            let sloped =
+                { fixture with
+                    Vertices =
+                        fixture.Vertices
+                        |> Array.map (fun v ->
+                            { v with
+                                Position = Vector3(v.Position.X, v.Position.Y, v.Position.X * slope)
+                                Normal = Vector3.Normalize(Vector3(0.3f, 0.1f, -1.f)) }) }
+
+            let reference = pixels sloped 0.f 0.2f 0.6f 0.f 1.2f
+            let actual = pixels sloped 0.f 0.2f 0.6f 1.f 1.2f
+
+            let surface =
+                [| for i in 0..2 .. actual.Length - 2 do
+                       if actual[i] >>> 24 = 1u then
+                           yield i |]
+
+            let changed =
+                surface
+                |> Array.filter (fun i -> abs (rgb actual[i] - rgb reference[i]) > 6)
+                |> Array.length
+
+            check
+                (sprintf "soft shadows avoid sloped receiver acne (%g, %d/%d)" slope changed surface.Length)
+                (surface.Length > 100 && float changed / float surface.Length < 0.005)
+    finally
+        System.IO.File.Delete(profile)
+
+checkStudioLighting ()
+
+let checkSecondaryMotion () =
+    let source =
+        { model true 1.f false with
+            SourceSha256 = Some(String.replicate 64 "A") }
+
+    let path =
+        System.IO.Path.Combine(System.IO.Path.GetTempPath(), "avatar-motion-" + Guid.NewGuid().ToString("N") + ".json")
+
+    try
+        System.IO.File.WriteAllText(
+            path,
+            System.Text.Json.JsonSerializer.Serialize
+                {| version = 1
+                   modelSha256 = source.SourceSha256.Value
+                   springs =
+                    [| {| bone = 0
+                          name = "root"
+                          tip = [| 1.f; 0.f; 0.f |]
+                          stiffness = 4.f
+                          damping = 3.f
+                          gravity = [| 0.f; -2.f; 0.f |]
+                          radius = 0.04f
+                          maxAngle = 0.6f |} |]
+                   colliders = ([||]: obj array) |}
+        )
+
+        use renderer = new StageRenderer.Renderer(source, motionProfile = path)
+
+        let pixels time =
+            use frame = renderer.RenderPixels({ state with Time = time }, 640, 384)
+            frame.Words.ToArray()
+
+        let initial = pixels 0.
+
+        for i in 1..60 do
+            pixels (float i / 30.) |> ignore
+
+        let moved = pixels 2.
+        check "secondary bone motion reaches GPU color and picking" (moved <> initial)
+        check "paused secondary motion preserves exact pixel output" (pixels 2. = moved)
+        renderer.Reset()
+        check "renderer reset clears secondary-motion history" (pixels 2. = initial)
+    finally
+        System.IO.File.Delete(path)
+
+checkSecondaryMotion ()
+
+// A pigment override must match a constant albedo while preserving alpha and picking.
+let checkPaint () =
+    let path =
+        IO.Path.Combine(IO.Path.GetTempPath(), "avatar-paint-" + Guid.NewGuid().ToString("N") + ".json")
+
+    let fingerprint = String.replicate 64 "B"
+    let pigment = Rgba32(51uy, 153uy, 204uy, 255uy)
+
+    let pixels alpha (color: Rgba32) weight =
+        let source = model true 1.f false
+
+        let source =
+            { source with
+                SourceSha256 = Some fingerprint
+                Textures =
+                    [| { Width = 1
+                         Height = 1
+                         Pixels = [| Rgba32(color.R, color.G, color.B, alpha) |] } |]
+                Materials =
+                    [| { source.Materials[0] with
+                           Texture = 0
+                           Diffuse = Vector4.One } |] }
+
+        let material =
+            System.Collections.Generic.Dictionary<string, obj>(
+                dict
+                    [ "index", box 0
+                      "name", box source.Materials[0].Name
+                      "role", box "generic"
+                      "authoredBlend", box 0.f ]
+            )
+
+        match weight with
+        | Some value ->
+            material.Add("paintColor", box [| 0.2f; 0.6f; 0.8f |])
+            material.Add("paintWeight", box value)
+        | None -> ()
+
+        IO.File.WriteAllText(
+            path,
+            System.Text.Json.JsonSerializer.Serialize
+                {| version = 2
+                   model = source.Name
+                   modelSha256 = fingerprint
+                   lighting =
+                    {| direction = [| 0.f; 0.f; -1.f |]
+                       key = 1.f
+                       fill = 0.2f
+                       rim = 0.f
+                       shadow = 0.f
+                       exposure = 1.f |}
+                   materials = [| material |] |}
+        )
+
+        use renderer = new StageRenderer.Renderer(source, materialProfile = path)
+        use frame = renderer.RenderPixels(state, 320, 192)
+        frame.Words.ToArray()
+
+    try
+        for alpha in [ 0uy; 128uy; 255uy ] do
+            let red = Rgba32(230uy, 30uy, 20uy, 255uy)
+            let reference = pixels alpha pigment None
+            let painted = pixels alpha red (Some 1.f)
+            let mutable maximumError = 0
+            let mutable coverageMatches = true
+
+            for i in 0..2 .. reference.Length - 2 do
+                coverageMatches <-
+                    coverageMatches
+                    && ((reference[i] >>> 24) = (painted[i] >>> 24))
+                    && reference[i + 1] = painted[i + 1]
+
+                for shift in [ 0; 8; 16 ] do
+                    maximumError <-
+                        max
+                            maximumError
+                            (abs (int ((reference[i] >>> shift) &&& 255u) - int ((painted[i] >>> shift) &&& 255u)))
+
+            check
+                (sprintf "paint matches constant albedo and retains alpha/picking (%d, error %d)" alpha maximumError)
+                (coverageMatches && maximumError <= 1)
+
+            check
+                (sprintf "zero paint weight preserves authored pixels (%d)" alpha)
+                (pixels alpha red None = pixels alpha red (Some 0.f))
+    finally
+        IO.File.Delete path
+
+checkPaint ()
+
+// A smooth height field remains visible to every direction within this emitter cone.
+// This complements planar receivers; it does not qualify layered contact shadows.
+let checkCurvedReceiver () =
+    let seed = model true 1.f false
+    let grid = 20
+
+    let vertices =
+        [| for y in 0..grid do
+               for x in 0..grid do
+                   let a = 2.f * float32 x / float32 grid - 1.f
+                   let b = 2.f * float32 y / float32 grid
+                   let z = 0.15f * sin (2.8f * a) * cos (2.8f * b)
+                   let dx = 0.42f * cos (2.8f * a) * cos (2.8f * b)
+                   let dy = -0.42f * sin (2.8f * a) * sin (2.8f * b)
+
+                   yield
+                       { seed.Vertices[0] with
+                           Position = Vector3(a, b, z)
+                           Normal = Vector3.Normalize(Vector3(dx, dy, -1.f)) } |]
+
+    let indices =
+        [| for y in 0 .. grid - 1 do
+               for x in 0 .. grid - 1 do
+                   let a = y * (grid + 1) + x
+                   yield! [| a; a + grid + 1; a + 1; a + 1; a + grid + 1; a + grid + 2 |] |]
+
+    let direction = Vector3.Normalize(Vector3(-0.35f, 0.45f, -0.82f))
+
+    let exposed =
+        indices
+        |> Array.chunkBySize 3
+        |> Array.forall (fun ids ->
+            let a, b, c =
+                vertices[ids[0]].Position, vertices[ids[1]].Position, vertices[ids[2]].Position
+
+            Vector3.Dot(Vector3.Normalize(Vector3.Cross(b - a, c - a)), direction) > sin 0.2f)
+
+    check "curved receiver fixture faces the complete emitter cone" exposed
+
+    let source =
+        { seed with
+            Name = "curved receiver"
+            SourceSha256 = Some(String.replicate 64 "C")
+            Vertices = vertices
+            Indices = indices
+            Materials =
+                [| { seed.Materials[0] with
+                       Count = indices.Length } |] }
+
+    let path =
+        IO.Path.Combine(IO.Path.GetTempPath(), "avatar-curve-" + Guid.NewGuid().ToString("N") + ".json")
+
+    let pixels samples radius shadow =
+        IO.File.WriteAllText(
+            path,
+            System.Text.Json.JsonSerializer.Serialize
+                {| version = 2
+                   model = source.Name
+                   modelSha256 = source.SourceSha256.Value
+                   lighting =
+                    {| direction = [| direction.X; direction.Y; direction.Z |]
+                       key = 1.2f
+                       fill = 0.1f
+                       rim = 0.f
+                       shadow = shadow
+                       exposure = 1.f
+                       sourceRadius = radius
+                       shadowSamples = samples |}
+                   materials =
+                    [| {| index = 0
+                          name = "surface"
+                          role = "generic"
+                          authoredBlend = 0.f
+                          roughness = 1.f
+                          reflectance = 0.f |} |] |}
+        )
+
+        use renderer = new StageRenderer.Renderer(source, materialProfile = path)
+        use frame = renderer.RenderPixels(state, 640, 384)
+        frame.Words.ToArray()
+
+    let rgb word =
+        [ 0; 8; 16 ] |> List.sumBy (fun shift -> int ((word >>> shift) &&& 255u))
+
+    try
+        let reference = pixels 0 0.2f 0.f
+
+        let visible =
+            [| for i in 0..2 .. reference.Length - 2 do
+                   if reference[i] >>> 24 <> 0u then
+                       yield i |]
+
+        for samples, radius in [ 0, 0.f; 0, 0.2f; 8, 0.2f; 16, 0.2f ] do
+            let actual = pixels samples radius 1.f
+
+            let changed =
+                visible
+                |> Array.filter (fun i -> abs (rgb actual[i] - rgb reference[i]) > 6)
+                |> Array.length
+
+            check
+                (sprintf
+                    "unobstructed curved receiver has no widespread acne (%d, %g, %d/%d)"
+                    samples
+                    radius
+                    changed
+                    visible.Length)
+                (visible.Length > 10000 && float changed / float visible.Length < 0.005)
+    finally
+        IO.File.Delete path
+
+checkCurvedReceiver ()

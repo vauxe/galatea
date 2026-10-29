@@ -216,7 +216,20 @@ type internal AvatarView
                     label (max 22 (columns - 35)) 1 (sprintf "GPU %d fps / %.1f ms" renderFps renderMs) muted
                     label 2 2 (sprintf "%A / %.0f%%" state.Composition (state.Zoom * 100.f)) muted
                     label 2 3 (sprintf "%A / %A" state.Action state.Expression) muted
-                    label 2 4 (if paused then "PAUSED / F7 Resume" else "LIVE 3D / F9 Help") muted
+
+                    label
+                        2
+                        4
+                        (if displayed.IsNone then
+                             if image.IsNone then
+                                 "Loading avatar..."
+                             else
+                                 "Resizing avatar..."
+                         elif paused then
+                             "PAUSED / F7 Resume"
+                         else
+                             "LIVE 3D / F9 Help")
+                        muted
 
                     if help then
                         let lines =

@@ -11,6 +11,7 @@
 #include "gpu-selection.h"
 #include "gpu-device.h"
 #include "glyph-atlas.h"
+#include "studio-format.h"
 #ifdef _WIN32
 #include <windows.h>
 #define API __declspec(dllexport)
@@ -65,12 +66,14 @@ static void yield_readback(void) {
   nanosleep(&delay, NULL);
 #endif
 }
+typedef enum { ShadowOff, ShadowFiltered, ShadowSoft, ShadowArea8 = 8, ShadowArea16 = 16 } ShadowMode;
 typedef struct {
   WGPUInstance instance;
   WGPUAdapter adapter;
   WGPUDevice device;
   WGPUQueue queue;
   WGPURenderPipeline scene, translucent, transparent_pick, shadow_pipeline;
+  WGPUShaderModule shadow_shader;
   WGPUPipelineLayout scene_layout, shadow_layout;
   WGPUComputePipeline resolve, adaptive, skinning;
   WGPUBuffer rest_vertices, morphs, pose;
@@ -80,16 +83,21 @@ typedef struct {
   WGPUBuffer vertices, indices, uniform, options, glyphs, cells, anchors,
       resolved, staging;
   WGPUBindGroup scene_group, adaptive_group, shadow_group;
-  WGPUSampler sampler, shadow_sampler;
-  Texture shadow;
-  float lighting[12];
+  WGPUSampler sampler, shadow_sampler, environment_sampler;
+  Texture shadow, shadow_depth_color, environment, environment_brdf;
+  float lighting[16];
+  WGPUTextureView shadow_layers[16];
+  int shadow_layer_count, is_gl;
+  ShadowMode shadow_mode;
+  int environment_ready;
+  char asset_directory[4096];
   int studio;
   Texture *textures;
   Material *materials;
   Texture color, picking, depth, geometry, accumulation, revealage;
   Texture color_msaa, depth_msaa, accumulation_msaa, revealage_msaa;
   int texture_count, material_count, vertex_count, index_count, width, height,
-      history;
+      history, output_mode; /* 0 cells, 1 diagnostic cells and pixels, 2 pixels */
   WGPULimits limits;
   size_t staging_size, glyph_bytes;
   Readback *readback;
@@ -236,6 +244,48 @@ static void free_texture(Texture *t) {
   DROP(TextureView, t->view);
   DROP(Texture, t->texture);
 }
+static WGPURenderPipeline pipeline(Renderer *, WGPUShaderModule, int, float);
+/* One selected mode owns its targets and pipeline. Disabled bindings use 1x1 placeholders. */
+static int prepare_shadow(Renderer *r, ShadowMode mode) {
+  if(r->shadow.view && r->shadow_mode==mode) return 1;
+  int layers=mode>=ShadowArea8?(int)mode:1;
+  int size=mode==ShadowOff?1:2048, raw_size=mode==ShadowSoft?2048:1;
+  WGPUTextureDescriptor descriptor=WGPU_TEXTURE_DESCRIPTOR_INIT;
+  // Only GL needs a spare backing layer for one-layer depth-array sampling.
+  descriptor.size=(WGPUExtent3D){size,size,(uint32_t)(r->is_gl && layers==1?2:layers)};
+  descriptor.format=WGPUTextureFormat_Depth32Float;
+  descriptor.usage=WGPUTextureUsage_RenderAttachment|WGPUTextureUsage_TextureBinding;
+  Texture next={wgpuDeviceCreateTexture(r->device,&descriptor),NULL};
+  Texture raw=texture(r,raw_size,raw_size,1,WGPUTextureFormat_RGBA8Unorm,
+      WGPUTextureUsage_TextureBinding|(mode==ShadowSoft?WGPUTextureUsage_RenderAttachment:0));
+  WGPURenderPipeline next_pipeline=mode==ShadowOff?NULL:
+      pipeline(r,r->shadow_shader,mode==ShadowSoft?5:4,mode>=ShadowArea8?0.f:2.5f);
+  WGPUTextureView layer_views[16]={0};
+  WGPUTextureViewDescriptor view=WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+  view.dimension=WGPUTextureViewDimension_2DArray;view.arrayLayerCount=layers;
+  if(next.texture) next.view=wgpuTextureCreateView(next.texture,&view);
+  view.dimension=WGPUTextureViewDimension_2D;view.arrayLayerCount=1;
+  for(int i=0;i<layers && next.view && mode!=ShadowOff;i++) {
+    view.baseArrayLayer=i;layer_views[i]=wgpuTextureCreateView(next.texture,&view);
+  }
+  int complete=next.view && raw.view && (mode==ShadowOff || next_pipeline);
+  for(int i=0;i<layers && mode!=ShadowOff;i++) complete=complete && layer_views[i];
+  if(!complete || atomic_load(&r->lifecycle.failed)) {
+    for(int i=0;i<layers;i++) DROP(TextureView,layer_views[i]);
+    DROP(RenderPipeline,next_pipeline);
+    free_texture(&raw);free_texture(&next);
+    return fail(r,"Shadow resource allocation failed.");
+  }
+  DROP(BindGroup,r->shadow_group);
+  for(int i=0;i<16;i++) DROP(TextureView,r->shadow_layers[i]);
+  DROP(RenderPipeline,r->shadow_pipeline);r->shadow_pipeline=next_pipeline;
+  free_texture(&r->shadow);r->shadow=next;
+  free_texture(&r->shadow_depth_color);r->shadow_depth_color=raw;
+  memcpy(r->shadow_layers,layer_views,sizeof(layer_views));
+  r->shadow_layer_count=mode==ShadowOff?0:layers;r->shadow_mode=mode;
+  return 1;
+}
+
 static void clear_targets(Renderer *r) {
   DROP(BindGroup, r->adaptive_group);
   free_texture(&r->color);
@@ -275,8 +325,13 @@ API void avatar_gpu_destroy(Renderer *r) {
     free_texture(&r->textures[i]);
   DROP(BindGroup, r->scene_group);
   DROP(BindGroup, r->shadow_group);
+  for(int i=0;i<16;i++) DROP(TextureView,r->shadow_layers[i]);
   free_texture(&r->shadow);
+  free_texture(&r->shadow_depth_color);
+  free_texture(&r->environment);
+  free_texture(&r->environment_brdf);
   DROP(Sampler, r->shadow_sampler);
+  DROP(Sampler, r->environment_sampler);
   DROP(BindGroup, r->skinning_group);
   DROP(Buffer, r->rest_vertices);
   DROP(Buffer, r->morphs);
@@ -291,6 +346,7 @@ API void avatar_gpu_destroy(Renderer *r) {
   DROP(RenderPipeline, r->translucent);
   DROP(RenderPipeline, r->transparent_pick);
   DROP(RenderPipeline, r->shadow_pipeline);
+  DROP(ShaderModule, r->shadow_shader);
   DROP(PipelineLayout, r->scene_layout);
   DROP(PipelineLayout, r->shadow_layout);
   DROP(ComputePipeline, r->skinning);
@@ -316,12 +372,56 @@ static WGPUBindGroup bind(Renderer *r, WGPUBindGroupLayout layout,
   d.entryCount = count;
   return wgpuDeviceCreateBindGroup(r->device, &d);
 }
-// mode: 0 opaque MSAA, 2 weighted MSAA transparency, 3 picking, 4 shadow.
-static WGPURenderPipeline pipeline(Renderer *r, WGPUShaderModule module, int mode) {
+static void bind_lighting(Renderer *r) {
+  WGPUBindGroupEntry entries[6];
+  for(int i=0;i<6;i++) { entries[i]=(WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;entries[i].binding=i; }
+  entries[0].textureView=r->shadow.view;entries[1].sampler=r->shadow_sampler;
+  entries[2].textureView=r->environment.view;entries[3].sampler=r->environment_sampler;
+  entries[4].textureView=r->environment_brdf.view;
+  entries[5].textureView=r->shadow_depth_color.view;
+  WGPUBindGroupLayout layout=wgpuRenderPipelineGetBindGroupLayout(r->scene,2);
+  DROP(BindGroup,r->shadow_group);
+  r->shadow_group=bind(r,layout,entries,6);DROP(BindGroupLayout,layout);
+}
+static void upload_half(Renderer *r,Texture *target,int level,int width,int height,const uint16_t *pixels) {
+  WGPUTexelCopyTextureInfo destination=WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+  destination.texture=target->texture;destination.mipLevel=level;
+  WGPUTexelCopyBufferLayout layout=WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
+  layout.bytesPerRow=width*8;layout.rowsPerImage=height;
+  WGPUExtent3D extent={(uint32_t)width,(uint32_t)height,1};
+  wgpuQueueWriteTexture(r->queue,&destination,pixels,(size_t)width*height*8,&layout,&extent);
+}
+static int prepare_environment(Renderer *r) {
+  if(r->environment_ready) return 1;
+  size_t size=0;
+  unsigned char *data=file_data(r,r->asset_directory,"studio.bin",&size);
+  if(!data) return 0;
+  if(!studio_data_decode(data,size)) {
+    free(data);return fail(r,"Invalid studio reflection asset; rebuild avatar-native.");
+  }
+  uint16_t *pixels=(uint16_t *)(data+8);
+  free_texture(&r->environment);free_texture(&r->environment_brdf);
+  r->environment=texture(r,256,128,STUDIO_LEVELS,WGPUTextureFormat_RGBA16Float,WGPUTextureUsage_TextureBinding|WGPUTextureUsage_CopyDst);
+  r->environment_brdf=texture(r,128,128,1,WGPUTextureFormat_RGBA16Float,WGPUTextureUsage_TextureBinding|WGPUTextureUsage_CopyDst);
+  if(!r->environment.texture || !r->environment_brdf.texture || atomic_load(&r->lifecycle.failed)) {
+    free(data);return fail(r,"Studio reflection texture allocation failed.");
+  }
+  size_t offset=0;
+  for(int level=0;level<STUDIO_LEVELS;level++) {
+    int width=256>>level,height=128>>level;
+    upload_half(r,&r->environment,level,width,height,pixels+offset);
+    offset+=(size_t)width*height*4;
+  }
+  upload_half(r,&r->environment_brdf,0,128,128,pixels+offset);
+  free(data);bind_lighting(r);r->environment_ready=1;
+  return !atomic_load(&r->lifecycle.failed);
+}
+// mode: 0 opaque MSAA, 2 weighted MSAA transparency, 3 picking, 4 depth shadow, 5 packed-depth shadow.
+static WGPURenderPipeline pipeline(Renderer *r, WGPUShaderModule module, int mode, float shadow_bias) {
   WGPURenderPipelineDescriptor d = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-  d.layout = mode == 4 ? r->shadow_layout : r->scene_layout;
+  d.layout = mode >= 4 ? r->shadow_layout : r->scene_layout;
   d.vertex.module = module;
-  d.vertex.entryPoint = S(mode == 4 ? "shadow_vertex" : "scene_vertex");
+  d.vertex.entryPoint = S(mode >= 4 ? "shadow_vertex" : "scene_vertex");
   WGPUVertexAttribute attributes[3] = {WGPU_VERTEX_ATTRIBUTE_INIT,
                                        WGPU_VERTEX_ATTRIBUTE_INIT,
                                        WGPU_VERTEX_ATTRIBUTE_INIT};
@@ -352,11 +452,13 @@ static WGPURenderPipeline pipeline(Renderer *r, WGPUShaderModule module, int mod
     targets[1].blend = &reveal;
   }
   if (mode == 3) targets[0].format = WGPUTextureFormat_RGBA16Float;
+  if (mode == 5) targets[0].format = WGPUTextureFormat_RGBA8Unorm;
   WGPUFragmentState fs = WGPU_FRAGMENT_STATE_INIT;
   fs.module = module;
   fs.entryPoint = S(mode == 2 ? "translucent_fragment" :
-                    mode == 3 ? "picking_fragment" : mode == 4 ? "shadow_fragment" : "scene_fragment");
-  fs.targetCount = mode == 4 ? 0 : mode == 0 ? 1 : 2;
+                    mode == 3 ? "picking_fragment" : mode == 4 ? "shadow_fragment" :
+                    mode == 5 ? "shadow_depth_fragment" : "scene_fragment");
+  fs.targetCount = mode == 4 ? 0 : mode == 0 || mode == 5 ? 1 : 2;
   fs.targets = mode == 4 ? NULL : targets;
   d.fragment = &fs;
   WGPUDepthStencilState depth = WGPU_DEPTH_STENCIL_STATE_INIT;
@@ -364,10 +466,10 @@ static WGPURenderPipeline pipeline(Renderer *r, WGPUShaderModule module, int mod
   depth.depthWriteEnabled =
       mode == 2 ? WGPUOptionalBool_False : WGPUOptionalBool_True;
   depth.depthCompare = WGPUCompareFunction_Less;
-  if (mode == 4) {
+  if (mode >= 4) {
     // Cover the fixed PCF footprint on sloped receiver planes without stochastic noise.
     depth.depthBias = 2;
-    depth.depthBiasSlopeScale = 2.5f;
+    depth.depthBiasSlopeScale = shadow_bias;
   }
   d.depthStencil = &depth;
   // PMX uses clockwise front faces. Fragment passes apply each material's sidedness.
@@ -402,16 +504,21 @@ static WGPUPipelineLayout scene_layout(Renderer *r, int shadows) {
   desc.entryCount = 6; desc.entries = material;
   groups[1] = wgpuDeviceCreateBindGroupLayout(r->device, &desc);
   if (shadows) {
-    WGPUBindGroupLayoutEntry entries[2];
-    for (int i=0;i<2;i++) {
+    WGPUBindGroupLayoutEntry entries[6];
+    for (int i=0;i<6;i++) {
       entries[i]=(WGPUBindGroupLayoutEntry)WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
       entries[i].binding=i;entries[i].visibility=WGPUShaderStage_Fragment;
     }
     entries[0].texture.sampleType = WGPUTextureSampleType_Depth;
-    entries[0].texture.viewDimension = WGPUTextureViewDimension_2D;
+    entries[0].texture.viewDimension = WGPUTextureViewDimension_2DArray;
     entries[1].binding = 1;
     entries[1].sampler.type = WGPUSamplerBindingType_Comparison;
-    desc.entryCount = 2; desc.entries = entries;
+    entries[2].texture.sampleType = entries[4].texture.sampleType = WGPUTextureSampleType_Float;
+    entries[2].texture.viewDimension = entries[4].texture.viewDimension = WGPUTextureViewDimension_2D;
+    entries[3].sampler.type = WGPUSamplerBindingType_Filtering;
+    entries[5].texture.sampleType = WGPUTextureSampleType_UnfilterableFloat;
+    entries[5].texture.viewDimension = WGPUTextureViewDimension_2D;
+    desc.entryCount = 6; desc.entries = entries;
     groups[2] = wgpuDeviceCreateBindGroupLayout(r->device, &desc);
   }
   WGPUPipelineLayoutDescriptor layout = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
@@ -458,6 +565,10 @@ API Renderer *avatar_gpu_create_selected(const char *directory, int textures,
     return NULL;
   }
   if (!device_state_init(&r->lifecycle)) goto failed;
+  if(!directory || strlen(directory)>=sizeof(r->asset_directory)) {
+    fail(r,"Invalid shader directory.");goto failed;
+  }
+  strcpy(r->asset_directory,directory);
   const char *selector = selection;
   char wsl_name[512] = "";
   int wsl_discrete = 0;
@@ -564,6 +675,7 @@ API Renderer *avatar_gpu_create_selected(const char *directory, int textures,
       score = -1;
     if (score > best) {
       best = score;
+      r->is_gl = is_gl;
       DROP(Adapter, r->adapter);
       r->adapter = adapters[i];
       adapters[i] = NULL;
@@ -628,11 +740,10 @@ API Renderer *avatar_gpu_create_selected(const char *directory, int textures,
   }
   r->scene_layout = scene_layout(r, 1);
   r->shadow_layout = scene_layout(r, 0);
-  r->scene = pipeline(r, module, 0);
-  r->translucent = pipeline(r, module, 2);
-  r->transparent_pick = pipeline(r, module, 3);
-  r->shadow_pipeline = pipeline(r, module, 4);
-  DROP(ShaderModule, module);
+  r->scene = pipeline(r, module, 0, 2.5f);
+  r->translucent = pipeline(r, module, 2, 2.5f);
+  r->transparent_pick = pipeline(r, module, 3, 2.5f);
+  r->shadow_shader = module;
   if (atomic_load(&r->lifecycle.failed))
     goto failed;
   size_t glyph_size;
@@ -690,22 +801,19 @@ API Renderer *avatar_gpu_create_selected(const char *directory, int textures,
       wgpuRenderPipelineGetBindGroupLayout(r->scene, 0);
   r->scene_group = bind(r, layout, &entry, 1);
   DROP(BindGroupLayout, layout);
-  r->shadow = texture(r, 2048, 2048, 1, WGPUTextureFormat_Depth32Float,
-                      WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding);
+  if(!prepare_shadow(r,ShadowOff)) goto failed;
   WGPUSamplerDescriptor comparison = WGPU_SAMPLER_DESCRIPTOR_INIT;
   comparison.magFilter = comparison.minFilter = WGPUFilterMode_Linear;
   comparison.compare = WGPUCompareFunction_LessEqual;
   r->shadow_sampler = wgpuDeviceCreateSampler(r->device, &comparison);
-  WGPUBindGroupEntry shadow_entries[2];
-  for (int i=0;i<2;i++) {
-    shadow_entries[i]=(WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
-    shadow_entries[i].binding=i;
-  }
-  shadow_entries[0].textureView = r->shadow.view;
-  shadow_entries[1].binding = 1; shadow_entries[1].sampler = r->shadow_sampler;
-  layout = wgpuRenderPipelineGetBindGroupLayout(r->scene, 2);
-  r->shadow_group = bind(r, layout, shadow_entries, 2);
-  DROP(BindGroupLayout, layout);
+  r->environment=texture(r,1,1,1,WGPUTextureFormat_RGBA16Float,WGPUTextureUsage_TextureBinding);
+  r->environment_brdf=texture(r,1,1,1,WGPUTextureFormat_RGBA16Float,WGPUTextureUsage_TextureBinding);
+  WGPUSamplerDescriptor environment_sampler=WGPU_SAMPLER_DESCRIPTOR_INIT;
+  environment_sampler.addressModeU=WGPUAddressMode_Repeat;
+  environment_sampler.minFilter=environment_sampler.magFilter=WGPUFilterMode_Linear;
+  environment_sampler.mipmapFilter=WGPUMipmapFilterMode_Linear;
+  r->environment_sampler=wgpuDeviceCreateSampler(r->device,&environment_sampler);
+  bind_lighting(r);
   WGPUSamplerDescriptor sampler = WGPU_SAMPLER_DESCRIPTOR_INIT;
   sampler.magFilter = WGPUFilterMode_Linear;
   sampler.minFilter = WGPUFilterMode_Linear;
@@ -752,25 +860,33 @@ API int avatar_gpu_mesh(Renderer *r, int vertices, const int *indices,
 }
 /* Upload immutable skinning inputs once. Morph entries are CSR lists per vertex.
    Four storage bindings keep this path within the existing GL device contract. */
-API int avatar_gpu_skinning(Renderer *r, const uint32_t *rest, int vertex_count,
+API int avatar_gpu_skinning_v2(Renderer *r, const uint32_t *rest, int vertex_count,
                            const uint32_t *morphs, int entries, int bones, int morph_count) {
   if (atomic_load(&r->lifecycle.failed)) return 0;
   if (!rest || !morphs || vertex_count != r->vertex_count || bones < 1 || bones > 1000000 ||
       morph_count < 0 || morph_count > 10000 || entries < 0)
     return fail(r,"Invalid skinning input counts.");
-  size_t rest_size=(size_t)vertex_count*80, morph_size=(size_t)(entries ? entries : 1)*16;
-  size_t pose_size=((size_t)bones*16+4+morph_count)*4;
+  size_t rest_size=(size_t)vertex_count*128, morph_size=(size_t)(entries ? entries : 1)*16;
+  size_t pose_size=((size_t)bones*20+4+morph_count)*4;
   if (rest_size>r->limits.maxStorageBufferBindingSize || morph_size>r->limits.maxStorageBufferBindingSize ||
       pose_size>r->limits.maxStorageBufferBindingSize ||
       (uint64_t)((vertex_count+63)/64)>r->limits.maxComputeWorkgroupsPerDimension)
     return fail(r,"Skinning buffers exceed device limits.");
   for (int i=0;i<vertex_count;i++) {
-    const uint32_t *v=rest+(size_t)i*20;
+    const uint32_t *v=rest+(size_t)i*32;
     if ((uint64_t)v[16]+v[17]>(uint64_t)entries) return fail(r,"Invalid per-vertex Morph range.");
     for(int j=0;j<4;j++) if(v[8+j]>=(uint32_t)bones) return fail(r,"Invalid skinning bone index.");
-    for(int j=0;j<20;j++) if(j<8 || (j>=12 && j<16) || j>=18) {
+    for(int j=0;j<32;j++) if(j<8 || (j>=12 && j<16) || j>=18) {
       float value;memcpy(&value,v+j,4);
       if(!isfinite(value)) return fail(r,"Non-finite skinning vertex input.");
+    }
+    float sdef;memcpy(&sdef,v+23,4);
+    if(sdef!=0.f && sdef!=1.f) return fail(r,"Invalid SDEF flag.");
+    if(sdef!=0.f) {
+      float weights[4];memcpy(weights,v+12,sizeof(weights));
+      if(weights[0]<0.f || weights[0]>1.f || weights[1]<0.f || weights[1]>1.f ||
+         fabsf(weights[0]+weights[1]-1.f)>0.00001f || weights[2]!=0.f || weights[3]!=0.f)
+        return fail(r,"Invalid SDEF weights.");
     }
   }
   for(int i=0;i<entries;i++) {
@@ -969,7 +1085,7 @@ API int avatar_gpu_pbr(Renderer *r, int index, const float *values) {
   return !atomic_load(&r->lifecycle.failed);
 }
 /* Optional optical layers: anisotropy, UV rotation radians, clear coat,
-   coat roughness, followed by four reserved zeros. */
+   coat roughness, paint sRGB, and paint weight. Zero weight retains texture RGB. */
 API int avatar_gpu_layers(Renderer *r, int index, const float *values) {
   if (atomic_load(&r->lifecycle.failed)) return 0;
   if (index<0 || index>=r->material_count || !r->materials[index].buffer)
@@ -978,8 +1094,9 @@ API int avatar_gpu_layers(Renderer *r, int index, const float *values) {
     if(!isfinite(values[i])) return fail(r,"Optical-layer values must be finite.");
   if(values[0]<0 || values[0]>.9f || fabsf(values[1])>6.283186f ||
      values[2]<0 || values[2]>1 || values[3]<.08f || values[3]>1 ||
-     values[4]!=0 || values[5]!=0 || values[6]!=0 || values[7]!=0)
-    return fail(r,"Invalid anisotropy, coat, or reserved settings.");
+     values[4]<0 || values[4]>1 || values[5]<0 || values[5]>1 ||
+     values[6]<0 || values[6]>1 || values[7]<0 || values[7]>1)
+    return fail(r,"Invalid anisotropy, coat, or paint settings.");
   Material *m=&r->materials[index];memcpy(m->data+36,values,8*sizeof(float));
   wgpuQueueWriteBuffer(r->queue,m->buffer,0,m->data,sizeof(m->data));
   r->history=0;return !atomic_load(&r->lifecycle.failed);
@@ -1020,19 +1137,22 @@ API int avatar_gpu_surface(Renderer *r, int index, const float *surface) {
   return !atomic_load(&r->lifecycle.failed);
 }
 
-static int resize(Renderer *r, int width, int height) {
+static int resize(Renderer *r, int width, int height, int output_mode) {
   size_t pixels = (size_t)width * height,
-         bytes = pixels / 128 * 20;
+         cell_bytes = pixels / 128 * 20,
+         bytes = (output_mode == 2 ? 0 : cell_bytes) + (output_mode ? pixels * 8 : 0);
   if (width == r->width && height == r->height && r->staging_size == bytes)
     return 1;
   // 38 bytes of single-sample targets, 88 of MSAA, 12 of compute storage,
-  // and two packed cell buffers. Driver overhead and model assets are separate.
-  if (pixels * 138 + bytes * 2 > 512u * 1024u * 1024u)
+  // Packed cells and optional captured samples share one staging allocation.
+  // Driver overhead and model assets are separate.
+  if (pixels * 138 + cell_bytes + bytes > 512u * 1024u * 1024u)
     return fail(r, "Avatar frame targets exceed the 512 MiB budget.");
   if (width < 8 || height < 16 || width % 8 || height % 16 ||
       width > (int)r->limits.maxTextureDimension2D ||
       height > (int)r->limits.maxTextureDimension2D ||
-      pixels * 8 > r->limits.maxStorageBufferBindingSize)
+      pixels * 8 > r->limits.maxStorageBufferBindingSize ||
+      bytes > r->limits.maxBufferSize)
     return fail(r, "Frame exceeds GPU limits or is not an 8x16 cell grid.");
   clear_targets(r);
   r->color = texture(r, width, height, 1, WGPUTextureFormat_RGBA16Float,
@@ -1056,10 +1176,11 @@ static int resize(Renderer *r, int width, int height) {
   r->cells = buffer(r, pixels / 128 * 20,
                     WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, NULL);
   r->anchors = buffer(r, pixels * 4, WGPUBufferUsage_Storage, NULL);
-  r->resolved = buffer(r, pixels * 8, WGPUBufferUsage_Storage, NULL);
+  r->resolved = buffer(r, pixels * 8, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc, NULL);
   r->staging =
       buffer(r, bytes, WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead, NULL);
   r->staging_size = bytes;
+  r->output_mode = output_mode;
   WGPUBindGroupEntry entries[11];
   for (int i = 0; i < 11; i++) {
     entries[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
@@ -1091,29 +1212,41 @@ static int resize(Renderer *r, int width, int height) {
   return !atomic_load(&r->lifecycle.failed);
 }
 /* Explicit studio settings: direction xyz, key/fill/rim/shadow/exposure,
-   followed by a fixed world-space shadow center xyz and radius. NULL restores
+   followed by a fixed world-space shadow center xyz and radius, reflection,
+   angular source radius, area-shadow sample count (0, 8, or 16), and reserved zero. NULL restores
    lighting from the model material properties. Invalid settings leave a sticky error. */
-API int avatar_gpu_lighting(Renderer *r, const float *values) {
+API int avatar_gpu_lighting_v2(Renderer *r, const float *values) {
   if (atomic_load(&r->lifecycle.failed)) return 0;
-  if (!values) { r->studio = 0; r->history = 0; return 1; }
-  for (int i = 0; i < 12; i++)
+  if (!values) {
+    r->studio = 0; r->history = 0;
+    if(!prepare_shadow(r,ShadowOff)) return 0;
+    bind_lighting(r);return !atomic_load(&r->lifecycle.failed);
+  }
+  for (int i = 0; i < 16; i++)
     if (!isfinite(values[i]) || fabsf(values[i]) > 100000.f)
       return fail(r, "Studio lighting requires finite bounded values.");
   float length = sqrtf(values[0]*values[0]+values[1]*values[1]+values[2]*values[2]);
   if (length < 0.0001f || values[11] < 0.01f ||
       values[3] < 0 || values[3] > 8 || values[4] < 0 || values[4] > 4 ||
       values[5] < 0 || values[5] > 2 || values[6] < 0 || values[6] > 1 ||
-      values[7] <= 0 || values[7] > 8)
+      values[7] <= 0 || values[7] > 8 || values[12]<0 || values[12]>4 ||
+      values[13]<0 || values[13]>0.35f ||
+      (values[14]!=0.f && values[14]!=8.f && values[14]!=16.f) || values[15]!=0.f)
     return fail(r, "Invalid studio direction, intensity, shadow amount, exposure, or volume.");
   memcpy(r->lighting, values, sizeof(r->lighting));
   for (int i = 0; i < 3; i++) r->lighting[i] /= length;
   r->studio = 1; r->history = 0;
+  ShadowMode mode=values[6]==0.f?ShadowOff:values[13]==0.f?ShadowFiltered:
+      values[14]==0.f?ShadowSoft:(ShadowMode)(int)values[14];
+  if(!prepare_shadow(r,mode)) return 0;
+  bind_lighting(r);
+  if(values[12]>0.f && !prepare_environment(r)) return 0;
   return 1;
 }
 
-static int submit(Renderer *r, int width, int height, const float *p) {
+static int submit(Renderer *r, int width, int height, const float *p, int output_mode) {
   if (r->readback) return fail(r, "A readback is already pending.");
-  if (atomic_load(&r->lifecycle.failed) || !resize(r, width, height))
+  if (atomic_load(&r->lifecycle.failed) || !resize(r, width, height, output_mode))
     return 0;
   float frame[36] = {p[0],         p[1],
                      p[2],         0,
@@ -1129,6 +1262,9 @@ static int submit(Renderer *r, int width, int height, const float *p) {
     memcpy(frame+20, r->lighting, 8*sizeof(float));
     memcpy(frame+28, r->lighting+8, 4*sizeof(float));
     frame[32] = 1.f;
+    frame[33] = r->lighting[12];
+    frame[34] = r->lighting[13];
+    frame[35] = r->lighting[13]>0.f?r->lighting[14]:0.f;
   } else {
     frame[20] = -0.4f; frame[21] = 0.7f; frame[22] = -0.6f;
     frame[31] = 1.f;
@@ -1147,14 +1283,22 @@ static int submit(Renderer *r, int width, int height, const float *p) {
     wgpuComputePassEncoderDispatchWorkgroups(skin,(r->vertex_count+63)/64,1,1);
     wgpuComputePassEncoderEnd(skin);DROP(ComputePassEncoder,skin);
   }
-  if (r->studio && r->lighting[6] > 0.f) {
+  for(int sample=0;sample<r->shadow_layer_count;sample++) {
     WGPURenderPassDepthStencilAttachment shadow_depth = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-    shadow_depth.view = r->shadow.view;
+    shadow_depth.view = r->shadow_layers[sample];
     shadow_depth.depthLoadOp = WGPULoadOp_Clear;
     shadow_depth.depthStoreOp = WGPUStoreOp_Store;
     shadow_depth.depthClearValue = 1;
     WGPURenderPassDescriptor shadow_pass = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     shadow_pass.depthStencilAttachment = &shadow_depth;
+    // GL cannot sample raw depth and comparison depth from one WGSL depth image.
+    WGPURenderPassColorAttachment raw_depth=WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    raw_depth.view=r->shadow_depth_color.view;
+    raw_depth.loadOp=WGPULoadOp_Clear;raw_depth.storeOp=WGPUStoreOp_Store;
+    raw_depth.clearValue=(WGPUColor){1,1,1,1};
+    if(r->shadow_mode==ShadowSoft) {
+      shadow_pass.colorAttachmentCount=1;shadow_pass.colorAttachments=&raw_depth;
+    }
     WGPURenderPassEncoder shadow_draw = wgpuCommandEncoderBeginRenderPass(encoder, &shadow_pass);
     wgpuRenderPassEncoderSetPipeline(shadow_draw, r->shadow_pipeline);
     wgpuRenderPassEncoderSetBindGroup(shadow_draw, 0, r->scene_group, 0, NULL);
@@ -1164,7 +1308,7 @@ static int submit(Renderer *r, int width, int height, const float *p) {
       Material *m = &r->materials[i];
       if (m->diffuse[3] < 0.5f || m->count == 0) continue;
       wgpuRenderPassEncoderSetBindGroup(shadow_draw, 1, m->group, 0, NULL);
-      wgpuRenderPassEncoderDrawIndexed(shadow_draw, m->count, 1, m->first, 0, 0);
+      wgpuRenderPassEncoderDrawIndexed(shadow_draw, m->count, 1, m->first, 0, sample);
     }
     wgpuRenderPassEncoderEnd(shadow_draw);
     DROP(RenderPassEncoder, shadow_draw);
@@ -1239,13 +1383,18 @@ static int submit(Renderer *r, int width, int height, const float *p) {
   wgpuComputePassEncoderSetPipeline(compute, r->resolve);
   wgpuComputePassEncoderSetBindGroup(compute, 0, r->adaptive_group, 0, NULL);
   wgpuComputePassEncoderDispatchWorkgroups(compute,width/8,height/8,1);
-  wgpuComputePassEncoderSetPipeline(compute, r->adaptive);
-  wgpuComputePassEncoderDispatchWorkgroups(compute, width / 8, height / 16, 1);
+  if (output_mode != 2) {
+    wgpuComputePassEncoderSetPipeline(compute, r->adaptive);
+    wgpuComputePassEncoderDispatchWorkgroups(compute, width / 8, height / 16, 1);
+  }
   wgpuComputePassEncoderEnd(compute);
   DROP(ComputePassEncoder, compute);
-  wgpuCommandEncoderCopyBufferToBuffer(encoder,
-                                       r->cells, 0,
-                                       r->staging, 0, r->staging_size);
+  if (output_mode != 2)
+    wgpuCommandEncoderCopyBufferToBuffer(encoder, r->cells, 0, r->staging, 0,
+        (size_t)width * height / 128 * 20);
+  if (output_mode)
+    wgpuCommandEncoderCopyBufferToBuffer(encoder, r->resolved, 0, r->staging,
+        output_mode == 2 ? 0 : (size_t)width * height / 128 * 20, (size_t)width * height * 8);
   WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
   wgpuQueueSubmit(r->queue, 1, &commands);
   DROP(CommandBuffer, commands);
@@ -1260,18 +1409,33 @@ API int avatar_gpu_poll_cells(Renderer *r) {
   if (!r->readback) { fail(r, "No readback is pending."); return -1; }
   return poll_readback(r, r->readback);
 }
-API int avatar_gpu_collect_cells(Renderer *r, uint32_t *out, size_t bytes) {
+static int collect(Renderer *r, uint32_t *out, size_t bytes,
+                   uint32_t *samples, size_t sample_bytes) {
+  size_t cell_bytes = r->output_mode == 2 ? 0 : (size_t)r->width * r->height / 128 * 20;
+  size_t required_samples = r->output_mode ? (size_t)r->width * r->height * 8 : 0;
   if (!r->readback || atomic_load(&r->readback->state) != 1 ||
-      atomic_load(&r->lifecycle.failed) || !out || bytes < r->staging_size)
+      atomic_load(&r->lifecycle.failed) || (cell_bytes && (!out || bytes < cell_bytes)) ||
+      (required_samples && (!samples || sample_bytes < required_samples)))
     return fail(r, "Readback is not ready or destination is too small.");
   const void *data = wgpuBufferGetConstMappedRange(r->staging, 0, r->staging_size);
   if (!data) return fail(r, "Mapped readback is unavailable.");
-  memcpy(out, data, r->staging_size);
+  if (out && cell_bytes) memcpy(out, data, cell_bytes);
+  if (samples && required_samples)
+    memcpy(samples, (const uint8_t *)data + cell_bytes, required_samples);
   wgpuBufferUnmap(r->staging);
   release_readback(r->readback);
   r->readback = NULL;
-  r->history = 1;
+  r->history = r->output_mode != 2;
   return 1;
+}
+API int avatar_gpu_collect_cells(Renderer *r, uint32_t *out, size_t bytes) {
+  if (r->output_mode != 0) return fail(r, "Cell collection requires a cell submission.");
+  return collect(r, out, bytes, NULL, 0);
+}
+API int avatar_gpu_collect_capture(Renderer *r, uint32_t *out, size_t bytes,
+                                   uint32_t *samples, size_t sample_bytes) {
+  if (r->output_mode != 1) return fail(r, "No diagnostic capture was submitted.");
+  return collect(r, out, bytes, samples, sample_bytes);
 }
 API int avatar_gpu_submit_cells(Renderer *r, const float *vertices, int columns,
                                 int rows, const float *p) {
@@ -1279,5 +1443,21 @@ API int avatar_gpu_submit_cells(Renderer *r, const float *vertices, int columns,
     return fail(r, "Invalid terminal grid dimensions.");
   // Keep the active C ABI; CPU vertex uploads are no longer supported.
   if (vertices) return fail(r, "CPU vertex uploads are unsupported.");
-  return submit(r, columns * 8, rows * 16, p);
+  return submit(r, columns * 8, rows * 16, p, 0);
+}
+/* Diagnostic samples are resolved RGB24/material and height pairs, before fitting. */
+API int avatar_gpu_submit_capture(Renderer *r, int columns, int rows, const float *p) {
+  if (columns < 1 || rows < 1 || columns > 1024 || rows > 1024 ||
+      (size_t)columns * rows > 262144)
+    return fail(r, "Invalid diagnostic grid dimensions.");
+  return submit(r, columns * 8, rows * 16, p, 1);
+}
+API int avatar_gpu_submit_pixels(Renderer *r, int width, int height, const float *p) {
+  if (width < 8 || height < 16 || width > 8192 || height > 8192)
+    return fail(r, "Invalid pixel viewport dimensions.");
+  return submit(r, width, height, p, 2);
+}
+API int avatar_gpu_collect_pixels(Renderer *r, uint32_t *samples, size_t bytes) {
+  if (r->output_mode != 2) return fail(r, "No pixel frame was submitted.");
+  return collect(r, NULL, 0, samples, bytes);
 }

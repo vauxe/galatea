@@ -45,12 +45,15 @@
     <Compile Include="Avatar/GlyphCatalog.fs" />
     <Compile Include="Avatar/TextureImage.fs" />
     <Compile Include="Avatar/Model.fs" />
+    <Compile Include="Avatar/Skinning.fs" />
     <Compile Include="Avatar/SceneState.fs" />
+    <Compile Include="Avatar/SecondaryMotion.fs" />
     <Compile Include="Avatar/Animator.fs" />
     <Compile Include="Avatar/Scene.fs" />
     <Compile Include="Avatar/Camera.fs" />
     <Compile Include="Avatar/MaterialProfile.fs" />
     <Compile Include="Avatar/CellFrame.fs" />
+    <Compile Include="Avatar/PixelFrame.fs" />
     <Compile Include="Avatar/GpuRaster.fs" />
     <Compile Include="Avatar/TerminalFrame.fs" />
     <Compile Include="Avatar/StageRenderer.fs" />
@@ -172,6 +175,7 @@
   <ItemGroup>
     <Content Include="Avatar/Assets/**/*" Link="avatar/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="Avatar/Native/vendor/directx-headers/LICENSE" Link="avatar/licenses/DirectX-Headers-LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../../artifacts/avatar-native/gpu/studio.bin" Link="avatar/shaders/studio.bin" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="Exists('../../artifacts/avatar-native/gpu/studio.bin')" />
     <Content Include="../../artifacts/avatar-native/gpu/*.so;../../artifacts/avatar-native/gpu/*.dll;../../artifacts/avatar-native/gpu/*.dylib" Link="avatar/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 

@@ -146,4 +146,6 @@ let build repo =
             (Directory.EnumerateFiles(Path.Combine(native, "lib"), "*" + extension, SearchOption.AllDirectories)) do
         File.Copy(path, Path.Combine(output, Path.GetFileName path |> nonNull), true)
 
+    File.Copy(Path.Combine(build, "studio.bin"), Path.Combine(output, "studio.bin"), true)
+
     printfn "Built %s/%s wgpu renderer under %s" platform architecture output

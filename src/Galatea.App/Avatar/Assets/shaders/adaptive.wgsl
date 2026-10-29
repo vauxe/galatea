@@ -1,4 +1,4 @@
-// Bounded two-color coverage fitting, exact binary fast path, anchored reuse, and glyph hysteresis.
+// Bounded two-color fitting with a current-frame quality bound and temporal regularization.
 struct Options { columns:u32, rows:u32, reset:u32, reserved:u32 }
 struct Cell { codepoint:u32, foreground:u32, background:u32, material:u32, worldY:u32 }
 @group(0) @binding(0) var scene:texture_2d<f32>;
@@ -6,13 +6,14 @@ struct Cell { codepoint:u32, foreground:u32, background:u32, material:u32, world
 @group(0) @binding(2) var<storage,read> glyphs:array<u32>;
 @group(0) @binding(3) var<uniform> options:Options;
 @group(0) @binding(4) var<storage,read_write> cells:array<Cell>;
-@group(0) @binding(5) var<storage,read_write> anchors:array<u32>;
+@group(0) @binding(5) var<storage,read_write> previousSource:array<u32>;
 @group(0) @binding(6) var<storage,read_write> source:array<vec2<u32>>;
 struct Fit { index:u32, error:f32, foreground:u32, background:u32 }
 var<workgroup> samples:array<vec3<u32>,128>;
 var<workgroup> picks:array<vec2<u32>,128>;
 var<workgroup> changes:array<u32,128>;
-var<workgroup> motion:array<u32,128>;
+var<workgroup> historyIndex:u32;
+var<workgroup> currentBest:Fit;
 var<workgroup> fits:array<Fit,128>;
 var<workgroup> integral:array<vec4<i32>,153>;
 var<workgroup> total:vec3<u32>;
@@ -23,7 +24,7 @@ var<workgroup> historyAllowed:u32;
 var<workgroup> historyCodepoint:u32;
 var<workgroup> historyForeground:u32;
 var<workgroup> historyBackground:u32;
-var<workgroup> changeEnergy:u32;
+
 fn unpack(c:u32)->vec3<u32> { return vec3(c&255u,(c>>8u)&255u,(c>>16u)&255u); }
 fn packed(c:vec3<u32>)->u32 { return (c.x<<16u)|(c.y<<8u)|c.z; }
 fn mean(sum:vec3<u32>,n:u32)->vec3<u32> { return (sum+vec3(n/2u))/max(n,1u); }
@@ -115,17 +116,15 @@ fn better(a:Fit,b:Fit)->bool { return a.error<b.error || (a.error==b.error && a.
     let color=unpack(word);
     samples[lane]=color;
     picks[lane]=vec2(pick.x&255u,pick.y|(pick.z<<16u));
-    let delta=vec3<u32>(abs(vec3<i32>(color)-vec3<i32>(unpack(anchors[sampleIndex]))));
-    motion[lane]=dot3(delta,delta);
-    changes[lane]=select(1u,0u,all(abs(vec3<i32>(color)-vec3<i32>(unpack(anchors[sampleIndex])))<=vec3(2)));
+    changes[lane]=select(1u,0u,word==previousSource[sampleIndex]);
     workgroupBarrier();
     if lane==0u {
-        total=vec3(0u);pixelEnergy=0u;occupied=0u;changeEnergy=0u;
+        total=vec3(0u);pixelEnergy=0u;occupied=0u;
         var changed=options.reset;var selected=vec2(0u);var nearest=1000u;
         historyCodepoint=cells[cell].codepoint;
         historyForeground=cells[cell].foreground;historyBackground=cells[cell].background;
         for(var i=0u;i<128u;i++) {
-            total+=samples[i];pixelEnergy+=dot3(samples[i],samples[i]);changed|=changes[i];changeEnergy+=motion[i];
+            total+=samples[i];pixelEnergy+=dot3(samples[i],samples[i]);changed|=changes[i];
             if picks[i].x!=0u {
                 occupied=1u;
                 let point=vec2<i32>(vec2(i%8u,i/8u))*2-vec2(7,15);
@@ -133,13 +132,24 @@ fn better(a:Fit,b:Fit)->bool { return a.error<b.error || (a.error==b.error && a.
                 if distance<nearest { nearest=distance;selected=picks[i]; }
             }
         }
-        historyAllowed=select(0u,1u,options.reset==0u && cells[cell].material==selected.x);
+        historyAllowed=select(0u,1u,options.reset==0u);
+        historyIndex=0u;
+        if historyAllowed!=0u {
+            var lower=0u;var upper=glyphCount();
+            while lower<upper {
+                let middle=(lower+upper)/2u;
+                if codepoint(middle)<historyCodepoint { lower=middle+1u; } else { upper=middle; }
+            }
+            historyIndex=lower;
+            if lower>=glyphCount() { historyAllowed=0u; }
+            else if codepoint(lower)!=historyCodepoint { historyAllowed=0u; }
+        }
         keep=select(0u,1u,changed==0u && historyAllowed!=0u);
         cells[cell].material=selected.x;cells[cell].worldY=selected.y;
     }
     workgroupBarrier();
     if keep!=0u { return; }
-    anchors[sampleIndex]=word;
+    previousSource[sampleIndex]=word;
     if occupied==0u {
         if lane==0u {
             let color=packed(mean(total,128u));
@@ -147,6 +157,23 @@ fn better(a:Fit,b:Fit)->bool { return a.error<b.error || (a.error==b.error && a.
         }
         return;
     }
+    // The second solve minimizes current error plus displayed-frame change.
+    // This penalizes discontinuous character substitutions, not animation itself.
+    let passes=select(1u,2u,historyAllowed!=0u);
+    for(var iteration=0u;iteration<passes;iteration++) {
+        if iteration==1u {
+            let mask=glyphs[glyphBase(historyIndex)+4u+lane/4u];
+            let a=f32((mask>>((lane%4u)*8u))&255u)/255.0;
+            let fg=vec3<f32>(vec3((historyForeground>>16u)&255u,(historyForeground>>8u)&255u,historyForeground&255u));
+            let bg=vec3<f32>(vec3((historyBackground>>16u)&255u,(historyBackground>>8u)&255u,historyBackground&255u));
+            samples[lane]=vec3<u32>(floor(mix(vec3<f32>(color),mix(bg,fg,a),0.5)+vec3(0.5)));
+            workgroupBarrier();
+            if lane==0u {
+                total=vec3(0u);pixelEnergy=0u;
+                for(var i=0u;i<128u;i++) {total+=samples[i];pixelEnergy+=dot3(samples[i],samples[i]);}
+            }
+            workgroupBarrier();
+        }
     // Exact summed-area statistics accelerate fitting without changing its objective.
     for(var i=lane;i<153u;i+=128u) { integral[i]=vec4(0i); }
     workgroupBarrier();
@@ -174,29 +201,19 @@ fn better(a:Fit,b:Fit)->bool { return a.error<b.error || (a.error==b.error && a.
         if lane<step && better(fits[lane+step],fits[lane]) { fits[lane]=fits[lane+step]; }
         workgroupBarrier();
     }
+        if iteration==0u && lane==0u { currentBest=fits[0]; }
+        workgroupBarrier();
+    }
+    samples[lane]=color;
+    workgroupBarrier();
     if lane==0u {
-        var chosen=fits[0];
+        var chosen=currentBest;
         if historyAllowed!=0u {
-            // Atlas admission requires strictly increasing codepoints.
-            var lower=0u;var upper=glyphCount();
-            while lower<upper {
-                let middle=lower+(upper-lower)/2u;
-                if codepoint(middle)<historyCodepoint { lower=middle+1u; }
-                else { upper=middle; }
-            }
-            if lower<glyphCount() {
-                let g=lower;
-                if codepoint(g)==historyCodepoint {
-                    let prior=evaluate(g);
-                    let error=residual(chosen);
-                    // Compare displayed reconstruction, including colors. Large source changes
-                    // remove temporal slack; history never accumulates an unbounded error budget.
-                    let allowance=max(1536.0,error/20.0)*max(0.0,1.0-f32(changeEnergy)/98304.0);
-                    let frozen=Fit(g,0.0,historyForeground,historyBackground);
-                    if residual(frozen)<=error+allowance { chosen=frozen; }
-                    else if residual(prior)<=error+allowance { chosen=prior; }
-                }
-            }
+            let error=residual(currentBest);
+            let allowance=max(1536.0,error*0.25);
+            if residual(fits[0])<=error+allowance {chosen=fits[0];}
+            let frozen=Fit(historyIndex,0.0,historyForeground,historyBackground);
+            if residual(frozen)<=error+allowance {chosen=frozen;}
         }
         cells[cell].codepoint=codepoint(chosen.index);
         cells[cell].foreground=chosen.foreground;cells[cell].background=chosen.background;

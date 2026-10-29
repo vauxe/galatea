@@ -1,8 +1,9 @@
-# Terminal avatar
+# Avatar rendering and display
 
 The optional avatar appears above the real conversation and composer.
 It uses the same client connection, Session selection, and message submission as the ordinary terminal client.
 It generates no replies and sends no model requests.
+The terminal is its only product display; pixel captures are offline diagnostics.
 
 ## Enable the avatar
 
@@ -62,16 +63,19 @@ Interface preference saves preserve the avatar options.
 |---|---|
 | `model` | Required absolute PMX 2.0 path |
 | `toons` | Optional shared Toon texture directory; required when the model references shared Toon textures |
-| `materials` | Optional absolute studio profile path, matching the model name and material names |
+| `materials` | Optional absolute [studio profile](#material-profiles) path |
+| `motion` | Optional absolute [secondary-motion profile](#secondary-motion) path |
 | `gpu` | Optional adapter selector: `auto`, `discrete`, or an adapter-name substring |
 | `lighting` | `studio` by default; `authored` uses the model's authored lighting without a studio profile |
 | `render_fps` | Render ceiling; omitted or zero means uncapped |
 | `output_fps` | UI output ceiling; omitted or zero means uncapped |
 
 With studio lighting and no `materials` field, the renderer uses generic lighting and the model's own material properties.
+The default key light favors the front of the model.
+Diffuse fill and restrained shadows keep facial features readable in small character grids.
 Model-specific material profiles are user-supplied.
 The `materials` field requires `lighting` to be `studio`.
-The removed `poses` field is rejected; delete it from existing avatar preferences.
+The removed `poses` and experimental `display` fields are rejected; delete them from existing avatar preferences.
 
 Rates must be finite and either zero or at least one FPS.
 These ceilings do not specify physical screen refresh.
@@ -80,6 +84,158 @@ Missing assets or GPU initialization failures disable the avatar and report a cl
 The conversation remains available.
 The renderer starts in a separate process when the first visible frame is requested.
 Model loading and GPU initialization do not block conversation input.
+The avatar reports loading until its first frame arrives.
+
+## Material profiles
+
+Profiles cannot exceed one MiB.
+A profile without `version` uses the legacy material-name object format.
+Legacy numeric material values retain their existing meaning.
+Version 2 binds the configuration to exact PMX bytes and explicit material indices:
+
+```json
+{
+  "version": 2,
+  "model": "Example character",
+  "modelSha256": "<64 hexadecimal SHA-256 digits of the PMX file>",
+  "lighting": {
+    "direction": [-0.35, 0.45, -0.82],
+    "key": 1.1, "fill": 0.4, "rim": 0.08, "shadow": 0.65, "exposure": 1.0,
+    "reflection": 0.9, "sourceRadius": 0.2, "shadowSamples": 16
+  },
+  "materials": [
+    { "index": 0, "name": "Face", "role": "face", "roughness": 0.55 },
+    { "index": 1, "name": "Hair", "role": "hair", "anisotropy": 0.6 }
+  ]
+}
+```
+
+Replace the example digest, model name, and material array with values from the selected asset.
+Every material requires one unique zero-based index, its exact name, and a role.
+Repeated names are valid because indices identify materials.
+The digest binds PMX bytes; it does not bind external textures.
+Diagnostic manifests record texture hashes separately.
+Version 2 rejects unknown fields, duplicate fields, unsupported versions, missing entries, and mismatched asset metadata.
+
+Roles supply artistic starting values; they do not infer material names or generate control textures.
+Face and skin share defaults; every other role has separate defaults:
+
+| Role | Roughness | Metalness | Reflectance | Wrap | Authored blend | Anisotropy | Clear coat |
+|---|---|---|---|---|---|---|---|
+| `generic` | 0.5 | 0 | 0.04 | 0 | 0.25 | 0 | 0 |
+| `face`, `skin` | 0.55 | 0 | 0.03 | 0.2 | 0.15 | 0 | 0 |
+| `eye` | 0.2 | 0 | 0.04 | 0 | 0.65 | 0 | 0.5 |
+| `hair` | 0.4 | 0 | 0.04 | 0 | 0.1 | 0.6 | 0.2 |
+| `cloth` | 0.72 | 0 | 0.035 | 0 | 0.1 | 0 | 0 |
+| `metal` | 0.3 | 1 | 0.04 | 0 | 0 | 0 | 0 |
+
+Optional overrides are `roughness`, `metalness`, `reflectance`, `wrap`, `authoredBlend`, `anisotropy`, `anisotropyRotation`, `clearCoat`, and `clearCoatRoughness`.
+Roughness and coat roughness accept 0.08 through 1; anisotropy accepts 0 through 0.9.
+Rotation accepts radians within ±6.283186; other values accept 0 through 1.
+All values must be finite.
+Rotation defaults to zero; coat roughness defaults to 0.2.
+`authoredBlend` mixes the authored Toon/Sphere appearance into physical studio shading.
+Wrapped diffuse is an artistic approximation, not subsurface scattering.
+
+An optional `paintColor` supplies three sRGB components between zero and one.
+`paintWeight` blends decoded pigment into unpremultiplied texture RGB in linear space, before material tint and lighting.
+It defaults to one when `paintColor` exists; otherwise, paint remains disabled.
+`paintWeight` requires `paintColor` and accepts finite values from zero through one.
+Texture alpha still controls transparency, picking, and shadows.
+Use this override to replace baked lighting on uniformly painted surfaces; retain texture color where it carries intentional detail.
+
+An optional `roughnessMap` supplies the red channel as linear data through the model's primary UV coordinates.
+Paths resolve relative to the profile; the image uses clamp-to-edge addressing and linear filtering.
+The map replaces scalar roughness and follows the shared texture budget and dimension limits.
+UV derivatives supply anisotropic tangent directions; degenerate UVs select isotropic shading.
+
+Lighting requires a nonzero three-component direction and finite bounded values.
+Key accepts 0 through 8; fill accepts 0 through 4; rim accepts 0 through 2.
+Shadow accepts 0 through 1; exposure accepts greater than zero through 8.
+Direction components cannot exceed 100000 in magnitude.
+Version 2 optionally accepts `reflection` from zero through four and `sourceRadius` from zero through 0.35 radians.
+Both default to zero; legacy profiles keep both disabled.
+Reflection controls a procedural HDR studio environment with three softboxes, aligned with the key light.
+The renderer generates a GGX-prefiltered environment and split-sum BRDF table once when a renderer enables reflections.
+Base surfaces and clear coat use separate roughness levels.
+Environment reflections use isotropic filtering; direct highlights retain the material's anisotropy.
+This distant environment does not include local reflections or scene occlusion.
+
+The shadow filter uses geometric receiver normals and receiver-plane depth correction.
+Zero source radius selects nine deterministic tent-filter taps.
+A positive angular radius selects 25 blocker samples and 25 comparison samples for distance-dependent soft shadows.
+Blocker depth correction uses the center of the sampled integer texel.
+The filter caps its radius at 32 shadow texels; it does not simulate a finite rectangular emitter.
+Version 2 also accepts `shadowSamples`: zero, eight, or sixteen; the default is zero.
+Zero retains the single-map filter described above.
+With positive source radius, eight or sixteen selects separate depth maps for deterministic emitter directions.
+Each direction projects the actual receiver and applies local depth correction at the selected texel center.
+The renderer averages visibility across these directions instead of estimating blocker distance.
+Zero source radius retains the single-map filter regardless of the sample setting.
+The finite sample count can produce discrete penumbra steps during motion.
+These modes approximate a distant circular emitter, not a finite studio softbox.
+Sampling remains fixed in light space to avoid randomized frame noise.
+
+Before authoring a profile, inspect material indices, normals, UV orientation, alpha boundaries, and representative animated poses.
+Use derived asset copies for repairs and retain their source terms.
+Judge eye paint, hair reflections, skin, and clothing under the same lighting.
+Save front, side, and moving comparisons before accepting an override.
+
+## Secondary motion
+
+An optional motion profile enables explicit bone springs for hair, clothing, or accessories.
+The profile works with either lighting mode and loads before GPU initialization.
+Without it, unbound bones retain their authored rest rotations.
+Profiles cannot exceed 128 KiB and bind exact PMX bytes and bone indices.
+Unknown fields, duplicate fields, mismatched bone names, and unsupported versions fail loading.
+
+```json
+{
+  "version": 1,
+  "modelSha256": "<64 hexadecimal SHA-256 digits of the PMX file>",
+  "springs": [
+    { "bone": 2, "name": "Hair", "tip": [0, -1, 0],
+      "stiffness": 110, "damping": 12, "gravity": [0, -2, 0],
+      "radius": 0.12, "maxAngle": 0.35 }
+  ],
+  "colliders": [
+    { "bone": 1, "name": "Head", "start": [0, 0, 0],
+      "end": [0, 1, 0], "radius": 0.5 }
+  ]
+}
+```
+
+Replace indices, names, dimensions, and the digest with values from the selected model.
+Vectors use model units and the bone's untranslated bind axes; `tip`, `start`, and `end` are offsets from its pivot.
+An equal capsule start and end defines a sphere.
+Primary pose evaluation runs first; spring rotations then propagate through the bone hierarchy.
+The same resulting pose drives color, shadows, picking, and SDEF.
+
+Profiles permit 64 springs and 32 capsules.
+Spring bones must be unique and cannot inherit another bone's rotation.
+Capsules cannot attach below a simulated bone.
+Stiffness accepts zero through 400 per second squared; damping accepts zero through 50 per second.
+Gravity is acceleration in model units per second squared, with magnitude limited to 20 model heights.
+Tip lengths range from 0.0001 model heights through one model height.
+Spring radii range from zero through 0.2 model heights; capsule radii must exceed zero and cannot exceed 0.5 model heights.
+Capsule offsets cannot exceed one model height; angular limits accept greater than zero through 1.2 radians.
+All values must be finite.
+
+Simulation uses 120 fixed steps per second and at most 30 steps per evaluation.
+Repeated timestamps do not advance simulation.
+Time reversal, an explicit renderer reset, or an input gap exceeding 0.25 seconds resets spring positions and velocity.
+Camera changes retain simulation history.
+Each step evaluates the requested action and gaze at its simulation time.
+Changing those inputs between frames applies the latest controls during catch-up.
+
+Length and cone constraints alternate with six capsule projection passes.
+Collisions constrain spring tips; segment interiors, mesh surfaces, self-collision, and incompatible constraints have no penetration guarantee.
+Keep capsules feasible within each spring's permitted cone and inspect animated intersections.
+This bounded bone approximation does not import PMX rigid bodies or implement full MMD physics.
+
+Speech controls the standard vowel Morphs while active; emotional vowels resume afterward.
+Blinks suppress competing surprise and calm eyelid Morphs during closure.
+Other expression and standard bone bindings retain their existing behavior.
 
 ## Interaction
 
@@ -107,7 +263,8 @@ Double-click resets the camera.
 | F8 | Restore the default camera |
 | F9 | Toggle help and renderer information |
 
-These shortcuts operate while the avatar is visible; configured client shortcuts and focused editor bindings take precedence.
+These shortcuts operate while the terminal avatar is visible.
+Configured client shortcuts and focused editor bindings take precedence.
 Click the avatar to focus its canvas.
 With canvas focus, Tab switches framing, Ctrl+arrows orbit or zoom, and Alt+arrows pan.
 Enter or Esc returns focus to the composer without sending its draft.
@@ -159,7 +316,7 @@ Client events -> selected conversation + camera state
 The client captures animation time from a monotonic clock.
 The renderer evaluates the captured scene and uploads reusable pose buffers.
 GPU passes perform Morph and skinning, lighting, transparency composition, and character fitting.
-Only packed characters, colors, and picking data return to the CPU from GPU rendering.
+Ordinary terminal rendering returns only packed characters, colors, and picking data to the CPU.
 The child sends these packed cells to the client through a private pipe restricted to the same user.
 Only one frame request can be outstanding; there is no frame request backlog.
 The client validates message lengths and cell values before presentation.
@@ -197,12 +354,12 @@ Other hosts rely on this pipe-loss behavior instead of signaling a potentially r
 These deadlines bound managed waiting, not operating system I/O or recovery from a system-wide driver failure.
 The [process boundary](sandbox.md#avatar-renderer) defines the helper's authority.
 
-After building the native renderer, Linux contributors can check GPU destruction and native thread exit:
+After building the native renderer and Debug App, Linux contributors can check GPU destruction and native thread exit:
 
 ```sh
 cmake -S src/Galatea.App/Avatar/Native -B artifacts/avatar-native/wgpu-build -DGALATEA_AVATAR_CHECKS=ON
 cmake --build artifacts/avatar-native/wgpu-build --target check-lifetime
-timeout 30s artifacts/avatar-native/wgpu-build/check-lifetime src/Galatea.App/Avatar/Assets/shaders
+timeout 30s artifacts/avatar-native/wgpu-build/check-lifetime src/Galatea.App/bin/Debug/net10.0/avatar/shaders
 ```
 
 The check creates and destroys renderers on two successive native threads.
@@ -230,20 +387,47 @@ Models require 1 to 255 materials because the picking buffer reserves one byte f
 Each material range must contain complete triangles; all ranges must cover the index buffer exactly.
 The loader checks these contracts before loading textures.
 
+PMX BDEF vertices use linear blending; SDEF vertices preserve their authored center and radius controls.
+SDEF uses shortest-path quaternion interpolation for vertex positions and normals.
+Vertex Morphs apply before deformation.
+CPU camera bounds and GPU color, picking, and shadow passes use the same deformation contract.
+CPU bounds cache each required bone rotation once per pose and skip normal deformation.
+SDEF requires rigid bone transforms; scale, reflection, non-finite controls, and invalid weights fail explicitly.
+The native skinning interface uses a versioned entry point to reject incompatible older binaries.
+Rebuild the native renderer and App together after changing this interface.
+
 PMX uses clockwise front faces.
 Single-sided materials reject backfaces in color, picking, and shadow passes.
 Double-sided materials retain both faces and reverse backface shading normals.
 
 Viewport targets and their compute buffers have a combined 512 MiB allocation budget.
 The native renderer checks this budget before allocating resized targets.
-Model assets, the fixed shadow map, and driver overhead are separate.
+Model assets, fixed lighting textures, and driver overhead are separate.
+
+Shadow targets and pipelines follow the selected lighting mode.
+Disabled shadows use only one-pixel binding placeholders and allocate no shadow pipeline.
+Enabled shadows use 2048-square depth layers.
+Single-map modes use 16 MiB of depth storage, or 32 MiB on GL for its depth-array compatibility requirement.
+Only single-map soft shadows allocate and write an additional 16 MiB packed depth target for blocker searches.
+Default filtered shadows and multi-direction shadows do not write packed depth.
+
+Eight-direction shadows use 128 MiB; sixteen-direction shadows use 256 MiB, excluding binding placeholders and driver overhead.
+These fixed targets are separate from the viewport allocation budget.
+Mode changes allocate replacements before releasing previous targets; switching between eight and sixteen directions can briefly require 384 MiB.
+Only the selected shadow pipeline remains allocated.
+
+The native build generates `studio.bin` from `tools/Avatar/studio-assets.c`.
+App packages this asset beside its shaders.
+The renderer loads prefiltered reflections and the BRDF table; it performs no runtime integration.
+The loader rejects missing, malformed, or non-finite data and disables the avatar through the existing failure path.
+Enabled environment textures and their BRDF table use less than 0.5 MiB, excluding driver overhead.
 Exceeding an asset or frame budget disables the avatar with a client notice.
 
-The PMX importer supports BDEF1, BDEF2, and BDEF4; SDEF uses linear-blend approximation.
+The PMX importer supports BDEF1, BDEF2, BDEF4, and SDEF.
 Unsupported skinning types fail loading.
 Procedural animation uses bones and vertex Morphs; other Morph categories are skipped.
 Animation binds common Japanese MMD bone and expression names; missing bindings skip the corresponding motion.
-Animation adds no rotations specific to fingers or hair; these bones retain model-defined inheritance.
+Secondary motion requires explicit indexed bone bindings; it does not classify fingers or hair by name.
 Portrait framing targets the rest-position head bone, or estimates a target from mesh bounds when that bone is absent.
 Material names do not classify body parts or change outlines, lighting, or framing.
 
@@ -291,8 +475,51 @@ dotnet fsi tests/Avatar/check-renderer.fsx
 ```
 
 These checks use synthetic geometry to verify sidedness, transparency, lighting, picking, shadows, and frame-budget rejection.
+They also isolate environment reflection energy, roughness response, reproducible soft shadows, and zero-radius compatibility across emitter sample settings.
+An unobstructed curved receiver checks false self-shadowing in each sampling mode, separately from the reference character's layered contact regions.
+With `GALATEA_AVATAR_CHECKS=ON`, CMake builds `check-studio` for deterministic HDR prefilter and BRDF integration checks.
+Run that executable after changing environment generation; it requires no GPU.
+The character stability check compares animated substitutions with independent fitting while enforcing the current-frame error bound:
+
+```sh
+dotnet fsi tests/Avatar/check-stability.fsx
+```
+
 For ownership or shutdown changes, also run the [renderer lifetime check](#renderer-lifecycle).
 [Implementation status](status.md#terminal-rendering-and-performance) records platform qualification and remaining limits.
+
+## Diagnostic captures
+
+The opt-in capture tool saves resolved pixels and fitted characters from one GPU submission.
+It uses the production scene, composition, and fitting passes.
+Capture staging storage counts toward the existing frame budget.
+Ordinary terminal rendering does not copy or read back source samples.
+
+After building `avatar-native` and the Debug App, run:
+
+```sh
+dotnet fsi tools/Avatar/capture.fsx -- --model /absolute/model.pmx --output artifacts/avatar-quality/run-01
+```
+
+Use `--toons` for shared Toon textures and `--profile` for an existing studio material profile.
+Use `--gpu`, `--columns`, and `--rows` to select the adapter and sample grid.
+The default grid is 80×24 cells, producing 640×384 pixel images.
+Use `--motion-frames 0` to omit animation captures; the default records 100 frames at ten samples per second.
+Use `--motion-profile` to supply the optional motion profile; the manifest records its path and hash.
+Use `--motion-action idle|wave|nod|dance` and `--motion-view portrait|full` to select movement cases.
+The motion sequence also changes gaze and camera yaw; defaults select a portrait wave.
+The output directory must be absent or empty.
+
+Each case produces source and reconstructed PNG images, packed cell JSON, and an ANSI frame.
+The manifest records asset, source, runtime shader, and binary hashes with the renderer description.
+The frame report records scene inputs and source-to-glyph error over model samples.
+That error measures character reconstruction, not artistic quality.
+The timing report measures ordinary managed rendering through GPU readback, with capture disabled after warmup.
+It excludes worker communication, terminal writes, and physical presentation.
+
+Reconstructed images use atlas coverage; they do not establish actual terminal font agreement.
+Capture actual terminal screenshots separately when qualifying terminal presentation.
+The [visual quality plan](avatar-quality-plan.md) defines reference selection and comparative review.
 
 ## Character fitting
 
@@ -300,8 +527,10 @@ The atlas describes foreground coverage within one terminal cell.
 The renderer predicts each sample as `coverage * foreground + (1 - coverage) * background`.
 Colors use the resolved RGB24 domain consistently for fitting, quantization, and error measurement.
 The default templates were sampled from Fairfax HD in a 64×128 cell at a 128-pixel font size.
+They cannot predict another font's rendered coverage exactly.
+The renderer always uses the packaged atlas.
 FreeType rendered unhinted grayscale with baseline 96; area averaging produced 8×16 coverage.
-Runtime rendering requires no font scanning or calibration.
+Frame rendering does not scan fonts or measure glyph coverage.
 
 The GPU searches every template in the curated atlas directly.
 Equal fitting scores select the lowest atlas index; no runtime deduplication table is required.
@@ -314,9 +543,14 @@ Floating-point score evaluation can affect near ties.
 The optional oracle compares these results with an independent integer-color search.
 
 Temporal selection compares reconstructed samples, including foreground and background colors.
-Small source changes permit bounded reuse of the previous output or a fresh fit of its character.
-Large source changes remove that allowance; scene resets discard history.
-This decision does not depend only on character identity.
+An independent solve establishes the current frame's minimum fitting error.
+A second solve gives equal weight to current samples and the previous displayed reconstruction.
+This penalizes visible jumps across all candidate characters, rather than only preferring the previous character.
+The selected reconstruction may add at most 25 percent of the independent error, or 1536 RGB8 squared-error units per cell.
+The larger allowance applies; direct residuals enforce this bound against the current samples.
+Unchanged samples reuse their output; material picking updates independently.
+Scene resets discard history.
+Animation, camera movement, and source pixels remain unchanged.
 
 `glyphs.bin` uses little-endian words and a versioned header.
 The header contains magic `0x414C5447`, version `2`, record count, and record stride `144`.
@@ -349,3 +583,13 @@ artifacts/avatar-native/wgpu-build/check-glyphs src/Galatea.App/Avatar/Assets/sh
 
 The check exercises every template against synthetic samples, including saturated, flat, low-contrast, diagonal, and random colors.
 It uses the production loader and shader, with an independent CPU oracle for quantized color fitting.
+
+After the native and Debug App builds, run the temporal hardware regression:
+
+```sh
+dotnet fsi tests/Avatar/check-stability.fsx
+artifacts/avatar-native/wgpu-build/check-studio artifacts/avatar-native/wgpu-build/studio.bin
+```
+
+The temporal check preserves moving contours and verifies the current-frame error bound, static repeatability, and camera discontinuities.
+The studio check compares every generated coefficient with the original integration.

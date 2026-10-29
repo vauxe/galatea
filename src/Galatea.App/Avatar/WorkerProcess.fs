@@ -149,7 +149,8 @@ module internal WorkerProcess =
                 model,
                 ?gpu = options.Gpu,
                 studio = (options.Lighting = AvatarLighting.Studio),
-                ?materialProfile = options.Materials
+                ?materialProfile = options.Materials,
+                ?motionProfile = options.Motion
             )
 
         { new IWorkerRenderer with
