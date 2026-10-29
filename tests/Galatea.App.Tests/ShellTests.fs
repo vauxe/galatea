@@ -681,7 +681,6 @@ let tests =
                                       contentLimits = limits
                                       model = fun _ -> { turn = fun _ _ _ -> failtest "fixture parent is paused" }
                                       tools = []
-                                      toolPublication = ToolPublicationPolicy.empty
                                       prefix = fun _ -> body "test"
                                       notify = ignore
                                       clock = now
@@ -1120,7 +1119,6 @@ let tests =
                                   model = fun _ -> model
 
                                   tools = [ adapter ]
-                                  toolPublication = ToolContracts.publication
                                   prefix = (fun _ -> body "test")
 
                                   notify = ignore

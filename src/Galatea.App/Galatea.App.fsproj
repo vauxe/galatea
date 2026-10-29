@@ -142,9 +142,6 @@
     <Compile Include="AgentPlugins.fs" />
     <Compile Include="Skills.fs" />
     <Compile Include="McpTools.fs" />
-    <Compile Include="ReviewCheck.fs" />
-    <Compile Include="CheckTool.fs" />
-    <Compile Include="ToolDiscovery.fs" />
     <Compile Include="BindingValidation.fs" />
     <Compile Include="ClientControl.fs" />
     <Compile Include="ClientPresentation.fs" />

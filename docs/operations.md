@@ -113,8 +113,7 @@ The configured command or HTTP URL establishes its execution boundary.
 At startup, Galatea discovers the server's tools and adds their name prefixes.
 To inspect loaded tools, open `/tools` in the terminal client.
 
-The model uses `tools` to search a large registry.
-Its selections supply tool contracts for subsequent requests.
+Each model request includes the currently authorized and available tool declarations.
 
 ## Keep working toward a goal
 

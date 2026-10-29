@@ -102,7 +102,6 @@ let private settings model clock =
       model = fun _ -> { turn = model }
 
       tools = []
-      toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "instructions"
 
       notify = ignore

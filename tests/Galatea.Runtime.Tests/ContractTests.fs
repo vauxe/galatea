@@ -51,7 +51,6 @@ let private settings adapter tools =
       model = fun _ -> adapter
 
       tools = tools
-      toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "Stable instruction."
 
       notify = ignore
@@ -1619,104 +1618,71 @@ let tests =
                              |> List.groupBy _.id
                              |> List.forall (fun (_, records) -> records.Length = 1))
                             "no repeated operation")
-                testCase "goal decisions stay published through deferred catalogs and restricted selections"
+                testCase "large catalogs remain directly callable and goal decisions follow goal state"
                 <| fun () ->
-                    for selected in [ []; [ "tool_40" ] ] do
-                        temporary (fun root store ->
-                            let actions =
-                                [ 1..40 ]
-                                |> List.map (fun index ->
-                                    tool ("tool_" + string index) (fun _ _ _ ->
-                                        failtest "Discovery and goal decisions must not execute ordinary tools"))
+                    temporary (fun root store ->
+                        let invoked = ResizeArray<string>()
 
-                            let mutable discoveries = 0
+                        let actions =
+                            [ 1..40 ]
+                            |> List.map (fun index ->
+                                let name = "tool_" + string index
 
-                            let discovery =
-                                tool "tools" (fun context _ _ ->
-                                    discoveries <- discoveries + 1
-                                    store.SelectTools(context.callId, selected) |> ok
+                                tool name (fun _ _ _ ->
+                                    invoked.Add name
+                                    Task.FromResult(CallOutcome.Returned(ToolOutput.Content(Some(body "done"))))))
 
-                                    Task.FromResult(
-                                        CallOutcome.Returned(
-                                            ToolOutput.Content(Some(body "Tool selection recorded."))
-                                        )
-                                    ))
+                        let names = actions |> List.map _.declaration.name
+                        let receipt = admit store root "first" names
 
-                            let tools = discovery :: actions
-                            let receipt = admit store root "first" (tools |> List.map _.declaration.name)
+                        control
+                            store
+                            receipt.session
+                            "goal"
+                            (SessionControl.Goal(0L, Some { objective = exact "Wait for user input" }))
 
-                            control
-                                store
-                                receipt.session
-                                "goal"
-                                (SessionControl.Goal(0L, Some { objective = exact "Wait for user input" }))
+                        let mutable turns = 0
 
-                            let mutable turns = 0
+                        let adapter =
+                            model (fun request ->
+                                turns <- turns + 1
+                                let openGoal = turns < 3
 
-                            let adapter =
-                                model (fun request ->
-                                    turns <- turns + 1
-                                    let names = request.tools |> List.map _.name
-                                    let openGoal = turns < 3
+                                Expect.equal
+                                    (request.tools |> List.map _.name |> Set.ofList)
+                                    (set (names @ (if openGoal then [ "goal_decide" ] else [])))
+                                    "all authorized tools are published without discovery"
 
-                                    Expect.isFalse
-                                        (Set.contains "goal_decide" request.binding.tools)
-                                        "publication does not require a configured tool grant"
+                                Expect.isFalse
+                                    (Set.contains "goal_decide" request.binding.tools)
+                                    "goal publication does not require a configured tool grant"
 
-                                    Expect.equal
-                                        (names |> List.filter ((=) "goal_decide") |> List.length)
-                                        (if openGoal then 1 else 0)
-                                        "open goals publish exactly one decision tool; cleared goals publish none"
+                                match turns with
+                                | 1 -> response [ native "tool_40" ]
+                                | 2 ->
+                                    response
+                                        [ ModelItem.ToolCall
+                                              { name = "goal_decide"
+                                                providerCallId = "wait"
+                                                arguments =
+                                                  exact
+                                                      """{"action":"wait","reason":"Need input","observations":[]}""" } ]
+                                | 3 -> response []
+                                | _ -> failtest "Tool publication caused an extra model request")
 
-                                    let expected =
-                                        set (
-                                            [ "tools" ]
-                                            @ (if openGoal then [ "goal_decide" ] else [])
-                                            @ (if turns = 1 then [] else selected)
-                                        )
+                        let configuration = settings adapter actions
+                        run store configuration receipt.session
+                        Expect.equal (Seq.toList invoked) [ "tool_40" ] "large catalogs allow direct execution"
 
-                                    Expect.equal
-                                        (Set.ofList names)
-                                        expected
-                                        "catalog deferral and explicit selection still restrict ordinary tools"
+                        Expect.equal
+                            (store.Goal receipt.session |> ok |> Option.get).state
+                            GoalState.Waiting
+                            "the goal decision remains executable"
 
-                                    match turns with
-                                    | 1 -> response [ native "tools" ]
-                                    | 2 ->
-                                        response
-                                            [ ModelItem.ToolCall
-                                                  { name = "goal_decide"
-                                                    providerCallId = "wait"
-                                                    arguments =
-                                                      exact
-                                                          """{"action":"wait","reason":"Need input","observations":[]}""" } ]
-                                    | 3 -> response []
-                                    | _ -> failtest "Tool publication caused an extra model request")
-
-                            let configuration =
-                                { settings adapter tools with
-                                    toolPublication =
-                                        { ToolPublicationPolicy.empty with
-                                            discoveryTool = Some "tools" } }
-
-                            run store configuration receipt.session
-                            Expect.equal turns 2 "discovery and the main model decision need two requests"
-                            Expect.equal discoveries 1 "catalog selection executes once"
-
-                            Expect.equal
-                                (store.ToolSelection receipt.session |> ok)
-                                (Some selected)
-                                "the selection omits the goal decision contract"
-
-                            Expect.equal
-                                (store.Goal receipt.session |> ok |> Option.get).state
-                                GoalState.Waiting
-                                "the decision remains executable with restricted selection"
-
-                            control store receipt.session "clear" (SessionControl.Goal(1L, None))
-                            admit store root "after-clear" (tools |> List.map _.declaration.name) |> ignore
-                            run store configuration receipt.session
-                            Expect.equal turns 3 "the user message after clear reaches one ordinary request")
+                        control store receipt.session "clear" (SessionControl.Goal(1L, None))
+                        admit store root "after-clear" names |> ignore
+                        run store configuration receipt.session
+                        Expect.equal turns 3 "cleared goals no longer publish the decision tool")
                 testCase "explicitly resumed goal requests use the current model and retain inputs"
                 <| fun () ->
                     temporary (fun root store ->

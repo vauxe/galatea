@@ -112,15 +112,6 @@ module internal Schema =
           ) STRICT;
           """
           """
-          CREATE TABLE tool_selections (
-              call_id TEXT PRIMARY KEY NOT NULL REFERENCES calls(id),
-              session_id TEXT NOT NULL REFERENCES sessions(id),
-              position INTEGER NOT NULL UNIQUE,
-              contract_keys BLOB NOT NULL
-          ) STRICT;
-          """
-          "CREATE INDEX tool_selections_session ON tool_selections(session_id, position DESC);"
-          """
           CREATE TABLE content_access (
               session_id TEXT NOT NULL REFERENCES sessions(id),
               digest TEXT NOT NULL,

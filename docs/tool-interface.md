@@ -186,33 +186,36 @@ There is no generic operator action that rewrites an unknown result into success
 
 The table describes available capabilities, not a mandatory catalog for every model request.
 Offer authorized file and command operations when the Session needs workspace access.
-Offer Goal, delegation, and discovery operations only when applicable and enabled.
+Offer Goal and delegation operations only when applicable and enabled.
 Checks use ordinary command or child operations unless an integration needs a distinct contract.
 Add new tool names only when the operation distinction justifies their selection and maintenance cost.
 
 | capability | baseline behavior |
 |---|---|
-| `status` | Inspect Session controls, Goal, resource limits, and known operations. |
+| `status` | Inspect Session and Goal state, token budget and usage, capacity, pending children, and unfinished calls. |
 | `goal_decide` | Record a current Goal decision with a reason and optional observations. |
 | `open`, `search` | Read bounded files and saved sources; search accessible files. |
 | `apply_patch` | Edit authorized files with available preconditions and explicit partial outcomes. |
 | `shell` | Start, inspect, write to, or stop a command under its execution environment. |
 | `delegate` | Create or reuse child Sessions; send messages, assign follow-ups, inspect, wait, or cancel under [Delegation](subagents.md). |
-| `tools`, `skill` | Discover configured capabilities and load instructions with recorded sources. |
+| `skill` | List activated packages and load instructions or resources with recorded sources. |
 | configured MCP tools | Invoke explicitly configured services under their own resource authority. |
+
+`status` returns at most 32 unfinished calls and marks whether more calls exist.
+It excludes Session bindings and tool declarations.
 
 Use UTC timestamps with explicit timezone information for observations and deadlines.
 Limits and configuration for executable tools belong to [Layout and configuration](layout-and-config.md).
 A durable timer scheduler is not part of the baseline loop.
 Add scheduled execution only for an actual scheduling requirement.
 
-## Tool discovery
+## Tool publication
 
-Expose only configured tools available within the Session's authority.
-A large catalog can use bounded discovery and explicit selection.
+Each model request includes all configured tools available within the Session's authority.
+Tool declarations count toward request size and provider limits.
 The advertised declaration and executed handler must refer to the same captured catalog entry.
 A disappeared or changed capability produces an explicit error.
-Discovery and Skill loading do not execute the selected tool or expand authority.
+Skill loading does not execute tools or expand authority.
 
 ## Replies
 
@@ -258,7 +261,7 @@ Ordinary command checks use the shell path and return output, exit status, captu
 They require no generic `pass/fail/unknown` receipt or separate check lifecycle.
 An integration can define structured results when its consumer needs them.
 
-A configured review can use a child with selected evidence and narrow permissions.
+A review can use a child with selected evidence and narrow permissions.
 The model chooses how to use these observations.
 
 The harness does not infer task success from an exit code or a JSON verdict.
@@ -497,8 +500,7 @@ If the sandbox exposes package scripts, the model can run them through `shell`.
 Skill loading does not copy packages into the workspace or change sandbox
 mounts. Script execution follows normal sandbox permissions.
 
-Tools, MCP mounts, check commands, and delegation presets require explicit
-configuration. Other plugin components produce unsupported-component notices.
+Tools, MCP mounts, and delegation presets require explicit configuration. Other plugin components produce unsupported-component notices.
 Additional integrations use the existing adapter boundaries as needed.
 
 ## Trust boundary

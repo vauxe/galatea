@@ -373,33 +373,14 @@ module internal AgentHost =
                                 resources.Add("shell", mount.close)
                                 mount)
 
-                        let mutable catalog = []
-
                         let tools =
-                            StatusTool.create limits store (fun () -> catalog)
+                            StatusTool.create limits store
                             @ FileTools.create limits store fileAccess
                             @ (shell |> Option.map _.adapter |> Option.toList)
                             @ Option.toList skills.registration
                             @ (mounted |> Seq.collect _.registrations |> Seq.toList)
 
-                        let checks =
-                            if config.checks.IsEmpty then
-                                []
-                            else
-                                [ CheckTool.create
-                                      (shell |> Option.map _.adapter)
-                                      (Some(ReviewCheck.create limits store fileAccess config.presets))
-                                      limits
-                                      store
-                                      (mounted |> Seq.collect _.registrations |> Seq.toList)
-                                      config.checks ]
-
-                        let tools = tools @ checks
-
                         let tools = tools @ [ DelegateTool.create limits store config.presets ]
-
-                        let tools = tools @ [ ToolDiscovery.create limits store tools ]
-                        catalog <- tools
 
                         let capabilities =
                             ClientCapabilities.catalog
@@ -417,7 +398,6 @@ module internal AgentHost =
                                   contentLimits = limits
                                   model = model
                                   tools = tools
-                                  toolPublication = ToolContracts.publication
                                   prefix = prefix
 
                                   notify = notify

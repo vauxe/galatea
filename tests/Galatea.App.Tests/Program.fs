@@ -61,9 +61,6 @@ let private run argv =
                   InProcessTransportTests.tests
                   HttpInputTests.tests
                   BindingTests.tests
-                  ReviewTests.tests
-                  CheckTests.tests
-                  CommandCheckTests.tests
                   DelegateTests.tests
                   MaintenanceTests.tests
                   AgentContextTests.tests
@@ -81,7 +78,6 @@ let private run argv =
                   ShellTests.tests
                   SkillsTests.tests
                   AgentPluginsTests.tests
-                  ToolDiscoveryTests.tests
                   McpHttpTests.tests ])
 
 [<EntryPoint>]

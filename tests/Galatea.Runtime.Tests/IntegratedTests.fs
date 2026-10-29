@@ -93,7 +93,6 @@ let private settings model tools =
       model = fun _ -> model
 
       tools = tools
-      toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "instructions"
 
       notify = ignore

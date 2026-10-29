@@ -56,7 +56,6 @@ A child cannot gain authority, credentials, or resource allowance through its ow
 The host checks inherited and current authority at dispatch.
 Every delegation operation requires a running, uncancelled tool Call.
 Its captured binding and current effective binding must grant both the original tool and `delegate`.
-Configured aliases retain their original Call identity and follow these same checks.
 Parent guidance retains its parent identity; child reports remain attributed evidence.
 A message cannot impersonate user input or grant permissions.
 The baseline permits parent-child communication; sibling routing and a separate agent directory are unnecessary.

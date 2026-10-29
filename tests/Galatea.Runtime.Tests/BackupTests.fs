@@ -84,7 +84,6 @@ let private settings notifications =
                               usage = ModelUsage.unknown }
                     ) }
       tools = []
-      toolPublication = ToolPublicationPolicy.empty
       prefix = fun _ -> body "instructions"
 
       notify = ignore

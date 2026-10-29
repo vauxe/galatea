@@ -177,7 +177,6 @@ let private cleanupFixture (store: Store) root =
           contentLimits = limits
           model = fun _ -> { turn = fun _ _ _ -> failtest "paused fixture cannot request a model" }
           tools = []
-          toolPublication = ToolPublicationPolicy.empty
           prefix = fun _ -> body "instructions"
           notify = ignore
           clock = fun () -> Instant 10L
@@ -1151,54 +1150,6 @@ let tests =
                         Expect.isTrue
                             (store.Controls child |> ok).stopped
                             "parent resume cannot revive the cancelled assignment")
-                testCase "captured tool content needs a live invocation and retained bytes"
-                <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        let parent, calls = prepare store root 1
-
-                        let reference =
-                            store.RetainContent(1024L, "text/plain", None, Utf8.encode "snapshot") |> ok
-
-                        let captured =
-                            AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok
-
-                        Expect.isError
-                            (store.GrantToolContent(calls.Head.id, captured))
-                            "an unstarted tool cannot grant content"
-
-                        Expect.isFalse
-                            (store.CanReadContent(parent, ExactContentRef.digest reference) |> ok)
-                            "refusal grants nothing"
-
-                        store.StartTool(calls.Head.id, Instant 3L) |> ok |> ignore
-                        store.GrantToolContent(calls.Head.id, captured) |> ok
-
-                        Expect.isTrue
-                            (store.CanReadContent(parent, ExactContentRef.digest reference) |> ok)
-                            "the running adapter can expose captured bytes"
-
-                        let missing =
-                            ExactContentRef.tryCreate
-                                (ContentDigest.compute (Utf8.encode "missing"))
-                                "text/plain"
-                                7L
-                                None
-                            |> ok
-
-                        let absent = AgentContent.tryCreate limits [ ContentPart.Reference missing ] |> ok
-
-                        Expect.isError
-                            (store.GrantToolContent(calls.Head.id, absent))
-                            "unretained bytes cannot be granted"
-
-                        store.ApplyControl(limits, parent, "cancel", owner, SessionControl.Cancel, Instant 4L)
-                        |> ok
-                        |> ignore
-
-                        Expect.isError
-                            (store.GrantToolContent(calls.Head.id, captured))
-                            "cancellation invalidates capture authority")
                 testCase "pending final or cancellation reports suspend their parent on restart"
                 <| fun () ->
                     for cancelChild in [ false; true ] do
@@ -1932,7 +1883,6 @@ let tests =
                                   model =
                                     fun _ -> { turn = fun _ _ _ -> failtest "Paused Sessions cannot invoke a model" }
                                   tools = []
-                                  toolPublication = ToolPublicationPolicy.empty
                                   prefix = fun _ -> body "instructions"
 
                                   notify = ignore

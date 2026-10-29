@@ -442,6 +442,18 @@ let tests =
                     Expect.isError
                         (Config.parse """{"model":{"kind":"stub"},"tools":{"inline_result_bytes":0}}""")
                         "positive bound"
+                testCase "configuration rejects removed named checks"
+                <| fun () ->
+                    for checks in
+                        [ "{}"
+                          """{"tests":{"command":"./verify"}}"""
+                          """{"quality":{"review":{"rubric":"Review","files":["a.fs"]}}}""" ] do
+                        match
+                            Config.parse ("{\"model\":{\"kind\":\"stub\"},\"tools\":{\"checks\":" + checks + "}}")
+                        with
+                        | Error reason ->
+                            Expect.stringContains reason "checks" "removed configuration is rejected explicitly"
+                        | Ok _ -> failtest "Removed named checks were accepted."
                 testCase "configuration rejects the removed generic result window"
                 <| fun () ->
                     match Config.parse """{"model":{"kind":"stub"},"tools":{"result_window_ms":1000}}""" with
