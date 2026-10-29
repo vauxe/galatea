@@ -12,6 +12,12 @@ A declaration identifies the target, arguments, execution conditions, observable
 Use explicit defaults and reject invalid arguments before execution.
 Tool arguments cannot grant authority or override host limits.
 
+`shell`, `delegate`, and `skill` share their operation field lists between schema generation and validation.
+Each schema uses `oneOf` to express required and permitted fields for each operation.
+Providers that cannot enforce this schema retain its constraints without enabling strict mode.
+Argument refusals identify the tool, reason, and next action.
+An unknown external outcome requires inspection before repeating an action with effects.
+
 Start with bounded reads, version-checked edits, and command execution where authorized.
 Add a dedicated operation when its authority, result structure, failure behavior, or measured efficiency justifies the distinction.
 A search tool can improve bounded retrieval without introducing a separate execution lifecycle.
@@ -192,8 +198,8 @@ Add new tool names only when the operation distinction justifies their selection
 
 | capability | baseline behavior |
 |---|---|
-| `status` | Inspect Session and Goal state, token budget and usage, capacity, pending children, and unfinished calls. |
 | `goal_decide` | Record a current Goal decision with a reason and optional observations. |
+| `ask_user` | Record one question with optional choices and an explicit answer identity. |
 | `open`, `search` | Read bounded files and saved sources; search accessible files. |
 | `apply_patch` | Edit authorized files with available preconditions and explicit partial outcomes. |
 | `shell` | Start, inspect, write to, or stop a command under its execution environment. |
@@ -201,8 +207,8 @@ Add new tool names only when the operation distinction justifies their selection
 | `skill` | List activated packages and load instructions or resources with recorded sources. |
 | configured MCP tools | Invoke explicitly configured services under their own resource authority. |
 
-`status` returns at most 32 unfinished calls and marks whether more calls exist.
-It excludes Session bindings and tool declarations.
+Runtime supplies necessary state notices through context.
+Use `delegate` to inspect child Sessions and `shell` to inspect command progress.
 
 Use UTC timestamps with explicit timezone information for observations and deadlines.
 Limits and configuration for executable tools belong to [Layout and configuration](layout-and-config.md).
@@ -228,6 +234,31 @@ Local insertion and delivery deduplication share a transaction.
 Pending local delivery retains a stable message identity until inserted or explicitly abandoned.
 It requires no external execution task or Attempt record.
 [Delegation](subagents.md#report) defines capacity, ordering, and interruption.
+
+## User questions
+
+`ask_user` records one question and up to six distinct choices.
+Users can always answer with free text.
+The terminal presents choices and a free-text field through its Question panel.
+Clients submit the selected answer with the typed `answer` operation.
+Question text permits 4,096 UTF-8 bytes; each choice permits 256 bytes.
+The returned `question_id` is the invocation ID.
+The result means `awaiting_answer`; it does not represent consent or a selected choice.
+
+At most 32 unanswered questions remain active per Session.
+Runtime presents their identities and question previews, bounded to 256 UTF-8 bytes with explicit truncation flags.
+Question changes refresh this presentation before the next model request.
+Compaction and recovery also refresh it; an empty list explicitly clears resolved or canceled questions.
+Questions survive restart and history compaction until answered, canceled, or released by Session closure.
+An answer must identify a completed question in the same Session after its latest stop boundary.
+Identical answer redelivery returns the existing receipt; conflicting redelivery is refused.
+The answer becomes attributed user input, and its question resolves in the same transaction.
+
+If independent work remains, the model can continue it.
+Otherwise, it ends the turn or records `goal_decide` with `waiting` for an active Goal.
+Elapsed time and unrelated user messages do not answer a question.
+Answers admitted while paused remain pending until explicit resume.
+The [client protocol](client.md#user-answers-and-request-diagnostics) defines answer requests.
 
 ## Goal decisions
 
@@ -274,6 +305,13 @@ An accepted Goal completion does not authorize it.
 Immutable inputs, release gates, and external approvals are integration requirements, not mandatory stages of every Goal.
 
 ## Results by reference
+
+References include an exact `open` request for reading the saved bytes.
+A preview can be incomplete and does not replace the referenced source.
+Paged file reads, searches, and skill catalogs provide `next_read` arguments when another page exists.
+Shell observations provide `next_read` while output remains or the command is running.
+Continuation preserves the original source identity and advances its offset or cursor.
+A mutable file or search source can change between reads.
 
 Tools expose ranges, pagination, or output limits where their operation supports them.
 Apply capture limits before unbounded output can enter history or model context.
@@ -340,6 +378,7 @@ The `available` and `problem` fields describe content retention.
 
 The digest identifies the returned range, not necessarily the whole file.
 The range reaches the observed end when `end_offset` equals `file_byte_length`.
+`complete` indicates this end condition; `next_read` is null at that point.
 A whole-file digest requires a range from zero through that end.
 A complete retained image can use a media part.
 

@@ -1341,6 +1341,7 @@ let private runKeyboardWorkflow () =
                   tools = []
                   read_scope = []
                   write_scope = [] }
+              question = None
               budget_owner = "workflow-session"
               budget_limit = None
               balance = None

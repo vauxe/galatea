@@ -2592,7 +2592,8 @@ let tests =
                 testCase "strict tools preserve unsupported schema constraints without enabling strict mode"
                 <| fun () ->
                     for schema in
-                        [ """{"type":"object","properties":{},"additionalProperties":false,"not":{"required":["x"]}}"""
+                        [ """{"type":"object","properties":{"operation":{"type":"string"}},"oneOf":[{"properties":{"operation":{"const":"read"}},"required":["operation"],"additionalProperties":false}]}"""
+                          """{"type":"object","properties":{},"additionalProperties":false,"not":{"required":["x"]}}"""
                           """{"type":"object","properties":{"value":{"type":["object","null"]}},"required":["value"],"additionalProperties":false}"""
                           """{"type":"object","properties":{"value":{"enum":[{"x":1}]}},"required":["value"],"additionalProperties":false}"""
                           """{"type":"object","properties":{"value":{"type":"string","format":"uri"}},"required":["value"],"additionalProperties":false}"""

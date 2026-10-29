@@ -38,6 +38,7 @@ let private session =
           tools = []
           read_scope = [ (absolutePath "/project") ]
           write_scope = [] }
+      question = None
       budget_owner = "s"
       budget_limit = None
       balance = None

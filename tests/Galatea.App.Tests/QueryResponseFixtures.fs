@@ -21,6 +21,7 @@ let snapshot session : SessionSnapshot =
           tools = []
           read_scope = []
           write_scope = [] }
+      question = None
       budget_owner = session
       budget_limit = None
       balance = None

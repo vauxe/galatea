@@ -120,6 +120,19 @@ Cancel and compact do not remove that message.
 If required context still cannot fit, suspend further model dispatch.
 Do not repeatedly submit the same oversized request.
 
+### Request diagnostics
+
+Model dispatch saves the `utf8-conservative-v1` estimate before provider execution.
+It separates framing, prefix, tools, conversation, native continuity, and output allowance.
+Usage updates and completion preserve this estimate.
+Provider-reported usage remains separate from estimated input size.
+
+The [diagnostics query](client.md#user-answers-and-request-diagnostics) shows a retained request and its preceding model request.
+It reports prefix changes, changed tool contracts, included input IDs, and the compaction purpose when retained.
+Input IDs and changed tool names are capped at 32, with explicit truncation flags.
+Current Session controls are labeled separately from dispatch facts.
+Missing historical estimates remain unavailable; current conversation state cannot reconstruct an earlier serialized provider request.
+
 ## Compaction
 
 Context is the model's working information for its next decision.
@@ -258,9 +271,13 @@ An unavailable reference does not authorize a substitute file.
 
 ## Status and history access
 
-`status` returns a bounded Session snapshot.
-It includes execution state, settings, optional Goal, resource balance, active operations, and relevant waiting or suspension reasons.
-A status response describes the latest recorded observation, not a globally current environment.
+Clients inspect Session snapshots for execution state, settings, Goal, resource balance, and waiting or suspension reasons.
+The terminal `/status` command opens this inspection; there is no model-facing `status` tool.
+Runtime supplies necessary state notices to the model from owning records.
+Unanswered question identities and bounded previews refresh when questions change, after compaction, and during recovery.
+Unchanged question state does not create repeated notices.
+Operation results and dedicated inspection operations supply progress; budget and capacity checks remain enforced by Runtime.
+These facts describe recorded observations, not a globally current environment.
 
 Clients use the `history` operation to load conversation pages, search retained records, and read exact content ranges.
 These operations serve interface navigation and synchronization; they are not model tools.
@@ -295,6 +312,7 @@ Protect the following data while it remains necessary:
 - Accepted input that has not reached a model request or explicit user resolution.
 - Active operations, unknown outcomes awaiting inspection, and their recorded arguments.
 - Pending child messages and their destination, identity, and content.
+- Unanswered user questions in open Sessions after their latest stop boundary.
 - The current Goal definition, authorizing source, and latest recorded decision.
 - Content referenced by protected records or admitted uploads.
 

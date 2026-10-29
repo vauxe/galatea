@@ -9,6 +9,19 @@ open System.Text.Json.Nodes
 module ClientProtocol =
     let encode request =
         match request with
+        | Request.Diagnostics(id, session, call) ->
+            JsonSerializer.Serialize
+                {| kind = "diagnostics"
+                   id = id
+                   session_id = session
+                   call_id = call |}
+        | Request.Answer(id, session, question, answer) ->
+            JsonSerializer.Serialize
+                {| kind = "answer"
+                   id = id
+                   session_id = session
+                   question_id = question
+                   text = answer |}
         | Request.QuitAgent id -> JsonSerializer.Serialize {| kind = "quit_agent"; id = id |}
         | Request.Workspace(id, request) -> (WorkspaceRequest.toJson id request).GetRawText()
         | Request.Settings(id, request) -> (SettingsRequest.toJson id request).GetRawText()
@@ -70,6 +83,9 @@ module ClientProtocol =
             let session () = text "session"
 
             match text "kind" with
+            | "diagnostics" ->
+                WireJson.fields "diagnostics" (set [ "kind"; "id"; "data" ]) root
+                Notification.Diagnostics(text "id", (root.GetProperty "data").Clone())
             | "quitting" ->
                 WireJson.fields "quitting" (set [ "kind"; "id" ]) root
                 let id = text "id"

@@ -49,6 +49,7 @@ module ClientState =
 
     let private localAction =
         function
+        | ClientAction.AnswerQuestion _ -> Some ClientOperation.Answer
         | ClientAction.RenameSession _ -> Some ClientOperation.Rename
         | ClientAction.SendMessage _
         | ClientAction.SubmitDraft _ -> Some ClientOperation.Message
@@ -202,6 +203,19 @@ module ClientState =
             |> Map.toSeq
             |> Seq.map snd
             |> Seq.tryFind (fun s -> s.selector = state.selected)
+
+    /// Admission belongs to the request, even after the shared question resolves or its panel closes.
+    let pendingAnswers (state: ClientSnapshot) =
+        state.pending
+        |> Map.toList
+        |> List.choose (fun (id, pending) ->
+            match pending.request with
+            | Request.Answer(_, _, question, text) when pending.target = state.selected -> Some(id, question, text)
+            | _ -> None)
+
+    let hasQuestions state =
+        (selectedSession state |> Option.bind _.question |> Option.isSome)
+        || not (pendingAnswers state).IsEmpty
 
     let private nonempty text =
         if String.IsNullOrEmpty text then None else Some text
@@ -1076,6 +1090,13 @@ module ClientState =
             | ClientAction.OpenPanel name ->
                 let next =
                     match state.panel with
+                    | _ when name = PanelKind.Question ->
+                        let question =
+                            selectedSession state
+                            |> Option.bind _.question
+                            |> Option.map ClientPanelData.Question
+
+                        ClientPanels.openPanel name question state
                     | Some panel when panel.name = name && panel.owner = state.selected -> state
                     | _ -> ClientPanels.openPanel name None state
 
@@ -1662,7 +1683,8 @@ module ClientState =
                 match state.pending.TryFind id with
                 | Some pending when state.connected ->
                     match pending.request with
-                    | Request.Message _ -> state, [ ClientEffect.Send pending.request ]
+                    | Request.Message _
+                    | Request.Answer _ -> state, [ ClientEffect.Send pending.request ]
                     | _ -> state, []
                 | _ ->
                     { state with
@@ -2024,6 +2046,50 @@ module ClientState =
                 let id, next = requestId state
                 sendRequest PendingPurpose.Configuration (Request.Settings(id, SettingsRequest.Get directory)) next
 
+            | ClientAction.AnswerQuestion(session, question, text) ->
+                let active = selectedSession state
+
+                let current =
+                    active
+                    |> Option.exists (fun value ->
+                        value.session = session
+                        && (value.question |> Option.exists (fun value -> value.id = question)))
+
+                if not current then
+                    { state with
+                        feedback =
+                            localFeedback
+                                ClientOperation.Answer
+                                "This question is no longer awaiting an answer in the selected Session."
+                                state },
+                    []
+                elif
+                    String.IsNullOrWhiteSpace text
+                    || int64 (Encoding.UTF8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes
+                then
+                    { state with
+                        feedback =
+                            localFeedback
+                                ClientOperation.Answer
+                                "Enter a nonempty answer within the message size limit."
+                                state },
+                    []
+                elif pendingAnswers state |> List.exists (fun (_, id, _) -> id = question) then
+                    state, []
+                else
+                    let state =
+                        { state with
+                            panelModels =
+                                state.panelModels.Add(
+                                    state.selected,
+                                    TerminalPanelModel.setText
+                                        (PanelField.QuestionAnswer question)
+                                        text
+                                        (panelModel state)
+                                ) }
+
+                    let id, next = requestId state
+                    sendRequest PendingPurpose.Operation (Request.Answer(id, session, question, text)) next
             | ClientAction.SendRequest request -> sendRequest (requestPurpose request state) request state
             | ClientAction.SendControl control ->
                 let id, next = requestId state
@@ -2445,7 +2511,8 @@ module ClientState =
                     state.pending
                     |> Map.filter (fun _ request ->
                         match request.request with
-                        | Request.Message _ -> true
+                        | Request.Message _
+                        | Request.Answer _ -> true
                         | _ -> false)
 
                 let next =
@@ -2672,6 +2739,7 @@ module ClientState =
                     effects
         | ClientEvent.Received notification ->
             match notification with
+            | Notification.Diagnostics _ -> state, []
             | Notification.Quitting _ ->
                 { state with
                     feedback =
@@ -2755,7 +2823,8 @@ module ClientState =
                               SessionRunState.Ended ]
 
                     if
-                        snapshot.blocked_calls.IsEmpty
+                        snapshot.question.IsNone
+                        && snapshot.blocked_calls.IsEmpty
                         && (ended
                             || (snapshot.state <> SessionRunState.Paused
                                 && snapshot.state <> SessionRunState.Stopped
@@ -2813,6 +2882,33 @@ module ClientState =
                             else
                                 next.pending }
                     |> synchronizeHistory key
+
+                let previousQuestion =
+                    state.sessions.TryFind snapshot.session
+                    |> Option.bind _.question
+                    |> Option.map _.id
+
+                let question = snapshot.question
+
+                let editor =
+                    next.interaction.editors.TryFind(EditorKey.composer next.selected false)
+
+                let view = conversation next
+
+                let next =
+                    if
+                        key = next.selected
+                        && question.IsSome
+                        && previousQuestion <> (question |> Option.map _.id)
+                        && next.panel.IsNone
+                        && next.workView = ClientWorkView.Conversation
+                        && not view.shellMode
+                        && view.references.IsEmpty
+                        && (editor |> Option.forall (fun value -> value.Length = 0))
+                    then
+                        ClientPanels.openPanel PanelKind.Question (question |> Option.map ClientPanelData.Question) next
+                    else
+                        next
 
                 next, callEffects @ effects
             | Notification.Accepted(id, session, input, sequence) ->
@@ -2935,6 +3031,26 @@ module ClientState =
 
                                     updated, effects @ emitted)
                                 (next, historyEffects)
+                    | Request.Answer(_, _, question, _) ->
+                        let next =
+                            match next.panel with
+                            | Some panel when
+                                panel.owner = pending.target
+                                && next.activePanel = pending.view
+                                && (match panel.data with
+                                    | Some(ClientPanelData.Question value) -> value.id = question
+                                    | _ -> false)
+                                ->
+                                { next with activePanel = None }
+                            | _ -> next
+
+                        let next =
+                            { next with
+                                feedback = ClientFeedback.progress "Answer recorded." next.feedback }
+
+                        let next, metadataEffects = requestSessionMetadata pending.target session next
+                        let next, historyEffects = history pending.target None None next
+                        next, metadataEffects @ historyEffects
                     | _ ->
                         { next with
                             feedback =

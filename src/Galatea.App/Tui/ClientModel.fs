@@ -227,6 +227,7 @@ type CapturedReference =
 
 [<RequireQualifiedAccess>]
 type ClientPanelData =
+    | Question of QuestionSnapshot
     | History of HistoryPage
     | Settings of SettingsSnapshot
     | Workspace of WorkspaceReply
@@ -237,6 +238,7 @@ module ClientPanelData =
     let sessions =
         function
         | ClientPanelData.Sessions data -> Some data
+        | ClientPanelData.Question _ -> None
         | ClientPanelData.History _ -> None
         | ClientPanelData.Workspace _
         | ClientPanelData.Settings _
@@ -250,6 +252,7 @@ module ClientPanelData =
     let workspaceText =
         function
         | ClientPanelData.WorkspaceText page -> Some page
+        | ClientPanelData.Question _ -> None
         | ClientPanelData.History _ -> None
         | ClientPanelData.Workspace _
         | ClientPanelData.Settings _
@@ -621,6 +624,7 @@ module internal SettingFields =
 
 [<RequireQualifiedAccess>]
 type PanelField =
+    | QuestionAnswer of question: string
     | Default of SettingField
     | Session of SettingField
     | Model
@@ -1159,6 +1163,7 @@ type ClientSnapshot =
 
 [<RequireQualifiedAccess>]
 type ClientAction =
+    | AnswerQuestion of session: string * question: string * text: string
     | UpdateDirectory of page: int64 * action: DirectoryAction
     | NewSession of string
     | SelectSession of string
@@ -1423,6 +1428,10 @@ module ClientCommands =
             purpose = "Inspect current Session, connection, model, and usage"
             slash = Some "/status"
             action = ClientAction.OpenPanel PanelKind.Status }
+          { name = "Answer question"
+            purpose = "Choose an answer or enter your own text"
+            slash = None
+            action = ClientAction.OpenPanel PanelKind.Question }
           { name = "Tools and access"
             purpose = "Inspect selected tools, availability, and access"
             slash = Some "/tools"

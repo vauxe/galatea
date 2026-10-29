@@ -290,18 +290,37 @@ module internal StoreRecords =
     let observationMetadata transaction (observation: CallObservation) =
         let call, _ = callIn transaction observation.id
 
-        recordMetadata
-            transaction
-            call.session
-            observation
-            "execution"
-            None
-            (Some call.id)
-            (observation.outcome |> Option.map outcomeName)
-            (Some observation.usage)
-            observation.startedAt
-            observation.completedAt
-            None
+        let metadata =
+            recordMetadata
+                transaction
+                call.session
+                observation
+                "execution"
+                None
+                (Some call.id)
+                (observation.outcome |> Option.map outcomeName)
+                (Some observation.usage)
+                observation.startedAt
+                observation.completedAt
+                None
+
+        // Preserve the bounded estimate captured at dispatch across usage and completion updates.
+        let prior =
+            scalar
+                transaction
+                "SELECT json_extract(metadata, '$.request_diagnostics') FROM observations WHERE id = @id;"
+                [ "@id", box (CallId.toText observation.id) ]
+
+        match prior with
+        | :? string as details ->
+            let node =
+                (System.Text.Json.Nodes.JsonNode.Parse(Utf8.decode (unbox<byte[]> metadata))
+                 |> nonNull)
+                    .AsObject()
+
+            node["request_diagnostics"] <- System.Text.Json.Nodes.JsonNode.Parse details
+            node.ToJsonString() |> Utf8.encode |> box
+        | _ -> metadata
 
     let rememberContent transaction kind identity contents =
         execute
@@ -459,6 +478,51 @@ module internal StoreRecords =
               "@payload", Database.blob call ]
         |> ignore
 
+    let pendingQuestionDataIn transaction session maximum =
+        let controls = dispatchControlsIn transaction session
+
+        query
+            transaction
+            "SELECT c.payload FROM calls c JOIN observations a ON a.id = c.id WHERE c.session_id = @session AND c.position > @stopped AND c.state = 'settled' AND json_extract(c.metadata, '$.name') = 'ask_user' AND json_extract(c.metadata, '$.answer_entry') IS NULL AND json_extract(a.metadata, '$.outcome') = 'returned' AND c.payload IS NOT NULL ORDER BY c.position LIMIT @limit;"
+            [ "@limit", box maximum
+              "@session", box (SessionId.toText session)
+              "@stopped",
+              box (
+                  if controls.ended then
+                      Int64.MaxValue
+                  else
+                      controls.cancelPosition
+              ) ]
+            (fun reader ->
+                let call = Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)
+
+                match call.target with
+                | CallTarget.Tool(tool, _) ->
+                    use document = System.Text.Json.JsonDocument.Parse(ExactText.value tool.arguments)
+                    let question = document.RootElement.GetProperty("question").GetString() |> nonNull
+
+                    let options =
+                        match document.RootElement.TryGetProperty "options" with
+                        | true, value ->
+                            value.EnumerateArray()
+                            |> Seq.map (fun item -> item.GetString() |> nonNull)
+                            |> Seq.toList
+                        | _ -> []
+
+                    { id = call.id
+                      text = question
+                      options = options }
+                | _ -> invalidOp "Invalid retained question.")
+
+    let pendingQuestionsIn transaction session =
+        pendingQuestionDataIn transaction session 32
+        |> List.map (fun question ->
+            let preview = ContentPreview.text 256L question.text
+
+            {| question_id = CallId.toText question.id
+               question = preview
+               truncated = preview <> question.text |})
+
     let presentationEpochIn transaction session =
         let binding = (effectiveSessionIn transaction session |> Option.get).binding
 
@@ -482,12 +546,22 @@ module internal StoreRecords =
                 (fun reader -> reader.GetString 0)
             |> List.tryHead
 
+        let questions =
+            pendingQuestionsIn transaction session
+            |> List.map _.question_id
+            |> Canonical.encodeFields
+            |> Utf8.encode
+            |> ContentDigest.compute
+            |> ContentDigest.toText
+
         let epoch =
             restored
             |> Option.map (fun id -> summary + ":restore:" + id)
             |> Option.defaultValue summary
             |> fun epoch ->
                 epoch
+                + ":questions:"
+                + questions
                 + ":binding:"
                 + bindingDigest
                 + ":stop:"
@@ -697,7 +771,24 @@ module internal StoreRecords =
                 [ "@call", box (CallId.toText call.id); "@input", box (EntryId.toText input) ]
             |> ignore
 
-        recordStart transaction call (Some(ModelRequestRecord.ofRequest request)) estimate now
+        let observation =
+            recordStart transaction call (Some(ModelRequestRecord.ofRequest request)) estimate now
+
+        let details =
+            System.Text.Json.JsonSerializer.Serialize
+                {| estimator = "utf8-conservative-v1"
+                   input = Context.breakdown request
+                   output_allowance = transaction.limits.maxOutputTokens
+                   conversation_items = request.conversation.Length
+                   native_envelopes = request.envelopes.Length |}
+
+        execute
+            transaction
+            "UPDATE observations SET metadata = CAST(json_set(metadata, '$.request_diagnostics', json(@details)) AS BLOB) WHERE id = @id;"
+            [ "@id", box (CallId.toText call.id); "@details", box details ]
+        |> ignore
+
+        observation
 
     let startToolIn transaction (call: Call) now =
         requireAdmission transaction

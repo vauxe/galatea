@@ -13,6 +13,10 @@ commands and CI gates belong to [AGENTS.md](../AGENTS.md#build-test-and-run).
 
 Workspace browser and capture acceptance applies only when those optional features are enabled.
 Existing feature tests remain useful regression coverage.
+Question tests cover keyboard choices, free text, draft preservation, reconnect, stale questions, and duplicate submissions.
+Include lost answer receipts followed by panel closure and a resolved or replaced shared question.
+Verify the Question panel at 120×40, 80×24, and 40×12, including long question text.
+Read the full question and distinguish choices whose only differences occur beyond the first visible line.
 The baseline still requires path or attachment input, source inspection, and read-only diff display.
 
 ## Tests

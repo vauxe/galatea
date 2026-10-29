@@ -291,6 +291,26 @@ module internal BackendRequests =
             invalidOp "The host is stopping. New requests are refused."
 
         match request with
+        | Request.Diagnostics(id, selected, call) ->
+            let details =
+                backend.store.ModelDiagnostics(
+                    session selected,
+                    call |> Option.map (CallId.tryParse >> Failures.require)
+                )
+                |> Failures.require
+
+            Notification.Diagnostics(id, JsonSerializer.SerializeToElement details)
+        | Request.Answer(id, selected, question, answer) ->
+            let target = session selected
+            let question = CallId.tryParse question |> Failures.require
+
+            let receipt =
+                QuestionTool.answer backend.limits backend.store target question answer
+                |> Failures.require
+
+            backend.publishSession target
+            backend.execution.Wake()
+            Notification.Accepted(id, selected, EntryId.toText receipt.entry, receipt.position)
         | Request.QuitAgent id ->
             backend.quitAgent ()
             Notification.Quitting id

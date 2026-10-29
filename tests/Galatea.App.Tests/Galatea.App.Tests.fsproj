@@ -66,7 +66,6 @@
     <Compile Include="ConversationInteractionTests.fs" />
     <Compile Include="ClientItemActionTests.fs" />
     <Compile Include="MultiClientInteractionTests.fs" />
-    <Compile Include="StatusTests.fs" />
     <Compile Include="SessionListPanelTests.fs" />
     <Compile Include="ClientEffectsTests.fs" />
     <Compile Include="ClientArchitectureStateTests.fs" />
@@ -82,6 +81,8 @@
     <Compile Include="GlyphAtlasTests.fs" />
     <Compile Include="AvatarTests.fs" />
     <Compile Include="AvatarWorkerTests.fs" />
+    <Compile Include="InteractionContractTests.fs" />
+    <Compile Include="QuestionInteractionTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

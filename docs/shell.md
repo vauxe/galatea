@@ -35,10 +35,13 @@ The JSON tool supports three operations:
 - `terminate` requests termination and optionally waits for a new state.
 
 Every request needs `operation`.
+`wait_ms` must be an integer from 0 through 60,000.
+The schema identifies permitted fields for each operation; validation rejects other fields before execution.
 A `run` request also needs a nonblank `command`.
 `interact` and `terminate` need the `session` handle that `run` returned.
 That handle belongs to the Galatea Session that launched the command.
 Another Session cannot interact with or terminate it.
+When output remains or the command is running, `next_read` provides arguments for another `interact` call.
 
 The worker requests termination when its host exits or its owning run is cancelled.
 Session closure also requests termination.

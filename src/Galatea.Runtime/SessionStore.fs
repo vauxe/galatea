@@ -14,6 +14,7 @@ type SessionStatus =
       historyPosition: int64
       state: string
       goal: Goal option
+      question: UserQuestion option
       budgetOwner: SessionId
       budgetLimit: int64 option
       tokensCharged: int64
@@ -230,7 +231,8 @@ module SessionStore =
                 inputId,
                 meaning,
                 (target: SessionId option),
-                (contextOnly: string option)
+                (contextOnly: string option),
+                (question: CallId option)
             ) =
             this.Transact(fun transaction ->
                 requireAdmission transaction
@@ -255,6 +257,31 @@ module SessionStore =
                 with
                 | Some receipt -> receipt
                 | None ->
+                    question
+                    |> Option.iter (fun id ->
+                        let call, state = callIn transaction id
+                        let controls = dispatchControlsIn transaction sessionId
+
+                        if call.session <> sessionId || call.position <= controls.cancelPosition then
+                            Dispatch.reject
+                                "Question is unavailable or predates the current stop boundary. Submit a new message instead."
+
+                        match call.target, (observationIn transaction id).outcome with
+                        | CallTarget.Tool(tool, _), Some(CallOutcome.Returned _) when
+                            tool.name = "ask_user" && state = "settled"
+                            ->
+                            ()
+                        | _ -> Dispatch.reject "The selected invocation is not a completed user question."
+
+                        let answered =
+                            scalar
+                                transaction
+                                "SELECT json_extract(metadata, '$.answer_entry') FROM calls WHERE id = @id;"
+                                [ "@id", box (CallId.toText id) ]
+
+                        if answered <> null && answered <> box System.DBNull.Value then
+                            Dispatch.reject "This question already has an answer. Submit a new message to correct it.")
+
                     if not (ChildMessages.capacity transaction sessionId) then
                         Dispatch.reject "Pending input capacity is full."
 
@@ -324,6 +351,14 @@ module SessionStore =
 
                     appendInput transaction input meaning
 
+                    question
+                    |> Option.iter (fun id ->
+                        execute
+                            transaction
+                            "UPDATE calls SET metadata = CAST(json_set(metadata, '$.answer_entry', @answer) AS BLOB) WHERE id = @id;"
+                            [ "@id", box (CallId.toText id); "@answer", box (EntryId.toText input.id) ]
+                        |> ignore)
+
                     if contextOnly.IsNone then
                         let controls = controlsIn transaction input.session
                         saveControls transaction input.session { controls with stopped = false }
@@ -344,7 +379,8 @@ module SessionStore =
                 ?target: SessionId,
                 ?contextOnly: string,
                 ?requestedModel: string,
-                ?requestedReasoningEffort: string
+                ?requestedReasoningEffort: string,
+                ?question: CallId
             ) =
             // Capture reads client files and retains content without holding Store locks. Content is addressed by
             // digest, online cleanup keeps unreferenced content, and the admission transaction repeats the duplicate
@@ -392,7 +428,8 @@ module SessionStore =
                         inputId,
                         meaning,
                         target,
-                        contextOnly
+                        contextOnly,
+                        question
                     )
             with :? DispatchException as error ->
                 Error error.Message
@@ -435,6 +472,7 @@ module SessionStore =
                         |> unbox<int64>
                       state = sessionStateIn transaction id
                       goal = GoalRecords.read transaction id
+                      question = pendingQuestionDataIn transaction id 1 |> List.tryHead
                       budgetOwner = rootSessionIn transaction id
                       budgetLimit = (dispatchControlsIn transaction id).budget
                       tokensCharged = budgetUsageIn transaction id

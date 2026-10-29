@@ -48,7 +48,8 @@ Runtime receives confirmed completion or a reason containing unresolved handles.
 | [McpTools.fs](McpTools.fs), other `Mcp*.fs` files | Implement MCP transports, handshake, discovery, and tool adapters. |
 | [Skills.fs](Skills.fs), [AgentPlugins.fs](AgentPlugins.fs) | Load installed packages and Skills and read confined resources. |
 | [DelegateTool.fs](DelegateTool.fs) | Implements child Session creation, messages, follow-ups, inspection, waiting, and cancellation. |
-| [ToolContracts.fs](ToolContracts.fs), [StatusTool.fs](StatusTool.fs) | Construct tool declarations and expose execution status. |
+| [ToolContracts.fs](ToolContracts.fs) | Construct tool declarations and validate operation fields. |
+| [QuestionTool.fs](QuestionTool.fs) | Records structured questions and admits explicitly correlated user answers. |
 | [ClientTransport.fs](ClientTransport.fs), [HttpInput.fs](HttpInput.fs), [Attachments.fs](Attachments.fs) | Decode HTTP requests, dispatch typed operations, subscribe to events, and admit attachments. |
 | [BindingValidation.fs](BindingValidation.fs), [ClientControl.fs](ClientControl.fs), [ClientCapabilities.fs](ClientCapabilities.fs) | Validate Session bindings and client controls and expose authorized capabilities. |
 | [ClientWorkspace.fs](ClientWorkspace.fs), [ClientSettings.fs](ClientSettings.fs) | Authorize file and Git inspection. Capture references and update configuration. |

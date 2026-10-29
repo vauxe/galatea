@@ -499,6 +499,15 @@ module ToolPresentation =
             | "search" when field "hits" value |> Option.isSome -> appendSearch builder value
             | "apply_patch" when field "confirmed" value |> Option.isSome -> appendPatch builder value
             | "shell" when field "status" value |> Option.isSome -> appendShell builder value
+            | "ask_user" when str "status" value = Some "awaiting_answer" ->
+                optionalLabel builder "Question" "question" value
+
+                items "options" value
+                |> Option.defaultValue []
+                |> List.iteri (fun index option ->
+                    labelled builder (string (index + 1: int)) (option.GetString() |> nonNull))
+
+                line builder "Open Answer question to select a choice or enter your own answer."
             | _ -> body builder (pretty value))
 
     /// The conversation shows content and its limits; exact ranges remain in diagnostics.

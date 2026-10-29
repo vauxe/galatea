@@ -3,6 +3,7 @@ namespace Galatea.App
 open System
 open System.IO
 open System.Text.Json
+open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
@@ -171,7 +172,13 @@ module internal FileTools =
 
             authority, path
 
-        let observed rangeStart fileLength mediaType (bytes: byte[]) =
+        let nextRead (source: JsonElement) (offset: int64) (count: int64) =
+            let next = (JsonNode.Parse(source.GetRawText()) |> nonNull).AsObject()
+            next["offset"] <- JsonValue.Create offset
+            next["max_bytes"] <- JsonValue.Create count
+            next
+
+        let observed source count rangeStart fileLength mediaType (bytes: byte[]) =
             let digest = ContentDigest.compute bytes
 
             let text =
@@ -193,6 +200,12 @@ module internal FileTools =
                        offset = rangeStart
                        end_offset = rangeStart + bytes.LongLength
                        file_byte_length = fileLength
+                       complete = rangeStart + bytes.LongLength = fileLength
+                       next_read =
+                        if rangeStart + bytes.LongLength < fileLength then
+                            Some(nextRead source (rangeStart + bytes.LongLength) count)
+                        else
+                            None
                        text = preview
                        text_truncated = text |> Option.exists (fun value -> int64 (Utf8.byteCount value) > 8192L)
                        available = Result.isOk retained
@@ -248,7 +261,7 @@ module internal FileTools =
         let openTool =
             adapter
                 "open"
-                "Read a byte range of an authorized file, retained content digest, or current Session entry_id. Entry reads without part return bounded part metadata. A digest identifies only the returned range; read the whole file before using its digest in apply_patch. Continue at end_offset; large text includes a preview and a retained content digest."
+                "Read a byte range of an authorized file, retained content digest, or current Session entry_id. Entry reads without part return bounded part metadata. A digest identifies only the returned range; read the whole file before using its digest in apply_patch. Use next_read to continue the original source; large text includes a preview and a retained content digest."
                 """{"type":"object","properties":{"path":{"type":"string"},"digest":{"type":"string"},"entry_id":{"type":"string"},"part":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":262144}},"additionalProperties":false}"""
                 (fun context root _ _ ->
                     fields [ "path"; "digest"; "entry_id"; "part"; "offset"; "max_bytes" ] root
@@ -281,6 +294,8 @@ module internal FileTools =
                             |> Failures.require
 
                         observed
+                            (JsonSerializer.SerializeToElement({| path = path |}))
+                            count
                             offset
                             (LocalOpen.fileByteLength value)
                             (LocalOpen.mediaType value)
@@ -301,6 +316,8 @@ module internal FileTools =
                             |> Failures.require
 
                         observed
+                            (JsonSerializer.SerializeToElement({| digest = digest |}))
+                            count
                             offset
                             (ExactContentRef.byteLength reference)
                             (ExactContentRef.mediaType reference)
@@ -372,7 +389,14 @@ module internal FileTools =
                                     |> Failures.require,
                                     ExactContentRef.mediaType reference
 
-                            let result = observed offset total media bytes
+                            let result =
+                                observed
+                                    (JsonSerializer.SerializeToElement({| entry_id = identity; part = part |}))
+                                    count
+                                    offset
+                                    total
+                                    media
+                                    bytes
 
                             let source =
                                 json
@@ -396,7 +420,7 @@ module internal FileTools =
         let searchTool =
             adapter
                 "search"
-                "Search authorized paths or UTF-8 text. Results use a stable snapshot cursor; restart the search if files change."
+                "Search authorized paths or UTF-8 text. Use next_read for the next page. The cursor tracks scan progress; files can change between pages."
                 """{"type":"object","properties":{"path":{"type":"string"},"mode":{"type":"string","enum":["paths","text"]},"query":{"type":"string"},"continuation":{"type":"string"},"page_size":{"type":"integer","minimum":1,"maximum":128}},"required":["path","mode","query"],"additionalProperties":false}"""
                 (fun context root _ (cancellation: CancellationToken) ->
                     fields [ "path"; "mode"; "query"; "continuation"; "page_size" ] root
@@ -434,6 +458,14 @@ module internal FileTools =
                                    byte_column = LocalSearchHit.byteColumn hit
                                    preview = LocalSearchHit.preview hit
                                    truncated = LocalSearchHit.previewTruncated hit |})
+                           next_read =
+                            LocalSearchPage.continuation page
+                            |> Option.map (fun cursor ->
+                                {| path = path
+                                   mode = required "mode" root
+                                   query = required "query" root
+                                   continuation = cursor
+                                   page_size = pageSize |})
                            continuation = LocalSearchPage.continuation page
                            complete = LocalSearchPage.complete page
                            skipped =

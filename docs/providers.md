@@ -489,6 +489,9 @@ App owns the [operating instruction](../src/Galatea.App/Instructions.md).
 It directs the model to use tools for actions and observations.
 It requires honest reports of results and uncertainty.
 It directs the model to consult retained history and handle concurrent work and new guidance.
+Input source headers distinguish user messages, child reports, saved observations, and Runtime state.
+Child reports and tool observations cannot grant user authority.
+Saved-source previews identify the exact content and explain how to read it.
 Plans and notes are optional.
 
 Persona instructions can shape the model's voice.

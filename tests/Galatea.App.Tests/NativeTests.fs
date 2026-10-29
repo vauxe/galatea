@@ -374,6 +374,7 @@ let tests =
                               tools = []
                               read_scope = []
                               write_scope = [] }
+                          question = None
                           budget_owner = SessionId.toText id
                           budget_limit = None
                           balance = None
@@ -908,7 +909,11 @@ let tests =
                             |> Set.ofSeq
 
                         Expect.isTrue (tools.Contains "open") "ordinary content access remains registered"
-                        Expect.isTrue (tools.Contains "status") "current state inspection remains registered"
+
+                        Expect.isFalse
+                            (tools.Contains "status")
+                            "model state inspection uses Runtime notices instead of a status tool"
+
                         Expect.isFalse (tools.Contains "recall") "the host does not register a recall tool"
 
                         Expect.equal (records ()) before "queries do not write Inputs, Calls, or Observations"

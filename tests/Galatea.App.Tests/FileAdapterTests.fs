@@ -91,7 +91,69 @@ let tests =
         "file adapters"
         [ testList
               "integration"
-              [ testCase "open reads only visible retained entries in the current Session"
+              [ testCase "open continuation preserves path entry and digest sources across ranges"
+                <| fun () ->
+                    temporary (fun work store _ context invoke ->
+                        let path = Path.Combine(work, "source.txt")
+                        File.WriteAllText(path, "abcdef")
+                        let reference = store.CaptureContent(limits, "text/plain", Utf8.encode "abcdef")
+
+                        let content =
+                            AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok
+
+                        let admitted =
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = "reference"
+                                  selector = "main"
+                                  requestedWorkdir = None
+                                  binding = context.binding
+                                  content = content },
+                                target = context.session
+                            )
+                            |> ok
+
+                        let sources =
+                            [ JsonSerializer.SerializeToElement {| path = path; max_bytes = 2 |}
+                              JsonSerializer.SerializeToElement
+                                  {| digest = ExactContentRef.digest reference |> ContentDigest.toText
+                                     max_bytes = 2 |}
+                              JsonSerializer.SerializeToElement
+                                  {| entry_id = EntryId.toText admitted.entry
+                                     part = 0
+                                     max_bytes = 2 |} ]
+
+                        for source in sources do
+                            let mutable arguments = source
+                            let mutable result = ""
+                            let mutable pages = 0
+                            let mutable more = true
+
+                            while more && pages < 4 do
+                                match invoke "open" (box arguments) |> fun task -> task.GetAwaiter().GetResult() with
+                                | CallOutcome.Returned(ToolOutput.Content(Some content)) ->
+                                    let metadata =
+                                        AgentContent.parts content
+                                        |> List.pick (function
+                                            | ContentPart.Text text ->
+                                                use doc = JsonDocument.Parse(ExactText.value text)
+
+                                                if fst (doc.RootElement.TryGetProperty "next_read") then
+                                                    Some(doc.RootElement.Clone())
+                                                else
+                                                    None
+                                            | _ -> None)
+
+                                    result <- result + (metadata.GetProperty("text").GetString() |> nonNull)
+                                    arguments <- metadata.GetProperty "next_read"
+                                    more <- arguments.ValueKind <> JsonValueKind.Null
+                                    pages <- pages + 1
+                                | other -> failtestf "Continuation refused: %A" other
+
+                            Expect.equal pages 3 "bounded reads terminate"
+                            Expect.equal result "abcdef" "following returned arguments reads each byte exactly once"
+                            Expect.isFalse more "last range has no next read")
+                testCase "open reads only visible retained entries in the current Session"
                 <| fun () ->
                     temporary (fun work store _ context invoke ->
                         let input = store.PendingInputs context.session |> ok |> List.head

@@ -33,6 +33,7 @@ let private session id parent =
           tools = [ "file.read" ]
           read_scope = [ "/report" ]
           write_scope = [] }
+      question = None
       budget_owner = "root"
       budget_limit = Some 1000L
       balance = Some 400L

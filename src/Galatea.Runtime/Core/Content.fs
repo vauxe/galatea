@@ -118,6 +118,15 @@ module ExactContentRef =
     let byteLength reference = reference.byteLengthValue
     let preview reference = reference.previewValue
 
+    /// Shared model-visible reference text, including a bounded read of the saved bytes.
+    let describe reference =
+        let digest = ContentDigest.toText reference.digestValue
+
+        let preview =
+            reference.previewValue |> Option.map ExactText.value |> Option.defaultValue ""
+
+        $"[content sha256:%s{digest}; %d{reference.byteLengthValue} bytes; %s{reference.mediaTypeText}]\nRead saved bytes with open {{\"digest\":\"%s{digest}\",\"offset\":0,\"max_bytes\":4096}}. Preview may be incomplete.\n%s{preview}"
+
 [<RequireQualifiedAccess>]
 type ContentPart =
     | Text of ExactText
