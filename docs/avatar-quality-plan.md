@@ -1,6 +1,6 @@
 # Avatar visual quality plan
 
-Status: paused; terminal-only scope confirmed by the user on 2026-10-29.
+Status: active research and material iteration; terminal-only scope retained on 2026-10-29.
 
 The current implementation includes same-frame captures, indexed material profiles, and receiver-plane shadow filtering.
 SDEF deformation now retains the model's authored controls.
@@ -9,18 +9,20 @@ Experimental graphical windows and their commands, configuration, integration, t
 Shared rendering improvements and offline pixel captures remain available for diagnostics.
 The current material iteration adds procedural HDR softbox reflections and optional multi-direction soft shadows.
 Pigment overrides now separate uniform paint color from baked texture lighting while preserving transparency.
-The user selected painted finishes, soft lighting, and brighter clear-coat reflections as the current visual priority.
+The latest user selection combines animation-style faces with soft material lighting.
+Painted finishes and controlled clear-coat reflections remain useful material references.
 The local reference viewport is 960 by 640 pixels, targeting a 30 FPS frame interval.
 Local captures use the WSL D3D12 OpenGL adapter on a discrete GPU.
 The user selected Windows Terminal for terminal acceptance; local captures also record its actual font and cell dimensions.
 An independent Animasa Luka model now supplies a second local compatibility baseline with explicitly assigned material roles.
 Use [implementation status](status.md#terminal-rendering-and-performance) for remaining qualification limits.
 
-The selected target is a premium Hatsune Miku collectible under studio lighting.
+The selected target combines an animation-style face with softly lit hair, clothing, and painted surfaces.
+Premium Hatsune Miku collectibles remain references for material separation and lighting.
 The terminal is the only product presentation surface; an independent graphical window is not a deliverable.
 Current terminal presentation uses colored characters; pixel captures provide diagnostic evidence before character fitting.
 Any future pixel presentation must remain inside the terminal and requires a supported terminal integration.
-Material separation, soft shadows, painted eyes, and controlled reflections take priority over hard cel-shading effects.
+Facial readability, soft shadows, painted eyes, and controlled reflections take priority over globally applied hard cel-shading.
 
 Improve character appearance through authored assets, specialized shading, stable motion, and appropriate presentation.
 The first milestone is one reference character with clear facial features and consistent lighting during movement.
@@ -33,7 +35,7 @@ Writing this plan does not change those contracts or establish visual acceptance
 
 ## Scope and target
 
-Use physically based studio shading with explicit artistic controls for the selected collectible appearance.
+Combine artist-controlled facial diffuse shading with physically based studio materials.
 Non-photorealistic rendering, abbreviated NPR, remains available where the reference requires painted shadow or highlight shapes.
 Physical lighting supplies soft illumination, material responses, and environmental integration.
 
@@ -272,6 +274,41 @@ Record rejected alternatives only when they explain the selected tradeoff.
 Remove experiments that do not improve the accepted output.
 
 ## Technical references
+
+### Public rendering project review
+
+Reviewed on 2026-10-29 against the current wgpu scene, resolve, and character-fitting passes.
+These projects supply different references; their screenshots do not establish quality with Galatea's assets or terminal output.
+The review covers public documentation and selected source, without running the external engines.
+
+| Project and inspected evidence | Useful mechanism | Application to Galatea |
+|---|---|---|
+| [Ray-MMD](https://github.com/ray-cast/ray-mmd), [material shading](https://github.com/ray-cast/ray-mmd/blob/master/Shader/ShadingMaterials.fxsub), and [IBL](https://github.com/ray-cast/ray-mmd/blob/master/Shader/ibl.fxsub) | Separates diffuse, specular, environment response, and occlusion. | Retain soft physical materials. Review local reflection occlusion when a matched reference demonstrates excessive reflected light. |
+| [Unity Toon Shader](https://github.com/Unity-Technologies/com.unity.toonshader), [color and control maps](https://github.com/Unity-Technologies/com.unity.toonshader/blob/master/com.unity.toonshader/Documentation~/Basic.md) | Explicit light and shade colors, with authored position maps. | Separate face art direction from physical material response. Add authored masks only after scalar controls show their limits. |
+| [lilToon](https://github.com/lilxyzw/lilToon), [transition filtering](https://github.com/lilxyzw/lilToon/blob/master/Assets/lilToon/Shader/Includes/lil_common_functions.hlsl) | Uses screen derivatives to filter Toon boundaries. | Filter narrow transitions before glyph fitting; compare motion as well as still images. |
+| [MToon 1.0 specification](https://github.com/vrm-c/vrm-specification/blob/master/specification/VRMC_materials_mtoon-1.0/README.md#lighting-model) | Explicit shade color, boundary shift, and feather width. | Use a small per-material diffuse control. The local schema and smooth transition are not an MToon implementation. |
+| [JTRP](https://github.com/JasonMa0012/JTRP) | Combines HDRP rendering with specialized outlines and authoring workflows. | Use as a later outline reference; engine migration is outside this iteration. |
+| [NiloToon public example](https://github.com/ColinLeung-NiloCat/UnityURPToonLitShaderExample) | A readable URP Toon tutorial. | Use for explanation and comparison. Its public example excludes the full renderer shown in the product screenshots. |
+
+Ray-MMD and lilToon publish MIT licenses; Unity Toon Shader identifies a Unity Companion License for its source.
+External model and sample-asset terms require separate review before redistribution.
+This iteration adds independently written shader logic; it imports no external engine code or sample assets.
+
+The first implementation adds optional [diffuse bands](avatar.md#material-profiles) to explicitly selected materials.
+Tint, boundary shift, transition width, and blend weight control facial shape shading.
+Physical cast shadows still attenuate direct light; the band does not erase hair occlusion.
+Retain physical hair and clothing responses while comparing both normal turns and animated expressions.
+
+Prioritize subsequent work by observed output loss:
+
+1. Compare face and eye readability at 80×24 and 120×36 cells.
+2. If face shading still follows unwanted mesh contours, author control masks and define head-space orientation.
+3. If hair highlights fragment, inspect authored normals and UV directions before adding highlight-band textures.
+4. If reflected light leaks through contacts, evaluate local occlusion with an independent visibility reference.
+5. Add outlines or post-processing only when final character captures demonstrate a benefit.
+
+Keep Bloom, depth of field, and global hard bands outside the initial comparison.
+They can consume facial contrast at terminal resolution; their value remains a hypothesis until measured.
 
 [NVIDIA's PCSS integration paper](https://developer.download.nvidia.com/assets/gamedev/docs/PCSS_Integration.pdf) describes blocker search, penumbra estimation, and filtering.
 Its receiver-bias discussion informs diagnostics; it does not qualify this renderer's layered character geometry.

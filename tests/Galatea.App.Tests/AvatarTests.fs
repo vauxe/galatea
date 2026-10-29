@@ -804,6 +804,23 @@ let tests =
                             "new lighting defaults stay disabled"
 
                         Expect.equal settings.Materials[0].Layers[4..7] (Array.zeroCreate 4) "paint defaults off"
+                        Expect.equal settings.Materials[0].Toon (Array.zeroCreate 8) "Toon defaults off"
+
+                        let toonJson =
+                            json.Replace(
+                                "\"role\":\"face\"",
+                                "\"role\":\"face\",\"toon\":{\"shadeColor\":[0.8,0.6,0.7],\"shift\":-0.1}"
+                            )
+
+                        File.WriteAllText(profilePath, toonJson)
+                        let toon = MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+
+                        Expect.equal
+                            toon.Materials[0].Toon
+                            [| 0.8f; 0.6f; 0.7f; 1.f; -0.1f; 0.2f; 0.f; 0.f |]
+                            "explicit tint and shift retain bounded defaults"
+
+                        Expect.equal toon.Materials[1].Toon (Array.zeroCreate 8) "Toon applies only to its material"
 
                         let painted =
                             json.Replace("\"role\":\"face\"", "\"role\":\"face\",\"paintColor\":[0.2,0.5,0.7]")
@@ -851,6 +868,22 @@ let tests =
                         reject "duplicate material index" (json.Replace("\"index\":1", "\"index\":0"))
                         reject "wrong material name" (json.Replace("\"name\":\"material\"", "\"name\":\"different\""))
                         reject "unknown role" (json.Replace("\"role\":\"face\"", "\"role\":\"unknown\""))
+
+                        for band in
+                            [ "null"
+                              "{}"
+                              "{\"shadeColor\":[0.8,0.6]}"
+                              "{\"shadeColor\":[0.8,-0.1,0.6]}"
+                              "{\"shadeColor\":[0.8,1.1,0.6]}"
+                              "{\"shadeColor\":[0.8,0.6,0.7],\"shift\":1.01}"
+                              "{\"shadeColor\":[0.8,0.6,0.7],\"shift\":-1.01}"
+                              "{\"shadeColor\":[0.8,0.6,0.7],\"softness\":-0.1}"
+                              "{\"shadeColor\":[0.8,0.6,0.7],\"weight\":1.1}"
+                              "{\"shadeColor\":[0.8,0.6,0.7],\"weight\":1,\"weight\":0}"
+                              "{\"shadeColor\":[0.8,0.6,0.7],\"extra\":0}" ] do
+                            reject
+                                "invalid Toon controls"
+                                (json.Replace("\"role\":\"face\"", "\"role\":\"face\",\"toon\":" + band))
 
                         for fields in
                             [ "\"paintColor\":[0.2,0.3]"

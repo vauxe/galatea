@@ -76,6 +76,9 @@ See [terminal interaction](terminal-client.md) and [avatar rendering](avatar.md)
 - Same-frame source and reconstructed-character captures are implemented, including asset fingerprints and separate pixel timing.
   A versioned profile supplies explicit indexed material roles, procedural HDR studio reflections, and optional filtered or multi-direction soft shadows.
   Optional pigment overrides replace baked texture lighting on uniformly painted surfaces while retaining texture alpha.
+  Optional per-material diffuse bands provide tinted, filtered shape shading while retaining physical cast shadows and material reflections.
+  Local comparisons cover Miku at 80×24 and 120×36, including fixed-frame Windows Terminal captures.
+  These captures show a flatter facial treatment; they do not establish improved glyph reconstruction or full animated terminal acceptance.
   Authored facial shadow masks, external HDR environments, and local reflection occlusion remain absent.
   Premium collectible appearance remains an artistic qualification target, not an established equivalence.
   A local derived Miku asset applies bounded outer-hair normal smoothing; all other model bytes remain identical.

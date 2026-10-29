@@ -4,7 +4,7 @@ struct Frame {
     key: vec4<f32>, environment: vec4<f32>, shadowCenter: vec4<f32>, studio: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> frame: Frame;
-struct Material { diffuse: vec4<f32>, id: vec4<f32>, surface: vec4<f32>, edge: vec4<f32>, specular: vec4<f32>, ambient: vec4<f32>, maps: vec4<f32>, pbr:vec4<f32>, finish:vec4<f32>, layers:vec4<f32>, paint:vec4<f32> }
+struct Material { diffuse: vec4<f32>, id: vec4<f32>, surface: vec4<f32>, edge: vec4<f32>, specular: vec4<f32>, ambient: vec4<f32>, maps: vec4<f32>, pbr:vec4<f32>, finish:vec4<f32>, layers:vec4<f32>, paint:vec4<f32>, shade:vec4<f32>, band:vec4<f32> }
 @group(1) @binding(0) var albedo: texture_2d<f32>;
 @group(1) @binding(1) var filtering: sampler;
 @group(1) @binding(2) var<uniform> material: Material;
@@ -225,7 +225,17 @@ fn studio_surface(normal:vec3<f32>,view:vec3<f32>,light:vec3<f32>,base:vec3<f32>
     // Wrapped diffuse is an inexpensive artistic skin approximation, not SSS.
     let wrap=material.pbr.w;
     let diffuseCosine=max(0.0,(dot(n,light)+wrap)/(1.0+wrap));
-    let directDiffuse=diffuse*diffuseCosine*frame.key.w*visible;
+    var diffuseResponse=vec3(diffuseCosine);
+    if material.shade.w>0.0 {
+        // Explicit artist control of shape shading; physical occluders still attenuate the key.
+        // Derivative filtering keeps even a zero-width band finite at grazing boundaries.
+        let coordinate=dot(n,light)+material.band.x;
+        let width=max(material.band.y,max(0.5*fwidth(coordinate),0.0001));
+        let lit=smoothstep(-width,width,coordinate);
+        let toonResponse=mix(material.shade.rgb,vec3(1.0),lit);
+        diffuseResponse=mix(diffuseResponse,toonResponse,material.shade.w);
+    }
+    let directDiffuse=diffuse*diffuseResponse*frame.key.w*visible;
     let direct=directDiffuse+distribution*smith*fresnel*nl*3.14159265*frame.key.w*visible;
     let fill=diffuse_fill(diffuse,n);
     let rim=base*(1.0-material.pbr.y)*pow(1.0-clamp(nv,0.0,1.0),3.0)
