@@ -52,6 +52,37 @@ let model doubleSided alpha reverse =
 
 let state = Scene.fullView Scene.initial
 
+// Draw admission must preserve alpha cutouts and the shader's picking threshold.
+let checkAlphaBounds () =
+    for alpha in [ 0uy; 1uy; 38uy; 39uy; 127uy; 128uy; 253uy; 254uy; 255uy ] do
+        let source = model true 1.f false
+
+        let textured =
+            { source with
+                Textures =
+                    [| { Width = 1
+                         Height = 1
+                         Pixels = [| Rgba32(255uy, 255uy, 255uy, alpha) |] } |]
+                Materials = [| { source.Materials[0] with Texture = 0 } |] }
+
+        let picking scene =
+            use renderer = new StageRenderer.Renderer(scene)
+            use frame = renderer.RenderPixels(state, 320, 320)
+
+            frame.Words.ToArray()
+            |> Array.chunkBySize 2
+            |> Array.map (fun sample -> sample[0] >>> 24)
+
+        let actual = picking textured
+        let reference = picking (model true (float32 alpha / 255.f) false)
+        check (sprintf "texture and material alpha retain identical picking (%d)" alpha) (actual = reference)
+
+        check
+            (sprintf "alpha bounds preserve the picking cutoff (%d)" alpha)
+            ((actual |> Array.exists ((<>) 0u)) = (alpha >= 39uy))
+
+checkAlphaBounds ()
+
 let render model =
     use renderer = new StageRenderer.Renderer(model)
     use frame = renderer.RenderFrame(state, 80, 24)

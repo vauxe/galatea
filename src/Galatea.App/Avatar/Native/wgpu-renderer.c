@@ -29,6 +29,7 @@
 typedef struct {
   WGPUTexture texture;
   WGPUTextureView view;
+  float alpha_min, alpha_max;
 } Texture;
 typedef struct {
   int first, count, texture, sphere, toon;
@@ -101,6 +102,9 @@ typedef struct {
   WGPULimits limits;
   size_t staging_size, glyph_bytes;
   Readback *readback;
+#ifdef _WIN32
+  HANDLE readback_timer;
+#endif
   float anisotropy;
   DeviceState lifecycle;
   char description[512];
@@ -231,7 +235,7 @@ static Texture texture_samples(Renderer *r, int w, int h, int levels,
   d.usage = usage;
   d.mipLevelCount = levels;
   d.sampleCount = samples;
-  Texture t = {wgpuDeviceCreateTexture(r->device, &d), NULL};
+  Texture t = {.texture=wgpuDeviceCreateTexture(r->device, &d), .alpha_min=0.f, .alpha_max=1.f};
   if (t.texture)
     t.view = wgpuTextureCreateView(t.texture, NULL);
   return t;
@@ -255,7 +259,7 @@ static int prepare_shadow(Renderer *r, ShadowMode mode) {
   descriptor.size=(WGPUExtent3D){size,size,(uint32_t)(r->is_gl && layers==1?2:layers)};
   descriptor.format=WGPUTextureFormat_Depth32Float;
   descriptor.usage=WGPUTextureUsage_RenderAttachment|WGPUTextureUsage_TextureBinding;
-  Texture next={wgpuDeviceCreateTexture(r->device,&descriptor),NULL};
+  Texture next={.texture=wgpuDeviceCreateTexture(r->device,&descriptor)};
   Texture raw=texture(r,raw_size,raw_size,1,WGPUTextureFormat_RGBA8Unorm,
       WGPUTextureUsage_TextureBinding|(mode==ShadowSoft?WGPUTextureUsage_RenderAttachment:0));
   WGPURenderPipeline next_pipeline=mode==ShadowOff?NULL:
@@ -315,6 +319,9 @@ API void avatar_gpu_destroy(Renderer *r) {
   if (!r->device) r->device = r->lifecycle.requested_device;
   r->lifecycle.requested_device = NULL;
   avatar_gpu_cancel_cells(r);
+#ifdef _WIN32
+  if(r->readback_timer) CloseHandle(r->readback_timer);
+#endif
   clear_targets(r);
   for (int i = 0; r->materials && i < r->material_count; i++) {
     DROP(BindGroup, r->materials[i].group);
@@ -938,6 +945,8 @@ API int avatar_gpu_texture(Renderer *r, int index, int width, int height,
   free_texture(&r->textures[index]);
   r->textures[index] = texture(r, width, height, levels, WGPUTextureFormat_RGBA8UnormSrgb,
               WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
+  r->textures[index].alpha_min=1.f;
+  r->textures[index].alpha_max=0.f;
   size_t bytes = (size_t)width * height * 4;
   unsigned char *encoded = malloc(bytes);
   float *linear = malloc(bytes * sizeof(float));
@@ -957,6 +966,9 @@ API int avatar_gpu_texture(Renderer *r, int index, int width, int height,
     for (size_t i=0;i<(size_t)width*height*4;i+=4) {
       for (int c=0;c<3;c++) encoded[i+c]=(unsigned char)(srgb_encode(linear[i+c])*255+0.5f);
       encoded[i+3]=(unsigned char)(linear[i+3]*255+0.5f);
+      float alpha=encoded[i+3]/255.f;
+      r->textures[index].alpha_min=fminf(r->textures[index].alpha_min,alpha);
+      r->textures[index].alpha_max=fmaxf(r->textures[index].alpha_max,alpha);
     }
     WGPUTexelCopyTextureInfo dest = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
     dest.texture=r->textures[index].texture; dest.mipLevel=level;
@@ -1259,6 +1271,14 @@ API int avatar_gpu_lighting_v2(Renderer *r, const float *values) {
   return 1;
 }
 
+/* Linear filtering stays within the uploaded mip levels' alpha bounds.
+ * Keep borderline draws to allow sampler precision differences across backends. */
+static int material_visible(Renderer *r, Material *m, float minimum, float maximum) {
+  const Texture *t=&r->textures[m->texture<0?r->texture_count:m->texture];
+  return m->count>0 && m->diffuse[3]*t->alpha_max>=minimum-0.00001f &&
+    m->diffuse[3]*t->alpha_min<=maximum+0.00001f;
+}
+
 static int submit(Renderer *r, int width, int height, const float *p, int output_mode) {
   if (r->readback) return fail(r, "A readback is already pending.");
   if (atomic_load(&r->lifecycle.failed) || !resize(r, width, height, output_mode))
@@ -1321,7 +1341,7 @@ static int submit(Renderer *r, int width, int height, const float *p, int output
     wgpuRenderPassEncoderSetIndexBuffer(shadow_draw, r->indices, WGPUIndexFormat_Uint32, 0, (size_t)r->index_count*4);
     for (int i = 0; i < r->material_count; i++) {
       Material *m = &r->materials[i];
-      if (m->diffuse[3] < 0.5f || m->count == 0) continue;
+      if (!material_visible(r,m,0.5f,INFINITY)) continue;
       wgpuRenderPassEncoderSetBindGroup(shadow_draw, 1, m->group, 0, NULL);
       wgpuRenderPassEncoderDrawIndexed(shadow_draw, m->count, 1, m->first, 0, sample);
     }
@@ -1357,7 +1377,7 @@ static int submit(Renderer *r, int width, int height, const float *p, int output
                                       0, (size_t)r->index_count * 4);
   for (int i = 0; i < r->material_count; i++) {
     Material *m = &r->materials[i];
-    if (m->diffuse[3] <= 0.01f || m->count == 0)
+    if (!material_visible(r,m,0.995f,INFINITY))
       continue;
     wgpuRenderPassEncoderSetBindGroup(draw, 1, m->group, 0, NULL);
     wgpuRenderPassEncoderDrawIndexed(draw, m->count, 1, m->first, 0, 0);
@@ -1386,7 +1406,7 @@ static int submit(Renderer *r, int width, int height, const float *p, int output
     wgpuRenderPassEncoderSetIndexBuffer(draw,r->indices,WGPUIndexFormat_Uint32,0,(size_t)r->index_count*4);
     for (int i=0;i<r->material_count;i++) {
       Material *m=&r->materials[i];
-      if (m->diffuse[3]<=0.00392f || m->count==0) continue;
+      if (!material_visible(r,m,phase==0?0.00392f:0.15f,phase==0?0.995f:INFINITY)) continue;
       wgpuRenderPassEncoderSetBindGroup(draw,1,m->group,0,NULL);
       wgpuRenderPassEncoderDrawIndexed(draw,m->count,1,m->first,0,0);
     }
@@ -1423,6 +1443,39 @@ static int submit(Renderer *r, int width, int height, const float *p, int output
 API int avatar_gpu_poll_cells(Renderer *r) {
   if (!r->readback) { fail(r, "No readback is pending."); return -1; }
   return poll_readback(r, r->readback);
+}
+/* Return to managed cancellation/timeout checks after a one-millisecond slice.
+ * Short sleeps avoid imposing a full millisecond on an almost-complete frame.
+ * Driver polls remain nonblocking; this wait creates no thread or callback. */
+API int avatar_gpu_wait_cells(Renderer *r) {
+  double deadline=monotonic_seconds()+0.001;
+  unsigned delay_us=50;
+  int state;
+  while((state=avatar_gpu_poll_cells(r))==0) {
+    double remaining=deadline-monotonic_seconds();
+    if(remaining<=0.) break;
+    unsigned sleep_us=(unsigned)fmin(delay_us,remaining*1e6);
+    if(!sleep_us) break;
+#ifdef _WIN32
+    if(!r->readback_timer) {
+      r->readback_timer=CreateWaitableTimerExW(NULL,NULL,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        TIMER_MODIFY_STATE|SYNCHRONIZE);
+      if(!r->readback_timer)
+        r->readback_timer=CreateWaitableTimerExW(NULL,NULL,0,TIMER_MODIFY_STATE|SYNCHRONIZE);
+      if(!r->readback_timer) { fail(r,"Cannot create GPU readback timer.");return -1; }
+    }
+    LARGE_INTEGER due;due.QuadPart=-(LONGLONG)sleep_us*10;
+    if(!SetWaitableTimer(r->readback_timer,&due,0,NULL,NULL,FALSE) ||
+       WaitForSingleObject(r->readback_timer,1)==WAIT_FAILED) {
+      fail(r,"GPU readback timer failed.");return -1;
+    }
+#else
+    struct timespec delay={0,(long)sleep_us*1000};
+    nanosleep(&delay,NULL);
+#endif
+    if(delay_us<400) delay_us*=2;
+  }
+  return state;
 }
 static int collect(Renderer *r, uint32_t *out, size_t bytes,
                    uint32_t *samples, size_t sample_bytes) {

@@ -14,6 +14,8 @@ var<workgroup> picks:array<vec2<u32>,128>;
 var<workgroup> changes:array<u32,128>;
 var<workgroup> historyIndex:u32;
 var<workgroup> currentBest:Fit;
+var<workgroup> maximumError:f32;
+var<workgroup> frozenError:f32;
 var<workgroup> fits:array<Fit,128>;
 var<workgroup> integral:array<vec4<i32>,153>;
 var<workgroup> total:vec3<u32>;
@@ -157,6 +159,15 @@ fn better(a:Fit,b:Fit)->bool { return a.error<b.error || (a.error==b.error && a.
         }
         return;
     }
+    if lane==0u && historyAllowed!=0u {
+        let frozen=Fit(historyIndex,0.0,historyForeground,historyBackground);
+        frozenError=residual(frozen);
+        // The independent error is nonnegative, so the fixed allowance alone
+        // can prove that the previous reconstruction wins without either search.
+        keep=select(0u,1u,frozenError<=1536.0);
+    }
+    workgroupBarrier();
+    if keep!=0u { return; }
     // The second solve minimizes current error plus displayed-frame change.
     // This penalizes discontinuous character substitutions, not animation itself.
     let passes=select(1u,2u,historyAllowed!=0u);
@@ -201,19 +212,25 @@ fn better(a:Fit,b:Fit)->bool { return a.error<b.error || (a.error==b.error && a.
         if lane<step && better(fits[lane+step],fits[lane]) { fits[lane]=fits[lane+step]; }
         workgroupBarrier();
     }
-        if iteration==0u && lane==0u { currentBest=fits[0]; }
+        if iteration==0u && lane==0u {
+            currentBest=fits[0];
+            if historyAllowed!=0u {
+                let error=residual(currentBest);
+                maximumError=error+max(1536.0,error*0.25);
+                // The previous reconstruction wins whenever it meets the bound.
+                // Decide before searching temporal candidates that cannot replace it.
+                keep=select(0u,1u,frozenError<=maximumError);
+            }
+        }
         workgroupBarrier();
+        if keep!=0u { return; }
     }
     samples[lane]=color;
     workgroupBarrier();
     if lane==0u {
         var chosen=currentBest;
         if historyAllowed!=0u {
-            let error=residual(currentBest);
-            let allowance=max(1536.0,error*0.25);
-            if residual(fits[0])<=error+allowance {chosen=fits[0];}
-            let frozen=Fit(historyIndex,0.0,historyForeground,historyBackground);
-            if residual(frozen)<=error+allowance {chosen=frozen;}
+            if residual(fits[0])<=maximumError {chosen=fits[0];}
         }
         cells[cell].codepoint=codepoint(chosen.index);
         cells[cell].foreground=chosen.foreground;cells[cell].background=chosen.background;

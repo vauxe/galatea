@@ -8,9 +8,9 @@ open System.Text
 open System.Diagnostics
 open System.Threading
 
-/// A poll returns false while pending and raises on failure. No driver wait is requested.
+/// Each native step yields for at most a one-millisecond requested slice, without a blocking driver wait.
 module GpuCompletion =
-    let wait (poll: unit -> bool) (token: CancellationToken) (timeout: TimeSpan) =
+    let wait (step: unit -> bool) (token: CancellationToken) (timeout: TimeSpan) =
         if timeout <= TimeSpan.Zero then
             invalidArg "timeout" "Readback timeout must be positive."
 
@@ -24,10 +24,7 @@ module GpuCompletion =
             if Stopwatch.GetElapsedTime(start).Ticks >= timeoutTicks then
                 raise (TimeoutException("GPU readback timed out."))
 
-            ready <- poll ()
-
-            if not ready then
-                token.WaitHandle.WaitOne(1) |> ignore
+            ready <- step ()
 
 /// Offscreen graphics and adaptive character matching through wgpu-native.
 module GpuRaster =
@@ -128,7 +125,7 @@ module GpuRaster =
         )
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_poll_cells(nativeint renderer)
+        extern int avatar_gpu_wait_cells(nativeint renderer)
 
         [<DllImport(Library)>]
         extern int avatar_gpu_collect_cells(nativeint renderer, [<Out>] uint32[] cells, unativeint bytes)
@@ -487,7 +484,7 @@ module GpuRaster =
 
                     GpuCompletion.wait
                         (fun () ->
-                            let status = Native.avatar_gpu_poll_cells handle.Pointer
+                            let status = Native.avatar_gpu_wait_cells handle.Pointer
 
                             if status < 0 then
                                 check 0
@@ -551,7 +548,7 @@ module GpuRaster =
 
                     GpuCompletion.wait
                         (fun () ->
-                            let status = Native.avatar_gpu_poll_cells handle.Pointer
+                            let status = Native.avatar_gpu_wait_cells handle.Pointer
 
                             if status < 0 then
                                 check 0

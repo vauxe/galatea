@@ -350,7 +350,11 @@ Only one frame request can be outstanding; there is no frame request backlog.
 The client validates message lengths and cell values before presentation.
 
 Inside the renderer process, the bridge reads character frames asynchronously.
-Pending readback yields through cancellable one-millisecond waits and has a ten-second timeout.
+Pending readback uses nonblocking driver polls with short native sleeps.
+Sleep requests increase from 50 to 400 microseconds within each one-millisecond slice.
+Between slices, managed code checks cancellation and the ten-second timeout.
+Operating-system scheduling can extend a sleep beyond its requested duration.
+When updating this readback interface, rebuild the native renderer and App together.
 
 Replacing an unconsumed completed frame returns its pooled buffer.
 The UI copies selected results into immutable images before releasing pooled ownership.
@@ -427,6 +431,9 @@ Rebuild the native renderer and App together after changing this interface.
 PMX uses clockwise front faces.
 Single-sided materials reject backfaces in color, picking, and shadow passes.
 Double-sided materials retain both faces and reverse backface shading normals.
+The renderer records alpha bounds across every uploaded texture mip level.
+It skips material draws whose alpha bounds cannot reach the pass's accepted range.
+Borderline bounds retain the draw to accommodate sampler precision differences.
 
 Viewport targets and their compute buffers have a combined 512 MiB allocation budget.
 The native renderer checks this budget before allocating resized targets.
@@ -561,7 +568,7 @@ The renderer always uses the packaged atlas.
 FreeType rendered unhinted grayscale with baseline 96; area averaging produced 8×16 coverage.
 Frame rendering does not scan fonts or measure glyph coverage.
 
-The GPU searches every template in the curated atlas directly.
+Each GPU search evaluates every template in the curated atlas directly.
 Equal fitting scores select the lowest atlas index; no runtime deduplication table is required.
 Equal horizontal coverage runs merge vertically into rectangles before upload.
 Integral-image sums evaluate these rectangles exactly; coverage samples and the fitting objective remain unchanged.
@@ -572,11 +579,15 @@ Floating-point score evaluation can affect near ties.
 The optional oracle compares these results with an independent integer-color search.
 
 Temporal selection compares reconstructed samples, including foreground and background colors.
-An independent solve establishes the current frame's minimum fitting error.
+When reuse needs a fitted bound, an independent solve establishes the current frame's minimum fitting error.
 A second solve gives equal weight to current samples and the previous displayed reconstruction.
 This penalizes visible jumps across all candidate characters, rather than only preferring the previous character.
 The selected reconstruction may add at most 25 percent of the independent error, or 1536 RGB8 squared-error units per cell.
 The larger allowance applies; direct residuals enforce this bound against the current samples.
+
+The previous displayed reconstruction wins whenever it meets this bound.
+If its residual fits the fixed 1536-unit allowance, the renderer skips both searches.
+Otherwise, the independent solve establishes the full bound before the renderer decides whether to search temporal candidates.
 Unchanged samples reuse their output; material picking updates independently.
 Scene resets discard history.
 Animation, camera movement, and source pixels remain unchanged.
