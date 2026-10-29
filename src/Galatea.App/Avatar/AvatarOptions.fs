@@ -85,7 +85,7 @@ module AvatarOptions =
 
             let rate name =
                 match value.TryGetProperty(name: string) with
-                | false, _ -> 0.
+                | false, _ -> 60.
                 | true, field -> field.GetDouble()
 
             { Model =
