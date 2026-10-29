@@ -36,8 +36,8 @@ dotnet build src/Galatea.App/Galatea.App.fsproj -c Release --no-restore
     "model": "/absolute/path/character/model.pmx",
     "toons": "/absolute/path/MMD/Data",
     "gpu": "auto",
-    "render_fps": 0,
-    "output_fps": 0
+    "render_fps": 60,
+    "output_fps": 60
   }
 }
 ```
@@ -67,8 +67,8 @@ Interface preference saves preserve the avatar options.
 | `motion` | Optional absolute [secondary-motion profile](#secondary-motion) path |
 | `gpu` | Optional adapter selector: `auto`, `discrete`, or an adapter-name substring |
 | `lighting` | `studio` by default; `authored` uses the model's authored lighting without a studio profile |
-| `render_fps` | Render ceiling; omitted or zero means uncapped |
-| `output_fps` | UI output ceiling; omitted or zero means uncapped |
+| `render_fps` | Render ceiling; defaults to 60 FPS; zero means uncapped |
+| `output_fps` | UI output ceiling; defaults to 60 FPS; zero means uncapped |
 
 With studio lighting and no `materials` field, the renderer uses generic lighting and the model's own material properties.
 The default key light favors the front of the model.
@@ -78,7 +78,9 @@ The `materials` field requires `lighting` to be `studio`.
 The removed `poses` and experimental `display` fields are rejected; delete them from existing avatar preferences.
 
 Rates must be finite and either zero or at least one FPS.
+Existing explicit rate values remain unchanged.
 These ceilings do not specify physical screen refresh.
+
 Unknown or duplicate avatar fields fail preference loading.
 Missing assets or GPU initialization failures disable the avatar and report a client notice.
 The conversation remains available.

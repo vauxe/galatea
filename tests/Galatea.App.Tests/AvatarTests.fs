@@ -371,8 +371,18 @@ let tests =
 
                     Expect.equal
                         (defaults.RenderFps, defaults.OutputFps, defaults.Lighting)
-                        (0., 0., AvatarLighting.Studio)
-                        "prototype rate and lighting defaults"
+                        (60., 60., AvatarLighting.Studio)
+                        "rate and lighting defaults"
+
+                    let uncapped =
+                        { options with
+                            RenderFps = 0.
+                            OutputFps = 0. }
+
+                    Expect.equal
+                        (AvatarOptions.toJson (Some uncapped) |> AvatarOptions.parse)
+                        (Some uncapped)
+                        "explicit zero preserves uncapped rates"
                 testCase "texture budget admits the exact total and rejects additional maps"
                 <| fun () ->
                     let budget = TextureBudget()
