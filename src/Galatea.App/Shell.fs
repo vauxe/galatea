@@ -23,6 +23,17 @@ type ShellFailure =
 
 module Shell =
 
+    let private operations: ToolContracts.Operation list =
+        [ { name = "run"
+            required = [ "command" ]
+            optional = [ "cwd"; "wait_ms" ] }
+          { name = "interact"
+            required = [ "session" ]
+            optional = [ "input"; "eof"; "wait_ms" ] }
+          { name = "terminate"
+            required = [ "session" ]
+            optional = [ "wait_ms" ] } ]
+
     type private Request =
         | Run of command: string * workingDirectory: string option * waitMilliseconds: int
         | Interact of session: string * input: byte[] option * eof: bool * waitMilliseconds: int
@@ -32,6 +43,16 @@ module Shell =
         let root = JsonObject()
         root["status"] <- JsonValue.Create status
         root["transport"] <- JsonValue.Create "pipe"
+        root["tool"] <- JsonValue.Create "shell"
+
+        root["next_action"] <-
+            JsonValue.Create(
+                if status = "indeterminate" then
+                    "Inspect the known session handle and external state before repeating an action; effects may already have occurred."
+                else
+                    "Review the reason and current session state before choosing another action."
+            )
+
         root["reason"] <- JsonValue.Create(UnicodeText.prefixUtf8Bytes 384L reason)
 
         root.ToJsonString()
@@ -40,11 +61,6 @@ module Shell =
             Content.text limits "{\"status\":\"unavailable\"}"
             |> Result.defaultWith (fun failure -> invalidOp ("invalid shell diagnostic: " + failure)))
         |> Problem.create
-
-    let private unknown (accepted: Set<string>) (root: JsonElement) =
-        root.EnumerateObject()
-        |> Seq.tryFind (fun property -> not (Set.contains property.Name accepted))
-        |> Option.map _.Name
 
     let private required (name: string) (root: JsonElement) =
         match root.TryGetProperty name with
@@ -71,10 +87,15 @@ module Shell =
     let private integer32 name (value: JsonElement) =
         let mutable parsed = 0
 
-        if value.ValueKind = JsonValueKind.Number && value.TryGetInt32(&parsed) then
+        if
+            value.ValueKind = JsonValueKind.Number
+            && value.TryGetInt32(&parsed)
+            && parsed >= 0
+            && parsed <= 60000
+        then
             Ok parsed
         else
-            Error(sprintf "field '%s' must be a signed 32-bit integer" name)
+            Error(sprintf "field '%s' must be an integer from 0 through 60000" name)
 
     let private optional (name: string) parse (root: JsonElement) =
         match root.TryGetProperty name with
@@ -82,60 +103,51 @@ module Shell =
         | true, value -> parse name value |> Result.map Some
 
     let private parseRun (root: JsonElement) =
-        match unknown (set [ "operation"; "command"; "cwd"; "wait_ms" ]) root with
-        | Some field -> Error(sprintf "shell run does not accept field '%s'" field)
-        | None ->
-            match
-                required "command" root |> Result.bind (nonBlank "command"),
-                optional "cwd" stringValue root,
-                optional "wait_ms" integer32 root
-            with
-            | Ok command, Ok directory, Ok wait -> Ok(Run(command, directory, Option.defaultValue 0 wait))
-            | Error failure, _, _
-            | _, Error failure, _
-            | _, _, Error failure -> Error failure
+        match
+            required "command" root |> Result.bind (nonBlank "command"),
+            optional "cwd" stringValue root,
+            optional "wait_ms" integer32 root
+        with
+        | Ok command, Ok directory, Ok wait -> Ok(Run(command, directory, Option.defaultValue 0 wait))
+        | Error failure, _, _
+        | _, Error failure, _
+        | _, _, Error failure -> Error failure
 
     let private parseInteract (root: JsonElement) =
-        match unknown (set [ "operation"; "session"; "input"; "eof"; "wait_ms" ]) root with
-        | Some field -> Error(sprintf "shell interact does not accept field '%s'" field)
-        | None ->
-            match
-                required "session" root |> Result.bind (nonBlank "session"),
-                optional "input" stringValue root,
-                optional "eof" boolean root,
-                optional "wait_ms" integer32 root
-            with
-            | Ok session, Ok input, Ok eof, Ok wait when ShellWorkerStore.validSession session ->
-                try
-                    Ok(
-                        Interact(
-                            session,
-                            input |> Option.map Utf8.encode,
-                            Option.defaultValue false eof,
-                            Option.defaultValue 0 wait
-                        )
+        match
+            required "session" root |> Result.bind (nonBlank "session"),
+            optional "input" stringValue root,
+            optional "eof" boolean root,
+            optional "wait_ms" integer32 root
+        with
+        | Ok session, Ok input, Ok eof, Ok wait when ShellWorkerStore.validSession session ->
+            try
+                Ok(
+                    Interact(
+                        session,
+                        input |> Option.map Utf8.encode,
+                        Option.defaultValue false eof,
+                        Option.defaultValue 0 wait
                     )
-                with :? EncoderFallbackException ->
-                    Error "field 'input' must be valid UTF-8"
-            | Ok _, Ok _, Ok _, Ok _ -> Error "field 'session' is not a shell session identity"
-            | Error failure, _, _, _
-            | _, Error failure, _, _
-            | _, _, Error failure, _
-            | _, _, _, Error failure -> Error failure
+                )
+            with :? EncoderFallbackException ->
+                Error "field 'input' must be valid UTF-8"
+        | Ok _, Ok _, Ok _, Ok _ -> Error "field 'session' is not a shell session identity"
+        | Error failure, _, _, _
+        | _, Error failure, _, _
+        | _, _, Error failure, _
+        | _, _, _, Error failure -> Error failure
 
     let private parseTerminate (root: JsonElement) =
-        match unknown (set [ "operation"; "session"; "wait_ms" ]) root with
-        | Some field -> Error(sprintf "shell terminate does not accept field '%s'" field)
-        | None ->
-            match required "session" root |> Result.bind (nonBlank "session"), optional "wait_ms" integer32 root with
-            | Ok session, Ok wait when ShellWorkerStore.validSession session ->
-                Ok(Terminate(session, Option.defaultValue 0 wait))
-            | Ok _, Ok _ -> Error "field 'session' is not a shell session identity"
-            | Error failure, _
-            | _, Error failure -> Error failure
+        match required "session" root |> Result.bind (nonBlank "session"), optional "wait_ms" integer32 root with
+        | Ok session, Ok wait when ShellWorkerStore.validSession session ->
+            Ok(Terminate(session, Option.defaultValue 0 wait))
+        | Ok _, Ok _ -> Error "field 'session' is not a shell session identity"
+        | Error failure, _
+        | _, Error failure -> Error failure
 
     let private parse input =
-        MachineJson.parseObject "shell arguments" (ExactText.value input)
+        ToolContracts.parseOperation "shell" operations input
         |> Result.bind (fun root ->
             match required "operation" root |> Result.bind (nonBlank "operation") with
             | Ok "run" -> parseRun root
@@ -179,6 +191,15 @@ module Shell =
         root["output_end"] <- JsonValue.Create(ShellSnapshot.outputEnd snapshot)
         root["more_output"] <- JsonValue.Create(ShellSnapshot.moreOutput snapshot)
         root["ownership_complete"] <- JsonValue.Create(ShellSnapshot.ownershipComplete snapshot)
+
+        if ShellSnapshot.moreOutput snapshot || state = ShellCommandState.Running then
+            root["next_read"] <-
+                JsonSerializer.SerializeToNode(
+                    {| operation = "interact"
+                       session = ShellSnapshot.session snapshot
+                       wait_ms = 0 |}
+                )
+
         root["output_delivery"] <- JsonValue.Create delivery
         root.ToJsonString()
 
@@ -261,12 +282,13 @@ module Shell =
             }
 
         let declaration =
-            ToolContracts.declaration
+            ToolContracts.operationDeclaration
                 "shell"
                 ("Run, interact with, or terminate a durable command session through "
                  + ShellAuthority.description authority
-                 + ". Commands use pipes, not a terminal. Commands remain addressable across turns while the host runs. After host exit, inspect retained state without replay.")
+                 + ". run requires command; interact and terminate require the returned session handle. Empty interact polls output. Commands use pipes, not a terminal. Commands remain addressable across turns while the host runs. After host exit, inspect retained state without replay.")
                 """{"type":"object","properties":{"operation":{"type":"string","enum":["run","interact","terminate"]},"command":{"type":"string"},"cwd":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000},"session":{"type":"string"},"input":{"type":"string"},"eof":{"type":"boolean"}},"required":["operation"],"additionalProperties":false}"""
+                operations
 
         let fullScope (binding: SessionBinding) =
             let root = LocalAuthority.root (ShellAuthority.local authority)
@@ -298,7 +320,8 @@ module Shell =
         let dispatch context call cancellation =
             task {
                 match parse call.arguments with
-                | Error reason -> return CallOutcome.Refused(diagnostic contentLimits "refused" reason)
+                | Error reason ->
+                    return CallOutcome.Refused(ToolContracts.refusal contentLimits "shell" "invalid_arguments" reason)
                 | Ok input ->
                     match validate context input with
                     | Error reason -> return CallOutcome.Refused(diagnostic contentLimits "refused" reason)
@@ -310,6 +333,7 @@ module Shell =
           resources =
             (fun callId call ->
                 parse call.arguments
+                |> Result.mapError (ToolContracts.diagnosticText "shell" "invalid_arguments")
                 |> Result.map (function
                     | Run _ -> ShellWorker.deriveSession callId
                     | Interact(session, _, _, _)

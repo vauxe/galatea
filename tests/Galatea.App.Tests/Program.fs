@@ -14,11 +14,12 @@ let private run argv =
             argv
             (testList
                 "Galatea.App"
-                [ GlyphAtlasTests.tests
+                [ QuestionInteractionTests.tests
+                  InteractionContractTests.tests
+                  GlyphAtlasTests.tests
                   AvatarTests.tests
                   AvatarWorkerTests.tests
                   SessionListPanelTests.tests
-                  StatusTests.tests
                   ClientWorkspaceTests.tests
                   ClientWorkspaceReadTests.tests
                   ClientSettingsTests.tests

@@ -361,7 +361,16 @@ module ClientNavigation =
                       PanelKind.Goal
                       PanelKind.Budget ])
 
-        (if region = FocusRegion.Panel && preferredPanelEditor then
+        (if
+             region = FocusRegion.Panel
+             && (state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Question))
+         then
+             targets
+             |> List.tryFind (fun target -> target.Key = "question:list")
+             |> Option.orElseWith (fun () ->
+                 targets
+                 |> List.tryFind (fun target -> target.Region = FocusRegion.Panel.key && target.IsEditor))
+         elif region = FocusRegion.Panel && preferredPanelEditor then
              targets
              |> List.tryFind (fun target -> target.Region = FocusRegion.Panel.key && target.IsEditor)
          else

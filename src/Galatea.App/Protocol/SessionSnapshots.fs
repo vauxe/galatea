@@ -90,6 +90,11 @@ and CallSnapshotConverter() =
             options
         )
 
+type QuestionSnapshot =
+    { id: string
+      text: string
+      options: string list }
+
 type SessionSnapshot =
     { instance: string
       revision: int64
@@ -100,6 +105,7 @@ type SessionSnapshot =
       parent: string option
       state: SessionRunState
       goal: GoalSnapshot option
+      question: QuestionSnapshot option
       binding: BindingSnapshot
       budget_owner: string
       budget_limit: int64 option
@@ -168,6 +174,22 @@ module SessionSnapshot =
             | _ -> invalidOp "Session context window must be a nonnegative integer."
 
             let snapshot = root.Deserialize<SessionSnapshot>() |> Option.ofObj |> Option.get
+
+            snapshot.question
+            |> Option.iter (fun question ->
+                let valid maximum (value: string) =
+                    not (String.IsNullOrWhiteSpace value)
+                    && System.Text.Encoding.UTF8.GetByteCount value <= maximum
+
+                if
+                    not (valid 256 question.id)
+                    || not (valid 4096 question.text)
+                    || isNull (box question.options)
+                    || question.options.Length > 6
+                    || List.distinct question.options <> question.options
+                    || question.options |> List.exists (valid 256 >> not)
+                then
+                    invalidOp "Session question is invalid.")
 
             if
                 String.IsNullOrWhiteSpace snapshot.session

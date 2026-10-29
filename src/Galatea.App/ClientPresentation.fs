@@ -447,6 +447,12 @@ module ClientPresentation =
             |> Option.map (fun assignment -> SessionId.toText assignment.parent)
           state = SessionRunState.ofKey status.state
           goal = status.goal |> Option.map GoalPresentation.snapshot
+          question =
+            status.question
+            |> Option.map (fun question ->
+                { id = CallId.toText question.id
+                  text = question.text
+                  options = question.options })
           binding =
             { model = session.binding.model
               reasoning_effort = session.binding.reasoningEffort

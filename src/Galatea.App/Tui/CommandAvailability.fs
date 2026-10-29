@@ -26,6 +26,11 @@ module CommandAvailability =
                 None
             else
                 Some "There is no completed reply to copy."
+        | ClientAction.OpenPanel PanelKind.Question ->
+            if ClientState.hasQuestions state then
+                None
+            else
+                Some "There is no unanswered question or unconfirmed answer in this Session."
         | ClientAction.OpenPanel name when
             List.contains
                 name

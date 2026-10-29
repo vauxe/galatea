@@ -189,6 +189,7 @@ let tests =
                                       tools = []
                                       read_scope = []
                                       write_scope = [] }
+                                  question = None
                                   budget_owner = "shared-session"
                                   budget_limit = None
                                   balance = None

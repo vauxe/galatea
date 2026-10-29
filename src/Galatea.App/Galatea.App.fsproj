@@ -128,7 +128,6 @@
     <Compile Include="McpDiscovery.fs" />
     <Compile Include="GoalPresentation.fs" />
     <Compile Include="ToolContracts.fs" />
-    <Compile Include="StatusTool.fs" />
     <Compile Include="DockerSandbox.fs" />
     <Compile Include="ShellContracts.fs" />
     <Compile Include="ShellWorkerStore.fs" />
@@ -139,6 +138,7 @@
     <Compile Include="Config.fs" />
     <Compile Include="FileTools.fs" />
     <Compile Include="DelegateTool.fs" />
+    <Compile Include="QuestionTool.fs" />
     <Compile Include="AgentPlugins.fs" />
     <Compile Include="Skills.fs" />
     <Compile Include="McpTools.fs" />

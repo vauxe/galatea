@@ -46,7 +46,8 @@ module internal AgentHost =
             let state = SessionRunState.ofKey status.state
 
             belongs status.session
-            && (state = SessionRunState.Paused
+            && (status.question.IsSome
+                || state = SessionRunState.Paused
                 || state = SessionRunState.Stopped
                 || state = SessionRunState.Blocked
                 || (status.goal |> Option.exists Goal.isOpen)
@@ -374,13 +375,15 @@ module internal AgentHost =
                                 mount)
 
                         let tools =
-                            StatusTool.create limits store
-                            @ FileTools.create limits store fileAccess
+                            FileTools.create limits store fileAccess
                             @ (shell |> Option.map _.adapter |> Option.toList)
                             @ Option.toList skills.registration
                             @ (mounted |> Seq.collect _.registrations |> Seq.toList)
 
-                        let tools = tools @ [ DelegateTool.create limits store config.presets ]
+                        let tools =
+                            tools
+                            @ [ DelegateTool.create limits store config.presets
+                                QuestionTool.create limits store ]
 
                         let capabilities =
                             ClientCapabilities.catalog

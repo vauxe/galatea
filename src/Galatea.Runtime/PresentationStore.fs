@@ -31,15 +31,27 @@ module private Presentation =
                     {| input = reader.GetString 0
                        kind = reader.GetString 1 |})
 
-        if calls.IsEmpty && children.IsEmpty then
+        let questions = pendingQuestionsIn transaction session
+
+        // Preserve an explicit empty question list after resolution or cancellation, including after compaction.
+        let hadQuestions =
+            scalar
+                transaction
+                "SELECT EXISTS(SELECT 1 FROM calls WHERE session_id = @session AND json_extract(metadata, '$.name') = 'ask_user');"
+                [ "@session", box (SessionId.toText session) ]
+            |> unbox<int64>
+            |> ((<>) 0L)
+
+        if calls.IsEmpty && children.IsEmpty && not hadQuestions then
             None
         else
             Some(
-                "Unfinished operations recorded by Runtime; use status for current details.\n"
+                "Unfinished work recorded by Runtime. Listed questions await an explicit answer. Inspect progress through each operation's own tool.\n"
                 + (Serialization.encode
                     {| calls = List.truncate 32 calls
                        children = List.truncate 32 children
                        inputs = List.truncate 32 inputs
+                       unanswered_questions = questions
                        more = calls.Length > 32 || children.Length > 32 || inputs.Length > 32 |}
                    |> Utf8.decode)
             )

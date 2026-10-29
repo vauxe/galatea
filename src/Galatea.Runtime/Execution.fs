@@ -98,13 +98,7 @@ module Content =
         |> List.map (function
             | ContentPart.Text text -> ExactText.value text
             | ContentPart.Media reference
-            | ContentPart.Reference reference ->
-                let preview =
-                    ExactContentRef.preview reference
-                    |> Option.map ExactText.value
-                    |> Option.defaultValue ""
-
-                $"[content sha256:%s{ContentDigest.toText (ExactContentRef.digest reference)}; %d{ExactContentRef.byteLength reference} bytes; %s{ExactContentRef.mediaType reference}]\n%s{preview}")
+            | ContentPart.Reference reference -> ExactContentRef.describe reference)
         |> String.concat "\n"
 
 /// Keeps the exact UTF-16 prefix while excluding a surrogate cut by the cap.

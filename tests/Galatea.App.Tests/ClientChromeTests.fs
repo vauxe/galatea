@@ -20,6 +20,7 @@ let private session id title =
           tools = []
           read_scope = []
           write_scope = [] }
+      question = None
       budget_owner = id
       budget_limit = None
       balance = None

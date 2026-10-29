@@ -173,6 +173,8 @@ Session's interaction state.
 
 `ClientSnapshot` holds that snapshot. Focused modules operate on the same immutable value.
 Conversation rules own source identity and history merging. Request rules own correlation, supersession, and feedback ownership.
+Unconfirmed answers come from pending requests, independently of the current Session question and active panel.
+Closing a panel or resolving the shared question cannot retire an unconfirmed request.
 Retained-read rules own chunk progression, validation, and deferred copying.
 The coordinating transition composes these rules and returns effects.
 

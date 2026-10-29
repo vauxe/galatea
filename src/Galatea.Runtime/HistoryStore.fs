@@ -397,6 +397,103 @@ module HistoryStore =
                             "SELECT COUNT(*) FROM sessions WHERE root_id <> id AND ended = 0;"
                             transaction.limits.maxSubagents |} |})
 
+        member this.PendingQuestions(session) =
+            this.Transact(fun transaction -> pendingQuestionsIn transaction session)
+
+        /// Bounded diagnostics use dispatch-time estimates, never today's reconstructed conversation.
+        member this.ModelDiagnostics(session, selected: CallId option) =
+            this.Transact(fun transaction ->
+                let rows =
+                    query
+                        transaction
+                        "SELECT c.id, c.position, c.state, a.payload, json_extract(a.metadata, '$.request_diagnostics') FROM calls c JOIN observations a ON a.id = c.id WHERE c.session_id = @session AND c.kind = 'model' AND (@selected IS NULL OR c.position <= (SELECT position FROM calls WHERE id = @selected AND session_id = @session)) ORDER BY c.position DESC LIMIT 2;"
+                        [ "@session", box (SessionId.toText session)
+                          "@selected", selected |> Option.map CallId.toText |> Database.optionalText ]
+                        (fun reader ->
+                            reader.GetString 0,
+                            reader.GetInt64 1,
+                            reader.GetString 2,
+                            (if reader.IsDBNull 3 then
+                                 None
+                             else
+                                 Some(decodeObservation transaction (reader.GetFieldValue<byte[]> 3))),
+                            (if reader.IsDBNull 4 then None else Some(reader.GetString 4)))
+
+                match rows with
+                | [] -> Dispatch.reject "Model request diagnostics are unavailable for this Session."
+                | (identity, position, state, observation, details) :: rest ->
+                    if selected |> Option.exists (fun id -> CallId.toText id <> identity) then
+                        Dispatch.reject "The selected record is not a model request in this Session."
+
+                    let request = observation |> Option.bind _.request
+
+                    let previous =
+                        rest
+                        |> List.tryHead
+                        |> Option.bind (fun (_, _, _, value, _) -> value |> Option.bind _.request)
+
+                    let tools value =
+                        value
+                        |> Option.map (fun request ->
+                            request.tools
+                            |> List.map (fun tool -> tool.name, tool.contractKey)
+                            |> Map.ofList)
+                        |> Option.defaultValue Map.empty
+
+                    let before, after = tools previous, tools request
+                    let comparable = previous.IsSome && request.IsSome
+
+                    let changed =
+                        Set.union (before |> Map.keys |> Set.ofSeq) (after |> Map.keys |> Set.ofSeq)
+                        |> Set.filter (fun name -> comparable && before.TryFind name <> after.TryFind name)
+                        |> Set.toList
+
+                    let controls = controlsIn transaction session
+
+                    let purpose, cut =
+                        match request |> Option.map _.purpose with
+                        | Some(ModelPurpose.Compact cut) -> "compact", Some cut.position
+                        | Some ModelPurpose.Respond -> "respond", None
+                        | None -> "unavailable", None
+
+                    let parsed =
+                        details
+                        |> Option.map (fun text ->
+                            use doc = System.Text.Json.JsonDocument.Parse text in doc.RootElement.Clone())
+
+                    {| session_id = SessionId.toText session
+                       call_id = identity
+                       position = position
+                       state = state
+                       purpose = purpose
+                       compact_through = cut
+                       dispatch_estimate = parsed
+                       usage = observation |> Option.map _.usage
+                       request_available = request.IsSome
+                       exact_request_available = false
+                       prefix_digest = request |> Option.map _.prefixDigest
+                       previous_call_id = rest |> List.tryHead |> Option.map (fun (id, _, _, _, _) -> id)
+                       prefix_changed =
+                        Option.map2
+                            (fun (a: ModelRequestRecord) (b: ModelRequestRecord) -> a.prefixDigest <> b.prefixDigest)
+                            previous
+                            request
+                       tool_comparison_available = comparable
+                       changed_tools = List.truncate 32 changed
+                       changed_tools_more = changed.Length > 32
+                       included_inputs =
+                        request
+                        |> Option.map (fun value -> value.inputs |> List.truncate 32 |> List.map EntryId.toText)
+                        |> Option.defaultValue []
+                       included_inputs_more = request |> Option.exists (fun value -> value.inputs.Length > 32)
+                       current_controls =
+                        {| paused = controls.paused
+                           stopped = controls.stopped
+                           budget_paused = controls.budgetPaused
+                           compact_requested = controls.compactRequested |}
+                       note =
+                        "Estimates use the named heuristic. Missing dispatch data is unavailable, not zero. This view does not reconstruct the historical serialized request." |})
+
         member this.Observations() =
             this.Transact(fun transaction ->
                 query

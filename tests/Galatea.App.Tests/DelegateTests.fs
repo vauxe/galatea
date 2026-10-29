@@ -227,11 +227,12 @@ let tests =
                             Expect.equal children.Count 2 "both child model requests overlapped"
 
                             let refused =
-                                store.Observations()
+                                store.Conversation(receipt.session, limits)
                                 |> ok
-                                |> List.choose (fun observation ->
-                                    match observation.outcome with
-                                    | Some(CallOutcome.Refused problem) -> Some(Content.preview problem.detail)
+                                |> fst
+                                |> List.choose (function
+                                    | TranscriptItem.ToolResult("obsolete-deadline", content) ->
+                                        Some(Content.preview content)
                                     | _ -> None)
 
                             Expect.isTrue

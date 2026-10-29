@@ -804,6 +804,28 @@ completeness.
 
 ## Input and Session controls
 
+The Question panel presents the oldest unanswered question in the selected Session.
+It also lists this client's unconfirmed answers, independently of the current question.
+When the composer is empty and no other panel is open, a new question opens automatically.
+Otherwise, use the `Answer question` button or the action menu.
+Existing message drafts remain separate from answer drafts.
+
+Use Up and Down to select an offered answer.
+Press Enter to submit the selected answer.
+The reader shows the full question and numbered choices with wrapping.
+Use Tab to focus the reader, then use PageUp and PageDown to read long content.
+Use Tab to reach `Your answer`, enter free text, and press Enter to submit it.
+Use Escape to return without answering.
+Configured panel navigation and accept bindings replace these default keys.
+Selection and focus alone never submit an answer.
+
+Pending answers remain associated with their original Session and question.
+After disconnection, reconnect and explicitly retry an unconfirmed answer.
+The `Answer question` entry remains available after closing the panel, even when the shared question has resolved.
+Retry sends the original answer; editing another draft does not change that request.
+Resolved questions disable new submissions and preserve unsent answer text.
+Snapshots restore pending questions after reconnect or restart; client drafts remain local to the client lifetime.
+
 Each Session keeps its own draft: text and unsent references, editable while
 output streams. Attachments show their names and can be removed before sending.
 Bracketed paste inserts literal text without submitting or activating input shortcuts.

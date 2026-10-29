@@ -24,22 +24,24 @@ type TurnPlan =
     | Refuse
     | Unchanged
 
+type ContextEstimate =
+    { framing: int64
+      prefix: int64
+      tools: int64
+      conversation: int64
+      nativeContinuity: int64
+      total: int64 }
+
 module Context =
     // Count the content sent to models, not the persistence encoding of F# records.
     // One token per UTF-8 byte and 128 per structured item are conservative
     // heuristics for text and native framing, not exact provider tokenization.
-    let estimate (request: TurnRequest) =
+    let breakdown (request: TurnRequest) =
         let bytes value = int64 (Utf8.byteCount value)
         let framing = 128L
 
         let referenceText reference =
-            let preview =
-                ExactContentRef.preview reference
-                |> Option.map ExactText.value
-                |> Option.defaultValue ""
-
-            $"[content sha256:%s{ContentDigest.toText (ExactContentRef.digest reference)}; %d{ExactContentRef.byteLength reference} bytes; %s{ExactContentRef.mediaType reference}]\n%s{preview}"
-            |> bytes
+            ExactContentRef.describe reference |> bytes
 
         let content body =
             AgentContent.parts body
@@ -100,30 +102,41 @@ module Context =
                     // estimate, including neutral items that remain uncovered.
                     ExactText.utf8ByteLength envelope.content)
 
-        framing
-        + content request.prefix
-        + (request.tools
-           |> List.sumBy (fun tool ->
-               framing
-               + bytes tool.name
-               + bytes tool.description
-               + ExactText.utf8ByteLength tool.inputSchema))
-        + (items
-           |> Array.mapi (fun index item ->
-               if covered[index] then
-                   0L
-               else
-                   framing
-                   + match item with
-                     | TranscriptItem.Input(attribution, body) -> source attribution + content body
-                     | TranscriptItem.AssistantText body -> content body
-                     | TranscriptItem.ToolCall call ->
-                         bytes call.providerCallId
-                         + bytes call.name
-                         + ExactText.utf8ByteLength call.arguments
-                     | TranscriptItem.ToolResult(id, body) -> bytes id + content body)
-           |> Array.sum)
-        + replay
+        let prefix = content request.prefix
+
+        let tools =
+            request.tools
+            |> List.sumBy (fun tool ->
+                framing
+                + bytes tool.name
+                + bytes tool.description
+                + ExactText.utf8ByteLength tool.inputSchema)
+
+        let conversation =
+            items
+            |> Array.mapi (fun index item ->
+                if covered[index] then
+                    0L
+                else
+                    framing
+                    + match item with
+                      | TranscriptItem.Input(attribution, body) -> source attribution + content body
+                      | TranscriptItem.AssistantText body -> content body
+                      | TranscriptItem.ToolCall call ->
+                          bytes call.providerCallId
+                          + bytes call.name
+                          + ExactText.utf8ByteLength call.arguments
+                      | TranscriptItem.ToolResult(id, body) -> bytes id + content body)
+            |> Array.sum
+
+        { framing = framing
+          prefix = prefix
+          tools = tools
+          conversation = conversation
+          nativeContinuity = replay
+          total = framing + prefix + tools + conversation + replay }
+
+    let estimate request = (breakdown request).total
 
     // Native results and recorded presentations must stay with their context.
     // Ordinary messages can wait for another turn, but cannot be silently cut.

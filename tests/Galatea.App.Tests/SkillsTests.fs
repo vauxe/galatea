@@ -137,6 +137,24 @@ let private byteBoundedPages () =
                     sprintf "{\"operation\":\"catalog\",\"offset\":%d}" offset
 
             let text, entries, continuation = invoke raw |> page raw
+            use document = JsonDocument.Parse text
+
+            continuation
+            |> Option.iter (fun offset ->
+                let arguments = document.RootElement.GetProperty "next_read"
+
+                Expect.equal
+                    (arguments.GetProperty("operation").GetString())
+                    "catalog"
+                    "continuation selects the same operation"
+
+                let _, continued, _ = invoke (arguments.GetRawText()) |> page "next_read"
+
+                Expect.equal
+                    continued.Head
+                    (fst descriptions[offset])
+                    "continuation starts with the next actual entry")
+
             Expect.isLessThanOrEqual (int64 (Utf8.byteCount text)) bounded.maxInlineUtf8Bytes "serialized JSON fits"
             Expect.isNonEmpty entries "every continuing page advances"
 

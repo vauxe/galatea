@@ -15,6 +15,7 @@ type PanelKind =
     | Sessions
     | Search
     | Status
+    | Question
     | Goal
     | Budget
     | Tools
@@ -46,6 +47,7 @@ type PanelKind =
         | PanelKind.Sessions -> "sessions"
         | PanelKind.Search -> "search"
         | PanelKind.Status -> "status"
+        | PanelKind.Question -> "question"
         | PanelKind.Goal -> "goal"
         | PanelKind.Budget -> "budget"
         | PanelKind.Tools -> "tools"

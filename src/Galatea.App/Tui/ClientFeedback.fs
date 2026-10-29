@@ -6,6 +6,7 @@ open Galatea.Protocol
 [<RequireQualifiedAccess>]
 type ClientOperation =
     | Message
+    | Answer
     | Sessions
     | Rename
     | Control
@@ -32,6 +33,8 @@ type ClientOperation =
     static member ofRequest request =
         match request with
         | Request.Message _ -> ClientOperation.Message
+        | Request.Answer _ -> ClientOperation.Answer
+        | Request.Diagnostics _ -> ClientOperation.History
         | Request.Sessions _ -> ClientOperation.Sessions
         | Request.Rename _ -> ClientOperation.Rename
         | Request.Control _ -> ClientOperation.Control
@@ -42,6 +45,7 @@ type ClientOperation =
 
 [<RequireQualifiedAccess>]
 type RequestSource =
+    | Answer of question: string
     | Operation
     | SettingsPanel of PanelKind
     | RecordText of record: RecordId * entry: string option * field: RecordField

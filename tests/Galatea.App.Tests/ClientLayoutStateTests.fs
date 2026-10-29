@@ -66,6 +66,7 @@ let private withSession sessionState runningCalls blockedCalls =
               tools = []
               read_scope = []
               write_scope = [] }
+          question = None
           budget_owner = "session-1"
           budget_limit = None
           balance = None

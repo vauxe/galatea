@@ -166,6 +166,7 @@ Reconnecting to a running host does not require execution resume.
 
 Standalone scripts drain accepted work after EOF until it ends, waits for input, or reaches a limit.
 Waiting for input after EOF produces an incomplete result and process exit.
+An unanswered question requires input even when the model has ended its turn without an open Goal.
 This result includes unfinished descendants of accepted tasks.
 Unrelated suspended Sessions do not change that result.
 
@@ -196,6 +197,8 @@ Reject malformed input and unknown operation fields before admission.
 | operation | purpose |
 |---|---|
 | message | Admit text and authorized content references to a Session. |
+| answer | Admit an explicit answer associated with one retained question. |
+| diagnostics | Inspect saved model-request estimates and reported usage. |
 | control | Pause, resume, cancel, close, compact, withdraw pending input, edit a Goal, change a budget, or change Session settings. |
 | sessions | List or inspect saved Sessions within this store. |
 | rename | Change a Session's display title without changing its identity. |
@@ -255,6 +258,26 @@ Goal decisions and status follow [Goals](../ARCHITECTURE.md#goals).
 Session settings changes take effect at a model boundary and cannot expand configured authority.
 Unknown external results remain unknown observations.
 A user can supply attributed evidence or request a new action; no generic resolve operation fabricates a confirmed tool result.
+
+### User answers and request diagnostics
+
+An `answer` request contains `id`, `session_id`, `question_id`, and nonempty `text`.
+It returns an ordinary `accepted` receipt or a correlated `problem`.
+Answer redelivery uses the question identity, even when the client changes its request ID.
+The [question contract](tool-interface.md#user-questions) defines resolution and lifecycle behavior.
+
+Session snapshots include an optional `question` with `id`, full `text`, and `options`.
+This is the oldest unanswered question; later questions become available after it resolves.
+Question data shares the snapshot transaction and survives client reconnection without loading tool output history.
+Terminal controls submit typed `answer` requests; JSONL clients use the same operation.
+Ordinary text messages do not implicitly answer questions.
+
+A `diagnostics` request contains `id`, `session_id`, and optional `call_id`.
+Without `call_id`, it selects the latest model call in that Session.
+The reply contains `kind: "diagnostics"`, the request `id`, and a `data` object.
+It includes the saved estimate, reported usage, retained request provenance, and current controls.
+Unavailable historical data remains null; `exact_request_available` is false.
+The query reads at most two model records and never reconstructs historical wire bytes.
 
 ### Input withdrawal
 

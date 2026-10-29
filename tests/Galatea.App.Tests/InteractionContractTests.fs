@@ -1,0 +1,523 @@
+module Galatea.App.InteractionContractTests
+
+open System
+open System.IO
+open System.Text.Json
+open System.Text.Json.Nodes
+open System.Threading
+open Expecto
+open Galatea.Core
+open Galatea.Runtime
+open Galatea.Protocol
+
+let private ok =
+    function
+    | Ok value -> value
+    | Error detail -> failtestf "%A" detail
+
+let private limits =
+    { maxParts = 32
+      maxInlineUtf8Bytes = 65536L
+      maxReferencedBytes = 1048576L
+      maxPreviewUtf8Bytes = 4096L }
+
+let private body text = Content.text limits text |> ok
+let private exact text = ExactText.tryCreate 65536L text |> ok
+
+let private json text =
+    use doc = JsonDocument.Parse(text: string)
+    doc.RootElement.Clone()
+
+let private temporary action =
+    let root =
+        Path.Combine(Path.GetTempPath(), "galatea-questions-" + Guid.NewGuid().ToString("N"))
+
+    try
+        action root
+    finally
+        if Directory.Exists root then
+            Directory.Delete(root, true)
+
+let private binding root =
+    { model = "fixture"
+      dialect = "test"
+      reasoningEffort = None
+      workingDirectory = root
+      tools = set [ "ask_user" ]
+      readScope = []
+      writeScope = [] }
+
+let private admit (store: Store) root selector =
+    store.AdmitMessage(
+        limits,
+        { requestId = selector
+          selector = selector
+          requestedWorkdir = None
+          binding = binding root
+          content = body "Ask about the implementation." }
+    )
+    |> ok
+
+let private ask (store: Store) session =
+    let tool = QuestionTool.create limits store
+    let mutable turns = 0
+    let mutable captured = None
+
+    let execution =
+        Execution(
+            store,
+            { context = ContextPolicy.defaults
+              contentLimits = limits
+              model =
+                fun _ ->
+                    { turn =
+                        fun context request _ ->
+                            task {
+                                turns <- turns + 1
+
+                                if captured.IsNone then
+                                    captured <- Some(Context.breakdown request)
+
+                                if turns = 2 then
+                                    let notices =
+                                        request.conversation
+                                        |> List.choose (function
+                                            | TranscriptItem.Input(InputSource.Runtime "context", content) ->
+                                                Some(Content.preview content)
+                                            | _ -> None)
+                                        |> String.concat "\n"
+
+                                    Expect.stringContains
+                                        notices
+                                        "Which implementation?"
+                                        "Runtime supplies question content without a status call"
+
+                                    Expect.isFalse
+                                        (request.tools |> List.exists (fun tool -> tool.name = "status"))
+                                        "status is not needed for recovery"
+
+                                context.observeUsage
+                                    { ModelUsage.unknown with
+                                        inputTokens = Some 17L }
+
+                                return
+                                    CallOutcome.Returned
+                                        { items =
+                                            if turns = 1 then
+                                                [ ModelItem.ToolCall
+                                                      { name = "ask_user"
+                                                        providerCallId = "question"
+                                                        arguments =
+                                                          exact
+                                                              """{"question":"Which implementation?","options":["Small","Full"]}""" } ]
+                                            else
+                                                [ ModelItem.Text(body "Waiting for your answer.") ]
+                                          envelope = None
+                                          visibleReasoning = None
+                                          stopReason = if turns = 1 then StopReason.ToolUse else StopReason.Natural
+                                          usage =
+                                            { ModelUsage.unknown with
+                                                inputTokens = Some 17L
+                                                outputTokens = Some 3L } }
+                            } }
+              tools = [ tool ]
+              prefix = fun _ -> body "Ask and wait."
+              notify = ignore
+              clock = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+              operationTimeout = TimeSpan.FromSeconds 5.
+              inlineResultBytes = 4096L
+              limits = ExecutionLimits.defaults }
+        )
+
+    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+    execution.RunUntilIdle(session, timeout.Token).GetAwaiter().GetResult()
+    Expect.equal turns 2 "question returns once and the model can end its turn"
+    let question = store.PendingQuestions session |> ok |> List.exactlyOne
+    CallId.tryParse question.question_id |> ok, Option.get captured
+
+let private control (store: Store) session action =
+    store.ApplyControl(limits, session, string action, InputSource.User, action, Instant 100L)
+    |> ok
+    |> ignore
+
+let private compact (store: Store) session =
+    let current = store.Session session |> ok |> Option.get
+    let history, envelopes = store.Conversation(session, limits) |> ok
+
+    let request =
+        { session = session
+          purpose = ModelPurpose.Respond
+          binding = current.binding
+          prefix = body "instructions"
+          prefixDigest = "summary-prefix"
+          tools = [ (QuestionTool.create limits store).declaration ]
+          conversation = history
+          envelopes = envelopes
+          inputs = [] }
+
+    let request =
+        store.CompactionRequest(request, history.Length, 128000L, 4096L, limits)
+        |> ok
+        |> Option.get
+
+    let _, observation = store.BeginCompaction(request, Instant 50L) |> ok
+
+    store.CompleteCompaction(
+        limits,
+        4096L,
+        observation.id,
+        CallOutcome.Returned
+            { items = [ ModelItem.Text(body "The implementation question remains unanswered.") ]
+              envelope = None
+              visibleReasoning = None
+              stopReason = StopReason.Natural
+              usage = ModelUsage.unknown },
+        Instant 51L
+    )
+    |> ok
+    |> ignore
+
+let tests =
+    testList
+        "interaction contracts"
+        [ testList
+              "unit"
+              [ testCase "operation schema and validation describe the same allowed fields"
+                <| fun () ->
+                    let operations: ToolContracts.Operation list =
+                        [ { name = "read"
+                            required = [ "path" ]
+                            optional = [] }
+                          { name = "list"
+                            required = []
+                            optional = [ "offset" ] } ]
+
+                    let declaration =
+                        ToolContracts.operationDeclaration
+                            "fixture"
+                            "fixture"
+                            """{"type":"object","properties":{"operation":{"type":"string"},"path":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["operation"],"additionalProperties":false}"""
+                            operations
+
+                    let schema = json (ExactText.value declaration.inputSchema)
+                    let read = schema.GetProperty("oneOf").[0]
+                    Expect.equal (read.GetProperty("required").GetArrayLength()) 2 "read requires path"
+
+                    Expect.isFalse
+                        (fst (read.GetProperty("properties").TryGetProperty "offset"))
+                        "list field is excluded"
+
+                    for raw in
+                        [ """{"operation":"read"}"""
+                          """{"operation":"read","path":"x","offset":0}"""
+                          """{"operation":"unknown"}""" ] do
+                        Expect.isError
+                            (ToolContracts.parseOperation "fixture" operations (exact raw))
+                            "invalid operation refuses before dispatch"
+
+                    Expect.isOk
+                        (ToolContracts.parseOperation "fixture" operations (exact """{"operation":"read","path":"x"}"""))
+                        "valid operation survives"
+
+                    for dialect in [ "responses"; "messages" ] do
+                        Expect.isFalse
+                            (ProviderJson.supportsStrict dialect (JsonNode.Parse(schema.GetRawText())))
+                            "unsupported strict schema stays non-strict"
+                testCase "questions and diagnostics round trip through the client protocol"
+                <| fun () ->
+                    for request in
+                        [ Request.Diagnostics("d", "session", None)
+                          Request.Diagnostics("d", "session", Some "call")
+                          Request.Answer("a", "session", "question", "自由选择") ] do
+                        Expect.equal
+                            (ClientProtocol.encode request |> Protocol.decode 65536 |> ok)
+                            request
+                            "request retains explicit identities"
+
+                    let reply = Notification.Diagnostics("d", json """{"dispatch_estimate":null}""")
+
+                    match Protocol.encode reply |> ClientProtocol.decode 65536 |> ok with
+                    | Notification.Diagnostics(id, data) ->
+                        Expect.equal id "d" "response identity"
+
+                        Expect.equal
+                            (data.GetProperty("dispatch_estimate").ValueKind)
+                            JsonValueKind.Null
+                            "unavailable stays null"
+                    | other -> failtestf "Unexpected reply: %A" other
+
+                    Expect.isError
+                        (Protocol.decode
+                            65536
+                            """{"kind":"answer","id":"a","session_id":"s","question_id":"q","text":" "}""")
+                        "empty answer rejected"
+
+                    Expect.isFalse
+                        (Response.matches
+                            (Request.Answer("a", "session", "question", "Full"))
+                            (Notification.Accepted("a", "other", "input", 1L)))
+                        "an answer receipt cannot acknowledge another Session"
+
+                    Expect.isFalse
+                        (Response.matches
+                            (Request.Diagnostics("d", "session", Some "call"))
+                            (Notification.Diagnostics("d", json """{"session_id":"session","call_id":"other"}""")))
+                        "diagnostic replies must identify the selected call"
+                testCase "question presentation directs users to answer controls"
+                <| fun () ->
+                    let text =
+                        Galatea.Tui.ToolPresentation.output
+                            "ask_user"
+                            """{"status":"awaiting_answer","question":"Which?","options":["A","B"]}"""
+
+                    Expect.stringContains text "Which?" "question is visible"
+                    Expect.stringContains text "own answer" "free text remains possible"
+                    Expect.stringContains text "Open Answer question" "answer controls are discoverable" ]
+          testList
+              "e2e"
+              [ testCase "standalone completion includes unanswered questions only in accepted Sessions"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let receipt = admit store root "main"
+                        let question, _ = ask store receipt.session
+
+                        let status () =
+                            store.SessionStatus receipt.session |> ok |> Option.get
+
+                        let accepted = Set.singleton (SessionId.toText receipt.session)
+                        Expect.equal (status ()).state "idle" "model ended without a Goal"
+                        Expect.isNone (status ()).goal "question alone requires user input"
+
+                        Expect.isTrue
+                            (AgentHost.acceptedWorkIncomplete accepted [ status () ])
+                            "EOF must report incomplete"
+
+                        Expect.isFalse
+                            (AgentHost.acceptedWorkIncomplete (Set.singleton "unrelated") [ status () ])
+                            "unrelated questions do not block this script"
+
+                        QuestionTool.answer limits store receipt.session question "Full" |> ok |> ignore
+
+                        Expect.isFalse
+                            (AgentHost.acceptedWorkIncomplete accepted [ status () ])
+                            "answered questions no longer hold the completion guard")
+                testCase "invalid question fields refuse before execution"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let tool = QuestionTool.create limits store
+
+                        let context =
+                            { session = SessionId.ofSelector "main" |> ok
+                              binding = binding root
+                              callId = CallId.derive [ "question" ] |> ok
+                              executionId = CallId.derive [ "execution" ] |> ok
+                              deadline = Instant Int64.MaxValue
+                              stream = ignore
+                              observeUsage = ignore }
+
+                        for raw in
+                            [ "{}"
+                              """{"question":7}"""
+                              """{"question":"Q","options":true}"""
+                              """{"question":"Q","options":["same","same"]}"""
+                              """{"question":"Q","timeout":1}""" ] do
+                            let request =
+                                { name = "ask_user"
+                                  arguments = exact raw }
+
+                            let resource = tool.resources context.callId request
+                            Expect.isError resource "invalid input does not dispatch"
+
+                            match
+                                tool.execute context request CancellationToken.None
+                                |> fun task -> task.GetAwaiter().GetResult()
+                            with
+                            | CallOutcome.Refused problem ->
+                                Expect.stringContains
+                                    (Content.preview problem.detail)
+                                    "invalid_arguments"
+                                    "failure is actionable"
+                            | other -> failtestf "Expected refusal: %A" other)
+                testCase "questions survive restart and accept exactly one explicit answer while paused"
+                <| fun () ->
+                    temporary (fun root ->
+                        let session, question =
+                            use store = Store.openDirectory root |> ok
+                            let receipt = admit store root "main"
+                            let question, _ = ask store receipt.session
+                            compact store receipt.session
+                            store.CleanHistory(0L, 100) |> ok |> ignore
+
+                            Expect.hasLength
+                                (store.PendingQuestions receipt.session |> ok)
+                                1
+                                "history cleanup protects an unanswered question"
+
+                            control store receipt.session SessionControl.Pause
+                            receipt.session, question
+
+                        use store = Store.openDirectory root |> ok
+                        Expect.hasLength (store.PendingQuestions session |> ok) 1 "restart retains question"
+
+                        let visible =
+                            (store.SessionStatus session |> ok |> Option.get).question |> Option.get
+
+                        Expect.equal visible.id question "snapshot preserves question identity"
+                        Expect.equal visible.text "Which implementation?" "snapshot restores full question"
+                        Expect.equal visible.options [ "Small"; "Full" ] "snapshot restores selectable options"
+                        let other = admit store root "other"
+
+                        Expect.isError
+                            (QuestionTool.answer limits store other.session question "Full")
+                            "other Session cannot answer"
+
+                        Expect.isError (QuestionTool.answer limits store session question " ") "no implicit answer"
+
+                        let answer =
+                            QuestionTool.answer limits store session question "Custom implementation" |> ok
+
+                        let duplicate =
+                            QuestionTool.answer limits store session question "Custom implementation" |> ok
+
+                        Expect.equal duplicate.entry answer.entry "redelivery shares the input identity"
+
+                        Expect.isError
+                            (QuestionTool.answer limits store session question "Different")
+                            "conflicting redelivery refused"
+
+                        Expect.isEmpty (store.PendingQuestions session |> ok) "explicit answer resolves question"
+
+                        Expect.isNone
+                            (store.SessionStatus session |> ok |> Option.get).question
+                            "snapshot retires the resolved question"
+
+                        Expect.isTrue (store.Controls session |> ok).paused "answer does not bypass pause"
+                        let inputs = store.PendingInputs session |> ok
+                        Expect.hasLength inputs 1 "one answer admitted"
+
+                        Expect.stringContains
+                            (Content.preview inputs.Head.content)
+                            (CallId.toText question)
+                            "model receives explicit question identity")
+                testCase "question summaries refresh after compaction and resolution without repeated notices"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let receipt = admit store root "main"
+                        let question, _ = ask store receipt.session
+
+                        Expect.isNone
+                            (store.PresentationEpoch receipt.session |> ok)
+                            "unchanged questions do not create another notice"
+
+                        let refresh () =
+                            let epoch = store.PresentationEpoch receipt.session |> ok |> Option.get
+                            store.RecordPresentation(limits, receipt.session, epoch) |> ok
+
+                            store.PendingInputs receipt.session
+                            |> ok
+                            |> List.choose (fun input ->
+                                let text = Content.preview input.content
+
+                                if
+                                    input.kind = InputKind.Presentation && text.Contains "\"unanswered_questions\""
+                                then
+                                    Some(json (text.Substring(text.IndexOf('\n') + 1)))
+                                else
+                                    None)
+                            |> List.last
+
+                        compact store receipt.session
+                        let pending = (refresh ()).GetProperty("unanswered_questions")
+
+                        Expect.equal
+                            (pending.[0].GetProperty("question_id").GetString())
+                            (CallId.toText question)
+                            "compaction keeps the actionable identity"
+
+                        Expect.equal
+                            (pending.[0].GetProperty("question").GetString())
+                            "Which implementation?"
+                            "compaction restores question content"
+
+                        QuestionTool.answer limits store receipt.session question "Full" |> ok |> ignore
+
+                        Expect.equal
+                            ((refresh ()).GetProperty("unanswered_questions").GetArrayLength())
+                            0
+                            "resolution explicitly clears the old question list"
+
+                        Expect.isNone (store.PresentationEpoch receipt.session |> ok) "empty snapshot is not repeated")
+                testCase "stop invalidates outstanding questions"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let receipt = admit store root "main"
+                        let question, _ = ask store receipt.session
+                        control store receipt.session SessionControl.Cancel
+                        Expect.isEmpty (store.PendingQuestions receipt.session |> ok) "stopped question disappears"
+
+                        Expect.isError
+                            (QuestionTool.answer limits store receipt.session question "Full")
+                            "stale answer cannot restart stopped work")
+                testCase "dispatch diagnostics survive usage updates completion and restart"
+                <| fun () ->
+                    temporary (fun root ->
+                        let session, call, saved =
+                            use store = Store.openDirectory root |> ok
+                            let receipt = admit store root "main"
+                            let _, estimate = ask store receipt.session
+
+                            let calls =
+                                store.Calls()
+                                |> ok
+                                |> List.map fst
+                                |> List.filter (fun call ->
+                                    match call.target with
+                                    | CallTarget.Model -> true
+                                    | _ -> false)
+
+                            let call = calls.Head.id
+                            let view = store.ModelDiagnostics(receipt.session, Some call) |> ok
+                            let saved = Option.get view.dispatch_estimate
+
+                            Expect.equal
+                                (saved.GetProperty("input").GetProperty("total").GetInt64())
+                                estimate.total
+                                "dispatch estimate matches the actual request"
+
+                            Expect.equal (Option.get view.usage).inputTokens (Some 17L) "reported usage retained"
+
+                            Expect.isFalse
+                                view.exact_request_available
+                                "does not claim to reconstruct the wire request"
+
+                            let other = admit store root "other"
+
+                            Expect.isError
+                                (store.ModelDiagnostics(other.session, Some call))
+                                "diagnostic lookup is Session scoped"
+
+                            receipt.session, call, saved.GetRawText()
+
+                        use store = Store.openDirectory root |> ok
+                        let view = store.ModelDiagnostics(session, Some call) |> ok
+
+                        Expect.equal
+                            ((Option.get view.dispatch_estimate).GetRawText())
+                            saved
+                            "restart preserves original estimate"
+
+                        store.Transact(fun tx ->
+                            StoreRecords.execute
+                                tx
+                                "UPDATE observations SET metadata = CAST(json_remove(metadata, '$.request_diagnostics') AS BLOB) WHERE id = @id;"
+                                [ "@id", box (CallId.toText call) ]
+                            |> ignore)
+                        |> ok
+
+                        Expect.isNone
+                            (store.ModelDiagnostics(session, Some call) |> ok).dispatch_estimate
+                            "older records report unavailable") ] ]

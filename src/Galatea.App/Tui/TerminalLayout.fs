@@ -28,6 +28,7 @@ module TerminalLayout =
         List.contains
             name
             [ PanelKind.Diagnostics
+              PanelKind.Question
               PanelKind.Help
               PanelKind.Status
               PanelKind.Tools

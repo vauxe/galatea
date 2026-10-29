@@ -61,6 +61,8 @@ type RenameRequest = { session_id: string; title: string }
 [<RequireQualifiedAccess>]
 type Request =
     | Message of Message
+    | Diagnostics of id: string * session: string * call: string option
+    | Answer of id: string * session: string * question: string * text: string
     | Sessions of id: string * query: SessionsQuery
     | Rename of id: string * request: RenameRequest
     | Control of id: string * request: ControlRequest
@@ -73,6 +75,8 @@ module Request =
     let id =
         function
         | Request.Message message -> message.id
+        | Request.Diagnostics(id, _, _)
+        | Request.Answer(id, _, _, _)
         | Request.Sessions(id, _)
         | Request.Rename(id, _)
         | Request.Control(id, _)
@@ -83,8 +87,10 @@ module Request =
 
     let responseKind =
         function
+        | Request.Answer _
         | Request.Control _
         | Request.Message _ -> "accepted"
+        | Request.Diagnostics _ -> "diagnostics"
         | Request.ReadHistory _ -> "history"
         | Request.Settings _ -> "settings"
         | Request.Workspace _ -> "workspace"
@@ -99,6 +105,7 @@ type ProtocolProblem =
 
 [<RequireQualifiedAccess>]
 type Notification =
+    | Diagnostics of id: string * data: JsonElement
     | History of id: string * reply: HistoryReply
     | Workspace of id: string * reply: WorkspaceReply
     | Settings of id: string * snapshot: SettingsSnapshot
@@ -120,6 +127,7 @@ type Notification =
 module Response =
     let key =
         function
+        | Notification.Diagnostics(id, _) -> Some(id, Some "diagnostics")
         | Notification.History(id, _) -> Some(id, Some "history")
         | Notification.Accepted(id, _, _, _) -> Some(id, Some "accepted")
         | Notification.Settings(id, _) -> Some(id, Some "settings")
@@ -167,12 +175,29 @@ module Response =
                 | Request.Rename(_, request), Notification.Renamed(_, session) -> request.session_id = session
                 | _ -> true
 
+            let scopedMatch =
+                match request, notification with
+                | Request.Answer(_, session, _, _), Notification.Accepted(_, target, _, _) -> session = target
+                | Request.Diagnostics(_, session, call), Notification.Diagnostics(_, data) ->
+                    let text name =
+                        if data.ValueKind <> JsonValueKind.Object then
+                            None
+                        else
+                            match data.TryGetProperty(name: string) with
+                            | true, value when value.ValueKind = JsonValueKind.String ->
+                                value.GetString() |> Option.ofObj
+                            | _ -> None
+
+                    text "session_id" = Some session && (call.IsNone || text "call_id" = call)
+                | _ -> true
+
             id = Request.id request
             && (kind.IsNone || kind = Some(Request.responseKind request))
             && settingsMatch
             && workspaceMatch
             && historyMatch
             && renameMatch
+            && scopedMatch
         | None -> false
 
 type IClientConnection =
@@ -218,6 +243,20 @@ module Protocol =
             requestId <- Some id
 
             match requiredString root "kind" with
+            | "diagnostics" ->
+                WireJson.fields "diagnostics" (set [ "kind"; "id"; "session_id"; "call_id" ]) root
+                Ok(Request.Diagnostics(id, identity root "session_id", optionalString root "call_id"))
+            | "answer" ->
+                WireJson.fields "answer" (set [ "kind"; "id"; "session_id"; "question_id"; "text" ]) root
+                let text = requiredString root "text"
+
+                if
+                    String.IsNullOrWhiteSpace text
+                    || int64 (strictUtf8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes
+                then
+                    invalidOp "Answer text must be nonempty and fit the message limit."
+
+                Ok(Request.Answer(id, identity root "session_id", identity root "question_id", text))
             | "quit_agent" ->
                 WireJson.fields "quit_agent" (set [ "kind"; "id" ]) root
                 Ok(Request.QuitAgent id)
@@ -373,6 +412,10 @@ module Protocol =
         let optional name value = value |> Option.iter (text name)
 
         match notification with
+        | Notification.Diagnostics(id, data) ->
+            text "kind" "diagnostics"
+            text "id" id
+            root.Add("data", JsonNode.Parse(data.GetRawText()))
         | Notification.Quitting id ->
             text "kind" "quitting"
             text "id" id

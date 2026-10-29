@@ -43,19 +43,6 @@ module internal ProviderMedia =
 
         media, Convert.ToBase64String bytes
 
-    let private description reference =
-        let preview =
-            ExactContentRef.preview reference
-            |> Option.map ExactText.value
-            |> Option.defaultValue ""
-
-        sprintf
-            "[content sha256:%s; %d bytes; %s]\n%s"
-            (ExactContentRef.digest reference |> ContentDigest.toText)
-            (ExactContentRef.byteLength reference)
-            (ExactContentRef.mediaType reference)
-            preview
-
     let blocks dialect resolve attribution content =
         let textBlock value =
             node
@@ -69,9 +56,9 @@ module internal ProviderMedia =
           for part in AgentContent.parts content do
               match part with
               | ContentPart.Text value -> yield textBlock (ExactText.value value)
-              | ContentPart.Reference reference -> yield textBlock (description reference)
+              | ContentPart.Reference reference -> yield textBlock (ExactContentRef.describe reference)
               | ContentPart.Media reference ->
-                  yield textBlock (description reference)
+                  yield textBlock (ExactContentRef.describe reference)
 
                   if
                       not (

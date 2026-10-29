@@ -21,6 +21,8 @@ Retain the matching build for old history, or select a fresh data directory.
 Obsolete retry, completion-requirement, detachment, and idle-exit settings are rejected.
 The `check` and `tools` model tools, configured snapshot reviews, and `tools.checks` configuration have been removed.
 Remove `tools.checks` from existing configuration.
+The model-facing `status` tool has also been removed; remove it from explicit tool selections and delegation presets.
+Runtime supplies necessary context notices; the terminal `/status` command remains available.
 Run checks through `shell` or MCP tools, and request reviews through `delegate`.
 See [layout and configuration](layout-and-config.md) for supported settings and storage behavior.
 
@@ -42,7 +44,12 @@ See [provider contracts](providers.md) and the [tool interface](tool-interface.m
   Protocol fixtures do not establish backend acceptance or complete API feature parity.
 - Messages server-tool continuation through `pause_turn` is unsupported and fails explicitly.
   Optional server tools, Responses multiplexing, and `generate=false` prewarming remain unimplemented.
-- Built-in tools validate arguments beside their declared JSON schema; the schema does not express per-operation fields.
+- `shell`, `delegate`, and `skill` schemas express per-operation fields through shared contract definitions.
+  Other built-in tools still validate arguments beside their declared schemas.
+- Request diagnostics retain dispatch estimates and expose a client protocol query.
+  Exact historical provider requests and a dedicated terminal diagnostics view remain unavailable.
+- Structured questions support keyboard choice selection and free-text answers through a dedicated terminal panel and the client protocol.
+  Real-terminal acceptance of this question panel remains unqualified.
 - SIWC account selection, consent, model discovery, and sign-out use CLI commands and explicit registration files.
   Integrated TUI account controls and automatic model pickers remain unimplemented.
 - SIWC credential transfer to self-hosted VMs has no dedicated import command.

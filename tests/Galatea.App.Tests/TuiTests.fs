@@ -77,6 +77,7 @@ let private session =
           tools = []
           read_scope = [ "/tmp" ]
           write_scope = [] }
+      question = None
       budget_owner = "s"
       budget_limit = Some 100L
       balance = Some 100L

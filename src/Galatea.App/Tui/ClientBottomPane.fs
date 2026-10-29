@@ -368,6 +368,9 @@ module ClientBottomPane =
                   0
                   (Ui.horizontal
                       [ Ui.spans Clip [ contextSpans ] |> Ui.fillWidth
+                        if ClientState.hasQuestions snapshot then
+                            button "question.answer" "Answer question" (fun () ->
+                                actions.dispatch (ClientAction.OpenPanel PanelKind.Question))
                         if not snapshot.attention.IsEmpty then
                             Ui.styledButton (TerminalTheme.foreground palette.Attention) attentionLabel (fun () ->
                                 actions.dispatch ClientAction.OpenAttention)

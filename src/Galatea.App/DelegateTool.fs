@@ -6,13 +6,34 @@ open Galatea.Core
 open Galatea.Runtime
 
 module internal DelegateTool =
+    let private operations: ToolContracts.Operation list =
+        [ { name = "start"
+            required = [ "objective" ]
+            optional = [ "inputs"; "tools"; "workdir"; "read_scope"; "write_scope"; "goal"; "preset" ] }
+          { name = "send"
+            required = [ "target"; "message" ]
+            optional = [] }
+          { name = "followup"
+            required = [ "target"; "message" ]
+            optional = [ "goal_change" ] }
+          { name = "status"
+            required = [ "target" ]
+            optional = [] }
+          { name = "wait"
+            required = []
+            optional = [ "target"; "timeout_ms" ] }
+          { name = "cancel"
+            required = [ "target" ]
+            optional = [] } ]
+
     let create limits (store: Store) (presets: Map<string, DelegationPreset>) =
         let declaration =
-            ToolContracts.declaration
+            ToolContracts.operationDeclaration
                 "delegate"
                 ("Start or reuse a child Session, send a sourced message, inspect state, wait, or cancel current work. Targets are Session IDs. send does not start idle recipients; followup authorizes a new task. Children share workspace files and the root budget. Assign separate write ownership. Presets: "
                  + (presets |> Map.toList |> List.map fst |> String.concat ", "))
                 """{"type":"object","properties":{"operation":{"type":"string","enum":["start","send","followup","status","wait","cancel"]},"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"preset":{"type":"string"},"goal":{"type":"boolean"},"message":{"type":"string"},"target":{"type":"string","description":"Direct child Session ID; send also accepts the parent Session ID."},"timeout_ms":{"type":"integer","minimum":1,"maximum":60000},"goal_change":{"type":"object","properties":{"action":{"type":"string","enum":["set","clear","reactivate"]},"expected_revision":{"type":"integer","minimum":0},"objective":{"type":"string"}},"required":["action","expected_revision"],"additionalProperties":false}},"required":["operation"],"additionalProperties":false}"""
+                operations
 
 
         let inputs session (value: JsonElement) =
@@ -53,7 +74,7 @@ module internal DelegateTool =
           isAvailable = fun _ -> true
           resources =
             fun _ call ->
-                MachineJson.parseObject "delegate arguments" (ExactText.value call.arguments)
+                ToolContracts.parseOperation "delegate" operations call.arguments
                 |> Result.bind (fun arguments ->
                     match JsonValue.field arguments "operation" with
                     | Some value when value.ValueKind = JsonValueKind.String ->
@@ -64,6 +85,7 @@ module internal DelegateTool =
                                 CallResources.execution None
                         )
                     | _ -> Error "A delegation operation is required.")
+                |> Result.mapError (ToolContracts.diagnosticText "delegate" "invalid_arguments")
 
           execute =
             fun context call cancellation ->
@@ -72,7 +94,7 @@ module internal DelegateTool =
 
                     try
                         let arguments =
-                            MachineJson.parseObject "delegate arguments" (ExactText.value call.arguments)
+                            ToolContracts.parseOperation "delegate" operations call.arguments
                             |> Failures.require
 
                         let text name = JsonValue.stringField arguments name
@@ -85,30 +107,6 @@ module internal DelegateTool =
                             |> Option.defaultValue fallback
 
                         let operation = text "operation"
-
-                        let fields =
-                            match operation with
-                            | "start" ->
-                                [ "operation"
-                                  "objective"
-                                  "inputs"
-                                  "tools"
-                                  "workdir"
-                                  "read_scope"
-                                  "write_scope"
-
-                                  "goal"
-                                  "preset" ]
-                            | "send" -> [ "operation"; "target"; "message" ]
-                            | "followup" -> [ "operation"; "target"; "message"; "goal_change" ]
-                            | "status"
-                            | "cancel" -> [ "operation"; "target" ]
-                            | "wait" -> [ "operation"; "target"; "timeout_ms" ]
-                            | _ -> invalidOp "Unknown delegation operation."
-
-                        for field in arguments.EnumerateObject() do
-                            if not (List.contains field.Name fields) then
-                                invalidOp ("Unsupported delegation field: " + field.Name)
 
                         let target () =
                             text "target" |> SessionId.tryParse |> Failures.require
@@ -271,9 +269,7 @@ module internal DelegateTool =
                         return CallOutcome.Returned(ToolOutput.Content(Some(Content.resultText result)))
                     with
                     | :? StoreFailure as failure -> return raise failure
+                    | :? OperationCanceledException -> return raise (OperationCanceledException(cancellation))
                     | failure ->
-                        return
-                            CallOutcome.Refused(
-                                Problem.create (Content.text limits failure.Message |> Failures.require)
-                            )
+                        return CallOutcome.Refused(ToolContracts.refusal limits "delegate" "refused" failure.Message)
                 } }

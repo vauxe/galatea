@@ -34,6 +34,7 @@ module internal ClientRequests =
         | request ->
             let source =
                 match request, pending.purpose with
+                | Request.Answer(_, _, question, _), _ -> RequestSource.Answer question
                 | Request.Settings(_, SettingsRequest.Get _), PendingPurpose.SettingsRead panel ->
                     RequestSource.SettingsPanel panel
                 | Request.ReadHistory(_, { view = HistoryReadView.ContentBytes(digest, _) }), _ ->

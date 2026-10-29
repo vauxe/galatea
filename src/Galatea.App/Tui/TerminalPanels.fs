@@ -1017,7 +1017,13 @@ type TerminalPanels(actions: TerminalPanelActions) =
             // when the response arrives and a click cannot land on a shifted control.
             let loading =
                 if panel.notice.IsNone && panel.request.IsSome then
-                    [ TerminalTheme.secondary palette (" · Loading" + ellipsis) ]
+                    [ TerminalTheme.secondary
+                          palette
+                          ((if panel.name = PanelKind.Question then
+                                " · Submitting"
+                            else
+                                " · Loading")
+                           + ellipsis) ]
                 else
                     []
 
@@ -1050,6 +1056,92 @@ type TerminalPanels(actions: TerminalPanelActions) =
             )
 
         match panel.name with
+        | PanelKind.Question ->
+            let pending = ClientState.pendingAnswers state
+
+            for id, question, answer in pending do
+                rows.Add(
+                    display
+                        (ReaderSlot.Recovered id)
+                        "Answer awaiting confirmation"
+                        ("Question: " + question + "\n\n" + answer)
+                )
+
+                rows.Add(
+                    if state.connected then
+                        button "Retry answer" (fun () -> dispatch (ClientAction.RetryPending id))
+                        |> Ui.key ("answer.retry:" + id)
+                    else
+                        button "Reconnect" actions.reconnect |> Ui.key ("answer.reconnect:" + id)
+                )
+
+            match panel.data, view.session with
+            | Some(ClientPanelData.Question question), Some session ->
+                let active =
+                    ClientState.selectedSession state
+                    |> Option.bind _.question
+                    |> Option.exists (fun current -> current.id = question.id)
+
+                let choices =
+                    question.options
+                    |> List.mapi (fun index option -> sprintf "%d. %s" (index + 1) option)
+
+                rows.Add(
+                    display
+                        ReaderSlot.Body
+                        ("Question " + question.id)
+                        (String.concat "\n\n" (question.text :: choices))
+                )
+
+                let submit answer =
+                    if (current ()).selected = panel.owner then
+                        dispatch (ClientAction.AnswerQuestion(session, question.id, answer))
+
+                if pending |> List.exists (fun (_, id, _) -> id = question.id) then
+                    ()
+                elif not active then
+                    rows.Add(text "This question is no longer awaiting an answer. Your draft has been kept.")
+
+                    if ClientState.selectedSession state |> Option.bind _.question |> Option.isSome then
+                        rows.Add(
+                            button "Next question" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Question))
+                        )
+                else
+                    let keys action =
+                        ClientPreferences.bindingsFor (preferences ()) action |> String.concat "/"
+
+                    rows.Add(
+                        Ui.wrapped (
+                            "Up/Down selects; "
+                            + keys KeyActionId.PanelAccept
+                            + " submits. "
+                            + keys KeyActionId.PanelNextControl
+                            + " moves between controls; PageUp/Down reads full text. "
+                            + keys KeyActionId.PanelDismiss
+                            + " returns without answering."
+                        )
+                    )
+
+                    if not state.connected then
+                        rows.Add(text "Disconnected. Reconnect before submitting; your answer stays here.")
+
+                    if not question.options.IsEmpty then
+                        rows.Add(
+                            listNamed
+                                PanelListSlot.Main
+                                (choices
+                                 |> List.mapi (fun index option ->
+                                     question.id + ":" + string (index: int),
+                                     option,
+                                     (fun () -> submit question.options[index])))
+                        )
+
+                    let field = PanelField.QuestionAnswer question.id
+                    enterAction <- (fun () -> submit ((model ()).text field ""))
+                    rows.Add(entry "Your answer" field (draftFor field))
+                    rows.Add(button "Submit answer" enterAction)
+            | _ when pending.IsEmpty -> rows.Add(text "There is no unanswered question in this Session.")
+            | _ -> ()
         | PanelKind.Preferences ->
             let draft =
                 state.interaction.preferencesDraft
@@ -3416,6 +3508,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         if
             panel.name = PanelKind.Sessions
+            || panel.name = PanelKind.Question
             || panel.name = PanelKind.Item
             || panel.name = PanelKind.Diagnostics
         then
