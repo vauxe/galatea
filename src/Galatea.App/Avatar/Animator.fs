@@ -10,7 +10,7 @@ type Pose =
 
 module Animator =
     /// One render worker owns this evaluator and its reusable scratch arrays.
-    type Evaluator(model: Model) =
+    type Evaluator(model: Model, ?motion: SecondaryMotion.Profile) =
         let boneIndex name =
             model.Bones
             |> Array.tryFindIndex (fun b -> b.Name = name)
@@ -84,7 +84,7 @@ module Animator =
         let inverseBind =
             model.Bones |> Array.map (fun b -> Matrix4x4.CreateTranslation(-b.Position))
 
-        member _.Evaluate(state: SceneState) =
+        let primary (state: SceneState) =
             let t = state.Time
             let elapsed = float32 (t - state.ActionStart)
             let oscillate frequency phase = float32 (sin (t * frequency + phase))
@@ -156,21 +156,41 @@ module Animator =
 
             morph blinkMorph blink
 
+            let speaking = t < state.SpeakingUntil
+
             match state.Expression with
             | Expression.Neutral -> ()
             | Expression.Happy ->
                 morph smileMorph (0.65f * (1.f - blink))
                 morph grinMorph 0.75f
             | Expression.Surprise ->
-                morph surpriseMorph 0.8f
-                morph mouthOMorph 0.45f
+                morph surpriseMorph (0.8f * (1.f - blink))
+
+                if not speaking then
+                    morph mouthOMorph 0.45f
             | Expression.Shy ->
                 morph troubledMorph 0.5f
-                morph calmMorph 0.3f
-                morph shyMouthMorph 0.2f
+                morph calmMorph (0.3f * (1.f - blink))
 
-            if t < state.SpeakingUntil then
+                if not speaking then
+                    morph shyMouthMorph 0.2f
+
+            if speaking then
                 morph mouthAMorph (0.1f + 0.42f * abs (oscillate 13. 0.))
                 morph mouthIMorph (0.15f * abs (oscillate 8. 0.))
 
             result
+
+        let secondary =
+            motion
+            |> Option.map (fun profile -> SecondaryMotion.Solver(model, profile, order))
+
+        member _.Reset() =
+            secondary |> Option.iter (fun solver -> solver.Reset())
+
+        member _.Evaluate(state: SceneState) =
+            match secondary with
+            | None -> primary state
+            | Some solver ->
+                solver.Evaluate(state, fun input -> (primary input).Matrices)
+                result

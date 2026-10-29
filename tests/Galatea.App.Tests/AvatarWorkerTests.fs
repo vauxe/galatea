@@ -17,6 +17,7 @@ let private options =
     { Model = Path.Combine(Path.GetTempPath(), "unused-worker-model.pmx")
       Toons = None
       Materials = None
+      Motion = None
       Gpu = None
       Lighting = AvatarLighting.Studio
       RenderFps = 30.

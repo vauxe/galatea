@@ -18,6 +18,7 @@ let private options =
     { Model = Path.Combine(Path.GetTempPath(), "avatar-test.pmx")
       Toons = None
       Materials = None
+      Motion = None
       Gpu = None
       Lighting = AvatarLighting.Studio
       RenderFps = 60.
@@ -29,9 +30,11 @@ let private model =
           Normal = Vector3.UnitY
           UV = Vector2.Zero
           Bones = [| 0 |]
-          Weights = [| 1.f |] }
+          Weights = [| 1.f |]
+          Sdef = None }
 
     { Name = "synthetic"
+      SourceSha256 = None
       Vertices = [| vertex (Vector3(-2.f, 1.f, -1.f)); vertex (Vector3(2.f, 11.f, 3.f)) |]
       Indices = [||]
       Textures = [||]
@@ -67,7 +70,13 @@ let private temporary action =
     finally
         Directory.Delete(root, true)
 
-let private writePmx path (ranges: int list) (morphEntries: int list) (texture: string option) =
+let private writePmxWithSdef
+    (sdef: Sdef option)
+    path
+    (ranges: int list)
+    (morphEntries: int list)
+    (texture: string option)
+    =
     use writer = new BinaryWriter(File.Create path)
 
     let text (value: string) =
@@ -87,8 +96,20 @@ let private writePmx path (ranges: int list) (morphEntries: int list) (texture: 
 
     for x, y in [ -1.f, 0.f; 0.f, 2.f; 1.f, 0.f ] do
         floats [ x; y; 0.f; 0.f; 0.f; -1.f; 0.f; 0.f ]
-        writer.Write 0uy
-        writer.Write 0
+
+        match sdef with
+        | None ->
+            writer.Write 0uy
+            writer.Write 0
+        | Some control ->
+            writer.Write 3uy
+            writer.Write 0
+            writer.Write 0
+            writer.Write 0.6f
+
+            for v in [ control.Center; control.Radius0; control.Radius1 ] do
+                floats [ v.X; v.Y; v.Z ]
+
         writer.Write 1.f
 
     [ 3; 0; 1; 2 ] |> List.iter writer.Write
@@ -129,6 +150,9 @@ let private writePmx path (ranges: int list) (morphEntries: int list) (texture: 
         writer.BaseStream.Seek(int64 count * 8L, SeekOrigin.Current) |> ignore
 
     writer.Write 0 // Display frames; also completes sparse Morph data.
+
+let private writePmx path ranges morphs texture =
+    writePmxWithSdef None path ranges morphs texture
 
 type private FakeRenderer(?fail: bool) =
     let mutable disposed = false
@@ -179,7 +203,11 @@ let private withClientAttached attach preferences enabled fail check =
         ClientPreferences.save
             path
             { preferences with
-                avatar = if enabled then Some options else None }
+                avatar =
+                    if enabled then
+                        Some(defaultArg preferences.avatar options)
+                    else
+                        None }
         |> Result.defaultWith failtest
 
         let device = TestTerminalDevice(100, 45)
@@ -226,7 +254,70 @@ let tests =
         "avatar"
         [ testList
               "unit"
-              [ testCase "options reject ambiguous fields paths and rates"
+              [ testCase "SDEF preserves joint volume and rigid endpoint transforms"
+                <| fun () ->
+                    let vertex =
+                        { model.Vertices[0] with
+                            Position = Vector3.UnitX
+                            Normal = Vector3.UnitY
+                            Bones = [| 0; 1 |]
+                            Weights = [| 0.5f; 0.5f |]
+                            Sdef =
+                                Some
+                                    { Center = Vector3.Zero
+                                      Radius0 = Vector3.Zero
+                                      Radius1 = Vector3.Zero } }
+
+                    let matrices =
+                        [| Matrix4x4.CreateRotationZ(MathF.PI / 3.f)
+                           Matrix4x4.CreateRotationZ(-MathF.PI / 3.f) |]
+
+                    let skinning = Skinning.Evaluator(matrices)
+                    let p, n = skinning.Transform(vertex, vertex.Position)
+                    Expect.isTrue (Vector3.Distance(p, Vector3.UnitX) < 0.00001f) "spherical twist retains radius"
+                    Expect.equal (skinning.Position(vertex, vertex.Position)) p "position-only deformation agrees"
+                    Expect.isTrue (Vector3.Distance(n, Vector3.UnitY) < 0.00001f) "normal follows spherical rotation"
+
+                    let linear, _ = skinning.Transform({ vertex with Sdef = None }, vertex.Position)
+
+                    Expect.isTrue (abs (linear.Length() - 0.5f) < 0.00001f) "linear fixture exhibits the volume loss"
+
+                    for weight in [ 0.f; 1.f ] do
+                        let v =
+                            { vertex with
+                                Weights = [| weight; 1.f - weight |] }
+
+                        let actual, _ = skinning.Transform(v, v.Position)
+
+                        let expected =
+                            Vector3.Transform(v.Position, matrices[if weight = 1.f then 0 else 1])
+
+                        Expect.isTrue
+                            (Vector3.Distance(actual, expected) < 0.00001f)
+                            "endpoint selects one rigid transform"
+
+                    let offset =
+                        { vertex with
+                            Sdef =
+                                Some
+                                    { Center = Vector3(1.f, 2.f, 3.f)
+                                      Radius0 = Vector3(2.f, 1.f, 4.f)
+                                      Radius1 = Vector3(-1.f, 4.f, 2.f) } }
+
+                    let transform =
+                        Matrix4x4.CreateRotationY(0.8f) * Matrix4x4.CreateTranslation(3.f, 2.f, 1.f)
+
+                    let actual, _ =
+                        Skinning.Evaluator([| transform; transform |]).Transform(offset, offset.Position)
+
+                    Expect.isTrue
+                        (Vector3.Distance(actual, Vector3.Transform(offset.Position, transform)) < 0.00001f)
+                        "equal transforms preserve the authored control points"
+
+                    Expect.throws
+                        (fun () -> Skinning.rotation (Matrix4x4.CreateScale 2.f) |> ignore)
+                        "scaled SDEF transforms are explicit failures"
+                testCase "options reject ambiguous fields paths and rates"
                 <| fun () ->
                     Expect.throws
                         (fun () -> AvatarOptions.validate { options with Model = "relative.pmx" } |> ignore)
@@ -243,6 +334,12 @@ let tests =
                           JsonSerializer.Serialize
                               {| model = options.Model
                                  poses = "ignored" |}
+                          JsonSerializer.Serialize
+                              {| model = options.Model
+                                 display = "window" |}
+                          JsonSerializer.Serialize
+                              {| model = options.Model
+                                 display = "terminal" |}
                           "[]" ] do
                         use document = JsonDocument.Parse json
                         Expect.throws (fun () -> AvatarOptions.parse document.RootElement |> ignore) "strict options"
@@ -351,6 +448,200 @@ let tests =
                             (Vector3.Distance(Camera.faceAnchor shifted, Camera.faceAnchor source + offset))
                             0.0001f
                             "framing follows translated geometry"
+                testCase "secondary motion preserves constraints, deterministic steps and reset boundaries"
+                <| fun () ->
+                    let source =
+                        { model with
+                            Bones = [| bone "root" Vector3.Zero -1; bone "spring" Vector3.Zero 0 |] }
+
+                    let spring: SecondaryMotion.Spring =
+                        { Bone = 1
+                          Tip = Vector3.UnitX
+                          Stiffness = 4.f
+                          Damping = 3.f
+                          Gravity = Vector3(0.f, -2.f, 0.f)
+                          Radius = 0.04f
+                          MaxAngle = 0.6f }
+
+                    let profile: SecondaryMotion.Profile =
+                        { Springs = [| spring |]
+                          Colliders = [||] }
+
+                    let create () =
+                        Animator.Evaluator(source, motion = profile)
+
+                    let sample (e: Animator.Evaluator) time =
+                        let pose = e.Evaluate { Scene.initial with Time = time }
+                        Vector3.Transform(Vector3.UnitX, pose.Matrices[1])
+
+                    let run rate =
+                        let e = create ()
+
+                        for i in 0 .. rate * 2 do
+                            sample e (float i / float rate) |> ignore
+
+                        sample e 2.
+
+                    let a, b = run 30, run 60
+                    Expect.isLessThan (Vector3.Distance(a, b)) 0.00001f "fixed ticks agree across frame rates"
+                    Expect.isLessThan a.Y -0.05f "gravity visibly deflects the spring"
+                    Expect.isLessThan (abs (a.Length() - 1.f)) 0.00001f "bone length stays fixed"
+                    Expect.isGreaterThanOrEqual a.X (cos 0.6f - 0.00001f) "angular excursion stays bounded"
+                    let e = create ()
+                    let rest = sample e 0.
+
+                    for i in 1..240 do
+                        sample e (float i / 120.) |> ignore
+
+                    let paused = sample e 2.
+                    Expect.equal (sample e 2.) paused "repeated time does not advance simulation"
+                    Expect.equal (sample e 20.) rest "long gap resets instead of unbounded catch-up"
+                    Expect.equal (sample e 0.) rest "rewind resets history"
+                    e.Reset()
+                    Expect.equal (sample e 2.) rest "explicit reset clears motion history"
+                    Expect.throws (fun () -> sample e Double.NaN |> ignore) "nonfinite time fails"
+                testCase "secondary motion projects feasible capsule collisions without stretching"
+                <| fun () ->
+                    let source =
+                        { model with
+                            Bones = [| bone "root" Vector3.Zero -1; bone "spring" Vector3.Zero 0 |] }
+
+                    let center = Vector3(0.95f, -0.35f, 0.f)
+
+                    let profile: SecondaryMotion.Profile =
+                        { Springs =
+                            [| { Bone = 1
+                                 Tip = Vector3.UnitX
+                                 Stiffness = 4.f
+                                 Damping = 5.f
+                                 Gravity = Vector3(0.f, -2.f, 0.f)
+                                 Radius = 0.04f
+                                 MaxAngle = 0.8f } |]
+                          Colliders =
+                            [| { Bone = 0
+                                 Start = center
+                                 End = center
+                                 Radius = 0.15f } |] }
+
+                    let e = Animator.Evaluator(source, motion = profile)
+
+                    for i in 0..600 do
+                        let pose =
+                            e.Evaluate
+                                { Scene.initial with
+                                    Time = float i / 120. }
+
+                        let point = Vector3.Transform(Vector3.UnitX, pose.Matrices[1])
+
+                        Expect.isGreaterThanOrEqual
+                            (Vector3.Distance(point, center))
+                            0.189f
+                            "tip remains outside capsule"
+
+                        Expect.isLessThan (abs (point.Length() - 1.f)) 0.0001f "collision preserves link length"
+                testCase "secondary motion profiles bind exact bones and reject ambiguous controls"
+                <| fun () ->
+                    temporary (fun root ->
+                        let digest = String.replicate 64 "A"
+
+                        let source =
+                            { model with
+                                SourceSha256 = Some digest
+                                Bones = [| bone "root" Vector3.Zero -1; bone "spring" Vector3.Zero 0 |] }
+
+                        let path = Path.Combine(root, "motion.json")
+
+                        let json =
+                            JsonSerializer.Serialize
+                                {| version = 1
+                                   modelSha256 = digest
+                                   springs =
+                                    [| {| bone = 1
+                                          name = "spring"
+                                          tip = [| 1.f; 0.f; 0.f |]
+                                          stiffness = 10.f
+                                          damping = 5.f
+                                          gravity = [| 0.f; -1.f; 0.f |]
+                                          radius = 0.1f
+                                          maxAngle = 0.5f |} |]
+                                   colliders = ([||]: obj array) |}
+
+                        File.WriteAllText(path, json)
+                        let profile = SecondaryMotion.load source path
+                        Expect.equal profile.Springs[0].Bone 1 "explicit index is retained"
+
+                        for bad in
+                            [ json.Replace(digest, String.replicate 64 "B")
+                              json.Replace("\"spring\"", "\"wrong\"")
+                              json.Replace("\"version\":1", "\"version\":1,\"version\":1")
+                              json.Replace("\"stiffness\":10", "\"stiffness\":-1")
+                              json.Replace("\"radius\":0.1", "\"radius\":0.1,\"unknown\":0") ] do
+                            File.WriteAllText(path, bad)
+
+                            Expect.throws
+                                (fun () -> SecondaryMotion.load source path |> ignore)
+                                "invalid profile fails"
+
+                        Expect.throws
+                            (fun () ->
+                                SecondaryMotion.validate
+                                    source
+                                    { profile with
+                                        Springs = Array.create 2 profile.Springs[0] }
+                                |> ignore)
+                            "duplicate spring rejected"
+
+                        let withCollider =
+                            { profile with
+                                Colliders =
+                                    [| { Bone = 1
+                                         Start = Vector3.Zero
+                                         End = Vector3.UnitX
+                                         Radius = 0.1f } |] }
+
+                        Expect.throws
+                            (fun () -> SecondaryMotion.validate source withCollider |> ignore)
+                            "dynamic collider feedback rejected"
+
+                        let motionOptions = { options with Motion = Some path }
+
+                        Expect.equal
+                            (AvatarOptions.toJson (Some motionOptions) |> AvatarOptions.parse)
+                            (Some motionOptions)
+                            "motion path survives worker serialization")
+                testCase "speech owns vowel shapes and blinks suppress competing eyelid expressions"
+                <| fun () ->
+                    let source =
+                        { model with
+                            Bones = [| bone "root" Vector3.Zero -1 |]
+                            Morphs =
+                                [| for name in [ "まばたき"; "びっくり"; "なごみ"; "お"; "ω"; "あ" ] ->
+                                       { Name = name; Offsets = [||] } |] }
+
+                    let e = Animator.Evaluator source
+
+                    for expression, mouth, eye in [ Expression.Surprise, 3, 1; Expression.Shy, 4, 2 ] do
+                        let state =
+                            { Scene.initial with
+                                Time = 4.56
+                                SpeakingUntil = 10.
+                                Expression = expression }
+
+                        let talking = (e.Evaluate state).MorphWeights |> Array.copy
+                        Expect.equal talking[mouth] 0.f "speech replaces emotional vowel"
+                        Expect.isGreaterThan talking[5] 0.f "speech vowel remains active"
+                        Expect.isGreaterThan talking[0] 0.99f "blink closes eyelid"
+                        Expect.isLessThan talking[eye] 0.0001f "eyelid expressions yield to blink"
+
+                        let silent =
+                            (e.Evaluate
+                                { state with
+                                    Time = 1.
+                                    SpeakingUntil = 0. })
+                                .MorphWeights
+
+                        Expect.isGreaterThan silent[mouth] 0.f "expression vowel returns outside speech"
+                        Expect.isGreaterThan silent[eye] 0.f "expression returns outside blink"
                 testCase "unbound bones keep rest rotations while standard mouth binding animates"
                 <| fun () ->
                     let source =
@@ -430,7 +721,205 @@ let tests =
                     Expect.equal (AvatarView.Height(80, 27, 15)) 0 "hide before shrinking the composer" ]
           testList
               "integration"
-              [ testCase "texture decoding preserves RGBA and rejects oversized dimensions before decoding"
+              [ testCase "PMX retains SDEF control points and rejects nonfinite controls"
+                <| fun () ->
+                    temporary (fun root ->
+                        let path = Path.Combine(root, "sdef.pmx")
+
+                        let control =
+                            { Center = Vector3(1.f, 2.f, 3.f)
+                              Radius0 = Vector3(4.f, 5.f, 6.f)
+                              Radius1 = Vector3(7.f, 8.f, 9.f) }
+
+                        writePmxWithSdef (Some control) path [ 3 ] [] None
+                        let loaded = Model.load path
+                        Expect.equal loaded.Vertices[0].Sdef (Some control) "no skipped deformation data"
+                        Expect.equal loaded.Vertices[0].Weights [| 0.6f; 1.f - 0.6f |] "SDEF weight retained"
+
+                        writePmxWithSdef
+                            (Some
+                                { control with
+                                    Center = Vector3(Single.NaN, 0.f, 0.f) })
+                            path
+                            [ 3 ]
+                            []
+                            None
+
+                        Expect.throws (fun () -> Model.load path |> ignore) "bad control rejected before GPU upload")
+                testCase "versioned material profiles bind exact PMX bytes and disambiguate duplicate material names"
+                <| fun () ->
+                    temporary (fun root ->
+                        let modelPath = Path.Combine(root, "fixture.pmx")
+                        writePmx modelPath [ 3; 0 ] [] None
+                        let loaded = Model.load modelPath
+
+                        let digest =
+                            Convert.ToHexString(
+                                System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes modelPath)
+                            )
+
+                        Expect.equal loaded.SourceSha256 (Some digest) "fingerprint describes admitted PMX bytes"
+                        let profilePath = Path.Combine(root, "materials.json")
+
+                        let lighting =
+                            {| direction = [| -0.3f; 0.5f; -0.8f |]
+                               key = 1.2f
+                               fill = 0.3f
+                               rim = 0.1f
+                               shadow = 0.6f
+                               exposure = 1.f |}
+
+                        let json =
+                            JsonSerializer.Serialize
+                                {| version = 2
+                                   model = loaded.Name
+                                   modelSha256 = digest
+                                   lighting = lighting
+                                   materials =
+                                    [| {| index = 0
+                                          name = "material"
+                                          role = "face" |}
+                                       {| index = 1
+                                          name = "material"
+                                          role = "hair" |} |] |}
+
+                        File.WriteAllText(profilePath, json)
+
+                        let settings =
+                            MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+
+                        Expect.equal
+                            (settings.Materials |> Array.map _.Role)
+                            [| MaterialProfile.Role.Face; MaterialProfile.Role.Hair |]
+                            "explicit indexed roles"
+
+                        Expect.notEqual
+                            settings.Materials[0].Surface
+                            settings.Materials[1].Surface
+                            "duplicate names retain distinct settings"
+
+                        Expect.equal
+                            settings.Lighting[12..15]
+                            [| 0.f; 0.f; 0.f; 0.f |]
+                            "new lighting defaults stay disabled"
+
+                        Expect.equal settings.Materials[0].Layers[4..7] (Array.zeroCreate 4) "paint defaults off"
+
+                        let painted =
+                            json.Replace("\"role\":\"face\"", "\"role\":\"face\",\"paintColor\":[0.2,0.5,0.7]")
+
+                        File.WriteAllText(profilePath, painted)
+
+                        let paint = MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+                        Expect.equal paint.Materials[0].Layers[4..7] [| 0.2f; 0.5f; 0.7f; 1.f |] "explicit pigment"
+
+                        let extended =
+                            json.Replace("\"key\":1.2", "\"key\":1.2,\"reflection\":0.9,\"sourceRadius\":0.2")
+
+                        File.WriteAllText(profilePath, extended)
+
+                        let studio =
+                            MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+
+                        Expect.equal
+                            studio.Lighting[12..13]
+                            [| 0.9f; 0.2f |]
+                            "explicit studio reflection and angular radius"
+
+                        for samples in [ 0; 8; 16 ] do
+                            File.WriteAllText(
+                                profilePath,
+                                extended.Replace("\"key\":1.2", sprintf "\"key\":1.2,\"shadowSamples\":%d" samples)
+                            )
+
+                            let sampled =
+                                MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+
+                            Expect.equal sampled.Lighting[14] (float32 samples) "explicit emitter sample count"
+
+                        let reject name (content: string) =
+                            File.WriteAllText(profilePath, content)
+
+                            Expect.throws
+                                (fun () -> MaterialProfile.load loaded (Some true) (Some profilePath) |> ignore)
+                                name
+
+                        reject "wrong model fingerprint" (json.Replace(digest, String.replicate 64 "0"))
+                        reject "unknown root field" (json.Replace("\"version\":2", "\"version\":2,\"extra\":0"))
+                        reject "duplicate root field" (json.Replace("\"version\":2", "\"version\":2,\"version\":2"))
+                        reject "unknown version" (json.Replace("\"version\":2", "\"version\":3"))
+                        reject "duplicate material index" (json.Replace("\"index\":1", "\"index\":0"))
+                        reject "wrong material name" (json.Replace("\"name\":\"material\"", "\"name\":\"different\""))
+                        reject "unknown role" (json.Replace("\"role\":\"face\"", "\"role\":\"unknown\""))
+
+                        for fields in
+                            [ "\"paintColor\":[0.2,0.3]"
+                              "\"paintColor\":[0.2,0.3,1.1]"
+                              "\"paintColor\":[0.2,0.3,0.4],\"paintWeight\":-0.1"
+                              "\"paintColor\":[0.2,0.3,0.4],\"paintWeight\":1.1"
+                              "\"paintWeight\":0.5" ] do
+                            reject "invalid pigment" (json.Replace("\"role\":\"face\"", "\"role\":\"face\"," + fields))
+
+                        reject
+                            "duplicate role"
+                            (json.Replace("\"role\":\"face\"", "\"role\":\"face\",\"role\":\"hair\""))
+
+                        reject
+                            "invalid roughness"
+                            (json.Replace("\"role\":\"face\"", "\"role\":\"face\",\"roughness\":-1"))
+
+                        reject "unknown lighting field" (json.Replace("\"key\":1.2", "\"key\":1.2,\"unknown\":1"))
+
+                        for field, value in
+                            [ "reflection", "-0.1"
+                              "reflection", "4.1"
+                              "sourceRadius", "-0.1"
+                              "sourceRadius", "0.36"
+                              "shadowSamples", "-1"
+                              "shadowSamples", "4"
+                              "shadowSamples", "8.5"
+                              "shadowSamples", "32" ] do
+                            reject
+                                "invalid studio lighting range"
+                                (json.Replace("\"key\":1.2", "\"key\":1.2,\"" + field + "\":" + value))
+
+                        reject "oversized profile" (String.replicate (1024 * 1024 + 1) " ")
+                        File.WriteAllText(profilePath, json)
+
+                        Expect.throws
+                            (fun () ->
+                                MaterialProfile.load
+                                    { loaded with SourceSha256 = None }
+                                    (Some true)
+                                    (Some profilePath)
+                                |> ignore)
+                            "unidentified model cannot use a pinned profile"
+
+                        let legacy =
+                            JsonSerializer.Serialize
+                                {| model = loaded.Name
+                                   lighting = lighting
+                                   materials =
+                                    {| material =
+                                        {| roughness = 0.4f
+                                           metalness = 0.f
+                                           reflectance = 0.03f
+                                           wrap = 0.2f
+                                           authoredBlend = 0.25f |} |} |}
+
+                        File.WriteAllText(profilePath, legacy)
+                        let old = MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+
+                        Expect.equal
+                            old.Materials[0].Surface
+                            old.Materials[1].Surface
+                            "legacy name mapping is preserved"
+
+                        Expect.equal
+                            old.Materials[0].Surface
+                            [| 0.4f; 0.f; 0.03f; 0.2f; 0.f; 0.25f; 1.f; 0.f |]
+                            "legacy optical values are preserved")
+                testCase "texture decoding preserves RGBA and rejects oversized dimensions before decoding"
                 <| fun () ->
                     temporary (fun root ->
                         let path = Path.Combine(root, "two-pixels.bmp")

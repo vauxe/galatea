@@ -72,10 +72,34 @@ See [terminal interaction](terminal-client.md) and [avatar rendering](avatar.md)
   Cleanup defaults remain unqualified for terminals without mode reporting or private mode save and restore.
 - Terminals without color-change notifications retain startup colors. IME composition still needs acceptance.
 - Avatar settings are startup-only; the Interface panel preserves them but cannot edit them.
-- Avatar font agreement across terminal configurations and comparative visual quality remain unqualified.
-  Reference templates and cursor-width checks cannot establish that a terminal has a visible glyph.
-  Screenshot calibration, cross-cell optimization, and approximate candidate indexing are unimplemented.
-- PMX loading approximates SDEF and skips non-vertex Morphs; full MMD physics and animation import are absent.
+- Avatar presentation is terminal-only; experimental graphical windows and their command and configuration interfaces have been removed.
+- Same-frame source and reconstructed-character captures are implemented, including asset fingerprints and separate pixel timing.
+  A versioned profile supplies explicit indexed material roles, procedural HDR studio reflections, and optional filtered or multi-direction soft shadows.
+  Optional pigment overrides replace baked texture lighting on uniformly painted surfaces while retaining texture alpha.
+  Authored facial shadow masks, external HDR environments, and local reflection occlusion remain absent.
+  Premium collectible appearance remains an artistic qualification target, not an established equivalence.
+  A local derived Miku asset applies bounded outer-hair normal smoothing; all other model bytes remain identical.
+  Matched motion clips cover this refinement, but coarse silhouettes and painted texture shading remain visible.
+- Local second-model checks cover Animasa Luka converted from the bundled MMD model into PMX.
+  Conversion preserves vertex positions, normals, UVs, and triangle indices; all 31 material roles use explicit profile entries.
+  Offline captures cover seven views and ten seconds of animation.
+  Strong reflections expose coarse geometry and normal seams; this establishes compatibility, not premium appearance or MMD physics equivalence.
+  Three optional expression names are absent, and this model has no secondary-motion profile.
+- Single-map soft shadows still produce mottling around layered hair, neck, and collar geometry in the reference character.
+  Optional sixteen-direction shadows reduce visibility error against a local independent ray reference in one fixed pose.
+  This reference excludes material boundaries and translucent pixels; animated contact regions and other assets still require qualification.
+  Finite emitter samples and depth-map resolution still limit contact precision and penumbra smoothness.
+- Local Windows Terminal 1.24 captures cover 80×24 and 120×36 avatar grids with CaskaydiaMono Nerd Font at 16 points.
+  All 803 candidate characters advance one cell; captured glyphs show no unexpected empty or missing-control matches.
+  The packaged Fairfax templates still differ from the measured terminal coverage.
+  Runtime font calibration and automatic font adaptation are unsupported.
+  Temporal fitting bounds current-frame error while penalizing changes in the displayed reconstruction.
+  Studio reflection integration runs during the native build; driver initialization and first submission still delay the first frame.
+  Other font configurations, physical keyboard translation, and human IME operation remain unqualified.
+  Cross-cell optimization and approximate candidate indexing are unimplemented.
+- PMX loading supports SDEF but skips non-vertex Morphs; full MMD physics and animation import are absent.
+  Explicit secondary-motion profiles supply fixed-step bone springs with bounded tip-to-capsule collision projection.
+  Mesh collision, segment collision, and self-collision remain absent; conflicting constraints can retain intersections.
   Animation expects common Japanese bone and expression names; alternate naming and automatic rest-pose retargeting are unsupported.
 - GPU submission and readback remain serial. Pipe transfers, selected snapshots, and UI composition still allocate.
   System-wide driver failures and operating-system I/O remain outside the renderer's bounded cleanup waits.

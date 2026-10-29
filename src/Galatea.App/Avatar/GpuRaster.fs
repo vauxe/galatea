@@ -31,6 +31,13 @@ module GpuCompletion =
 
 /// Offscreen graphics and adaptive character matching through wgpu-native.
 module GpuRaster =
+    /// Owned diagnostic arrays from one submission. Samples contain RGB24/material and height word pairs.
+    type Capture =
+        { Columns: int
+          Rows: int
+          Samples: uint32 array
+          Cells: uint32 array }
+
     module private Native =
         [<Literal>]
         let Library = "galatea-avatar-gpu"
@@ -61,7 +68,7 @@ module GpuRaster =
         extern int avatar_gpu_mesh(nativeint renderer, int vertices, int[] indices, int count)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_skinning(
+        extern int avatar_gpu_skinning_v2(
             nativeint renderer,
             uint32[] rest,
             int vertices,
@@ -94,7 +101,7 @@ module GpuRaster =
         extern int avatar_gpu_pmx(nativeint renderer, int index, int sphere, int mode, int toon, float32[] values)
 
         [<DllImport(Library)>]
-        extern int avatar_gpu_lighting(nativeint renderer, float32[] settings)
+        extern int avatar_gpu_lighting_v2(nativeint renderer, float32[] settings)
 
         [<DllImport(Library)>]
         extern int avatar_gpu_pbr(nativeint renderer, int index, float32[] settings)
@@ -122,6 +129,24 @@ module GpuRaster =
 
         [<DllImport(Library)>]
         extern int avatar_gpu_collect_cells(nativeint renderer, [<Out>] uint32[] cells, unativeint bytes)
+
+        [<DllImport(Library)>]
+        extern int avatar_gpu_submit_capture(nativeint renderer, int columns, int rows, float32[] parameters)
+
+        [<DllImport(Library)>]
+        extern int avatar_gpu_submit_pixels(nativeint renderer, int width, int height, float32[] parameters)
+
+        [<DllImport(Library)>]
+        extern int avatar_gpu_collect_pixels(nativeint renderer, [<Out>] uint32[] samples, unativeint bytes)
+
+        [<DllImport(Library)>]
+        extern int avatar_gpu_collect_capture(
+            nativeint renderer,
+            [<Out>] uint32[] cells,
+            unativeint bytes,
+            [<Out>] uint32[] samples,
+            unativeint sampleBytes
+        )
 
         [<DllImport(Library)>]
         extern void avatar_gpu_cancel_cells(nativeint renderer)
@@ -182,7 +207,13 @@ module GpuRaster =
         let handle = create model (Option.defaultValue "" gpu)
 
         let poseData =
-            Array.zeroCreate<float32> (4 + model.Bones.Length * 16 + model.Morphs.Length)
+            Array.zeroCreate<float32> (4 + model.Bones.Length * 20 + model.Morphs.Length)
+
+        let sdefBones =
+            model.Vertices
+            |> Array.filter (fun v -> v.Sdef.IsSome)
+            |> Array.collect _.Bones
+            |> Array.distinct
 
         let face = Camera.faceAnchor model
         let fullBounds = Camera.fullBounds model
@@ -270,13 +301,13 @@ module GpuRaster =
                     for vertex, delta in model.Morphs[m].Offsets do
                         perVertex[vertex].Add(m, delta)
 
-                let rest = Array.zeroCreate<uint32> (model.Vertices.Length * 20)
+                let rest = Array.zeroCreate<uint32> (model.Vertices.Length * 32)
                 let entries = ResizeArray<uint32>()
                 let bits = BitConverter.SingleToUInt32Bits
 
                 for i in 0 .. model.Vertices.Length - 1 do
                     let v = model.Vertices[i]
-                    let offset = i * 20
+                    let offset = i * 32
                     rest[offset] <- bits v.Position.X
                     rest[offset + 1] <- bits v.Position.Y
                     rest[offset + 2] <- bits v.Position.Z
@@ -296,6 +327,21 @@ module GpuRaster =
                     rest[offset + 18] <- bits v.UV.X
                     rest[offset + 19] <- bits v.UV.Y
 
+                    match v.Sdef with
+                    | Some sdef ->
+                        if v.Bones.Length <> 2 then
+                            invalidArg "model" "SDEF requires two bone influences."
+
+                        let c0, c1 = Skinning.controls sdef v.Weights[0]
+
+                        for index, value in [ 20, sdef.Center; 24, c0; 28, c1 ] do
+                            rest[offset + index] <- bits value.X
+                            rest[offset + index + 1] <- bits value.Y
+                            rest[offset + index + 2] <- bits value.Z
+
+                        rest[offset + 23] <- bits 1.f
+                    | None -> ()
+
                     for m, delta in perVertex[i] do
                         entries.Add(bits delta.X)
                         entries.Add(bits delta.Y)
@@ -310,7 +356,7 @@ module GpuRaster =
                     else
                         entries.ToArray()
 
-                Native.avatar_gpu_skinning (
+                Native.avatar_gpu_skinning_v2 (
                     handle.Pointer,
                     rest,
                     model.Vertices.Length,
@@ -326,7 +372,7 @@ module GpuRaster =
                 match profile with
                 | None -> ()
                 | Some settings ->
-                    Native.avatar_gpu_lighting (handle.Pointer, settings.Lighting) |> check
+                    Native.avatar_gpu_lighting_v2 (handle.Pointer, settings.Lighting) |> check
 
                     for material in settings.Materials do
                         Native.avatar_gpu_pbr (handle.Pointer, material.Index, material.Surface)
@@ -360,7 +406,16 @@ module GpuRaster =
                 invalidArg "pose" "Pose dimensions do not match the uploaded model."
 
             MemoryMarshal.Cast<Matrix4x4, float32>(matrices.AsSpan()).CopyTo(poseData.AsSpan(4))
-            weights.AsSpan().CopyTo(poseData.AsSpan(4 + matrices.Length * 16))
+
+            for bone in sdefBones do
+                let q = Skinning.rotation matrices[bone]
+                let offset = 4 + matrices.Length * 16 + bone * 4
+                poseData[offset] <- q.X
+                poseData[offset + 1] <- q.Y
+                poseData[offset + 2] <- q.Z
+                poseData[offset + 3] <- q.W
+
+            weights.AsSpan().CopyTo(poseData.AsSpan(4 + matrices.Length * 20))
             Native.avatar_gpu_pose (handle.Pointer, poseData, poseData.Length) |> check
 
             let target, distance =
@@ -393,9 +448,7 @@ module GpuRaster =
                 ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
                 Native.avatar_gpu_reset handle.Pointer)
 
-        member _.RenderFrame(state: SceneState, pose: Pose, columns, rows, ?cancellationToken: CancellationToken) =
-            let token = defaultArg cancellationToken CancellationToken.None
-
+        member private _.Render(state: SceneState, pose: Pose, columns, rows, capture, token: CancellationToken) =
             lock gate (fun () ->
                 ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
 
@@ -413,8 +466,19 @@ module GpuRaster =
                 let frame = new CellFrame(columns, rows)
 
                 try
-                    Native.avatar_gpu_submit_cells (handle.Pointer, 0n, columns, rows, parameters)
-                    |> check
+                    if capture then
+                        Native.avatar_gpu_submit_capture (handle.Pointer, columns, rows, parameters)
+                        |> check
+                    else
+                        Native.avatar_gpu_submit_cells (handle.Pointer, 0n, columns, rows, parameters)
+                        |> check
+
+                    // Native admission accounts for capture storage before allocating managed sample arrays.
+                    let samples =
+                        if capture then
+                            Array.zeroCreate<uint32> (columns * rows * 128 * 2)
+                        else
+                            Array.empty
 
                     GpuCompletion.wait
                         (fun () ->
@@ -427,15 +491,91 @@ module GpuRaster =
                         token
                         (TimeSpan.FromSeconds 10.)
 
-                    Native.avatar_gpu_collect_cells (handle.Pointer, frame.Buffer, unativeint (columns * rows * 20))
-                    |> check
+                    let bytes = unativeint (columns * rows * 20)
+
+                    if capture then
+                        Native.avatar_gpu_collect_capture (
+                            handle.Pointer,
+                            frame.Buffer,
+                            bytes,
+                            samples,
+                            unativeint (samples.Length * 4)
+                        )
+                        |> check
+                    else
+                        Native.avatar_gpu_collect_cells (handle.Pointer, frame.Buffer, bytes) |> check
 
                     GC.KeepAlive(handle)
-                    frame
+                    frame, samples
                 with _ ->
                     Native.avatar_gpu_cancel_cells handle.Pointer
                     (frame :> IDisposable).Dispose()
                     reraise ())
+
+        member this.RenderFrame(state, pose, columns, rows, ?cancellationToken: CancellationToken) =
+            this.Render(state, pose, columns, rows, false, defaultArg cancellationToken CancellationToken.None)
+            |> fst
+
+        /// Pixel output skips glyph matching. The caller must dispose the returned frame.
+        member _.RenderPixels(state, pose, width, height, ?cancellationToken: CancellationToken) =
+            let token = defaultArg cancellationToken CancellationToken.None
+
+            lock gate (fun () ->
+                ObjectDisposedException.ThrowIf(disposed, "GpuRaster.Renderer")
+
+                if
+                    width < 8
+                    || height < 16
+                    || width > 8192
+                    || height > 8192
+                    || width % 8 <> 0
+                    || height % 16 <> 0
+                then
+                    invalidArg "width" "Pixel viewports require multiples of 8 by 16, up to 8192 per dimension."
+
+                token.ThrowIfCancellationRequested()
+                let parameters = prepare state pose width height 1.f
+                let mutable frame: PixelFrame option = None
+
+                try
+                    Native.avatar_gpu_submit_pixels (handle.Pointer, width, height, parameters)
+                    |> check
+
+                    let owned = new PixelFrame(width, height)
+                    frame <- Some owned
+
+                    GpuCompletion.wait
+                        (fun () ->
+                            let status = Native.avatar_gpu_poll_cells handle.Pointer
+
+                            if status < 0 then
+                                check 0
+
+                            status = 1)
+                        token
+                        (TimeSpan.FromSeconds 10.)
+
+                    Native.avatar_gpu_collect_pixels (handle.Pointer, owned.Buffer, unativeint (width * height * 8))
+                    |> check
+
+                    GC.KeepAlive(handle)
+                    owned
+                with _ ->
+                    Native.avatar_gpu_cancel_cells handle.Pointer
+                    frame |> Option.iter (fun value -> (value :> IDisposable).Dispose())
+                    reraise ())
+
+        /// Explicit diagnostics only; ordinary rendering never reads back source samples.
+        member this.CaptureFrame(state, pose, columns, rows, ?cancellationToken: CancellationToken) =
+            let frame, samples =
+                this.Render(state, pose, columns, rows, true, defaultArg cancellationToken CancellationToken.None)
+
+            use owned = frame
+
+            { Columns = columns
+              Rows = rows
+              Samples = samples
+              Cells = owned.Words.ToArray() }
 
         interface IDisposable with
             member _.Dispose() =

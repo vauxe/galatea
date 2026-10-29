@@ -42,15 +42,9 @@ module Scene =
                 for i, delta in model.Morphs[m].Offsets do
                     positions[i] <- positions[i] + delta * weights[m]
 
+        let skinning = Skinning.Evaluator(skin)
+
         for i in 0 .. positions.Length - 1 do
-            let v = model.Vertices[i]
-            let p = positions[i]
-            let mutable result = Vector3.Zero
-
-            for j in 0 .. v.Bones.Length - 1 do
-                let matrix = skin[v.Bones[j]]
-                result <- result + Vector3.Transform(p, matrix) * v.Weights[j]
-
-            positions[i] <- result
+            positions[i] <- skinning.Position(model.Vertices[i], positions[i])
 
         positions

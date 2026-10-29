@@ -15,6 +15,7 @@ type AvatarOptions =
     { Model: string
       Toons: string option
       Materials: string option
+      Motion: string option
       Gpu: string option
       Lighting: AvatarLighting
       RenderFps: float
@@ -28,7 +29,8 @@ module AvatarOptions =
         for name, path in
             [ "model", Some options.Model
               "toons", options.Toons
-              "materials", options.Materials ] do
+              "materials", options.Materials
+              "motion", options.Motion ] do
             path
             |> Option.iter (fun value ->
                 if String.IsNullOrWhiteSpace value || not (Path.IsPathFullyQualified value) then
@@ -62,7 +64,14 @@ module AvatarOptions =
                     not (
                         List.contains
                             field.Name
-                            [ "model"; "toons"; "materials"; "gpu"; "lighting"; "render_fps"; "output_fps" ]
+                            [ "model"
+                              "toons"
+                              "materials"
+                              "motion"
+                              "gpu"
+                              "lighting"
+                              "render_fps"
+                              "output_fps" ]
                     )
                 then
                     invalidOp ("Unknown avatar preference: " + field.Name)
@@ -84,6 +93,7 @@ module AvatarOptions =
                 |> Option.defaultWith (fun () -> invalidOp "Avatar model is required.")
               Toons = text "toons"
               Materials = text "materials"
+              Motion = text "motion"
               Gpu = text "gpu"
               Lighting =
                 match text "lighting" with
@@ -106,6 +116,7 @@ module AvatarOptions =
                 {| model = options.Model
                    toons = Option.toObj options.Toons
                    materials = Option.toObj options.Materials
+                   motion = Option.toObj options.Motion
                    gpu = Option.toObj options.Gpu
                    lighting =
                     if options.Lighting = AvatarLighting.Studio then
