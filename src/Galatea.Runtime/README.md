@@ -104,7 +104,7 @@ Context helpers use the same records.
 | [RecoveryStore.fs](RecoveryStore.fs) | Saves interrupted outcomes and suspends unfinished Sessions. Requires explicit resume without external replay. |
 | [Authority.fs](Authority.fs) | Intersects inherited tool and path scopes. Validates child bindings. |
 | [SessionContext.fs](SessionContext.fs) | Appends references to saved inputs and responses. Replaces the covered references during compaction and retains native span provenance. |
-| [HistoryStore.fs](HistoryStore.fs) | Reads the current conversation. Queries Calls, invocation observations, tool selection, budgets, and resource state. |
+| [HistoryStore.fs](HistoryStore.fs) | Reads the current conversation. Queries Calls, invocation observations, budgets, and resource state. |
 | [Context.fs](Context.fs) | Estimates request size and fits pending inputs. Checks tool/result pairing and supplies compaction instructions. |
 | [CompactionStore.fs](CompactionStore.fs) | Selects history to summarize. Starts and completes compaction, including shrink checks, fit checks, and failure suspension. |
 | [PresentationStore.fs](PresentationStore.fs) | Records Goal, brief, and unfinished-operation inputs for the model when needed. |

@@ -30,15 +30,10 @@
     <Compile Include="ShellTests.fs" />
     <Compile Include="SkillsTests.fs" />
     <Compile Include="AgentPluginsTests.fs" />
-    <Compile Include="ToolDiscoveryTests.fs" />
     <Compile Include="McpHttpTests.fs" />
     <Compile Include="AgentContextTests.fs" />
     <Compile Include="MaintenanceTests.fs" />
     <Compile Include="DelegateTests.fs" />
-    <Compile Include="CheckFixtures.fs" />
-    <Compile Include="CheckTests.fs" />
-    <Compile Include="CommandCheckTests.fs" />
-    <Compile Include="ReviewTests.fs" />
     <Compile Include="BindingTests.fs" />
     <Compile Include="ClientTransportTests.fs" />
     <Compile Include="InProcessTransportTests.fs" />

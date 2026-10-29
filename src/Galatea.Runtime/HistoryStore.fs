@@ -348,41 +348,6 @@ module HistoryStore =
                     continuation
                 ))
 
-        member this.ToolSelection(session: SessionId) =
-            this.Transact(fun transaction ->
-                query
-                    transaction
-                    "SELECT contract_keys FROM tool_selections WHERE session_id = @session ORDER BY position DESC LIMIT 1;"
-                    [ "@session", box (SessionId.toText session) ]
-                    (fun reader -> Serialization.decode<string list> (reader.GetFieldValue<byte[]> 0))
-                |> List.tryHead)
-
-        member this.SelectTools(callId: CallId, contractKeys: string list) =
-            this.Transact(fun transaction ->
-                let call, _ = callIn transaction callId
-
-                let prior =
-                    query
-                        transaction
-                        "SELECT contract_keys FROM tool_selections WHERE call_id = @call;"
-                        [ "@call", box (CallId.toText callId) ]
-                        (fun reader -> Serialization.decode<string list> (reader.GetFieldValue<byte[]> 0))
-                    |> List.tryHead
-
-                match prior with
-                | Some keys when keys <> contractKeys ->
-                    Dispatch.reject "This Call already recorded another tool selection."
-                | Some _ -> ()
-                | None ->
-                    execute
-                        transaction
-                        "INSERT INTO tool_selections(call_id, session_id, position, contract_keys) VALUES (@call, @session, @position, @keys);"
-                        [ "@call", box (CallId.toText callId)
-                          "@session", box (SessionId.toText call.session)
-                          "@position", box (nextPosition transaction)
-                          "@keys", box (Serialization.encode contractKeys) ]
-                    |> ignore)
-
         member this.CallCancelled(id) =
             this.Transact(fun transaction -> callIn transaction id |> fst |> callCancelled transaction)
 

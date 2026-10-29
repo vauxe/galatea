@@ -85,32 +85,6 @@ module ContentStore =
         member this.TextContent(limits, mediaType, value) =
             this.TransactWithContent(fun transaction -> this.TextContentIn(transaction, limits, mediaType, value))
 
-        /// Trusted adapters call this after checking the source authority and retaining exact bytes.
-        member this.GrantToolContent(callId, body: AgentContent) =
-            this.Transact(fun transaction ->
-                let call, state = callIn transaction callId
-
-                if state <> "running" || callCancelled transaction call then
-                    Dispatch.reject "This tool invocation can no longer grant captured content."
-
-                match call.target with
-                | CallTarget.Tool _ -> ()
-                | _ -> Dispatch.reject "Captured content requires a running tool invocation."
-
-                for reference in AgentContent.references body do
-                    let present =
-                        scalar
-                            transaction
-                            "SELECT COUNT(*) FROM content_objects WHERE digest = @digest AND byte_length = @bytes AND available = 1;"
-                            [ "@digest", box (ExactContentRef.digest reference |> ContentDigest.toText)
-                              "@bytes", box (ExactContentRef.byteLength reference) ]
-                        |> unbox<int64>
-
-                    if present <> 1L then
-                        Dispatch.reject "Captured content is unavailable."
-
-                grantContent transaction call.session call.position body)
-
         member this.RetainContent(maximumBytes, mediaType, preview, bytes: byte[]) =
             this.WithContentLock(fun () ->
                 try

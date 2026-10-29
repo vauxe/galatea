@@ -7,11 +7,11 @@ open Galatea.Core
 open Galatea.Runtime
 
 module internal StatusTool =
-    let create contentLimits (store: Store) (catalog: unit -> ToolAdapter list) =
+    let create contentLimits (store: Store) =
         let status =
             ToolContracts.declaration
                 "status"
-                "Show Session state, token usage, unfinished Calls, and the latest result of each check."
+                "Show Session and Goal state, token budget and usage, capacity, pending children, and up to 32 unfinished calls."
                 "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}"
 
         [ { declaration = status
@@ -35,28 +35,17 @@ module internal StatusTool =
                                   )
                               )
                       | Ok _ ->
-                          let session = store.Session context.session |> Failures.require |> Option.get
                           let resources = store.Resources context.session |> Failures.require
                           let goal = store.Goal context.session |> Failures.require
-
-                          let offered =
-                              ToolAdapter.offered
-                                  ToolContracts.publication
-                                  (goal |> Option.exists Goal.isOpen)
-                                  (store.ToolSelection context.session |> Failures.require)
-                                  session
-                                  (catalog ())
 
                           let calls = store.ActiveCalls(session = context.session) |> Failures.require
 
                           let value =
                               {| state = store.SessionState context.session |> Failures.require
                                  goal = goal |> Option.map GoalPresentation.snapshot
-                                 binding = session.binding
                                  balance = resources.balance
                                  tokens_charged = resources.tokens_charged
                                  capacity = resources.capacity
-                                 offered_tools = offered |> List.map _.name
                                  pending_children = store.PendingChildren context.session |> Failures.require
                                  calls =
                                   calls

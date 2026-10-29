@@ -19,27 +19,6 @@ type ToolAdapter =
       resources: CallId -> ToolRequest -> Result<CallResources, string>
       execute: OperationContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<ToolOutput>> }
 
-type ToolPublicationPolicy =
-    { alwaysOffered: Set<string>
-      discoveryTool: string option }
-
-module ToolPublicationPolicy =
-    [<Literal>]
-    let maximumTools = 32
-
-    [<Literal>]
-    let maximumBytes = 65_536L
-
-    let byteSize (declarations: ToolDeclaration list) =
-        declarations
-        |> List.sumBy (fun tool ->
-            ExactText.utf8ByteLength tool.inputSchema
-            + int64 (Utf8.byteCount tool.description))
-
-    let empty =
-        { alwaysOffered = Set.empty
-          discoveryTool = None }
-
 module ToolAdapter =
     let writable (binding: SessionBinding) = not binding.writeScope.IsEmpty
 
@@ -50,35 +29,16 @@ module ToolAdapter =
          || Set.contains adapter.declaration.name binding.tools)
         && adapter.isAvailable session
 
-    let offered policy hasGoal selection (session: Session) (adapters: ToolAdapter list) =
+    let offered hasGoal (session: Session) (adapters: ToolAdapter list) =
         let declarations =
             adapters
             |> List.filter (fun tool -> available session tool)
             |> List.map _.declaration
-            |> fun declarations ->
-                if hasGoal then
-                    GoalTool.declaration :: declarations
-                else
-                    declarations
 
-        let mandatory name =
-            name = GoalTool.toolName
-            || Set.contains name policy.alwaysOffered
-            || policy.discoveryTool = Some name
-
-        match selection with
-        | Some selected ->
+        if hasGoal then
+            GoalTool.declaration :: declarations
+        else
             declarations
-            |> List.filter (fun tool -> mandatory tool.name || List.contains tool.contractKey selected)
-        | None when
-            declarations.Length > ToolPublicationPolicy.maximumTools
-            || ToolPublicationPolicy.byteSize declarations > ToolPublicationPolicy.maximumBytes
-            ->
-            if declarations |> List.exists (fun tool -> policy.discoveryTool = Some tool.name) then
-                declarations |> List.filter (fun tool -> mandatory tool.name)
-            else
-                invalidOp "This tool catalog requires a discovery adapter."
-        | None -> declarations
 
     let resources id call adapter =
         try
@@ -102,7 +62,6 @@ type ExecutionSettings =
       contentLimits: ContentLimits
       model: SessionBinding -> ModelAdapter
       tools: ToolAdapter list
-      toolPublication: ToolPublicationPolicy
       prefix: Session -> AgentContent
       notify: RuntimeEvent -> unit
       clock: unit -> Instant
@@ -536,13 +495,7 @@ type Execution
 
         let goal = store.Goal session.id |> require |> Option.filter Goal.isOpen
 
-        let declarations =
-            ToolAdapter.offered
-                settings.toolPublication
-                goal.IsSome
-                (store.ToolSelection session.id |> require)
-                session
-                settings.tools
+        let declarations = ToolAdapter.offered goal.IsSome session settings.tools
 
         let prefixDigest =
             Serialization.encode (prefix, session.binding.workingDirectory, declarations)

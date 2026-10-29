@@ -141,7 +141,6 @@ let private execution store clock notify =
           model = fun _ -> failwith "Paused and ended Sessions must not call a model."
 
           tools = []
-          toolPublication = ToolPublicationPolicy.empty
           prefix = fun _ -> body "instructions"
 
           notify = notify

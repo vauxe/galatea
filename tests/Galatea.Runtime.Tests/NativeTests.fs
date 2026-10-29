@@ -622,7 +622,6 @@ let tests =
                                   model = fun _ -> model
 
                                   tools = [ tool ]
-                                  toolPublication = ToolPublicationPolicy.empty
                                   prefix = fun _ -> body "instruction"
 
                                   notify =

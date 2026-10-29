@@ -203,7 +203,6 @@ let tests =
                                                     model.turn context request cancellation }
 
                                   tools = [ delegateTool ]
-                                  toolPublication = ToolContracts.publication
                                   prefix = fun _ -> body "instructions"
 
                                   notify = ignore

@@ -19,7 +19,7 @@ let tests =
         "status"
         [ testList
               "e2e"
-              [ testCase "the model receives budget capacity binding and effective tool publication"
+              [ testCase "the model receives execution status without bindings or tool catalogs"
                 <| fun () ->
                     let root =
                         Path.Combine(Path.GetTempPath(), "galatea-status-" + Guid.NewGuid().ToString("N"))
@@ -41,8 +41,6 @@ let tests =
 
                         let source = InputSource.User
 
-                        let mutable catalog = []
-
                         let writer =
                             { declaration = ToolContracts.declaration "writer" "Writer" "{}"
                               isAvailable = fun session -> ToolAdapter.writable session.binding
@@ -50,7 +48,7 @@ let tests =
 
                               execute = fun _ _ _ -> failtest "read-only session cannot execute writer" }
 
-                        catalog <- StatusTool.create limits store (fun () -> catalog) @ [ writer ]
+                        let catalog = StatusTool.create limits store @ [ writer ]
 
                         let receipt =
                             store.AdmitMessage(
@@ -89,6 +87,11 @@ let tests =
                                 fun _ request _ ->
                                     turns <- turns + 1
 
+                                    Expect.equal
+                                        (request.tools |> List.map _.name)
+                                        [ "status" ]
+                                        "unavailable tools remain withheld from model requests"
+
                                     for item in request.conversation do
                                         match item with
                                         | TranscriptItem.ToolResult(_, value)
@@ -98,7 +101,7 @@ let tests =
                                             if raw.StartsWith("{", StringComparison.Ordinal) then
                                                 use document = JsonDocument.Parse raw
 
-                                                if document.RootElement.TryGetProperty("offered_tools") |> fst then
+                                                if document.RootElement.TryGetProperty("tokens_charged") |> fst then
                                                     observed <- Some(document.RootElement.Clone())
                                         | _ -> ()
 
@@ -127,7 +130,6 @@ let tests =
                               model = fun _ -> adapter
 
                               tools = catalog
-                              toolPublication = ToolContracts.publication
                               prefix = fun _ -> body "Instructions."
 
                               notify = ignore
@@ -149,16 +151,18 @@ let tests =
 
                         Expect.equal (snapshot.GetProperty("tokens_charged").GetInt64()) 2L "known model charge"
 
-                        Expect.isTrue
-                            (snapshot.GetProperty("binding").GetProperty("tools").GetRawText().Contains "writer")
-                            "grant retained"
-
                         Expect.equal
-                            (snapshot.GetProperty("offered_tools").EnumerateArray()
-                             |> Seq.map _.GetString()
-                             |> Seq.toList)
-                            [ "status" ]
-                            "write tool withheld"
+                            (snapshot.EnumerateObject() |> Seq.map _.Name |> Set.ofSeq)
+                            (set
+                                [ "state"
+                                  "goal"
+                                  "balance"
+                                  "tokens_charged"
+                                  "capacity"
+                                  "pending_children"
+                                  "calls"
+                                  "more" ])
+                            "status exposes execution state without duplicating configuration or tool declarations"
 
                         Expect.isGreaterThan
                             (snapshot.GetProperty("capacity").GetProperty("calls").GetProperty("used").GetInt64())

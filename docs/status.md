@@ -12,11 +12,16 @@ Clients reject missing or incompatible host versions.
 Stores require the exact current schema, including invocation resources and `calls.consumes_slot`.
 Earlier development stores can therefore be incompatible despite sharing the format number.
 No automatic migration or importer exists; incompatible stores are rejected without modification.
+
+Stores containing the removed `tool_selections` table are incompatible.
 Stored domain-record changes can also require a new store.
 Retain the matching build for old history, or select a fresh data directory.
 
 `operation_timeout_ms` replaces `attempt_timeout_ms`.
 Obsolete retry, completion-requirement, detachment, and idle-exit settings are rejected.
+The `check` and `tools` model tools, configured snapshot reviews, and `tools.checks` configuration have been removed.
+Remove `tools.checks` from existing configuration.
+Run checks through `shell` or MCP tools, and request reviews through `delegate`.
 See [layout and configuration](layout-and-config.md) for supported settings and storage behavior.
 
 ## Runtime and storage

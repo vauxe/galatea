@@ -14,17 +14,10 @@ type DelegationPreset =
       readScope: string list option
       writeScope: string list option }
 
-[<RequireQualifiedAccess>]
-type CheckConfiguration =
-    | Tool of tool: string * arguments: ExactText
-    | Command of command: ExactText * workingDirectory: string option
-    | Review of rubric: ExactText * files: string list * preset: string option
-
 type HostConfiguration =
     { context: ContextPolicy
       model: ProviderConfiguration
       presets: Map<string, DelegationPreset>
-      checks: Map<string, CheckConfiguration>
       maxClients: int
       limits: ExecutionLimits
       historyBytes: int64 option
@@ -270,61 +263,7 @@ module Config =
                 invalidOp
                     "tools.result_window_ms is no longer supported. Tools return an initial result before the next model request; long operations need an adapter handle."
 
-            fields [ "inline_result_bytes"; "local"; "checks" ] tools
-
-            let checks =
-                optional tools "checks"
-                |> Option.map (fun value ->
-                    if value.ValueKind <> JsonValueKind.Object then
-                        invalidOp "tools.checks must be an object of named checks."
-
-                    value.EnumerateObject()
-                    |> Seq.map (fun entry ->
-                        if String.IsNullOrWhiteSpace entry.Name || entry.Name.Length > 256 then
-                            invalidOp "Check names must contain 1 to 256 characters."
-
-                        let check =
-                            if optional entry.Value "review" |> Option.isSome then
-                                fields [ "review" ] entry.Value
-                                let review = entry.Value.GetProperty "review"
-                                fields [ "rubric"; "files"; "preset" ] review
-
-                                let files =
-                                    review.GetProperty "files" |> JsonValue.items |> List.map JsonValue.asString
-
-                                if files.IsEmpty || files |> List.exists String.IsNullOrWhiteSpace then
-                                    invalidOp "A review requires nonempty file paths."
-
-                                if List.distinct files <> files then
-                                    invalidOp "Review file paths must be distinct."
-
-                                CheckConfiguration.Review(
-                                    ExactText.tryCreate 65_536L (required review "rubric") |> Failures.require,
-                                    files,
-                                    text review "preset"
-                                )
-                            elif optional entry.Value "command" |> Option.isSome then
-                                fields [ "command"; "workdir" ] entry.Value
-
-                                CheckConfiguration.Command(
-                                    ExactText.tryCreate 65_536L (required entry.Value "command") |> Failures.require,
-                                    text entry.Value "workdir"
-                                )
-                            else
-                                fields [ "tool"; "arguments" ] entry.Value
-                                let arguments = entry.Value.GetProperty "arguments"
-
-                                if arguments.ValueKind <> JsonValueKind.Object then
-                                    invalidOp "Check arguments must be an object."
-
-                                CheckConfiguration.Tool(
-                                    required entry.Value "tool",
-                                    ExactText.tryCreate 65_536L (arguments.GetRawText()) |> Failures.require
-                                )
-
-                        entry.Name, check)
-                    |> Map.ofSeq)
-                |> Option.defaultValue Map.empty
+            fields [ "inline_result_bytes"; "local" ] tools
 
             let local = optional tools "local" |> Option.defaultValue emptyDocument.RootElement
             fields [ "enabled"; "root"; "excluded"; "notes" ] local
@@ -578,7 +517,6 @@ module Config =
                 { context = context
                   model = provider
                   presets = presets
-                  checks = checks
                   maxClients = integer limits "max_clients" 32
                   limits = execution
                   plugins = plugins

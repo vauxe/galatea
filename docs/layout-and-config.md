@@ -406,92 +406,6 @@ Removing workspace write access removes write-capable external tools.
 Separately authorized notes remain editable through file tools.
 See the [client protocol](client.md#inbound-objects) for partial updates and redelivery.
 
-## Named checks
-
-[Checks and publication](tool-interface.md#checks-and-publication) defines the check contract.
-
-`tools.checks` maps names to configured tool aliases, commands, or snapshot reviews.
-A checker uses an MCP tool with fixed arguments, a Docker Sandbox command, or a review of saved file contents.
-If the target or sandbox is unavailable, activation fails.
-A Session needs `check` and the underlying tool's authority.
-Command checks require `shell` access to the whole sandbox workspace.
-
-```json
-{
-  "checks": {
-    "tests": {"tool":"ci_verify", "arguments":{"suite":"unit"}}
-  }
-}
-```
-
-Place this object inside `tools`.
-The model calls `check` with `{"name":"tests"}`.
-The model selects checks before deciding whether its Goal is complete.
-
-The check adapter returns the underlying tool outcome without requiring a verdict schema.
-Runtime saves its source and output as ordinary tool content.
-The model interprets the evidence before deciding Goal completion.
-Runtime does not replay the underlying external action.
-
-A command entry uses `command` and optional `workdir` instead of `tool` and `arguments`:
-
-```json
-{
-  "checks": {"tests": {"command":"./verify", "workdir":"."}}
-}
-```
-
-Command checks call the ordinary shell adapter with the configured command and directory.
-They return its process handle, output, exit status, or failure.
-Use shell queries to inspect a command that remains running.
-No special JSON receipt is required.
-
-A workspace-local command can be changed by anyone with workspace write access.
-Its output is project feedback, not independent acceptance.
-Independent acceptance requires trusted validation outside the producer's mutation authority.
-See [Checks and publication](tool-interface.md#checks-and-publication).
-
-After interruption, the original outcome can remain unknown.
-A new authorized shell query can inspect retained evidence.
-An operation deadline does not prove that the command stopped.
-
-A review entry supplies a rubric and files, with an optional model preset:
-
-```json
-{
-  "checks": {"quality": {"review": {
-    "rubric":"Check the answer for unsupported claims.",
-    "files":["answer.md"], "preset":"review"
-  }}}
-}
-```
-
-Galatea captures complete files within the parent's admitted and current read scope.
-Galatea saves their exact bytes.
-The manifest of paths and digests identifies the reviewed snapshot.
-The existing content limits apply.
-Galatea refuses files above the 256 KiB complete-file read limit.
-
-The reviewer gets this snapshot and rubric, without the producer's conversation or private plan.
-The parent can guide, revise, or cancel this ordinary child.
-Guidance does not widen its snapshot-only authority.
-
-The reviewer uses `open` to read the saved content.
-The reviewer has no live filesystem access.
-
-The parent must grant `check`, `delegate`, and `open`.
-A review preset may select the model, reasoning effort, and a subset of `open` and `status`.
-A review preset cannot add file access or change the working directory.
-
-The initial result identifies the child Session and originating invocation.
-The child returns its output through ordinary sourced messages and a final report.
-The parent model interprets the findings, evidence, and limitations.
-The harness requires no review verdict schema.
-
-Waiting releases execution capacity.
-After restart, the child and snapshot remain saved; execution requires explicit resume.
-Review judgments remain fallible.
-
 ## Delegation
 
 `delegate` accepts `start`, `send`, `followup`, `status`, `wait`, and `cancel`.
@@ -654,9 +568,8 @@ MCP bearer tokens must contain 1–16,384 visible ASCII characters, from `!` thr
 Credential files have a 16,384-byte limit.
 App decodes each credential file as UTF-8 and trims surrounding whitespace.
 
-Large registries use the `tools` discovery tool.
-Selections retain exact contract keys and apply to following requests.
-They cannot add permissions.
+Each model request includes all configured tools currently available within the Session's authority.
+Tool declarations count toward request size and provider limits.
 
 ## Limits
 

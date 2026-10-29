@@ -598,9 +598,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
             (ToolAdapter.available childSession handler)
             "even identical child scopes cannot inherit an independent service"
 
-        Expect.isEmpty
-            (ToolAdapter.offered ToolPublicationPolicy.empty false None childSession [ handler ])
-            "child publication omits MCP"
+        Expect.isEmpty (ToolAdapter.offered false childSession [ handler ]) "child publication omits MCP"
 
         let nestedBinding =
             { binding with
