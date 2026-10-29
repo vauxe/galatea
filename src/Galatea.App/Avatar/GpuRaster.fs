@@ -110,6 +110,9 @@ module GpuRaster =
         extern int avatar_gpu_layers(nativeint renderer, int index, float32[] settings)
 
         [<DllImport(Library)>]
+        extern int avatar_gpu_toon(nativeint renderer, int index, float32[] settings)
+
+        [<DllImport(Library)>]
         extern int avatar_gpu_roughness(nativeint renderer, int index, int width, int height, byte[] values)
 
         [<DllImport(Library)>]
@@ -380,6 +383,8 @@ module GpuRaster =
 
                         Native.avatar_gpu_layers (handle.Pointer, material.Index, material.Layers)
                         |> check
+
+                        Native.avatar_gpu_toon (handle.Pointer, material.Index, material.Toon) |> check
 
                         match material.Roughness with
                         | None -> ()

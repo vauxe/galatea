@@ -137,6 +137,34 @@ Rotation defaults to zero; coat roughness defaults to 0.2.
 `authoredBlend` mixes the authored Toon/Sphere appearance into physical studio shading.
 Wrapped diffuse is an artistic approximation, not subsurface scattering.
 
+Version 2 materials optionally accept a `toon` object for animation-style diffuse shading:
+
+```json
+"toon": {
+  "shadeColor": [0.82, 0.65, 0.68],
+  "shift": 0.1,
+  "softness": 0.25,
+  "weight": 0.7
+}
+```
+
+Add this object to explicitly selected face or skin entries; roles do not enable it automatically.
+`shadeColor` requires three finite sRGB components between zero and one.
+The renderer decodes this tint into linear space and multiplies it by the material's diffuse color.
+`shift` moves the light-facing threshold and accepts minus one through one; its default is zero.
+Positive shifts enlarge the lit region.
+`softness` sets the transition half-width in normal-light dot-product units, from zero through one; its default is 0.2.
+Screen derivatives provide minimum filtering, including when softness is zero.
+`weight` blends wrapped diffuse with the tinted band, from zero through one; its default is one.
+An absent object or zero weight retains the existing diffuse response.
+Legacy profiles reject this object.
+
+The band modifies direct diffuse shape shading before cast-shadow attenuation.
+Fill, rim, specular, clear coat, reflections, and the final authored blend retain their existing calculations.
+This artistic response can illuminate back-facing normals; it does not simulate physical light transmission.
+It uses deformed surface normals, not an authored face shadow mask or SDF.
+Use the [project comparison](avatar-quality-plan.md#public-rendering-project-review) to select further asset controls.
+
 An optional `paintColor` supplies three sRGB components between zero and one.
 `paintWeight` blends decoded pigment into unpremultiplied texture RGB in linear space, before material tint and lighting.
 It defaults to one when `paintColor` exists; otherwise, paint remains disabled.
@@ -475,6 +503,7 @@ dotnet fsi tests/Avatar/check-renderer.fsx
 ```
 
 These checks use synthetic geometry to verify sidedness, transparency, lighting, picking, shadows, and frame-budget rejection.
+They also verify selective Toon shading, zero-weight compatibility, deterministic hard bands, and retained cast shadows.
 They also isolate environment reflection energy, roughness response, reproducible soft shadows, and zero-radius compatibility across emitter sample settings.
 An unobstructed curved receiver checks false self-shadowing in each sampling mode, separately from the reference character's layered contact regions.
 With `GALATEA_AVATAR_CHECKS=ON`, CMake builds `check-studio` for deterministic HDR prefilter and BRDF integration checks.

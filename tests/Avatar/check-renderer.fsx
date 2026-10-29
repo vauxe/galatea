@@ -799,3 +799,119 @@ let checkCurvedReceiver () =
         IO.File.Delete path
 
 checkCurvedReceiver ()
+
+// Isolate artistic shape shading from cast shadows and unrelated material responses.
+let checkToonDiffuse () =
+    let path =
+        IO.Path.Combine(IO.Path.GetTempPath(), "avatar-toon-" + Guid.NewGuid().ToString("N") + ".json")
+
+    let fingerprint = String.replicate 64 "B"
+
+    let pixels source selected band key shadow =
+        let source =
+            { source with
+                SourceSha256 = Some fingerprint }
+
+        let materials =
+            source.Materials
+            |> Array.mapi (fun index material ->
+                let entry =
+                    Collections.Generic.Dictionary<string, obj>(
+                        dict
+                            [ "index", box index
+                              "name", box material.Name
+                              "role", box "generic"
+                              "authoredBlend", box 0.f ]
+                    )
+
+                if index = selected then
+                    band |> Option.iter (fun value -> entry.Add("toon", box value))
+
+                entry)
+
+        IO.File.WriteAllText(
+            path,
+            Text.Json.JsonSerializer.Serialize
+                {| version = 2
+                   model = source.Name
+                   modelSha256 = fingerprint
+                   lighting =
+                    {| direction = [| -0.35f; 0.45f; -0.82f |]
+                       key = key
+                       fill = 0.2f
+                       rim = 0.1f
+                       shadow = shadow
+                       exposure = 1.f
+                       reflection = 0.5f |}
+                   materials = materials |}
+        )
+
+        use renderer = new StageRenderer.Renderer(source, materialProfile = path)
+        use frame = renderer.RenderPixels(state, 320, 192)
+        frame.Words.ToArray()
+
+    let band weight shift softness =
+        Some
+            {| shadeColor = [| 0.8f; 0.55f; 0.65f |]
+               weight = weight
+               shift = shift
+               softness = softness |}
+
+    let rgb word =
+        [ 0; 8; 16 ] |> List.sumBy (fun shift -> int ((word >>> shift) &&& 255u))
+
+    try
+        let fixture = model true 1.f false
+        let baseline = pixels fixture 0 None 1.f 0.f
+        check "zero Toon weight preserves studio pixels" (baseline = pixels fixture 0 (band 0.f 0.f 0.f) 1.f 0.f)
+        let lit = pixels fixture 0 (band 1.f 1.f 0.f) 1.f 0.f
+        let shade = pixels fixture 0 (band 1.f -1.f 0.f) 1.f 0.f
+
+        let interior =
+            [| for i in 0..2 .. lit.Length - 2 do
+                   if lit[i] >>> 24 = 1u then
+                       yield i |]
+
+        check
+            "Toon shift controls light and shade regions"
+            (interior.Length > 100
+             && interior |> Array.averageBy (fun i -> float (rgb lit[i] - rgb shade[i])) > 30.)
+
+        check "zero-width Toon bands reproduce fixed inputs" (shade = pixels fixture 0 (band 1.f -1.f 0.f) 1.f 0.f)
+
+        check
+            "Toon does not alter fill, rim, or reflections with the key disabled"
+            (pixels fixture 0 None 0.f 0.f = pixels fixture 0 (band 1.f 0.f 0.2f) 0.f 0.f)
+
+        let source = receiverScene true false false
+        let original = pixels source 0 None 1.f 1.f
+        let selective = pixels source 0 (band 1.f -1.f 0.2f) 1.f 1.f
+
+        let receiver =
+            // MSAA legitimately mixes neighboring materials at boundaries.
+            [| for y in 1..190 do
+                   for x in 1..318 do
+                       let sameMaterial =
+                           [ for dy in -1 .. 1 do
+                                 for dx in -1 .. 1 -> original[((y + dy) * 320 + x + dx) * 2] >>> 24 = 2u ]
+
+                       if List.forall id sameMaterial then
+                           yield (y * 320 + x) * 2 |]
+
+        check
+            "Toon controls do not recolor other materials"
+            (receiver.Length > 100
+             && receiver |> Array.forall (fun i -> original[i] = selective[i]))
+
+        let unshadowed = pixels source 1 (band 1.f 0.f 0.2f) 1.f 0.f
+        let shadowed = pixels source 1 (band 1.f 0.f 0.2f) 1.f 1.f
+
+        check
+            "Toon diffuse retains cast shadows"
+            (receiver
+             |> Array.filter (fun i -> rgb unshadowed[i] - rgb shadowed[i] > 20)
+             |> Array.length > 20)
+    finally
+        IO.File.Delete path
+
+checkToonDiffuse ()

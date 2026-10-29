@@ -28,6 +28,7 @@ module MaterialProfile =
           Role: Role
           Surface: float32 array
           Layers: float32 array
+          Toon: float32 array
           Roughness: RoughnessMap option }
 
     type Settings =
@@ -190,7 +191,8 @@ module MaterialProfile =
                       "clearCoat"
                       "clearCoatRoughness"
                       "paintColor"
-                      "paintWeight" ]
+                      "paintWeight"
+                      "toon" ]
                     entry
 
                 let index = entry.GetProperty("index").GetInt32()
@@ -330,6 +332,44 @@ module MaterialProfile =
 
                     Array.zeroCreate 4
 
+            let toon =
+                match entry.TryGetProperty "toon" with
+                | true, band ->
+                    if not strict then
+                        invalidArg "materialProfile" "Toon controls require a version 2 profile."
+
+                    fields [ "shadeColor"; "shift"; "softness"; "weight" ] band
+                    let color = band.GetProperty "shadeColor"
+
+                    if color.ValueKind <> JsonValueKind.Array || color.GetArrayLength() <> 3 then
+                        invalidArg "materialProfile" "Toon shadeColor requires three sRGB components."
+
+                    let parameter name fallback =
+                        match band.TryGetProperty(name: string) with
+                        | true, value -> value.GetSingle()
+                        | _ -> fallback
+
+                    let values =
+                        [| yield! color.EnumerateArray() |> Seq.map _.GetSingle()
+                           parameter "weight" 1.f
+                           parameter "shift" 0.f
+                           parameter "softness" 0.2f
+                           0.f
+                           0.f |]
+
+                    if
+                        values
+                        |> Array.mapi (fun index value ->
+                            not (Single.IsFinite value)
+                            || value > 1.f
+                            || value < (if index = 4 then -1.f else 0.f))
+                        |> Array.exists id
+                    then
+                        invalidArg "materialProfile" "Invalid Toon shade color, weight, shift, or softness."
+
+                    values
+                | _ -> Array.zeroCreate 8
+
             let layers =
                 [| optional "anisotropy" anisotropy
                    optional "anisotropyRotation" 0.f
@@ -356,6 +396,7 @@ module MaterialProfile =
                   Role = role
                   Surface = values
                   Layers = layers
+                  Toon = toon
                   Roughness = roughness }
 
         Some

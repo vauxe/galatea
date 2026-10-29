@@ -33,7 +33,7 @@ typedef struct {
 typedef struct {
   int first, count, texture, sphere, toon;
   float diffuse[4];
-  float data[44];
+  float data[52];
   Texture roughness;
   WGPUBuffer buffer;
   WGPUBindGroup group;
@@ -496,7 +496,7 @@ static WGPUPipelineLayout scene_layout(Renderer *r, int shadows) {
   material[0].texture.viewDimension = WGPUTextureViewDimension_2D;
   material[1].sampler.type = WGPUSamplerBindingType_Filtering;
   material[2].buffer.type = WGPUBufferBindingType_Uniform;
-  material[2].buffer.minBindingSize = 176;
+  material[2].buffer.minBindingSize = 208;
   for (int i=3;i<6;i++) {
     material[i].texture.sampleType = WGPUTextureSampleType_Float;
     material[i].texture.viewDimension = WGPUTextureViewDimension_2D;
@@ -1009,7 +1009,7 @@ API int avatar_gpu_material(Renderer *r, int index, int first, int count,
   m->sphere = m->toon = -1;
   free_texture(&m->roughness);
   memcpy(m->diffuse, diffuse, 16);
-  float data[44] = {srgb_decode(diffuse[0]), srgb_decode(diffuse[1]), srgb_decode(diffuse[2]), diffuse[3],
+  float data[52] = {srgb_decode(diffuse[0]), srgb_decode(diffuse[1]), srgb_decode(diffuse[2]), diffuse[3],
                     (float)index,0,0,0, 0,0,0,0, 1,0,0,0};
   memcpy(m->data, data, sizeof(data));
   DROP(BindGroup, m->group);
@@ -1098,6 +1098,21 @@ API int avatar_gpu_layers(Renderer *r, int index, const float *values) {
      values[6]<0 || values[6]>1 || values[7]<0 || values[7]>1)
     return fail(r,"Invalid anisotropy, coat, or paint settings.");
   Material *m=&r->materials[index];memcpy(m->data+36,values,8*sizeof(float));
+  wgpuQueueWriteBuffer(r->queue,m->buffer,0,m->data,sizeof(m->data));
+  r->history=0;return !atomic_load(&r->lifecycle.failed);
+}
+/* Optional diffuse band: shade tint sRGB, weight, shift, half-width, two reserved zeros. */
+API int avatar_gpu_toon(Renderer *r, int index, const float *values) {
+  if (atomic_load(&r->lifecycle.failed)) return 0;
+  if (!values || index<0 || index>=r->material_count || !r->materials[index].buffer)
+    return fail(r,"Invalid Toon material index or data.");
+  for(int i=0;i<8;i++)
+    if(!isfinite(values[i]) || values[i]>1.f || values[i]<(i==4?-1.f:0.f))
+      return fail(r,"Invalid Toon shade color, weight, shift, or softness.");
+  if(values[6]!=0.f || values[7]!=0.f)
+    return fail(r,"Toon reserved values must be zero.");
+  Material *m=&r->materials[index];memcpy(m->data+44,values,8*sizeof(float));
+  for(int i=0;i<3;i++) m->data[44+i]=srgb_decode(values[i]);
   wgpuQueueWriteBuffer(r->queue,m->buffer,0,m->data,sizeof(m->data));
   r->history=0;return !atomic_load(&r->lifecycle.failed);
 }
