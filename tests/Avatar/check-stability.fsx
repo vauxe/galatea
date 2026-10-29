@@ -86,6 +86,8 @@ let run () =
     let mutable independentChanged = 0
     let mutable previousIndependent: uint32 array = [||]
     let mutable sourceBefore: uint32 array = [||]
+    let mutable retainedWithinFloor = 0
+    let mutable retainedWithinBound = 0
 
     for i in 0..90 do
         let state =
@@ -107,6 +109,20 @@ let run () =
             let excess = actual - best - max 1536. (best * 0.25)
             worst <- max worst excess
 
+            if previous.Length > 0 && frame.Cells[cell * 5 + 3] <> 0u then
+                let oldError = error frame.Samples previous cell
+                let bound = best + max 1536. (best * 0.25)
+
+                // Leave room for the GPU's float residual when testing eligibility.
+                if oldError < bound - 16. then
+                    if frame.Cells[cell * 5 .. cell * 5 + 2] <> previous[cell * 5 .. cell * 5 + 2] then
+                        failwith "An eligible previous reconstruction lost priority."
+
+                    if oldError < 1520. then
+                        retainedWithinFloor <- retainedWithinFloor + 1
+                    else
+                        retainedWithinBound <- retainedWithinBound + 1
+
             if previous.Length > 0 && frame.Cells[cell * 5] <> previous[cell * 5] then
                 changed <- changed + 1
 
@@ -125,6 +141,8 @@ let run () =
             failwith "Repeated pose changed glyphs or colors."
 
     check "moving contours respect the current-frame error bound" (worst < 16.)
+    check "previous reconstructions retain priority within the fixed allowance" (retainedWithinFloor > 0)
+    check "previous reconstructions retain priority within the fitted bound" (retainedWithinBound > 0)
     check "animation continues to change the displayed contour" (changed > 20)
     printfn "Character substitutions: temporal %d, independent %d" changed independentChanged
     check "temporal fitting reduces animated character substitutions" (changed < independentChanged)
