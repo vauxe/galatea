@@ -96,6 +96,46 @@ let tests =
                       })
 
               transport.Run(current, CancellationToken.None) |> wait
+          testCase "unexpected request faults reach the host with their original exception"
+          <| fun () ->
+              for failure in
+                  ([ InvalidOperationException "broken handler"
+                     NullReferenceException "broken handler"
+                     ArgumentException "broken handler"
+                     System.Text.Json.JsonException "broken handler"
+                     IO.IOException "broken handler" ]
+                  : exn list) do
+                  let mutable reported: exn option = None
+
+                  let current =
+                      { handlers [] (fun error -> reported <- Some error) with
+                          request = fun _ _ -> raise failure }
+
+                  use transport =
+                      InProcessTransport.create (fun connection _ token ->
+                          task {
+                              let! observed =
+                                  task {
+                                      try
+                                          let! _ =
+                                              connection.Send(Request.Sessions("fault", SessionsQuery.empty), token)
+
+                                          return None
+                                      with error ->
+                                          return Some error
+                                  }
+
+                              Expect.isTrue
+                                  (observed |> Option.exists (fun error -> obj.ReferenceEquals(error, failure)))
+                                  "request keeps the original exception"
+
+                              Expect.isTrue
+                                  (reported |> Option.exists (fun error -> obj.ReferenceEquals(error, failure)))
+                                  "host observes unexpected handler failure"
+                          })
+
+                  transport.Run(current, CancellationToken.None) |> wait
+
           testCase "a full standalone observation queue reports failure instead of dropping observations"
           <| fun () ->
               let mutable reported: exn option = None

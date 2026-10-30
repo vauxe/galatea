@@ -151,10 +151,12 @@ let tests =
 
                         let result =
                             notifications
-                            |> Array.pick (function
+                            |> Array.tryPick (function
                                 | Notification.Capabilities("inspect", items) ->
                                     Some(JsonSerializer.SerializeToElement items)
                                 | _ -> None)
+                            |> Option.defaultWith (fun () ->
+                                failtestf "Missing capabilities response: %s" (output.ToString()))
 
                         Expect.equal
                             (result.GetProperty("session_id").GetString())
@@ -166,7 +168,8 @@ let tests =
                         let attentionResult =
                             notifications
                             |> Array.pick (function
-                                | Notification.Sessions("attention", items) -> Some(SessionPage.encode items)
+                                | Notification.Sessions("attention", items) ->
+                                    Some(SessionPage.encode items |> JsonSerializer.SerializeToElement)
                                 | _ -> None)
 
                         Expect.isEmpty (entries attentionResult) "idle context-only Session does not need attention"
@@ -261,6 +264,19 @@ let tests =
 
                         let first = inspect store tools session "" None 1 |> ok
                         let cursor = (first.GetProperty("cursor").GetString() |> Option.ofObj)
+
+                        for raw in
+                            [ "null"
+                              "[]"
+                              "{}"
+                              """{"offset":"wrong"}"""
+                              """{"offset":1,"identity":false}""" ] do
+                            let malformed = Utf8.encode raw |> Convert.ToBase64String
+
+                            Expect.isError
+                                (inspect store tools session "" (Some malformed) 1)
+                                "malformed cursor is a request error"
+
                         let second = inspect store tools session "" cursor 1 |> ok
                         Expect.notEqual (entries first).Head (entries second).Head "next page advances"
                         Expect.isError (inspect store tools session "first" cursor 1) "search identity is bound"
@@ -386,15 +402,24 @@ let tests =
                         let absent = SessionId.derive [ "absent" ] |> ok
                         Expect.isError (inspect store [] absent "" None 30) "missing Session is not created"
 
-                        Expect.isError
-                            (inspect
-                                store
-                                [ tool "first" (fun _ -> invalidOp "availability failed") ]
-                                session
-                                ""
-                                None
-                                30)
-                            "failed check remains a failed query"
+                        for failure in
+                            ([ InvalidOperationException "availability failed"
+                               ArgumentException "availability failed"
+                               JsonException "availability failed"
+                               IOException "availability failed" ]
+                            : exn list) do
+                            let observed =
+                                try
+                                    inspect store [ tool "first" (fun _ -> raise failure) ] session "" None 30
+                                    |> ignore
+
+                                    None
+                                with error ->
+                                    Some error
+
+                            Expect.isTrue
+                                (observed |> Option.exists (fun error -> obj.ReferenceEquals(error, failure)))
+                                "availability faults are not input errors"
 
                         Expect.isError (inspect store [] session "" None 101) "page bound"
 

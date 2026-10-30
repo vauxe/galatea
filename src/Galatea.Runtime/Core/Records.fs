@@ -407,15 +407,21 @@ type InvocationOutput =
     | Model of TurnResponse
     | Tool of ToolOutput
 
+type InvocationCompletion =
+    { at: Instant
+      outcome: CallOutcome<InvocationOutput> }
+
 /// Retained invocation observation. It has no dispatch or retry lifecycle.
 type CallObservation =
     { id: CallId
       position: int64
       startedAt: Instant option
-      completedAt: Instant option
       request: ModelRequestRecord option
-      outcome: CallOutcome<InvocationOutput> option
+      completion: InvocationCompletion option
       usage: ModelUsage }
+
+    member this.completedAt = this.completion |> Option.map _.at
+    member this.outcome = this.completion |> Option.map _.outcome
 
 [<RequireQualifiedAccess>]
 type CallState =

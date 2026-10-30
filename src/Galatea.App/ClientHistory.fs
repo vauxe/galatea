@@ -5,84 +5,87 @@ open System.Text.Json
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.Protocol
+open ResultWorkflow
 
 module internal ClientHistory =
 
     let private contentReference (store: Store) session digest =
-        let digest = ContentDigest.tryParse digest |> Failures.require
-
-        if not (store.CanReadContent(session, digest) |> Failures.require) then
-            invalidOp "Content is unavailable to this Session."
-
-        store.ContentReference digest
-        |> Failures.require
-        |> Option.defaultWith (fun () -> invalidOp "Content is unavailable to this Session.")
+        result {
+            let! digest = ContentDigest.tryParse digest |> Result.mapError _.Message
+            let! allowed = store.CanReadContent(session, digest)
+            do! check allowed "Content is unavailable to this Session."
+            let! reference = store.ContentReference digest
+            return! reference |> ofOption "Content is unavailable to this Session."
+        }
 
     let private contentBytes (store: Store) session digest offset maximum =
-        let reference = contentReference store session digest
+        result {
+            let! reference = contentReference store session digest
 
-        if offset < 0L || maximum < 1 || maximum > 16_384 then
-            invalidOp "Content read bounds are invalid."
+            do! check (offset >= 0L && maximum >= 1 && maximum <= 16_384) "Content read bounds are invalid."
 
-        let bytes =
-            store.ReadContent(reference, offset, maximum, 16_384) |> Failures.require
+            let! bytes = store.ReadContent(reference, offset, maximum, 16_384)
 
-        let decode bytes =
-            try
-                Some(Utf8.decode bytes)
-            with :? Text.DecoderFallbackException ->
-                None
+            let decode bytes =
+                try
+                    Some(Utf8.decode bytes)
+                with :? Text.DecoderFallbackException ->
+                    None
 
-        let rec align count =
-            let page = bytes[.. count - 1]
-            let text = decode page
+            let rec align count =
+                let page = bytes[.. count - 1]
+                let text = decode page
 
-            if
-                text.IsSome
-                || count <= max 1 (bytes.Length - 3)
-                || offset + int64 bytes.Length = ExactContentRef.byteLength reference
-            then
-                // An arbitrary byte range may contain invalid UTF-8, even after trimming.
-                if text.IsSome then page, text else bytes, None
-            else
-                align (count - 1)
+                if
+                    text.IsSome
+                    || count <= max 1 (bytes.Length - 3)
+                    || offset + int64 bytes.Length = ExactContentRef.byteLength reference
+                then
+                    // An arbitrary byte range may contain invalid UTF-8, even after trimming.
+                    if text.IsSome then page, text else bytes, None
+                else
+                    align (count - 1)
 
-        let page, text = align bytes.Length
-        let ending = offset + int64 page.Length
+            let page, text = align bytes.Length
+            let ending = offset + int64 page.Length
 
-        let page: ContentSlice =
-            { digest = ContentDigest.toText (ExactContentRef.digest reference)
-              media_type = ExactContentRef.mediaType reference
-              byte_length = ExactContentRef.byteLength reference
-              range_start = offset
-              range_end = ending
-              complete = ending = ExactContentRef.byteLength reference
-              text = text
-              base64 = Convert.ToBase64String page }
+            let page: ContentSlice =
+                { digest = ContentDigest.toText (ExactContentRef.digest reference)
+                  media_type = ExactContentRef.mediaType reference
+                  byte_length = ExactContentRef.byteLength reference
+                  range_start = offset
+                  range_end = ending
+                  complete = ending = ExactContentRef.byteLength reference
+                  text = text
+                  base64 = Convert.ToBase64String page }
 
-        page
+            return page
+        }
 
     let private recordText (store: Store) session (identity: RecordId) entry field offset maximum =
-        let selected =
-            store.ConversationRecord(session, identity.value)
-            |> Failures.require
-            |> Option.defaultWith (fun () -> invalidOp "Conversation record is unavailable.")
-            |> ClientPresentation.conversationEntry session entry
-            |> Option.defaultWith (fun () -> invalidOp "Conversation entry is unavailable.")
+        result {
+            let! record = store.ConversationRecord(session, identity.value)
+            let! record = record |> ofOption "Conversation record is unavailable."
 
-        let readReference (part: Galatea.Protocol.HistoryPart) offset count =
-            let reference =
-                part.digest
-                |> Option.defaultWith (fun () -> invalidOp "Content digest is missing.")
-                |> contentReference store session
+            let! selected =
+                ClientPresentation.conversationEntry session entry record
+                |> ofOption "Conversation entry is unavailable."
 
-            if part.byte_length <> Some(ExactContentRef.byteLength reference) then
-                invalidOp "Retained content length does not match the record."
+            let readReference (part: Galatea.Protocol.HistoryPart) offset count =
+                result {
+                    let! digest = part.digest |> ofOption "Content digest is missing."
+                    let! reference = contentReference store session digest
 
-            store.ReadContent(reference, offset, count, 16_384) |> Failures.require
+                    do!
+                        check
+                            (part.byte_length = Some(ExactContentRef.byteLength reference))
+                            "Retained content length does not match the record."
 
-        ClientPresentation.recordText readReference selected field offset maximum
+                    return! store.ReadContent(reference, offset, count, 16_384)
+                }
 
+            return! ClientPresentation.recordText readReference selected field offset maximum
+        }
 
     let private conversation
         (store: Store)
@@ -113,16 +116,16 @@ module internal ClientHistory =
             let payload = encode entries
 
             if fits payload then
-                payload
+                Ok payload
             elif page.entries.Length > 1 then
                 fit (page.Take(max 1 (page.entries.Length / 2)))
             else
                 let compact = entries |> List.map ClientPresentation.compactConversation |> encode
 
-                if not (fits compact) then
-                    invalidOp "Conversation record cannot fit within the notification limit."
-
-                compact
+                if fits compact then
+                    Ok compact
+                else
+                    Error "Conversation record cannot fit within the notification limit."
 
         store.ConversationPage(
             session,
@@ -134,31 +137,34 @@ module internal ClientHistory =
             ?after = after,
             ?through = through
         )
-        |> Failures.require
-        |> fit
+        |> Result.bind fit
 
     let read (store: Store) (request: HistoryRead) =
-        let session = SessionId.tryParse request.session |> Failures.require
+        result {
+            let! session = SessionId.tryParse request.session |> Result.mapError _.Message
+            let! retained = store.Session session
+            do! check retained.IsSome "Session is unavailable."
 
-        if (store.Session session |> Failures.require).IsNone then
-            invalidOp "Session is unavailable."
-
-        match request.view with
-        | HistoryReadView.ContentBytes(digest, range) ->
-            contentBytes store session digest range.offset range.maximumBytes
-            |> HistoryReply.ContentBytes
-        | HistoryReadView.RecordText(record, entry, field, range) ->
-            recordText store session record entry field range.offset range.maximumBytes
-            |> HistoryReply.RecordText
-        | HistoryReadView.Conversation query ->
-            conversation
-                store
-                session
-                query.query
-                query.around
-                query.record
-                query.cursor
-                query.pageSize
-                query.after
-                query.through
-            |> HistoryReply.Conversation
+            match request.view with
+            | HistoryReadView.ContentBytes(digest, range) ->
+                return!
+                    contentBytes store session digest range.offset range.maximumBytes
+                    |> Result.map HistoryReply.ContentBytes
+            | HistoryReadView.RecordText(record, entry, field, range) ->
+                return!
+                    recordText store session record entry field range.offset range.maximumBytes
+                    |> Result.map HistoryReply.RecordText
+            | HistoryReadView.Conversation query ->
+                return!
+                    conversation
+                        store
+                        session
+                        query.query
+                        query.around
+                        query.record
+                        query.cursor
+                        query.pageSize
+                        query.after
+                        query.through
+                    |> Result.map HistoryReply.Conversation
+        }

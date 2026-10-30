@@ -15,13 +15,8 @@ module internal GoalTool =
             (ExactText.tryCreate
                 65_536L
                 """{"type":"object","properties":{"action":{"type":"string","enum":["wait","complete","fail"]},"reason":{"type":"string"},"observations":{"type":"array","items":{"type":"string"}}},"required":["action","reason"],"additionalProperties":false}"""
-             |> Result.defaultWith (fun error -> invalidOp (string error)))
+             |> Result.defaultWith (fun error -> invalidOp error.Message))
 
-
-    let private require =
-        function
-        | Ok value -> value
-        | Error error -> invalidOp (sprintf "%A" error)
 
     let private string (value: JsonElement) =
         if value.ValueKind <> JsonValueKind.String then
@@ -50,7 +45,11 @@ module internal GoalTool =
         try
             let raw = ExactText.value arguments
 
-            ExactText.tryCreate limits.maxInlineUtf8Bytes raw |> require |> ignore
+            ExactText.tryCreate limits.maxInlineUtf8Bytes raw
+            |> Result.mapError _.Message
+            |> Result.defaultWith invalidOp
+            |> ignore
+
             use document = JsonDocument.Parse raw
             let root = document.RootElement
 
@@ -70,11 +69,17 @@ module internal GoalTool =
                 root.GetProperty(field: string)
                 |> string
                 |> ExactText.tryCreate limits.maxInlineUtf8Bytes
-                |> require
+                |> Result.mapError _.Message
+                |> Result.defaultWith invalidOp
 
             let calls field =
                 root.GetProperty(field: string).EnumerateArray()
-                |> Seq.map (string >> CallId.tryParse >> require)
+                |> Seq.map (
+                    string
+                    >> CallId.tryParse
+                    >> Result.mapError _.Message
+                    >> Result.defaultWith invalidOp
+                )
                 |> Seq.toList
 
             let selected =

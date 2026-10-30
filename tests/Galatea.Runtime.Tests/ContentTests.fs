@@ -608,6 +608,125 @@ let tests =
                         Expect.equal (store.CallState call.id |> ok) "settled" "smaller summary commits"
                         let rebuilt, _ = store.Conversation(session, limits) |> ok
                         Expect.equal rebuilt.Length 1 "the summary replaces covered history")
+                testCase "capture grants preserve bindings and evict only accepted replacements"
+                <| fun () ->
+                    temporary (fun _ store ->
+                        let oldest = store.IssueCapture(None, "/work", "old", 32L * 1024L * 1024L) |> ok
+                        let recent = store.IssueCapture(None, "/work", "recent", 32L * 1024L * 1024L) |> ok
+
+                        for length in [ -1L; 64L * 1024L * 1024L + 1L ] do
+                            Expect.isError
+                                (store.IssueCapture(None, "/work", "rejected", length))
+                                "invalid size refused before eviction"
+
+                            Expect.equal
+                                (store.RedeemCaptures(None, "/work", [ oldest ]))
+                                (Ok [ "old" ])
+                                "existing token survives"
+
+                        Expect.equal
+                            (store.RedeemCaptures(None, "/work", List.replicate 25_000 recent))
+                            (Ok(List.replicate 25_000 "recent"))
+                            "long bounded requests do not require recursive stack growth"
+
+                        let next = store.IssueCapture(None, "/work", "next", 1L) |> ok
+                        Expect.isError (store.RedeemCaptures(None, "/work", [ oldest ])) "oldest evicted"
+
+                        for _ in 1..2 do
+                            Expect.equal
+                                (store.RedeemCaptures(None, "/work", [ recent; next ]))
+                                (Ok [ "recent"; "next" ])
+                                "redelivery preserves order"
+
+                        Expect.isError (store.RedeemCaptures(None, "/other", [ recent ])) "directory remains bound"
+
+                        Expect.isError
+                            (store.RedeemCaptures(Some(SessionId.ofSelector "other" |> ok), "/work", [ recent ]))
+                            "target remains bound")
+                testCase "content capacity counts distinct available bytes and refuses before writing"
+                <| fun () ->
+                    temporary (fun path store ->
+                        store.ConfigureContent(Some 5L)
+                        let bytes = Utf8.encode "hello"
+                        let reference = store.RetainContent(10L, "text/plain", None, bytes) |> ok
+                        store.RetainContent(10L, "text/plain", None, bytes) |> ok |> ignore
+
+                        let contentFiles () =
+                            Directory.GetFiles(Path.Combine(path, "content")) |> Set.ofArray
+
+                        let before = contentFiles ()
+
+                        Expect.isError
+                            (store.RetainContent(10L, "text/plain", None, Utf8.encode "new"))
+                            "aggregate capacity refused"
+
+                        Expect.equal (contentFiles ()) before "refused bytes never reach disk"
+                        let small = { limits with maxInlineUtf8Bytes = 1L }
+
+                        Expect.isError
+                            (store.TextContent(small, "text/plain", "other"))
+                            "transactional text uses the same capacity"
+
+                        Expect.equal (contentFiles ()) before "transactional refusal leaves no orphan"
+                        store.CleanHistory(Int64.MaxValue, 128) |> ok |> ignore
+
+                        Expect.isNone
+                            (store.ContentReference(ExactContentRef.digest reference) |> ok)
+                            "unreferenced bytes reclaimed"
+
+                        store.RetainContent(10L, "text/plain", None, Utf8.encode "new") |> ok |> ignore)
+                testCase "capture scopes protect preparation and token eviction releases only unreferenced bytes"
+                <| fun () ->
+                    temporary (fun path store ->
+                        let retain text =
+                            store.RetainContent(1024L, "text/plain", None, Utf8.encode text) |> ok
+
+                        let pending =
+                            use preparation = store.BeginContentCapture()
+                            use _overlapping = store.BeginContentCapture()
+                            let reference = retain "pending"
+                            preparation.Dispose()
+                            store.CleanHistory(Int64.MaxValue, 128) |> ok |> ignore
+
+                            Expect.isSome
+                                (store.ContentReference(ExactContentRef.digest reference) |> ok)
+                                "another preparation still protects bytes"
+
+                            reference
+
+                        store.CleanHistory(Int64.MaxValue, 128) |> ok |> ignore
+
+                        Expect.isNone
+                            (store.ContentReference(ExactContentRef.digest pending) |> ok)
+                            "disposed preparation permits collection"
+
+                        let captures =
+                            [ for index in 0..128 do
+                                  use _preparation = store.BeginContentCapture()
+                                  let reference = retain (string index)
+                                  let digest = ExactContentRef.digest reference |> ContentDigest.toText
+
+                                  let token =
+                                      store.IssueCapture(None, path, digest, ExactContentRef.byteLength reference)
+                                      |> ok
+
+                                  yield token, reference ]
+
+                        let firstToken, first = List.head captures
+                        Expect.isError (store.RedeemCaptures(None, path, [ firstToken ])) "old token evicted"
+                        let report = store.CleanHistory(Int64.MaxValue, 128) |> ok
+                        Expect.equal report.removedContent 1 "only the evicted object is collected"
+
+                        Expect.isNone
+                            (store.ContentReference(ExactContentRef.digest first) |> ok)
+                            "evicted bytes unavailable"
+
+                        for token, reference in List.tail captures do
+                            Expect.isOk (store.RedeemCaptures(None, path, [ token ])) "live token survives collection"
+
+                            Expect.isSome
+                                (store.ContentReference(ExactContentRef.digest reference) |> ok)
+                                "live token protects its bytes")
                 testCase "content retention checks byte limits before writing"
                 <| fun () ->
                     temporary (fun path store ->

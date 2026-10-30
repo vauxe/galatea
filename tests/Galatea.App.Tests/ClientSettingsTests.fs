@@ -98,6 +98,11 @@ let private integrationTests =
                   let previous = shown.GetProperty("version").GetString()
 
                   Expect.equal
+                      previous
+                      "863c5bbc7c82138b3557cf65e15146ed5c3d4c53152da9492248fd492858e83c"
+                      "configuration version remains compatible with existing clients"
+
+                  Expect.equal
                       (shown.GetProperty("saved").GetProperty("key_env").GetString())
                       "TEST_API_KEY"
                       "only credential name shown"

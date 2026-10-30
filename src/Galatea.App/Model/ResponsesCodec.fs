@@ -31,7 +31,7 @@ module internal ResponsesCodec =
                 let output = requiredField response "output" |> items
 
                 if List.forall replayable output then
-                    Some(id, output |> List.map (fun item -> JsonNode.Parse(item.GetRawText()) |> nonNull))
+                    Some(id, output |> List.map (fun item -> JsonSerializer.SerializeToNode item |> nonNull))
                 else
                     None)
         else
@@ -73,7 +73,7 @@ module internal ResponsesCodec =
             |> Map.tryFind index
             |> Option.defaultValue []
             |> List.sumBy (fun (saved, length) ->
-                let item = JsonNode.Parse(saved.GetRawText()) |> nonNull
+                let item = JsonSerializer.SerializeToNode saved |> nonNull
 
                 transcript.Add item
                 length)
@@ -273,7 +273,10 @@ module internal ResponsesCodec =
                     let call =
                         { providerCallId = stringField item "call_id"
                           name = stringField item "name"
-                          arguments = ExactText.tryCreate limits.maxInlineUtf8Bytes arguments |> require }
+                          arguments =
+                            ExactText.tryCreate limits.maxInlineUtf8Bytes arguments
+                            |> Result.mapError _.Message
+                            |> require }
 
                     result.Add(ModelItem.ToolCall call)
                     hasTools <- true
@@ -291,7 +294,7 @@ module internal ResponsesCodec =
                 | _ -> result.Add(ModelItem.Invalid "Unsupported provider output item.")
 
                 let saved =
-                    node [ "offset", number (int64 offset); "item", JsonNode.Parse(item.GetRawText()) ]
+                    node [ "offset", number (int64 offset); "item", JsonSerializer.SerializeToNode item ]
 
                 if result.Count > offset then
                     saved["length"] <- number (int64 (result.Count - offset))
@@ -397,7 +400,7 @@ module internal ResponsesCodec =
 
                 root["output"] <-
                     assembled.Values
-                    |> Seq.map (fun item -> JsonNode.Parse(item.GetRawText()))
+                    |> Seq.map (fun item -> JsonSerializer.SerializeToNode item)
                     |> array
 
                 if isNull root["status"] then

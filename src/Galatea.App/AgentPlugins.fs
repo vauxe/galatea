@@ -159,12 +159,12 @@ module AgentPlugins =
                         | "author" ->
                             match validateAuthor selection property.Value with
                             | Error(AgentPluginsFailure.InvalidPlugin message) -> Some message
-                            | Error failure -> Some(Failures.describe failure)
+                            | Error failure -> Some(failure.Message)
                             | Ok() -> None
                         | "keywords" ->
                             match validateKeywords selection property.Value with
                             | Error(AgentPluginsFailure.InvalidPlugin message) -> Some message
-                            | Error failure -> Some(Failures.describe failure)
+                            | Error failure -> Some(failure.Message)
                             | Ok() -> None
                         | _ -> None)
 

@@ -406,7 +406,12 @@ module Protocol =
                   text = "Input is not valid UTF-8 text." }
 
     let encode notification =
-        let root = JsonObject()
+        let root =
+            match notification with
+            | Notification.Session snapshot -> (JsonSerializer.SerializeToNode snapshot |> nonNull).AsObject()
+            | Notification.Call snapshot -> (JsonSerializer.SerializeToNode snapshot |> nonNull).AsObject()
+            | _ -> JsonObject()
+
         let text name (value: string) = root.Add(name, JsonValue.Create value)
         let number name (value: int64) = root.Add(name, JsonValue.Create value)
         let optional name value = value |> Option.iter (text name)
@@ -415,7 +420,7 @@ module Protocol =
         | Notification.Diagnostics(id, data) ->
             text "kind" "diagnostics"
             text "id" id
-            root.Add("data", JsonNode.Parse(data.GetRawText()))
+            root.Add("data", JsonSerializer.SerializeToNode data)
         | Notification.Quitting id ->
             text "kind" "quitting"
             text "id" id
@@ -435,16 +440,8 @@ module Protocol =
             text "session" session
             text "input" input
             number "sequence" sequence
-        | Notification.Session snapshot ->
-            text "kind" "session"
-
-            for field in (JsonSerializer.SerializeToElement snapshot).EnumerateObject() do
-                root.Add(field.Name, JsonNode.Parse(field.Value.GetRawText()))
-        | Notification.Call snapshot ->
-            text "kind" "call"
-
-            for field in (JsonSerializer.SerializeToElement snapshot).EnumerateObject() do
-                root.Add(field.Name, JsonNode.Parse(field.Value.GetRawText()))
+        | Notification.Session _ -> text "kind" "session"
+        | Notification.Call _ -> text "kind" "call"
         | Notification.Control(session, input, sequence, body) ->
             text "kind" "control"
             text "session" session
@@ -468,7 +465,7 @@ module Protocol =
             text "kind" "workspace"
             text "id" id
             text "operation" (WorkspaceOperation.name (WorkspaceReply.operation reply))
-            root["items"] <- JsonNode.Parse((WorkspaceReply.toJson reply).GetRawText())
+            root["items"] <- WorkspaceReply.toJson reply
         | Notification.Settings(id, snapshot) ->
             text "kind" "settings"
             text "id" id
@@ -477,11 +474,11 @@ module Protocol =
             text "kind" "history"
             text "id" id
             text "view" (HistoryReply.view reply)
-            root.Add("items", JsonNode.Parse((HistoryReply.encode reply).GetRawText()))
+            root.Add("items", HistoryReply.encode reply)
         | Notification.Sessions(id, page) ->
             text "kind" "sessions"
             text "id" id
-            root.Add("items", JsonNode.Parse((SessionPage.encode page).GetRawText()))
+            root.Add("items", SessionPage.encode page)
         | Notification.Capabilities(id, page) ->
             text "kind" "settings"
             text "id" id

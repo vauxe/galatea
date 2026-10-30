@@ -80,32 +80,35 @@ module CaptureSource =
         for name, value in [ "range_start", source.rangeStart; "range_end", source.rangeEnd ] do
             value |> Option.iter (fun value -> root[name] <- JsonValue.Create value)
 
-        JsonSerializer.SerializeToElement root
+        root
 
     let validate source =
-        let required name value =
-            if String.IsNullOrWhiteSpace value || Encoding.UTF8.GetByteCount value > 256 then
-                invalidOp ("Invalid capture source " + name + ".")
+        let invalidIdentity =
+            [ "id", source.id
+              match source.version with
+              | Some version -> "version", version
+              | None -> ()
+              if source.kind = CaptureKind.Diff then
+                  "base", source.baseVersion |> Option.defaultValue ""
+                  "target", source.target |> Option.defaultValue "" ]
+            |> List.tryFind (fun (_, value) ->
+                String.IsNullOrWhiteSpace value || Encoding.UTF8.GetByteCount value > 256)
 
-        required "id" source.id
-        source.version |> Option.iter (required "version")
-
-        if source.kind = CaptureKind.Diff then
-            required "base" (source.baseVersion |> Option.defaultValue "")
-            required "target" (source.target |> Option.defaultValue "")
-
-        for value in [ source.path; source.baseVersion; source.target ] do
-            if value |> Option.exists (fun text -> Encoding.UTF8.GetByteCount text > 4096) then
-                invalidOp "Capture source fields must be bounded text."
-
-        if
+        match invalidIdentity with
+        | Some(name, _) -> Error("Invalid capture source " + name + ".")
+        | None when
+            [ source.path; source.baseVersion; source.target ]
+            |> List.exists (Option.exists (fun text -> Encoding.UTF8.GetByteCount text > 4096))
+            ->
+            Error "Capture source fields must be bounded text."
+        | None when
             [ source.rangeStart; source.rangeEnd ]
             |> List.exists (Option.exists (fun value -> value < 0L))
-        then
-            invalidOp "Capture range must be nonnegative."
-
-        if Encoding.UTF8.GetByteCount((toJson source).GetRawText()) > 4096 then
-            invalidOp "Capture source must be a bounded object."
+            ->
+            Error "Capture range must be nonnegative."
+        | None when Encoding.UTF8.GetByteCount((toJson source).ToJsonString()) > 4096 ->
+            Error "Capture source must be a bounded object."
+        | None -> Ok()
 
     let ofJson (root: JsonElement) =
         if
@@ -143,7 +146,7 @@ module CaptureSource =
               rangeStart = WireJson.optionalInt64 root "range_start"
               rangeEnd = WireJson.optionalInt64 root "range_end" }
 
-        validate source
+        validate source |> Result.defaultWith invalidOp
         source
 
 [<RequireQualifiedAccess>]
@@ -324,9 +327,9 @@ module WorkspaceAction =
             maximum |> Option.iter (int64 >> number "maximum_bytes")
         | WorkspaceAction.CaptureText(value, source) ->
             text "text" value
-            root["source"] <- JsonNode.Parse((CaptureSource.toJson source).GetRawText())
+            root["source"] <- CaptureSource.toJson source
 
-        JsonSerializer.SerializeToElement root
+        root
 
 type WorkspaceRequest =
     { target: WorkspaceTarget
@@ -344,8 +347,7 @@ module WorkspaceRequest =
           action = WorkspaceAction.ofJson operation root }
 
     let toJson id request =
-        let root =
-            JsonNode.Parse((WorkspaceAction.toJson request.action).GetRawText()) |> nonNull
+        let root = WorkspaceAction.toJson request.action
 
         root["kind"] <- JsonValue.Create "workspace"
         root["id"] <- JsonValue.Create(id: string)
@@ -356,4 +358,4 @@ module WorkspaceRequest =
         | WorkspaceTarget.Session session -> root["session_id"] <- JsonValue.Create session
         | WorkspaceTarget.Directory directory -> root["workdir"] <- JsonValue.Create directory
 
-        JsonSerializer.SerializeToElement root
+        root

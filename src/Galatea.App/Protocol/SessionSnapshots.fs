@@ -2,6 +2,7 @@ namespace Galatea.Protocol
 
 open System
 open System.Text.Json
+open System.Text.Json.Nodes
 open System.Text.Json.Serialization
 
 [<RequireQualifiedAccess>]
@@ -241,32 +242,19 @@ type SessionPage =
 
 module SessionPage =
     let encode (page: SessionPage) =
-        use output = new System.IO.MemoryStream()
-        use writer = new Utf8JsonWriter(output)
-        writer.WriteStartObject()
-        writer.WriteStartArray("entries")
+        let entries = JsonArray()
 
         for entry in page.entries do
-            writer.WriteStartObject()
+            let item = (JsonSerializer.SerializeToNode entry.snapshot |> nonNull).AsObject()
+            item["activity"] <- JsonValue.Create entry.activity
+            item["priority"] <- JsonValue.Create entry.priority
+            item["last_activity"] <- JsonValue.Create entry.last_activity
+            entries.Add item
 
-            for field in (JsonSerializer.SerializeToElement entry.snapshot).EnumerateObject() do
-                field.WriteTo writer
-
-            writer.WriteString("activity", entry.activity)
-            writer.WriteNumber("priority", entry.priority)
-            writer.WriteNumber("last_activity", entry.last_activity)
-            writer.WriteEndObject()
-
-        writer.WriteEndArray()
-
-        match page.cursor with
-        | Some cursor -> writer.WriteString("cursor", cursor)
-        | None -> writer.WriteNull("cursor")
-
-        writer.WriteEndObject()
-        writer.Flush()
-        use document = JsonDocument.Parse(output.ToArray())
-        document.RootElement.Clone()
+        let root = JsonObject()
+        root["entries"] <- entries
+        root["cursor"] <- JsonSerializer.SerializeToNode page.cursor
+        root
 
     let decode (root: JsonElement) =
         try

@@ -36,6 +36,7 @@ module ContentStore =
 
         let reference =
             ExactContentRef.tryCreate digest mediaType bytes.LongLength preview
+            |> Result.mapError _.Message
             |> Database.require
 
         let directory = Path.Combine(root, "content")
@@ -81,6 +82,30 @@ module ContentStore =
 
         reference
 
+    let private checkCapacity transaction maximum digest length =
+        maximum
+        |> Option.iter (fun maximum ->
+            let digest = ContentDigest.toText digest
+
+            let existing =
+                scalar
+                    transaction
+                    "SELECT COUNT(*) FROM content_objects WHERE digest = @digest AND available = 1;"
+                    [ "@digest", box digest ]
+                |> unbox<int64>
+
+            if existing = 0L then
+                let used =
+                    scalar
+                        transaction
+                        "SELECT COALESCE(SUM(byte_length), 0) FROM content_objects WHERE available = 1;"
+                        []
+                    |> unbox<int64>
+
+                if length > maximum - used then
+                    Dispatch.reject
+                        "Retained content byte limit reached. Free retained content or increase limits.max_content_bytes.")
+
     type Store with
         member this.TextContent(limits, mediaType, value) =
             this.TransactWithContent(fun transaction -> this.TextContentIn(transaction, limits, mediaType, value))
@@ -88,8 +113,15 @@ module ContentStore =
         member this.RetainContent(maximumBytes, mediaType, preview, bytes: byte[]) =
             this.WithContentLock(fun () ->
                 try
-                    let reference = prepare this.Directory maximumBytes mediaType preview bytes
-                    this.Transact(fun transaction -> register transaction reference)
+                    this.Transact(fun transaction ->
+                        checkCapacity
+                            transaction
+                            this.MaximumContentBytes
+                            (ContentDigest.compute bytes)
+                            bytes.LongLength)
+                    |> Result.bind (fun () ->
+                        let reference = prepare this.Directory maximumBytes mediaType preview bytes
+                        this.Transact(fun transaction -> register transaction reference))
                 with
                 | :? StoreFailure -> reraise ()
                 | failure -> Error failure.Message)
@@ -99,19 +131,27 @@ module ContentStore =
         /// unreferenced file that ordinary retention can collect.
         member internal this.TextContentIn(transaction, limits: ContentLimits, mediaType, value: string) =
             match ExactText.tryCreate limits.maxInlineUtf8Bytes value with
-            | Ok text -> AgentContent.tryCreate limits [ ContentPart.Text text ] |> Database.require
+            | Ok text ->
+                AgentContent.tryCreate limits [ ContentPart.Text text ]
+                |> Result.mapError _.Message
+                |> Database.require
             | Error _ ->
                 let preview =
                     ContentPreview.text limits.maxPreviewUtf8Bytes value
                     |> ExactText.tryCreate limits.maxPreviewUtf8Bytes
+                    |> Result.mapError _.Message
                     |> Database.require
                     |> Some
 
+                let bytes = Utf8.encode value
+                checkCapacity transaction this.MaximumContentBytes (ContentDigest.compute bytes) bytes.LongLength
+
                 let reference =
-                    prepare this.Directory limits.maxReferencedBytes mediaType preview (Utf8.encode value)
+                    prepare this.Directory limits.maxReferencedBytes mediaType preview bytes
                     |> register transaction
 
                 AgentContent.tryCreate limits [ ContentPart.Reference reference ]
+                |> Result.mapError _.Message
                 |> Database.require
 
         member this.ReadContent(reference, offset: int64, count: int, maximumReadBytes: int) =
@@ -216,6 +256,7 @@ module ContentStore =
                     Some(
                         ContentPreview.text limits.maxPreviewUtf8Bytes (Utf8.decode bytes)
                         |> ExactText.tryCreate limits.maxPreviewUtf8Bytes
+                        |> Result.mapError _.Message
                         |> Database.require
                     )
                 with :? DecoderFallbackException ->
@@ -239,10 +280,12 @@ module ContentStore =
 
                 let preview =
                     ExactText.tryCreate limits.maxPreviewUtf8Bytes problem
+                    |> Result.mapError _.Message
                     |> Database.require
                     |> Some
 
                 ExactContentRef.tryCreate digest mediaType bytes.LongLength preview
+                |> Result.mapError _.Message
                 |> Database.require
 
         member this.CanReadContent(session, digest) =
@@ -263,6 +306,7 @@ module ContentStore =
                     [ "@digest", box (ContentDigest.toText digest) ]
                     (fun reader ->
                         ExactContentRef.tryCreate digest (reader.GetString 1) (reader.GetInt64 0) None
+                        |> Result.mapError _.Message
                         |> Database.require)
                 |> List.tryHead)
 
@@ -312,4 +356,4 @@ module ContentStore =
                     { limits with
                         maxReferencedBytes = Int64.MaxValue }
                     [ ContentPart.Reference reference ]
-                |> Result.mapError (sprintf "%A")
+                |> Result.mapError _.Message

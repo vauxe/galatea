@@ -13,7 +13,12 @@ module internal ToolContracts =
           optional: string list }
 
     let declaration name description schema =
-        ToolDeclaration.create name description (ExactText.tryCreate 65_536L schema |> Failures.require)
+        ToolDeclaration.create
+            name
+            description
+            (ExactText.tryCreate 65_536L schema
+             |> Result.mapError _.Message
+             |> Result.defaultWith invalidOp)
 
     // The same field sets describe the model contract and reject invalid operations before execution.
     let operationDeclaration name description (schema: string) (operations: Operation list) =
@@ -23,7 +28,7 @@ module internal ToolContracts =
 
         for operation in operations do
             let fields = JsonObject()
-            fields["operation"] <- JsonNode.Parse(JsonSerializer.Serialize({| ``const`` = operation.name |}))
+            fields["operation"] <- JsonSerializer.SerializeToNode {| ``const`` = operation.name |}
 
             for field in operation.required @ operation.optional do
                 // Types and bounds live once in the root; each branch only selects permitted fields.
@@ -100,5 +105,5 @@ module internal ToolContracts =
     let refusal limits tool code reason =
         diagnosticText tool code reason
         |> Content.text limits
-        |> Result.defaultWith (fun _ -> Content.text limits "{\"status\":\"refused\"}" |> Failures.require)
+        |> Result.defaultWith (fun _ -> Content.text limits "{\"status\":\"refused\"}" |> Result.defaultWith invalidOp)
         |> Problem.create

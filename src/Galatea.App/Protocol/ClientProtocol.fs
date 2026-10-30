@@ -23,17 +23,17 @@ module ClientProtocol =
                    question_id = question
                    text = answer |}
         | Request.QuitAgent id -> JsonSerializer.Serialize {| kind = "quit_agent"; id = id |}
-        | Request.Workspace(id, request) -> (WorkspaceRequest.toJson id request).GetRawText()
-        | Request.Settings(id, request) -> (SettingsRequest.toJson id request).GetRawText()
-        | Request.ReadHistory(id, request) -> (HistoryRead.toJson id request).GetRawText()
-        | Request.Control(id, request) -> (ControlRequest.toJson id request).GetRawText()
+        | Request.Workspace(id, request) -> (WorkspaceRequest.toJson id request).ToJsonString()
+        | Request.Settings(id, request) -> (SettingsRequest.toJson id request).ToJsonString()
+        | Request.ReadHistory(id, request) -> (HistoryRead.toJson id request).ToJsonString()
+        | Request.Control(id, request) -> (ControlRequest.toJson id request).ToJsonString()
         | Request.Rename(id, request) ->
             JsonSerializer.Serialize
                 {| kind = "rename"
                    id = id
                    session_id = request.session_id
                    title = request.title |}
-        | Request.Sessions(id, query) -> (SessionsQuery.toJson id query).GetRawText()
+        | Request.Sessions(id, query) -> (SessionsQuery.toJson id query).ToJsonString()
         | Request.Message message ->
             let root = JsonObject()
             root.Add("kind", JsonValue.Create "message")
@@ -56,7 +56,7 @@ module ClientProtocol =
             root.Add("context_only", JsonValue.Create message.context_only)
 
             message.capture
-            |> Option.iter (fun capture -> root.Add("capture", JsonNode.Parse(capture.GetRawText())))
+            |> Option.iter (fun capture -> root.Add("capture", JsonSerializer.SerializeToNode capture))
 
             root.ToJsonString()
 

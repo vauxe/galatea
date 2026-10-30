@@ -83,7 +83,7 @@ module HistoryStore =
                 | "input" -> ConversationPayload.Input(Serialization.decode<Input> bytes)
                 | "control" -> ConversationPayload.Control(Serialization.decode<ControlRecord> bytes)
                 | "call" -> ConversationPayload.Call(Serialization.decode<Call> bytes, reader.GetString 5)
-                | _ -> ConversationPayload.CallObservation(decodeObservation transaction bytes)
+                | _ -> ConversationPayload.CallObservation(Serialization.decode<CallObservation> bytes)
 
         { kind = kind
           id = reader.GetString 1
@@ -96,7 +96,10 @@ module HistoryStore =
                     transaction
                     "SELECT id FROM entries WHERE dispatched_by = @call ORDER BY position;"
                     [ "@call", box (reader.GetString 1) ]
-                    (fun row -> EntryId.tryParse (row.GetString 0) |> Database.require)
+                    (fun row ->
+                        EntryId.tryParse (row.GetString 0)
+                        |> Result.mapError _.Message
+                        |> Database.require)
             else
                 []
           call =
@@ -416,7 +419,7 @@ module HistoryStore =
                             (if reader.IsDBNull 3 then
                                  None
                              else
-                                 Some(decodeObservation transaction (reader.GetFieldValue<byte[]> 3))),
+                                 Some(Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 3))),
                             (if reader.IsDBNull 4 then None else Some(reader.GetString 4)))
 
                 match rows with
@@ -500,7 +503,7 @@ module HistoryStore =
                     transaction
                     "SELECT payload FROM observations WHERE payload IS NOT NULL ORDER BY position;"
                     []
-                    (fun reader -> decodeObservation transaction (reader.GetFieldValue<byte[]> 0)))
+                    (fun reader -> Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 0)))
 
         /// Retained identities also cover adapter handles whose invocation payload was pruned.
         member this.CallIds(session) =
@@ -509,7 +512,10 @@ module HistoryStore =
                     transaction
                     "SELECT id FROM calls WHERE session_id = @session ORDER BY position;"
                     [ "@session", box (SessionId.toText session) ]
-                    (fun reader -> CallId.tryParse (reader.GetString 0) |> Database.require))
+                    (fun reader ->
+                        CallId.tryParse (reader.GetString 0)
+                        |> Result.mapError _.Message
+                        |> Database.require))
 
         member this.Calls() =
             this.Transact(fun transaction ->

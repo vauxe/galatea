@@ -194,7 +194,7 @@ module Skills =
         | SkillsFailure.InvalidSkill reason -> { source = source; reason = reason }
         | failure ->
             { source = source
-              reason = Failures.describe failure }
+              reason = failure.Message }
 
     let private discover maximumBytes directory =
         if maximumBytes <= 0 then
@@ -260,10 +260,10 @@ module Skills =
 
     let private content limits value =
         ExactText.tryCreate limits.maxInlineUtf8Bytes value
-        |> Result.mapError Failures.describe
+        |> Result.mapError _.Message
         |> Result.bind (fun text ->
             AgentContent.tryCreate limits [ ContentPart.Text text ]
-            |> Result.mapError Failures.describe)
+            |> Result.mapError _.Message)
 
     let private operations: ToolContracts.Operation list =
         [ { name = "catalog"
@@ -353,7 +353,7 @@ module Skills =
         |> Result.bind (findSkill skills)
         |> Result.bind (fun skill ->
             readInstructions maximumBytes skill.instructions
-            |> Result.mapError Failures.describe
+            |> Result.mapError _.Message
             |> Result.bind (fun (body, digest) ->
                 if digest <> skill.digest then
                     Error "skill instructions changed after activation; start a new run"
@@ -432,7 +432,7 @@ module Skills =
                             let captured = store.CaptureContent(limits, mediaType, bytes)
 
                             AgentContent.tryCreate limits [ ContentPart.Reference captured ]
-                            |> Result.mapError Failures.describe
+                            |> Result.mapError _.Message
 
                         match inlineText with
                         | Some body ->

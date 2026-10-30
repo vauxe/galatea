@@ -29,6 +29,7 @@ Unconfirmed cleanup pauses the child and records the reason.
 Host shutdown preserves unfinished cleanup instead of approving closure.
 
 The retained `CallObservation` record holds observations and usage, with at most one record per invocation.
+Its optional completion holds the completion time and outcome together.
 It has no retry sequence or dispatch lifecycle.
 `startedAt` records the Runtime operation start. Cancellation while a tool is queued leaves it empty.
 The [implementation status](../../docs/status.md#runtime-and-storage) records Runtime and storage limits.
@@ -82,6 +83,11 @@ SQLite failures and malformed stored JSON raise `StoreFailure` with their origin
 The scheduler stops dispatch and attempts bounded cleanup before propagating a storage failure.
 
 Expected contract refusals remain result values.
+Outside transactions, message admission prepares content and binding changes validate external paths.
+Their commits compare the original binding before accepting prepared state.
+Store owns capture tokens, content protection, and aggregate content capacity.
+Refusals retain their original diagnostic text across these boundaries.
+Goal decision authority checks use pure Core rules on facts read within the same transaction.
 
 `SessionStatus` reads the Session, goal, budget, and active Call summary in one transaction.
 App converts this detached value into client snapshots.

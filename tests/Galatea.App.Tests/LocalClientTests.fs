@@ -1,6 +1,7 @@
 module Galatea.App.LocalClientTests
 
 open System
+open System.Text.Json
 open System.IO
 open System.Text
 open System.Threading
@@ -132,6 +133,7 @@ let tests =
                         "sessions",
                         "other",
                         SessionsQuery.toJson "unused" SessionsQuery.empty
+                        |> JsonSerializer.SerializeToElement
                     ) ] do
                   use peer = new ClientConnectionFixture()
                   use source = input "{\"kind\":\"sessions\",\"id\":\"query\"}\n"

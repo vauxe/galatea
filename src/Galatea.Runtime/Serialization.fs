@@ -3,11 +3,71 @@ namespace Galatea.Runtime
 open System
 open System.Text.Json
 open System.Text.Json.Serialization
+open Galatea.Core
+
+/// Persist only the data needed to reconstruct a validated domain value.
+type private ValidatedConverter<'value, 'stored when 'value: not null and 'stored: not null>
+    (store: 'value -> 'stored, restore: 'stored -> Result<'value, string>) =
+    inherit JsonConverter<'value>()
+    override _.HandleNull = true
+
+    override _.Read(reader, _, options) : 'value =
+        let stored =
+            match JsonSerializer.Deserialize(&reader, typeof<'stored>, options) with
+            | null -> raise (JsonException("Missing " + typeof<'value>.Name + "."))
+            | value -> unbox<'stored> value
+
+        match restore stored with
+        | Ok value -> value
+        | Error detail -> raise (JsonException(typeof<'value>.Name + ": " + detail))
+
+    override _.Write(writer, value: 'value, options) =
+        JsonSerializer.Serialize<'stored>(writer, store value, options)
+
+type private StoredContentRef =
+    { digest: ContentDigest
+      mediaType: string
+      byteLength: int64
+      preview: ExactText option }
 
 module internal Serialization =
     let options =
         let options =
             JsonSerializerOptions(UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow)
+
+        let add store restore =
+            options.Converters.Add(ValidatedConverter<_, _>(store, restore))
+
+        let identity result =
+            Result.mapError (fun (error: IdentityError) -> error.Message) result
+
+        let content result =
+            Result.mapError (fun (error: ContentError) -> error.Message) result
+
+        add SessionId.toText (SessionId.tryParse >> identity)
+        add EntryId.toText (EntryId.tryParse >> identity)
+        add CallId.toText (CallId.tryParse >> identity)
+        add ContentDigest.toText (ContentDigest.tryParse >> content)
+        add ExactText.value (ExactText.tryCreate Int64.MaxValue >> content)
+
+        add
+            (fun reference ->
+                { digest = ExactContentRef.digest reference
+                  mediaType = ExactContentRef.mediaType reference
+                  byteLength = ExactContentRef.byteLength reference
+                  preview = ExactContentRef.preview reference })
+            (fun stored ->
+                ExactContentRef.tryCreate stored.digest stored.mediaType stored.byteLength stored.preview
+                |> content)
+
+        add
+            AgentContent.parts
+            (AgentContent.tryCreate
+                { maxParts = Int32.MaxValue
+                  maxInlineUtf8Bytes = Int64.MaxValue
+                  maxReferencedBytes = Int64.MaxValue
+                  maxPreviewUtf8Bytes = Int64.MaxValue }
+             >> content)
 
         options.Converters.Add(JsonFSharpConverter())
         options

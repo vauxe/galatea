@@ -6,6 +6,7 @@ open System.Text.RegularExpressions
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.Protocol
+open ResultWorkflow
 
 /// Observes the activated host catalog. Inspection never performs discovery or execution.
 module ClientCapabilities =
@@ -142,26 +143,22 @@ module ClientCapabilities =
             ) }
 
     let handle (store: Store) (tools: ToolAdapter list) (catalog: Catalog) (request: CapabilityQuery) =
-        try
-            let target =
+        result {
+            let! target =
                 request.session_id
                 |> SessionId.tryParse
-                |> Result.defaultWith (fun _ -> invalidOp "Session identity is invalid.")
+                |> Result.mapError (fun _ -> "Session identity is invalid.")
 
-            let session =
-                store.Session target
-                |> Result.defaultWith invalidOp
-                |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
+            let! retained = store.Session target
+            let! session = retained |> ofOption "Session is unavailable."
 
             let query = request.query
 
-            if query.Length > 256 then
-                invalidOp "Capability search is too long."
+            do! check (query.Length <= 256) "Capability search is too long."
 
             let pageSize = request.page_size
 
-            if pageSize < 1 || pageSize > 100 then
-                invalidOp "Capability page size must be between 1 and 100."
+            do! check (pageSize >= 1 && pageSize <= 100) "Capability page size must be between 1 and 100."
 
             let binding: BindingSnapshot =
                 { model = session.binding.model
@@ -216,21 +213,27 @@ module ClientCapabilities =
             let version = hash (binding, catalog.version, entries)
             let identity = hash (target |> SessionId.toText, version, query)
 
-            let offset =
+            let! offset =
                 match request.cursor with
-                | None -> 0
+                | None -> Ok 0
                 | Some cursor ->
-                    if cursor.Length > 2048 then
-                        invalidOp "Capability cursor is too large."
+                    result {
+                        let! storedIdentity, offset =
+                            JsonCursor.decode
+                                2048
+                                "Capability"
+                                (fun root ->
+                                    JsonValue.stringField root "identity",
+                                    JsonValue.requiredField root "offset" |> JsonValue.asInt32)
+                                cursor
 
-                    use decoded = JsonDocument.Parse(Convert.FromBase64String cursor)
-                    let cursor = decoded.RootElement
-                    let offset = cursor.GetProperty("offset").GetInt32()
+                        do!
+                            check
+                                (storedIdentity = identity && offset >= 0)
+                                "Capabilities changed or cursor does not match; refresh the list."
 
-                    if cursor.GetProperty("identity").GetString() <> identity || offset < 0 then
-                        invalidOp "Capabilities changed or cursor does not match; refresh the list."
-
-                    offset
+                        return offset
+                    }
 
             let matching =
                 entries
@@ -238,8 +241,7 @@ module ClientCapabilities =
                     [ entry.name; entry.description; entry.source |> Option.defaultValue "" ]
                     |> List.exists (fun value -> value.Contains(query, StringComparison.OrdinalIgnoreCase)))
 
-            if offset > matching.Length then
-                invalidOp "Capability cursor exceeds the result set."
+            do! check (offset <= matching.Length) "Capability cursor exceeds the result set."
 
             let mutable page =
                 matching |> List.skip offset |> List.truncate pageSize |> List.map bounded
@@ -270,10 +272,10 @@ module ClientCapabilities =
                 page <- page |> List.take (page.Length - 1)
                 result <- output ()
 
-            if int64 (JsonSerializer.SerializeToUtf8Bytes(result).Length) > 524_288 then
-                invalidOp "Capability binding or entry exceeds the inspection output limit."
+            do!
+                check
+                    (int64 (JsonSerializer.SerializeToUtf8Bytes(result).Length) <= 524_288)
+                    "Capability binding or entry exceeds the inspection output limit."
 
-            Ok result
-        with
-        | :? StoreFailure -> reraise ()
-        | failure -> Error failure.Message
+            return result
+        }

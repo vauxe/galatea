@@ -37,10 +37,7 @@ module internal Database =
         [ while reader.Read() do
               yield read reader ]
 
-    let require =
-        function
-        | Ok value -> value
-        | Error error -> invalidOp (sprintf "%A" error)
+    let require (result: Result<'value, string>) = Result.defaultWith invalidOp result
 
     let requireDispatch =
         function
@@ -72,11 +69,6 @@ module internal StoreRecords =
     let query (transaction: StoreTransaction) sql parameters read =
         Database.query transaction.connection transaction.transaction sql parameters read
 
-    let encodeObservation _transaction (observation: CallObservation) = Serialization.encode observation |> box
-
-    let decodeObservation _transaction (bytes: byte[]) =
-        Serialization.decode<CallObservation> bytes
-
     let nextPosition transaction =
         scalar
             transaction
@@ -100,7 +92,10 @@ module internal StoreRecords =
                 OR json_extract(s.controls, '$.compactRequested') = 1
                 OR EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id AND g.state IN ('active', 'waiting'))
             ));
-            """ [] (fun reader -> SessionId.tryParse (reader.GetString 0) |> Database.require)
+            """ [] (fun reader ->
+            SessionId.tryParse (reader.GetString 0)
+            |> Result.mapError _.Message
+            |> Database.require)
 
     let controlsIn transaction id =
         query
@@ -135,6 +130,7 @@ module internal StoreRecords =
         scalar transaction "SELECT root_id FROM sessions WHERE id = @id;" [ "@id", box (SessionId.toText id) ]
         |> unbox<string>
         |> SessionId.tryParse
+        |> Result.mapError _.Message
         |> Database.require
 
     let budgetUsageIn transaction session =
@@ -226,7 +222,7 @@ module internal StoreRecords =
                 if reader.IsDBNull 0 then
                     Dispatch.reject "Invocation outcome detail is unavailable after retention."
 
-                decodeObservation transaction (reader.GetFieldValue<byte[]> 0))
+                Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 0))
         |> List.tryHead
         |> Option.defaultWith (fun () -> Dispatch.reject "Invocation outcome not found.")
 
@@ -694,9 +690,8 @@ module internal StoreRecords =
             { id = call.id
               position = nextPosition transaction
               startedAt = Some now
-              completedAt = None
               request = request
-              outcome = None
+              completion = None
               usage = ModelUsage.unknown }
 
         execute
@@ -719,7 +714,7 @@ module internal StoreRecords =
                   | ModelPurpose.Compact _ -> "compact")
               |> Database.optionalText
               "@metadata", observationMetadata transaction observation
-              "@payload", encodeObservation transaction observation ]
+              "@payload", Database.blob observation ]
         |> ignore
 
         recordObservationEvidence transaction observation
@@ -846,7 +841,7 @@ module internal StoreRecords =
                 "UPDATE observations SET metadata = @metadata, payload = @payload, charge = MAX(charge, @observed) WHERE id = @id AND completed = 0;"
                 [ "@id", box (CallId.toText observationId)
                   "@metadata", observationMetadata transaction { observation with usage = usage }
-                  "@payload", encodeObservation transaction { observation with usage = usage }
+                  "@payload", Database.blob { observation with usage = usage }
                   "@observed", box lowerBound ]
             |> ignore
 
@@ -864,8 +859,7 @@ module internal StoreRecords =
         let completed =
             { observation with
                 position = nextPosition transaction
-                completedAt = Some now
-                outcome = Some outcome
+                completion = Some { at = now; outcome = outcome }
                 usage =
                     (match outcome with
                      | CallOutcome.Returned(InvocationOutput.Model response) ->
@@ -878,7 +872,7 @@ module internal StoreRecords =
                 "UPDATE observations SET position = @position, completed = 1, recorded_at = CAST(unixepoch('subsec') * 1000 AS INTEGER), metadata = @metadata, payload = @payload WHERE id = @id AND completed = 0;"
                 [ "@position", box completed.position
                   "@metadata", observationMetadata transaction completed
-                  "@payload", encodeObservation transaction completed
+                  "@payload", Database.blob completed
                   "@id", box (CallId.toText completed.id) ]
 
         if changed <> 1 then
@@ -918,10 +912,12 @@ module internal StoreRecords =
 
     let content limits text =
         ExactText.tryCreate limits.maxInlineUtf8Bytes text
+        |> Result.mapError _.Message
         |> Database.require
         |> ContentPart.Text
         |> List.singleton
         |> AgentContent.tryCreate limits
+        |> Result.mapError _.Message
         |> Database.require
 
     let boundedModelOutcomeIn transaction limits observationId outcome =
@@ -947,7 +943,10 @@ module internal StoreRecords =
             Dispatch.reject "Session not found."
 
         let input =
-            { id = EntryId.derive [ CallId.toText sourceCall; suffix ] |> Database.require
+            { id =
+                EntryId.derive [ CallId.toText sourceCall; suffix ]
+                |> Result.mapError _.Message
+                |> Database.require
               session = session
               position = nextPosition transaction
               source = InputSource.Call sourceCall
@@ -1017,15 +1016,16 @@ module internal StoreRecords =
                       position = nextPosition transaction
 
                       startedAt = None
-                      completedAt = Some now
                       request = None
                       usage = ModelUsage.unknown
-                      outcome =
+                      completion =
                         Some(
-                            CallOutcome.Refused(
-                                Problem.create (content contentLimits "Cancelled before dispatch.")
-                                |> Problem.notStarted
-                            )
+                            { at = now
+                              outcome =
+                                CallOutcome.Refused(
+                                    Problem.create (content contentLimits "Cancelled before dispatch.")
+                                    |> Problem.notStarted
+                                ) }
                         ) }
 
                 execute
@@ -1035,7 +1035,7 @@ module internal StoreRecords =
                       "@call", box (CallId.toText call.id)
                       "@position", box observation.position
                       "@metadata", observationMetadata transaction observation
-                      "@payload", encodeObservation transaction observation ]
+                      "@payload", Database.blob observation ]
                 |> ignore
 
                 recordObservationEvidence transaction observation

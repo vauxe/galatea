@@ -351,10 +351,7 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create "/tmp/chosen" "main"
 
-                    let reference =
-                        { token = "capture"
-                          label = "attached.txt"
-                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
+                    let reference = WorkspaceResponseFixtures.captured "capture" "attached.txt" ""
 
                     let view = ClientState.conversation initial
 
@@ -481,10 +478,7 @@ let tests =
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"
 
-                    let reference =
-                        { token = "capture"
-                          label = "file"
-                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
+                    let reference = WorkspaceResponseFixtures.captured "capture" "file" ""
 
                     let view = ClientState.conversation initial
 

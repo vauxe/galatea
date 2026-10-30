@@ -24,7 +24,26 @@ let tests =
         "goals"
         [ testList
               "unit"
-              [ testCase "goals require a nonblank objective"
+              [ testCase "decision authority requires a current revision and current guidance"
+                <| fun () ->
+                    for revision in [ None; Some 0L; Some goal.revision; Some 2L ] do
+                        for cancelled in [ false; true ] do
+                            for unseen in [ false; true ] do
+                                for newer in [ false; true ] do
+                                    let result =
+                                        Goal.validateContext
+                                            goal
+                                            { revision = revision
+                                              cancelled = cancelled
+                                              unseenGuidance = unseen
+                                              newerRequest = newer }
+
+                                    Expect.equal
+                                        (Result.isOk result)
+                                        (revision = Some goal.revision && not cancelled && not unseen && not newer)
+                                        "all authority conditions must hold"
+
+                testCase "goals require a nonblank objective"
                 <| fun () ->
                     Expect.isOk (TaskDefinition.validate goal.definition) "ordinary objective"
 

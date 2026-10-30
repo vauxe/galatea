@@ -25,6 +25,7 @@ Field editors own text and editing history. Configuration drafts identify edited
 | [ClientIdentity.fs](ClientIdentity.fs) | Define page kinds, setting fields, and local states. Keep display labels separate from their identity. |
 | [ClientModel.fs](ClientModel.fs) | Define the client snapshot, actions, effects, and local value rules. Share exact output selection between display and copy. |
 | [ClientConversations.fs](ClientConversations.fs) | Own conversation lookup and merging of local, delivered, and retained items. Preserve exact content under source identity. |
+| [ClientShell.fs](ClientShell.fs) | Project shell output into display entries and sourced message content without accessing global client state. |
 | [ClientRequests.fs](ClientRequests.fs) | Allocate request identities, match responses, supersede requests, and assign feedback ownership. |
 | [ClientReads.fs](ClientReads.fs) | Own retained reads, chunk progression, source validation, and deferred copying. |
 | [ClientState.fs](ClientState.fs), [ClientFeedback.fs](ClientFeedback.fs) | Coordinate client events and delivery recovery. Track unresolved conditions and derive displayed notices. Return effects for I/O. |

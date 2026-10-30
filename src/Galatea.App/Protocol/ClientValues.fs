@@ -487,14 +487,17 @@ type ProviderKind =
         | ProviderKind.Anthropic -> "anthropic"
         | ProviderKind.ChatGpt -> "openai-chatgpt"
 
-    static member ofKey =
+    static member tryParse =
         function
-        | "stub" -> ProviderKind.Stub
-        | "openai-responses" -> ProviderKind.Responses
-        | "openai-chat" -> ProviderKind.Chat
-        | "anthropic" -> ProviderKind.Anthropic
-        | "openai-chatgpt" -> ProviderKind.ChatGpt
-        | _ -> invalidOp "Unknown ProviderKind."
+        | "stub" -> Ok ProviderKind.Stub
+        | "openai-responses" -> Ok ProviderKind.Responses
+        | "openai-chat" -> Ok ProviderKind.Chat
+        | "anthropic" -> Ok ProviderKind.Anthropic
+        | "openai-chatgpt" -> Ok ProviderKind.ChatGpt
+        | _ -> Error "Unknown model dialect."
+
+    static member ofKey value =
+        ProviderKind.tryParse value |> Result.defaultWith invalidOp
 
 and ProviderKindConverter() =
     inherit WireValueConverter<ProviderKind>()

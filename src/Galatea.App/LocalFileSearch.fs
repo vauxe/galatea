@@ -3,7 +3,6 @@ namespace Galatea.App
 open System
 open System.Globalization
 open System.IO
-open System.Security.Cryptography
 open System.Text
 open System.Threading
 open Galatea.Core
@@ -33,7 +32,7 @@ module internal LocalFileSearch =
           excludedPaths: string list }
 
     let private digestBytes (bytes: byte[]) =
-        SHA256.HashData bytes |> Convert.ToHexString |> _.ToLowerInvariant()
+        bytes |> ContentDigest.compute |> ContentDigest.toText
 
     let private digestText value = value |> Utf8.encode |> digestBytes
 

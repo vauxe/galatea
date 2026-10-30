@@ -21,7 +21,7 @@ module RetentionStore =
         |> unbox<int64>
 
     type Store with
-        member this.CleanHistory(maximumBytes: int64, maximumRecords: int, ?cleanContent: bool) =
+        member this.CleanHistory(maximumBytes: int64, maximumRecords: int) =
             this.WithContentLock(fun () ->
                 try
                     let committed =
@@ -130,8 +130,8 @@ module RetentionStore =
                                     retained <- retained - size
                                     removed <- removed + 1
 
-                            // Content can be retained before the result Input commits. At a
-                            // quiescent checkpoint there is no producer between those steps.
+                            // Calls protect pending results. Capture scopes protect preparation;
+                            // tokens protect drafts after preparation finishes.
                             let active =
                                 scalar
                                     transaction
@@ -139,9 +139,9 @@ module RetentionStore =
                                     []
                                 |> unbox<int64>
 
-                            let deletions = ResizeArray<string>()
+                            let deletions = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
 
-                            if defaultArg cleanContent true && active = 0L then
+                            if not this.ContentCaptureActive && active = 0L then
                                 let directory = Path.Combine(this.Directory, "content")
 
                                 if
@@ -153,8 +153,10 @@ module RetentionStore =
                                 let unreferenced =
                                     query
                                         transaction
-                                        "SELECT digest FROM content_objects o WHERE available = 1 AND NOT EXISTS (SELECT 1 FROM record_content r WHERE r.digest = o.digest) ORDER BY position LIMIT @limit;"
-                                        [ "@limit", box maximumRecords ]
+                                        "SELECT digest FROM content_objects o WHERE available = 1 AND digest NOT IN (SELECT value FROM json_each(@captures)) AND NOT EXISTS (SELECT 1 FROM record_content r WHERE r.digest = o.digest) ORDER BY position LIMIT @limit;"
+                                        [ "@limit", box maximumRecords
+                                          "@captures",
+                                          box (System.Text.Json.JsonSerializer.Serialize this.PendingCaptureDigests) ]
                                         (fun reader -> reader.GetString 0)
 
                                 for digest in unreferenced do
@@ -166,9 +168,12 @@ module RetentionStore =
                                     |> ignore
 
                                     let digest =
-                                        ContentDigest.tryParse digest |> Database.require |> ContentDigest.toText
+                                        ContentDigest.tryParse digest
+                                        |> Result.mapError _.Message
+                                        |> Database.require
+                                        |> ContentDigest.toText
 
-                                    deletions.Add(Path.Combine(this.Directory, "content", digest))
+                                    deletions.Add(Path.Combine(this.Directory, "content", digest)) |> ignore
 
                                 if
                                     Directory.Exists directory
@@ -199,7 +204,7 @@ module RetentionStore =
                                             disposable
                                             && not (File.GetAttributes(path).HasFlag FileAttributes.Directory)
                                         then
-                                            deletions.Add path
+                                            deletions.Add path |> ignore
 
                             { retainedBytes = retained
                               removedRecords = removed

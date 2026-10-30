@@ -21,6 +21,7 @@ type HostConfiguration =
       maxClients: int
       limits: ExecutionLimits
       historyBytes: int64 option
+      contentBytes: int64 option
       operationTimeout: TimeSpan
       inlineResultBytes: int64
       notesRoot: string option
@@ -70,7 +71,8 @@ module Config =
 
     let parse raw =
         try
-            let root = MachineJson.parseObject "configuration" raw |> Failures.require
+            let root =
+                MachineJson.parseObject "configuration" raw |> Result.defaultWith invalidOp
 
             fields
                 [ "model"
@@ -98,8 +100,7 @@ module Config =
                   "capabilities" ]
                 model
 
-            let kind =
-                required model "kind" |> ProviderKind.parse |> Result.defaultWith invalidOp
+            let kind = required model "kind" |> ProviderKind.ofKey
 
             let stub = kind = ProviderKind.Stub
             let subscription = ProviderKind.isSubscription kind
@@ -225,16 +226,17 @@ module Config =
                   "operation_timeout_ms"
                   "max_provider_response_bytes"
                   "max_model_envelope_bytes"
-                  "max_history_bytes" ]
+                  "max_history_bytes"
+                  "max_content_bytes" ]
                 limits
 
-            let historyBytes =
-                optional limits "max_history_bytes"
+            let byteLimit name =
+                optional limits name
                 |> Option.map (fun value ->
                     let amount = value.GetInt64()
 
                     if amount < 0L then
-                        invalidOp "max_history_bytes must be nonnegative."
+                        invalidOp (name + " must be nonnegative.")
 
                     amount)
 
@@ -521,7 +523,8 @@ module Config =
                   localRoot = localRoot
                   localEnabled = flag local "enabled" true
                   localExcluded = localExcluded
-                  historyBytes = historyBytes
+                  historyBytes = byteLimit "max_history_bytes"
+                  contentBytes = byteLimit "max_content_bytes"
                   operationTimeout = TimeSpan.FromMilliseconds(float (integer limits "operation_timeout_ms" 120_000))
                   inlineResultBytes = number tools "inline_result_bytes" 16_384L }
 
@@ -575,7 +578,7 @@ module Config =
                         BoundedIO.readDirectFile 65_536 "project configuration" path
                         |> Utf8.decode
                         |> MachineJson.parseObject "project configuration"
-                        |> Failures.require
+                        |> Result.defaultWith invalidOp
 
                     fields [ "model"; "reasoning_effort" ] root
 

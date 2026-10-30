@@ -38,7 +38,7 @@ module internal DelegateTool =
 
         let inputs session (value: JsonElement) =
             match value.ValueKind with
-            | JsonValueKind.String -> Content.text limits (JsonValue.asString value) |> Failures.require
+            | JsonValueKind.String -> Content.text limits (JsonValue.asString value) |> Result.defaultWith invalidOp
             | JsonValueKind.Object ->
                 for field in value.EnumerateObject() do
                     if field.Name <> "text" && field.Name <> "references" then
@@ -48,25 +48,30 @@ module internal DelegateTool =
                     JsonValue.optionalString value "text"
                     |> Option.defaultValue ""
                     |> Content.text limits
-                    |> Failures.require
+                    |> Result.defaultWith invalidOp
 
                 let references =
                     JsonValue.field value "references"
                     |> Option.map JsonValue.items
                     |> Option.defaultValue []
                     |> List.map (fun item ->
-                        let digest = JsonValue.asString item |> ContentDigest.tryParse |> Failures.require
+                        let digest =
+                            JsonValue.asString item
+                            |> ContentDigest.tryParse
+                            |> Result.mapError _.Message
+                            |> Result.defaultWith invalidOp
 
-                        if not (store.CanReadContent(session, digest) |> Failures.require) then
+                        if not (store.CanReadContent(session, digest) |> Result.defaultWith invalidOp) then
                             invalidOp "The parent cannot read this content reference."
 
                         store.ContentReference digest
-                        |> Failures.require
+                        |> Result.defaultWith invalidOp
                         |> Option.defaultWith (fun () -> invalidOp "Content reference is unavailable.")
                         |> ContentPart.Reference)
 
                 AgentContent.tryCreate limits (AgentContent.parts text @ references)
-                |> Failures.require
+                |> Result.mapError _.Message
+                |> Result.defaultWith invalidOp
             | _ -> invalidOp "inputs must be text or an object containing text and references."
 
 
@@ -95,7 +100,7 @@ module internal DelegateTool =
                     try
                         let arguments =
                             ToolContracts.parseOperation "delegate" operations call.arguments
-                            |> Failures.require
+                            |> Result.defaultWith invalidOp
 
                         let text name = JsonValue.stringField arguments name
 
@@ -109,12 +114,18 @@ module internal DelegateTool =
                         let operation = text "operation"
 
                         let target () =
-                            text "target" |> SessionId.tryParse |> Failures.require
+                            text "target"
+                            |> SessionId.tryParse
+                            |> Result.mapError _.Message
+                            |> Result.defaultWith invalidOp
 
                         let! waitResult =
                             if operation = "wait" then
                                 let target =
-                                    optional "target" |> Option.map (SessionId.tryParse >> Failures.require)
+                                    optional "target"
+                                    |> Option.map (
+                                        SessionId.tryParse >> Result.mapError _.Message >> Result.defaultWith invalidOp
+                                    )
 
                                 let timeout =
                                     JsonValue.field arguments "timeout_ms"
@@ -129,10 +140,11 @@ module internal DelegateTool =
                             match operation with
                             | "start" ->
                                 let child =
-                                    match store.StartedChild context.callId |> Failures.require with
+                                    match store.StartedChild context.callId |> Result.defaultWith invalidOp with
                                     | Some child -> child
                                     | None ->
-                                        let parent = store.Session context.session |> Failures.require |> Option.get
+                                        let parent =
+                                            store.Session context.session |> Result.defaultWith invalidOp |> Option.get
 
                                         let preset =
                                             optional "preset"
@@ -171,13 +183,15 @@ module internal DelegateTool =
                                         let inputs =
                                             JsonValue.field arguments "inputs"
                                             |> Option.map (inputs parent.id)
-                                            |> Option.defaultWith (fun () -> Content.text limits "" |> Failures.require)
+                                            |> Option.defaultWith (fun () ->
+                                                Content.text limits "" |> Result.defaultWith invalidOp)
 
                                         let brief =
                                             { definition =
                                                 { objective =
                                                     ExactText.tryCreate limits.maxInlineUtf8Bytes (text "objective")
-                                                    |> Failures.require }
+                                                    |> Result.mapError _.Message
+                                                    |> Result.defaultWith invalidOp }
                                               inputs = inputs
                                               binding = binding
                                               goal =
@@ -185,7 +199,7 @@ module internal DelegateTool =
                                                 |> Option.map (fun value -> value.GetBoolean())
                                                 |> Option.defaultValue false }
 
-                                        store.StartChild(limits, context.callId, brief) |> Failures.require
+                                        store.StartChild(limits, context.callId, brief) |> Result.defaultWith invalidOp
 
 
                                 JsonSerializer.Serialize
@@ -219,7 +233,8 @@ module internal DelegateTool =
                                                     { objective =
                                                         JsonValue.stringField value "objective"
                                                         |> ExactText.tryCreate limits.maxInlineUtf8Bytes
-                                                        |> Failures.require }
+                                                        |> Result.mapError _.Message
+                                                        |> Result.defaultWith invalidOp }
                                             | "clear" -> ChildGoalAction.Clear
                                             | "reactivate" -> ChildGoalAction.Reactivate
                                             | _ -> invalidOp "Unknown Goal change action."
@@ -232,11 +247,11 @@ module internal DelegateTool =
                                         limits,
                                         context.callId,
                                         target (),
-                                        Content.text limits (text "message") |> Failures.require,
+                                        Content.text limits (text "message") |> Result.defaultWith invalidOp,
                                         (operation = "followup"),
                                         change
                                     )
-                                    |> Failures.require
+                                    |> Result.defaultWith invalidOp
 
                                 JsonSerializer.Serialize
                                     {| status = "accepted"
@@ -244,9 +259,10 @@ module internal DelegateTool =
                                        message = EntryId.toText receipt.entry |}
                             | "status" ->
                                 store.DelegateStatus(context.callId, target ())
-                                |> Failures.require
+                                |> Result.defaultWith invalidOp
                                 |> JsonSerializer.Serialize
-                            | "wait" -> JsonSerializer.Serialize {| status = waitResult |> Failures.require |}
+                            | "wait" ->
+                                JsonSerializer.Serialize {| status = waitResult |> Result.defaultWith invalidOp |}
                             | _ ->
                                 let child = target ()
 
@@ -259,7 +275,7 @@ module internal DelegateTool =
                                     Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
                                     sourceCall = context.callId
                                 )
-                                |> Failures.require
+                                |> Result.defaultWith invalidOp
                                 |> ignore
 
                                 JsonSerializer.Serialize

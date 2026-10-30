@@ -1,5 +1,6 @@
 module Galatea.App.ClientFeedbackTests
 
+open System.Text.Json
 open Expecto
 open Galatea.App.TestPaths
 open Galatea.Protocol
@@ -40,7 +41,10 @@ let private captured id token state =
     let payload =
         match state.pending[id].request with
         | Request.Workspace(_, { action = WorkspaceAction.CaptureText(text, source) }) ->
-            WorkspaceResponseFixtures.captureText token text (CaptureSource.toJson source)
+            WorkspaceResponseFixtures.captureText
+                token
+                text
+                (CaptureSource.toJson source |> JsonSerializer.SerializeToElement)
         | Request.Workspace(_, { action = WorkspaceAction.CaptureFile(path, _, _, _) }) ->
             let path = System.IO.Path.GetFullPath(path, (absolutePath "/project"))
             WorkspaceResponseFixtures.captureFile token path "content"

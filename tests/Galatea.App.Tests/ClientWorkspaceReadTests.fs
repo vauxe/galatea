@@ -121,7 +121,75 @@ let tests =
         "workspace response contract"
         [ testList
               "unit"
-              [ testCase "disconnect retires visible and covered reader requests while preserving loaded content"
+              [ testCase "workspace text retains its reply identity through reading and selection"
+                <| fun () ->
+                    let page =
+                        { path = absolutePath "/project/a.fs"
+                          version = "v1"
+                          text = Some "abc"
+                          rangeStart = 0L
+                          rangeEnd = 3L
+                          totalBytes = 3L
+                          mediaType = Some "text/plain"
+                          comparison = None
+                          lineStart = None }
+
+                    let repository = absolutePath "/project"
+
+                    for reply in
+                        [ WorkspaceReply.Preview page
+                          WorkspaceReply.GitDiff(
+                              repository,
+                              { page with
+                                  comparison = Some DiffComparison.IndexToWorkingTree }
+                          ) ] do
+                        let data = ClientPanelData.Workspace reply
+
+                        Expect.equal
+                            (ClientPanelData.workspace data)
+                            (Some reply)
+                            "repository and operation survive storage"
+
+                        Expect.equal
+                            (ClientPanelData.workspaceText data)
+                            (WorkspaceReply.text reply)
+                            "reader uses the original payload"
+
+                        let reader =
+                            { kind = PanelKind.Files
+                              path = page.path
+                              request = None
+                              notice = None
+                              data = Some data }
+
+                        let entry = TerminalPanelState.sourceEntry reader |> Option.get
+                        Expect.equal entry.text "abc" "both reply kinds populate selectable text"
+                testCase "typed workspace validation refuses wrong operations and missing sources"
+                <| fun () ->
+                    let id, loading =
+                        request
+                            WorkspaceOperation.Preview
+                            [ "path", json "a.fs" ]
+                            (ClientState.create (absolutePath "/project") "draft")
+
+                    let reply = WorkspaceReply.Mkdir(absolutePath "/project/a.fs", false)
+
+                    let expectProblem state expected =
+                        match
+                            ClientWorkspaceReads.prepare (ClientEvent.Received(Notification.Workspace(id, reply))) state
+                        with
+                        | ClientEvent.Received(Notification.Problem problem) ->
+                            Expect.equal problem.id (Some id) "refusal retains request identity"
+                            Expect.equal problem.text expected "refusal is explicit"
+                        | other -> failtestf "Expected a refusal, got %A" other
+
+                    expectProblem loading "Workspace response has no matching operation."
+
+                    expectProblem
+                        { loading with
+                            conversations = Map.empty }
+                        "Workspace response has no matching source."
+                testCase "disconnect retires visible and covered reader requests while preserving loaded content"
                 <| fun () ->
                     let loaded = first ()
                     let oldId, loading = continuation loaded
@@ -467,7 +535,12 @@ let tests =
                 <| fun () ->
                     let loaded = first ()
                     let page = (loadedText loaded).Value
-                    let source = ItemCaptureSource.fromWorkspace page |> CaptureSource.toJson
+
+                    let source =
+                        ItemCaptureSource.fromWorkspace page
+                        |> CaptureSource.toJson
+                        |> JsonSerializer.SerializeToElement
+
                     Expect.equal (ClientJson.text "kind" source) "diff" "diff source"
                     Expect.equal (ClientJson.text "version" source) "v1" "displayed version"
 
@@ -486,6 +559,7 @@ let tests =
                     let selected =
                         ItemCaptureSource.fromContext page.path (Some page) true None
                         |> CaptureSource.toJson
+                        |> JsonSerializer.SerializeToElement
 
                     Expect.isNone
                         (ClientJson.field "range_start" selected)
@@ -496,6 +570,7 @@ let tests =
                     let context =
                         ItemCaptureSource.fromContext page.path (Some page) false None
                         |> CaptureSource.toJson
+                        |> JsonSerializer.SerializeToElement
 
                     Expect.equal
                         (context.GetRawText())

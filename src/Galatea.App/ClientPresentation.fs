@@ -5,6 +5,7 @@ open System.Text.Json
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.Protocol
+open ResultWorkflow
 
 module ClientPresentation =
     let notice (input: Input) =
@@ -307,93 +308,95 @@ module ClientPresentation =
 
     /// Read source text across inline and retained parts without materializing the whole reply.
     let recordText readReference (item: HistoryItem) field (offset: int64) maximum =
-        if offset < 0L || maximum < 1 || maximum > 16_384 then
-            invalidOp "Record text bounds are invalid."
+        result {
+            do! check (offset >= 0L && maximum >= 1 && maximum <= 16_384) "Record text bounds are invalid."
 
-        let inlinePart text =
-            { kind = ContentPartKind.Text
-              text = Some text
-              digest = None
-              media_type = None
-              byte_length = None
-              preview = None }
+            let inlinePart text =
+                { kind = ContentPartKind.Text
+                  text = Some text
+                  digest = None
+                  media_type = None
+                  byte_length = None
+                  preview = None }
 
-        let required value =
-            value
-            |> Option.defaultWith (fun () -> invalidOp "This field has no retained text.")
+            let required value =
+                value |> ofOption "This field has no retained text."
 
-        let parts =
-            match field with
-            | RecordField.Text when not item.parts.IsEmpty -> item.parts
-            | RecordField.Text -> [ inlinePart (required item.text) ]
-            | RecordField.Arguments -> [ inlinePart (required item.arguments) ]
-            | RecordField.Part index when index >= 0 -> [ item.parts |> List.tryItem index |> required ]
-            | RecordField.Part _ -> invalidOp "Part index is invalid."
+            let! parts =
+                match field with
+                | RecordField.Text when not item.parts.IsEmpty -> Ok item.parts
+                | RecordField.Text -> required item.text |> Result.map (inlinePart >> List.singleton)
+                | RecordField.Arguments -> required item.arguments |> Result.map (inlinePart >> List.singleton)
+                | RecordField.Part index when index >= 0 ->
+                    item.parts |> List.tryItem index |> required |> Result.map List.singleton
+                | RecordField.Part _ -> Error "Part index is invalid."
 
-        let segments =
-            parts
-            |> List.map (fun part ->
-                match part.kind, part.text, part.byte_length with
-                | ContentPartKind.Text, Some text, _ ->
-                    let bytes = Utf8.encode text
-                    int64 bytes.Length, fun start count -> bytes[int start .. int start + count - 1]
-                | ContentPartKind.Reference, _, Some length ->
-                    length, fun start count -> readReference part start count
-                | _ -> invalidOp "This field contains non-text media; open its content separately.")
+            let! segments =
+                parts
+                |> traverse (fun part ->
+                    match part.kind, part.text, part.byte_length with
+                    | ContentPartKind.Text, Some text, _ ->
+                        let bytes = Utf8.encode text
+                        Ok(int64 bytes.Length, fun start count -> Ok bytes[int start .. int start + count - 1])
+                    | ContentPartKind.Reference, _, Some length ->
+                        Ok(length, fun start count -> readReference part start count)
+                    | _ -> Error "This field contains non-text media; open its content separately.")
 
-        let total = segments |> List.sumBy fst
+            let total = segments |> List.sumBy fst
 
-        if offset > total then
-            invalidOp "Record text offset exceeds its length."
+            do! check (offset <= total) "Record text offset exceeds its length."
 
-        let count = int (min (total - offset) (int64 (max 4 maximum)))
-        let bytes = ResizeArray<byte>(count)
-        let mutable position = 0L
+            let count = int (min (total - offset) (int64 (max 4 maximum)))
+            let bytes = ResizeArray<byte>(count)
+            let mutable position = 0L
 
-        for length, read in segments do
-            let start = max 0L (offset - position)
-            let available = max 0L (length - start)
-            let take = int (min available (int64 (count - bytes.Count)))
+            for length, read in segments do
+                let start = max 0L (offset - position)
+                let available = max 0L (length - start)
+                let take = int (min available (int64 (count - bytes.Count)))
 
-            if take > 0 then
-                bytes.AddRange(read start take)
+                if take > 0 then
+                    let! part = read start take
+                    bytes.AddRange part
 
-            position <- position + length
+                position <- position + length
 
-        let bytes = bytes.ToArray()
+            let bytes = bytes.ToArray()
 
-        if bytes.Length <> count then
-            invalidOp "Retained text is incomplete."
+            do! check (bytes.Length = count) "Retained text is incomplete."
 
-        let firstWidth =
-            if bytes.Length = 0 || bytes[0] < 0x80uy then 1
-            elif bytes[0] &&& 0xE0uy = 0xC0uy then 2
-            elif bytes[0] &&& 0xF0uy = 0xE0uy then 3
-            else 4
+            let firstWidth =
+                if bytes.Length = 0 || bytes[0] < 0x80uy then 1
+                elif bytes[0] &&& 0xE0uy = 0xC0uy then 2
+                elif bytes[0] &&& 0xF0uy = 0xE0uy then 3
+                else 4
 
-        let mutable ending = min bytes.Length (max maximum firstWidth)
-        let limit = ending
-        let mutable text = None
+            let mutable ending = min bytes.Length (max maximum firstWidth)
+            let limit = ending
+            let mutable text = None
 
-        while text.IsNone && ending >= max 0 (limit - 3) do
-            try
-                text <- Some(Utf8.decode bytes[0 .. ending - 1])
-            with :? Text.DecoderFallbackException ->
-                ending <- ending - 1
+            while text.IsNone && ending >= max 0 (limit - 3) do
+                try
+                    text <- Some(Utf8.decode bytes[0 .. ending - 1])
+                with :? Text.DecoderFallbackException ->
+                    ending <- ending - 1
 
-        if text.IsNone || (ending = 0 && count > 0) then
-            invalidOp "Retained text is not valid UTF-8 at this offset."
+            do! check (text.IsSome && (ending <> 0 || count = 0)) "Retained text is not valid UTF-8 at this offset."
 
-        if ending <> limit && limit = count && offset + int64 count = total then
-            invalidOp "Retained text ends in incomplete UTF-8."
+            do!
+                check
+                    (ending = limit || limit <> count || offset + int64 count <> total)
+                    "Retained text ends in incomplete UTF-8."
 
-        { RecordTextSlice.entry = item.id
-          field = field
-          range_start = offset
-          range_end = offset + int64 ending
-          total_bytes = total
-          complete = offset + int64 ending = total
-          text = text.Value }
+            return
+                { RecordTextSlice.entry = item.id
+                  field = field
+                  range_start = offset
+                  range_end = offset + int64 ending
+                  total_bytes = total
+                  complete = offset + int64 ending = total
+                  text = text.Value }
+        }
 
     let call limits (call: Call) (observation: CallObservation option) state =
         let preview body =

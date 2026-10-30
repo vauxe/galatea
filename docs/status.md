@@ -7,14 +7,15 @@ Update this page when a gap or qualification boundary changes.
 
 ## Design transition
 
-The store schema uses format version 2. The host protocol uses version 1.
+The store uses format 3. The host protocol uses version 1.
 Clients reject missing or incompatible host versions.
-Stores require the exact current schema, including invocation resources and `calls.consumes_slot`.
-Format 2 stores structured provider errors and execution evidence. Format 1 stores are incompatible.
+Stores require the exact current schema and store format version.
+Format 3 validates domain values during decoding and stores completion time with its outcome.
+Store formats 1 and 2 are incompatible.
 No automatic migration or importer exists; incompatible stores are rejected without modification.
 
 Stores containing the removed `tool_selections` table are incompatible.
-Stored domain-record changes can also require a new store.
+Incompatible SQL, domain-record, or codec changes require a new store format version and store.
 Retain the matching build for old history, or select a fresh data directory.
 
 `operation_timeout_ms` replaces `attempt_timeout_ms`.
@@ -35,6 +36,9 @@ See [layout and configuration](layout-and-config.md) for supported settings and 
 - Backups preserve saved evidence, not workspace contents or external process state.
   Active local writers can prevent a consistent backup; restore grants no authority over copied process handles.
 - Goal completion records model judgment. Checks and reviews do not lock shared files or certify their future state.
+- Content collection waits for active preparation and unsettled work to finish.
+  The optional content capacity limit refuses new bytes while protected objects occupy that capacity.
+  It does not bound database metadata, notes, or unavailable files awaiting deletion.
 
 The provider name `openai-chatgpt-lite` and capability `legacy_chat` are rejected.
 Use `openai-chatgpt` for subscription access. Chat Completions endpoints must accept developer instructions and `max_completion_tokens`.

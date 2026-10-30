@@ -77,6 +77,21 @@ module internal HttpInput =
                       text = detail })
                 cancellation
 
+        let fail (handlers: ClientHandlers) failure =
+            fatal.TrySetResult failure |> ignore
+            handlers.failed failure
+            shutdown.Cancel()
+
+        // Handler failures are host faults, even when their type also describes transport I/O.
+        let invoke handlers (cancellation: CancellationToken) action =
+            try
+                Some(action ())
+            with
+            | :? OperationCanceledException when cancellation.IsCancellationRequested -> None
+            | failure ->
+                fail handlers failure
+                None
+
         let handle (handlers: ClientHandlers) (context: HttpListenerContext) cancellation id isEvent =
             task {
                 use timeout =
@@ -125,7 +140,13 @@ module internal HttpInput =
                                     | Error error -> do! write context 400 (Notification.Problem error) timeout.Token
                                     | Ok request ->
                                         timeout.Token.ThrowIfCancellationRequested()
-                                        do! write context 200 (handlers.request request timeout.Token) timeout.Token
+
+                                        match
+                                            invoke handlers timeout.Token (fun () ->
+                                                handlers.request request timeout.Token)
+                                        with
+                                        | Some response -> do! write context 200 response timeout.Token
+                                        | None -> ()
                             | "GET", "/events" ->
                                 context.Response.ContentType <- "application/x-ndjson; charset=utf-8"
                                 context.Response.SendChunked <- true
@@ -143,7 +164,9 @@ module internal HttpInput =
 
                                 lock publicationGate (fun () ->
                                     clients[id] <- writer
-                                    handlers.snapshots () |> List.iter (NotificationLine.encode >> writer.Send)
+
+                                    invoke handlers timeout.Token handlers.snapshots
+                                    |> Option.iter (List.iter (NotificationLine.encode >> writer.Send))
                                     // Flush headers even when the initial Session set is empty.
                                     writer.Heartbeat())
 
@@ -162,14 +185,11 @@ module internal HttpInput =
                         do! problem context 413 "Request exceeds input limit." CancellationToken.None
                     | :? DecoderFallbackException ->
                         do! problem context 400 "Request must be UTF-8." CancellationToken.None
-                    | :? OperationCanceledException
+                    | :? OperationCanceledException when timeout.IsCancellationRequested -> ()
                     | :? HttpListenerException
                     | :? IOException
                     | :? ObjectDisposedException -> ()
-                    | failure ->
-                        fatal.TrySetResult failure |> ignore
-                        handlers.failed failure
-                        shutdown.Cancel()
+                    | failure -> fail handlers failure
                 finally
                     lock publicationGate (fun () -> clients.TryRemove id |> ignore)
 

@@ -73,8 +73,8 @@ module Content =
     let text limits value =
         ExactText.tryCreate limits.maxInlineUtf8Bytes value
         |> Result.bind (fun text -> Ok(ContentPart.Text text))
-        |> Result.mapError (sprintf "%A")
-        |> Result.bind (fun part -> AgentContent.tryCreate limits [ part ] |> Result.mapError (sprintf "%A"))
+        |> Result.mapError _.Message
+        |> Result.bind (fun part -> AgentContent.tryCreate limits [ part ] |> Result.mapError _.Message)
 
     // Adapter results are bounded after execution, without changing the outcome.
     let result parts =
@@ -84,10 +84,12 @@ module Content =
               maxReferencedBytes = Int64.MaxValue
               maxPreviewUtf8Bytes = Int64.MaxValue }
             parts
+        |> Result.mapError _.Message
         |> Database.require
 
     let resultText value =
         ExactText.tryCreate Int64.MaxValue value
+        |> Result.mapError _.Message
         |> Database.require
         |> ContentPart.Text
         |> List.singleton
@@ -1113,11 +1115,10 @@ type Execution
                 physical.TryRemove pair.Key |> ignore
                 observeLateFailure call work
 
-        match historyBytes with
-        | Some maximum when settings.clock () >= retentionAt ->
-            // Client captures can be retained before admission. Online maintenance
-            // only prunes ledger payloads; startup/shutdown own content collection.
-            let report = store.CleanHistory(maximum, 128, cleanContent = false) |> require
+        if settings.clock () >= retentionAt then
+            let report =
+                store.CleanHistory(defaultArg historyBytes Int64.MaxValue, 128) |> require
+
             let stalled = not report.budgetMet && report.removedRecords = 0
 
             let previous = Volatile.Read(&historyLimit)
@@ -1133,8 +1134,8 @@ type Execution
                 notify (RuntimeEvent.HistoryLimit current)
 
             let (Instant now) = settings.clock ()
-            retentionAt <- Instant(now + (if report.budgetMet || stalled then 60_000L else 0L))
-        | _ -> ()
+            let more = report.removedContent >= 128 || (not report.budgetMet && not stalled)
+            retentionAt <- Instant(now + (if more then 0L else 60_000L))
 
     member private _.StepSession(sessionId, cancellation: CancellationToken) =
         cancellation.ThrowIfCancellationRequested()
@@ -1236,11 +1237,10 @@ type Execution
                         let (Instant now) = settings.clock ()
 
                         let delay =
-                            (if historyBytes.IsSome then Some retentionAt else None)
-                            |> Option.map (fun (Instant due) -> int (min (int64 Int32.MaxValue) (max 0L (due - now))))
-                            |> Option.defaultValue Timeout.Infinite
+                            let (Instant due) = retentionAt
+                            int (min (int64 Int32.MaxValue) (max 0L (due - now)))
 
-                        if delay = 0 && historyBytes.IsSome then
+                        if delay = 0 then
                             do! Task.Yield()
 
                         let! _ = pulse.WaitAsync(delay, cancellation)

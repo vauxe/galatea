@@ -3,12 +3,15 @@ namespace Galatea.Runtime
 open Microsoft.Data.Sqlite
 
 module internal Schema =
+    // Increment for incompatible SQL, stored-record, or converter changes.
+    let formatVersion = 3
+
     let statements =
-        [ """
+        [ $"""
           CREATE TABLE metadata (
               id INTEGER PRIMARY KEY CHECK (id = 1),
               next_position INTEGER NOT NULL CHECK (next_position > 0),
-              format_version INTEGER NOT NULL DEFAULT 2 CHECK (format_version = 2)
+              format_version INTEGER NOT NULL DEFAULT %d{formatVersion} CHECK (format_version = %d{formatVersion})
           ) STRICT;
           """
           """
@@ -186,7 +189,13 @@ module internal Schema =
         expected.Open()
         create expected
 
-        if catalog connection = catalog expected then
-            Ok()
-        else
+        if catalog connection <> catalog expected then
             Error "Store schema does not match this runtime. No data was migrated or reset."
+        else
+            use command = connection.CreateCommand()
+            command.CommandText <- "SELECT format_version FROM metadata WHERE id = 1;"
+
+            if command.ExecuteScalar() = box (int64 formatVersion) then
+                Ok()
+            else
+                Error "Store format does not match this runtime. No data was migrated or reset."

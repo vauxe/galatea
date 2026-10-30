@@ -130,6 +130,22 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
     member _.Bounds(key: string) =
         app |> Option.bind (fun ui -> ui.Bounds key)
 
+    /// Screen bytes can arrive before the UI commits the corresponding hit-test layout.
+    member this.WaitForBounds(key: string, cancellation: CancellationToken) =
+        task {
+            let deadline = DateTime.UtcNow.AddSeconds 5.
+            let mutable bounds = this.Bounds key
+
+            while bounds.IsNone do
+                if DateTime.UtcNow >= deadline then
+                    failtestf "Expected control %s. Screen:\n%s" key this.Screen
+
+                do! Task.Delay(20, cancellation)
+                bounds <- this.Bounds key
+
+            return bounds.Value
+        }
+
     member this.FocusBounds =
         this.FocusedNode
         |> Option.map (fun node -> sprintf "%s %A" node.MetricName node.Bounds)

@@ -28,7 +28,8 @@ module internal FileTools =
 
     let limits =
         LocalFileLimits.tryCreate 4096L 262_144L 10_000 16_777_216L 2048 128 512L 32 128 4_194_304L
-        |> Failures.require
+        |> Result.mapError _.Message
+        |> Result.defaultWith invalidOp
 
     /// The authority that owns a path for a Session: the configured root, notes when
     /// included, or the longest of the Session's own existing scopes.
@@ -124,11 +125,11 @@ module internal FileTools =
 
     let private args call =
         MachineJson.parseObject "tool arguments" (ExactText.value call.arguments)
-        |> Failures.require
+        |> Result.defaultWith invalidOp
 
     let create contentLimits (store: Store) (access: FileAuthority) =
         let body text =
-            Content.text contentLimits text |> Failures.require
+            Content.text contentLimits text |> Result.defaultWith invalidOp
 
         let problem text = Problem.create (body text)
         let json value = body (JsonSerializer.Serialize value)
@@ -143,7 +144,7 @@ module internal FileTools =
 
             let current =
                 store.Session context.session
-                |> Failures.require
+                |> Result.defaultWith invalidOp
                 |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
 
             let authority =
@@ -159,7 +160,8 @@ module internal FileTools =
                     authority
                     (LocalAuthority.root authority)
                     requested
-                |> Failures.require
+                |> Result.mapError _.Message
+                |> Result.defaultWith invalidOp
 
             let scopes (binding: SessionBinding) =
                 if writing then binding.writeScope else binding.readScope
@@ -172,11 +174,10 @@ module internal FileTools =
 
             authority, path
 
-        let nextRead (source: JsonElement) (offset: int64) (count: int64) =
-            let next = (JsonNode.Parse(source.GetRawText()) |> nonNull).AsObject()
-            next["offset"] <- JsonValue.Create offset
-            next["max_bytes"] <- JsonValue.Create count
-            next
+        let nextRead (source: JsonObject) (offset: int64) (count: int64) =
+            source["offset"] <- JsonValue.Create offset
+            source["max_bytes"] <- JsonValue.Create count
+            source
 
         let observed source count rangeStart fileLength mediaType (bytes: byte[]) =
             let digest = ContentDigest.compute bytes
@@ -231,7 +232,8 @@ module internal FileTools =
                     ContentPart.Reference reference
 
             AgentContent.tryCreate contentLimits (AgentContent.parts metadata @ [ part ])
-            |> Failures.require
+            |> Result.mapError _.Message
+            |> Result.defaultWith invalidOp
             |> Some
             |> ToolOutput.Content
             |> CallOutcome.Returned
@@ -261,7 +263,7 @@ module internal FileTools =
         let openTool =
             adapter
                 "open"
-                "Read a byte range of an authorized file, retained content digest, or current Session entry_id. Entry reads without part return bounded part metadata. A digest identifies only the returned range; read the whole file before using its digest in apply_patch. Use next_read to continue the original source; large text includes a preview and a retained content digest."
+                "Read a byte range of an authorized file, retained content digest, or current Session entry_id. For a content sha256 reference, pass its digest with offset 0 and max_bytes 4096. Entry reads without part return bounded part metadata. A digest identifies only the returned range; read the whole file before using its digest in apply_patch. Use next_read to continue the original source; large text includes a preview and a retained content digest."
                 """{"type":"object","properties":{"path":{"type":"string"},"digest":{"type":"string"},"entry_id":{"type":"string"},"part":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":262144}},"additionalProperties":false}"""
                 (fun context root _ _ ->
                     fields [ "path"; "digest"; "entry_id"; "part"; "offset"; "max_bytes" ] root
@@ -291,39 +293,54 @@ module internal FileTools =
                                 { path = path
                                   offset = offset
                                   maximumBytes = Some(int count) }
-                            |> Failures.require
+                            |> Result.mapError _.Message
+                            |> Result.defaultWith invalidOp
 
                         observed
-                            (JsonSerializer.SerializeToElement({| path = path |}))
+                            (JsonSerializer.SerializeToNode {| path = path |} |> nonNull |> _.AsObject())
                             count
                             offset
                             (LocalOpen.fileByteLength value)
                             (LocalOpen.mediaType value)
                             (LocalOpen.bytes value)
                     | None, Some digest, None ->
-                        let parsedDigest = ContentDigest.tryParse digest |> Failures.require
+                        let parsedDigest =
+                            ContentDigest.tryParse digest
+                            |> Result.mapError _.Message
+                            |> Result.defaultWith invalidOp
 
-                        if not (store.CanReadContent(context.session, parsedDigest) |> Failures.require) then
+                        if
+                            not (
+                                store.CanReadContent(context.session, parsedDigest)
+                                |> Result.defaultWith invalidOp
+                            )
+                        then
                             invalidOp "Content is not part of this Session's retained evidence."
 
                         let reference =
-                            store.ContentReference(ContentDigest.tryParse digest |> Failures.require)
-                            |> Failures.require
+                            store.ContentReference(
+                                ContentDigest.tryParse digest
+                                |> Result.mapError _.Message
+                                |> Result.defaultWith invalidOp
+                            )
+                            |> Result.defaultWith invalidOp
                             |> Option.defaultWith (fun () -> invalidOp "Content is unavailable.")
 
                         let bytes =
                             store.ReadContent(reference, offset, int count, LocalFileLimits.maximumOpenBytes limits)
-                            |> Failures.require
+                            |> Result.defaultWith invalidOp
 
                         observed
-                            (JsonSerializer.SerializeToElement({| digest = digest |}))
+                            (JsonSerializer.SerializeToNode {| digest = digest |} |> nonNull |> _.AsObject())
                             count
                             offset
                             (ExactContentRef.byteLength reference)
                             (ExactContentRef.mediaType reference)
                             bytes
                     | None, None, Some identity ->
-                        let parts = store.RetainedEntryParts(context.session, identity) |> Failures.require
+                        let parts =
+                            store.RetainedEntryParts(context.session, identity)
+                            |> Result.defaultWith invalidOp
 
                         let length =
                             function
@@ -375,7 +392,7 @@ module internal FileTools =
                                     if
                                         not (
                                             store.CanReadContent(context.session, ExactContentRef.digest reference)
-                                            |> Failures.require
+                                            |> Result.defaultWith invalidOp
                                         )
                                     then
                                         invalidOp "Retained part is unavailable to this Session."
@@ -386,12 +403,14 @@ module internal FileTools =
                                         int count,
                                         LocalFileLimits.maximumOpenBytes limits
                                     )
-                                    |> Failures.require,
+                                    |> Result.defaultWith invalidOp,
                                     ExactContentRef.mediaType reference
 
                             let result =
                                 observed
-                                    (JsonSerializer.SerializeToElement({| entry_id = identity; part = part |}))
+                                    (JsonSerializer.SerializeToNode {| entry_id = identity; part = part |}
+                                     |> nonNull
+                                     |> _.AsObject())
                                     count
                                     offset
                                     total
@@ -413,7 +432,8 @@ module internal FileTools =
                                     AgentContent.tryCreate
                                         contentLimits
                                         (AgentContent.parts source @ AgentContent.parts body)
-                                    |> Failures.require)
+                                    |> Result.mapError _.Message
+                                    |> Result.defaultWith invalidOp)
                                 |> ToolOutput.Content)
                     | _ -> invalidOp "Specify exactly one of path, digest, or entry_id.")
 
@@ -446,7 +466,8 @@ module internal FileTools =
                               continuation = text "continuation" root
                               pageSize = int pageSize }
                             cancellation
-                        |> Failures.require
+                        |> Result.mapError _.Message
+                        |> Result.defaultWith invalidOp
 
                     returned
                         {| hits =
@@ -514,7 +535,8 @@ module internal FileTools =
                                         path,
                                         required "expected_digest" value
                                         |> ContentDigest.tryParse
-                                        |> Failures.require
+                                        |> Result.mapError _.Message
+                                        |> Result.defaultWith invalidOp
                                     )
                                 | _ ->
                                     bound context false requested |> ignore
@@ -541,7 +563,8 @@ module internal FileTools =
                                         path,
                                         required "expected_digest" value
                                         |> ContentDigest.tryParse
-                                        |> Failures.require,
+                                        |> Result.mapError _.Message
+                                        |> Result.defaultWith invalidOp,
                                         [ { offset = int64 (Utf8.byteCount (source.Substring(0, index)))
                                             oldText = oldText
                                             newText = required "new_text" value } ]
@@ -575,7 +598,7 @@ module internal FileTools =
                         with
                         | LocalPatchOutcome.Applied value ->
                             CallOutcome.Returned(ToolOutput.Content(Some(report value)))
-                        | LocalPatchOutcome.Refused error -> CallOutcome.Refused(problem (Failures.describe error))
+                        | LocalPatchOutcome.Refused error -> CallOutcome.Refused(problem (error.Message))
                         | LocalPatchOutcome.Indeterminate value ->
                             CallOutcome.Indeterminate(Problem.create (report value))))
 

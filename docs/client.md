@@ -350,6 +350,12 @@ Bound event queues, content previews, query pages, and pending input.
 Backpressure must preserve responsive cancellation and shutdown.
 Storage failures stop new execution; they cannot be downgraded into successful tool observations.
 
+Request validation propagates expected failures as `Result` values. The protocol boundary converts these errors into correlated problems.
+A refusal stops later request operations and releases acquired resources.
+File, process, and input adapters classify their expected failures where those operations occur.
+Unexpected handler exceptions reach the host failure handler, including exceptions whose types also describe input or transport errors.
+Request cancellation retains its cancellation semantics.
+
 ## History and workspace
 
 The `history` operation requires `session_id` and an explicit `view`.
@@ -401,7 +407,12 @@ Reject stale or malformed results without destroying accepted content or drafts.
 Reading multiple files or pages is not an atomic workspace snapshot.
 
 Capturing a file for a message stores observed bytes and source metadata within content limits.
+The host retains content and issues its target-bound token before constructing a capture reply.
+If token issuance fails, the request returns a problem instead of a capture reply.
 Capture and message admission recheck the necessary access and bounds.
+A binding change during message preparation rejects admission; clients retain the draft for explicit resubmission.
+Binding changes validate external paths before the commit transaction and reject concurrent binding changes.
+Committed request redelivery returns its saved receipt without repeating preparation.
 Browsing, viewing, or copying alone never sends model input or grants authority.
 App adapters validate serialized requests and responses.
 Terminal interaction uses typed operation values through either adapter.

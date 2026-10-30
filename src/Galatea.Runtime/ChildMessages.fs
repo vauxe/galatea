@@ -108,6 +108,7 @@ module internal ChildMessages =
 
         let id =
             EntryId.derive [ "child-message"; CallId.toText source; identity ]
+            |> Result.mapError _.Message
             |> Database.require
 
         if not (capacity transaction assignment.parent) then

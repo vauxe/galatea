@@ -471,7 +471,7 @@ let tests =
                         "a storage fault must escape request handling"
 
                     let result =
-                        ClientHandlers.respond (fun _ _ -> invalidOp "invalid request") request CancellationToken.None
+                        ClientHandlers.respond (fun _ _ -> Error "invalid request") request CancellationToken.None
 
                     Expect.equal
                         result
@@ -480,6 +480,27 @@ let tests =
                               session = None
                               text = "invalid request" })
                         "ordinary refusals keep their request identity"
+
+                    for failure in
+                        ([ InvalidOperationException "broken invariant"
+                           NullReferenceException "bug"
+                           ArgumentException "internal argument bug"
+                           JsonException "internal JSON bug"
+                           IOException "unexpected internal I/O"
+                           OperationCanceledException() ]
+                        : exn list) do
+                        let observed =
+                            try
+                                ClientHandlers.respond (fun _ _ -> raise failure) request CancellationToken.None
+                                |> ignore
+
+                                None
+                            with error ->
+                                Some error
+
+                        Expect.isTrue
+                            (observed |> Option.exists (fun error -> obj.ReferenceEquals(error, failure)))
+                            "unexpected failures and cancellation retain their identity"
 
                 testCase "client admission does not convert a store failure into rejection"
                 <| fun () ->
@@ -836,9 +857,11 @@ let tests =
                           position = 7L
 
                           startedAt = Some(Instant 0L)
-                          completedAt = Some(Instant 1L)
                           request = None
-                          outcome = None
+                          completion =
+                            Some
+                                { at = Instant 1L
+                                  outcome = CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content None)) }
                           usage = ModelUsage.unknown }
 
                     let texts = [ for index in 0..11 -> string index + String.replicate 60000 "\"" ]
@@ -909,9 +932,12 @@ let tests =
                           position = 2L
 
                           startedAt = Some(Instant 0L)
-                          completedAt = Some(Instant 1L)
                           request = None
-                          outcome = Some(CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content(Some content))))
+                          completion =
+                            Some
+                                { at = Instant 1L
+                                  outcome =
+                                    CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content(Some content))) }
                           usage = ModelUsage.unknown }
 
                     let record =
@@ -971,6 +997,91 @@ let tests =
                         match Protocol.decode 4096 invalid with
                         | Error error -> Expect.equal error.id (Some "old") "rejection retains request identity"
                         | Ok _ -> failtest "Removed or malformed history request was accepted."
+
+                testCase "provider kind failures agree across parser configuration editor and wire"
+                <| fun () ->
+                    let draft: ConfigurationDraft =
+                        { version = "version"
+                          fields = Set.singleton SettingField.Kind
+                          selectedField = None }
+
+                    for value in [ "unknown"; "STUB" ] do
+                        let error = "Unknown model dialect."
+                        Expect.equal (ProviderKind.tryParse value) (Error error) "parser returns a refusal"
+
+                        Expect.equal
+                            (Config.parse (JsonSerializer.Serialize {| model = {| kind = value |} |})
+                             |> Result.map ignore)
+                            (Error error)
+                            "configuration retains the diagnostic"
+
+                        Expect.equal
+                            (ConfigurationDraft.request (Map.ofList [ SettingField.Kind, value ]) draft)
+                            (Error error)
+                            "editor retains the diagnostic"
+
+                        let wire =
+                            JsonSerializer.Serialize
+                                {| kind = "settings"
+                                   id = "invalid-kind"
+                                   operation = "set_defaults"
+                                   expected_version = "version"
+                                   values = {| kind = value |} |}
+
+                        match Protocol.decode 4096 wire with
+                        | Error problem ->
+                            Expect.equal problem.id (Some "invalid-kind") "wire refusal remains correlated"
+                            Expect.equal problem.text error "wire retains the diagnostic"
+                        | Ok _ -> failtest "Unknown provider was accepted"
+
+                    Expect.equal
+                        (ConfigurationDraft.request (Map.ofList [ SettingField.Kind, "" ]) draft)
+                        (Ok(SettingsRequest.SetDefaults("version", [ SettingEdit.Kind None ])))
+                        "empty editor still clears the setting"
+
+                testCase "nested capture encoding preserves escaped text and encoded source limits"
+                <| fun () ->
+                    let text = "中文🙂\"\n<selection>"
+
+                    let source =
+                        { kind = CaptureKind.Text
+                          id = text
+                          version = None
+                          path = None
+                          baseVersion = None
+                          target = None
+                          rangeStart = None
+                          rangeEnd = None }
+
+                    let request =
+                        Request.Workspace(
+                            "capture",
+                            { target = WorkspaceTarget.Session "s"
+                              action = WorkspaceAction.CaptureText(text, source) }
+                        )
+
+                    let captured =
+                        { WorkspaceResponseFixtures.captured "token" "/capture" text with
+                            origin = CaptureOrigin.Text source }
+
+                    let reply = Notification.Workspace("capture", WorkspaceReply.Capture captured)
+
+                    for _ in 1..2 do
+                        Expect.equal
+                            (ClientProtocol.encode request |> Protocol.decode 16384 |> ok)
+                            request
+                            "nested source survives repeated request encoding"
+
+                        Expect.equal
+                            (Protocol.encode reply |> ClientProtocol.decode 16384 |> ok)
+                            reply
+                            "nested source survives repeated reply encoding"
+
+                    Expect.isError
+                        (CaptureSource.validate
+                            { source with
+                                path = Some(String.replicate 800 "\u0001") })
+                        "escaped provenance is bounded by encoded bytes"
 
                 testCase "fixed operations decode to the same types used by handlers"
                 <| fun () ->
@@ -1295,7 +1406,7 @@ let tests =
                           last_activity = 0L }
 
                     let page entries =
-                        (SessionPage.encode { entries = entries; cursor = None }).GetRawText()
+                        (SessionPage.encode { entries = entries; cursor = None }).ToJsonString()
 
                     let payload = page [ entry ]
 

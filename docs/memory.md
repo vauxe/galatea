@@ -324,5 +324,9 @@ No checker-specific ancestry or universal Attempt graph is required.
 Report when protected data prevents meeting a configured limit.
 Refuse additional admission when necessary; do not silently discard obligations.
 Collect unreferenced content only after checking live uploads and protected references.
+The Store owns pending capture tokens and their content protection.
+Preparation scopes protect bytes until message admission commits or refuses them.
+Token eviction releases draft protection; committed record references keep their own protection.
+[Storage limits](layout-and-config.md#limits) define content capacity and cleanup timing.
 Backups preserve the retained store, content, and configured notes.
 They do not snapshot external resources.

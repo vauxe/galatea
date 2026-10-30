@@ -276,7 +276,7 @@ module internal ShellWorker =
             // Look up retained invocation identities once. Cleanup I/O does not use the host Store afterward.
             let handles =
                 store.CallIds session
-                |> Failures.require
+                |> Result.defaultWith invalidOp
                 |> List.choose (fun call ->
                     let handle = deriveSession call
                     let directory = sessionPath root handle
@@ -303,7 +303,8 @@ module internal ShellWorker =
 
                                     let operation =
                                         CallId.derive [ "child-cleanup"; SessionId.toText session; handle ]
-                                        |> Failures.require
+                                        |> Result.mapError _.Message
+                                        |> Result.defaultWith invalidOp
                                         |> CallId.toText
 
                                     do!

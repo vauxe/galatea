@@ -54,16 +54,16 @@ type SettingsRequest =
 module SettingEdit =
     let field =
         function
-        | SettingEdit.Kind value -> "kind", JsonSerializer.SerializeToElement value
-        | SettingEdit.Model value -> "model", JsonSerializer.SerializeToElement value
-        | SettingEdit.BaseUrl value -> "base_url", JsonSerializer.SerializeToElement value
-        | SettingEdit.KeyEnvironment value -> "key_env", JsonSerializer.SerializeToElement value
-        | SettingEdit.AuthFile value -> "auth_file", JsonSerializer.SerializeToElement value
-        | SettingEdit.ContextWindow value -> "context_window", JsonSerializer.SerializeToElement value
-        | SettingEdit.MaxTokens value -> "max_tokens", JsonSerializer.SerializeToElement value
-        | SettingEdit.ReasoningEffort value -> "reasoning_effort", JsonSerializer.SerializeToElement value
-        | SettingEdit.LocalEnabled value -> "local.enabled", JsonSerializer.SerializeToElement value
-        | SettingEdit.LocalRoot value -> "local.root", JsonSerializer.SerializeToElement value
+        | SettingEdit.Kind value -> "kind", JsonSerializer.SerializeToNode value
+        | SettingEdit.Model value -> "model", JsonSerializer.SerializeToNode value
+        | SettingEdit.BaseUrl value -> "base_url", JsonSerializer.SerializeToNode value
+        | SettingEdit.KeyEnvironment value -> "key_env", JsonSerializer.SerializeToNode value
+        | SettingEdit.AuthFile value -> "auth_file", JsonSerializer.SerializeToNode value
+        | SettingEdit.ContextWindow value -> "context_window", JsonSerializer.SerializeToNode value
+        | SettingEdit.MaxTokens value -> "max_tokens", JsonSerializer.SerializeToNode value
+        | SettingEdit.ReasoningEffort value -> "reasoning_effort", JsonSerializer.SerializeToNode value
+        | SettingEdit.LocalEnabled value -> "local.enabled", JsonSerializer.SerializeToNode value
+        | SettingEdit.LocalRoot value -> "local.root", JsonSerializer.SerializeToNode value
 
     let ofJson (values: JsonElement) =
         if values.ValueKind <> JsonValueKind.Object then
@@ -188,7 +188,7 @@ module SettingsRequest =
 
             for edit in edits do
                 let name, value = SettingEdit.field edit
-                values.Add(name, JsonNode.Parse(value.GetRawText()))
+                values.Add(name, value)
 
             root["values"] <- values
         | SettingsRequest.Capabilities query ->
@@ -197,7 +197,7 @@ module SettingsRequest =
             root["page_size"] <- JsonValue.Create query.page_size
             optional "cursor" query.cursor
 
-        JsonSerializer.SerializeToElement root
+        root
 
 type ProviderSettings =
     { kind: ProviderKind

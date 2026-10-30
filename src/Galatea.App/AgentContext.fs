@@ -39,7 +39,10 @@ module internal AgentContext =
             invalidOp "The notes directory must not expose other application data."
 
         Directory.CreateDirectory path |> ignore
-        LocalAuthority.tryCreate path [] |> Failures.require
+
+        LocalAuthority.tryCreate path []
+        |> Result.mapError _.Message
+        |> Result.defaultWith invalidOp
 
     let prefix limits directory (access: FileAuthority) (session: Session) =
         let notes = LocalAuthority.root access.notes
@@ -108,8 +111,11 @@ module internal AgentContext =
 
                     if File.Exists path && readable session path then
                         let path =
-                            LocalFilePath.resolve FileTools.limits authority root path |> Failures.require
+                            LocalFilePath.resolve FileTools.limits authority root path
+                            |> Result.mapError _.Message
+                            |> Result.defaultWith invalidOp
 
                         includeFile "Workspace instructions" path)
 
-        Content.text limits (String.concat "\n\n" fragments) |> Failures.require
+        Content.text limits (String.concat "\n\n" fragments)
+        |> Result.defaultWith invalidOp

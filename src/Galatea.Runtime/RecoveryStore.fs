@@ -29,7 +29,10 @@ module RecoveryStore =
                                 transaction
                                 "SELECT id FROM sessions WHERE root_id = @root;"
                                 [ "@root", box (SessionId.toText root) ]
-                                (fun reader -> SessionId.tryParse (reader.GetString 0) |> Database.require)
+                                (fun reader ->
+                                    SessionId.tryParse (reader.GetString 0)
+                                    |> Result.mapError _.Message
+                                    |> Database.require)
 
                         for session in sessions do
                             execute
@@ -44,6 +47,7 @@ module RecoveryStore =
                             transaction
                             { id =
                                 EntryId.derive [ "shutdown"; SessionId.toText root; string position ]
+                                |> Result.mapError _.Message
                                 |> Database.require
                               session = root
                               position = position
@@ -95,7 +99,7 @@ module RecoveryStore =
                                 transaction
                                 "SELECT payload FROM observations WHERE id = @call AND completed = 0;"
                                 [ "@call", box (CallId.toText call.id) ]
-                                (fun reader -> decodeObservation transaction (reader.GetFieldValue<byte[]> 0))
+                                (fun reader -> Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 0))
                             |> List.exactlyOne
 
                         completeIn transaction observation.id outcome recordedState now |> ignore
@@ -130,6 +134,7 @@ module RecoveryStore =
                         let notice =
                             { id =
                                 EntryId.derive [ "restart"; SessionId.toText session; string (position: int64) ]
+                                |> Result.mapError _.Message
                                 |> Database.require
                               session = session
                               position = position

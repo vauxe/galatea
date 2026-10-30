@@ -130,7 +130,7 @@ module SessionsQuery =
         query.page_size
         |> Option.iter (fun count -> root.Add("page_size", JsonValue.Create count))
 
-        JsonSerializer.SerializeToElement root
+        root
 
 type HistoryPart =
     { kind: ContentPartKind
@@ -249,20 +249,6 @@ module GoalRequest =
         { session = text "session"
           expected_revision = expected
           definition = definition }
-
-    let toJson id (request: GoalRequest) =
-        let root = JsonObject()
-        root["kind"] <- JsonValue.Create "control"
-        root["control"] <- JsonValue.Create "goal"
-        root["id"] <- JsonValue.Create(id: string)
-        root["session"] <- JsonValue.Create request.session
-        root["expected_revision"] <- JsonValue.Create request.expected_revision
-
-        match request.definition with
-        | None -> root["clear"] <- JsonValue.Create true
-        | Some definition -> root["objective"] <- JsonValue.Create definition.objective
-
-        JsonSerializer.SerializeToElement root
 
 /// Byte ranges and history queries are decoded before client or backend state handling.
 type HistoryRange = { offset: int64; maximumBytes: int }
@@ -442,7 +428,7 @@ module HistoryRead =
 
             root["page_size"] <- JsonValue.Create query.pageSize
 
-        JsonSerializer.SerializeToElement root
+        root
 
 type BindingRequest =
     { model: string option
@@ -562,36 +548,39 @@ module ControlRequest =
         text "id" id
 
         match control with
-        | ControlRequest.Goal goal -> GoalRequest.toJson id goal
-        | _ ->
-            match control with
-            | ControlRequest.Pause session -> operation "pause" session
-            | ControlRequest.Resume session -> operation "resume" session
-            | ControlRequest.Cancel session -> operation "cancel" session
-            | ControlRequest.Close session -> operation "close" session
-            | ControlRequest.Compact session -> operation "compact" session
-            | ControlRequest.WithdrawInput(session, input) ->
-                operation "withdraw_input" session
-                text "input_id" input
-            | ControlRequest.Budget(session, tokens) ->
-                operation "budget" session
-                root.Add("tokens", JsonValue.Create tokens)
-            | ControlRequest.Bind(session, change) ->
-                operation "bind" session
-                optional "model" change.model
-                optional "workdir" change.workdir
+        | ControlRequest.Goal goal ->
+            operation "goal" goal.session
+            root["expected_revision"] <- JsonValue.Create goal.expected_revision
 
-                change.reasoning_effort
-                |> Option.iter (fun value -> root.Add("reasoning_effort", JsonSerializer.SerializeToNode value))
+            match goal.definition with
+            | None -> root["clear"] <- JsonValue.Create true
+            | Some definition -> text "objective" definition.objective
+        | ControlRequest.Pause session -> operation "pause" session
+        | ControlRequest.Resume session -> operation "resume" session
+        | ControlRequest.Cancel session -> operation "cancel" session
+        | ControlRequest.Close session -> operation "close" session
+        | ControlRequest.Compact session -> operation "compact" session
+        | ControlRequest.WithdrawInput(session, input) ->
+            operation "withdraw_input" session
+            text "input_id" input
+        | ControlRequest.Budget(session, tokens) ->
+            operation "budget" session
+            root.Add("tokens", JsonValue.Create tokens)
+        | ControlRequest.Bind(session, change) ->
+            operation "bind" session
+            optional "model" change.model
+            optional "workdir" change.workdir
 
-                change.tools
-                |> Option.iter (fun value -> root.Add("tools", JsonSerializer.SerializeToNode value))
+            change.reasoning_effort
+            |> Option.iter (fun value -> root.Add("reasoning_effort", JsonSerializer.SerializeToNode value))
 
-                change.read_scope
-                |> Option.iter (fun value -> root.Add("read_scope", JsonSerializer.SerializeToNode value))
+            change.tools
+            |> Option.iter (fun value -> root.Add("tools", JsonSerializer.SerializeToNode value))
 
-                change.write_scope
-                |> Option.iter (fun value -> root.Add("write_scope", JsonSerializer.SerializeToNode value))
-            | ControlRequest.Goal _ -> ()
+            change.read_scope
+            |> Option.iter (fun value -> root.Add("read_scope", JsonSerializer.SerializeToNode value))
 
-            JsonSerializer.SerializeToElement root
+            change.write_scope
+            |> Option.iter (fun value -> root.Add("write_scope", JsonSerializer.SerializeToNode value))
+
+        root
