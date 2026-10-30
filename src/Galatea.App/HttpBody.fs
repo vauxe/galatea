@@ -70,6 +70,7 @@ module HttpBody =
             let data = StringBuilder()
             let mutable hasData = false
             let mutable afterCr = false
+            let mutable atStart = true
             let mutable total = 0
             let mutable reading = true
 
@@ -107,7 +108,12 @@ module HttpBody =
                         hasData <- true
 
             let processChar c =
-                if afterCr && c = '\n' then
+                let bom = atStart && c = '\uFEFF'
+                atStart <- false
+
+                if bom then
+                    ()
+                elif afterCr && c = '\n' then
                     afterCr <- false
                 else
                     afterCr <- false

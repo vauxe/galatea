@@ -66,7 +66,6 @@ let private temporary action =
             { session = receipt.session
               binding = binding
               callId = CallId.derive [ "test" ] |> ok
-              executionId = CallId.derive [ "test" ] |> ok
 
 
               deadline = Instant Int64.MaxValue

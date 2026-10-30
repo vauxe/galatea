@@ -312,7 +312,6 @@ let tests =
                             { session = SessionId.ofSelector "main" |> ok
                               binding = binding root
                               callId = CallId.derive [ "question" ] |> ok
-                              executionId = CallId.derive [ "execution" ] |> ok
                               deadline = Instant Int64.MaxValue
                               stream = ignore
                               observeUsage = ignore }

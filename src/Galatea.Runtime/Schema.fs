@@ -8,7 +8,7 @@ module internal Schema =
           CREATE TABLE metadata (
               id INTEGER PRIMARY KEY CHECK (id = 1),
               next_position INTEGER NOT NULL CHECK (next_position > 0),
-              format_version INTEGER NOT NULL DEFAULT 1 CHECK (format_version = 1)
+              format_version INTEGER NOT NULL DEFAULT 2 CHECK (format_version = 2)
           ) STRICT;
           """
           """

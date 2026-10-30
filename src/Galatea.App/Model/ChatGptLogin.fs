@@ -95,7 +95,7 @@ module internal ChatGptLogin =
                         | ConsentDenied ->
                             result <- Some(Error())
                             message <- "ChatGPT sign-in was declined or failed."
-                        | ProviderHttp.ProviderUnauthorized _ ->
+                        | ProviderErrors.Failure _ ->
                             // Wrong state cannot terminate the pending attempt or redeem a code.
                             message <- "Sign-in callback was rejected. Return to Galatea or try signing in again."
                     else
@@ -197,7 +197,15 @@ module internal ChatGptLogin =
                     exchangeDeadline.Token
 
             match exchanged with
-            | Rejected(error, status) -> return fail (sprintf "ChatGPT sign-in returned HTTP %d (%s)." status error)
+            | Rejected error ->
+                return
+                    raise (
+                        ProviderErrors.Failure(
+                            error,
+                            Galatea.Core.ExecutionEvidence.NotStarted,
+                            "ChatGPT sign-in was rejected."
+                        )
+                    )
             | Granted root ->
                 let credentials = tokens DateTimeOffset.UtcNow None root
                 let! keys = services.signingKeys exchangeDeadline.Token
@@ -343,7 +351,7 @@ module internal ChatGptLogin =
             let! body = HttpBody.readUtf8 limit response.Content cancellation
 
             if not response.IsSuccessStatusCode then
-                raise (ProviderHttp.statusFailure response body)
+                raise (ProviderErrors.statusFailure response body)
 
             let root = objectOf body
 

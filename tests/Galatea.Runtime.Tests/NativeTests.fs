@@ -243,7 +243,7 @@ let tests =
 
                                 match completed.outcome with
                                 | Some(CallOutcome.Failed problem) ->
-                                    Expect.equal problem.kind ProblemKind.TooLarge "bounded output failure"
+                                    Expect.equal problem.kind ProblemKind.ContentLimit "bounded output failure"
                                 | other -> failtestf "Expected an output failure: %A" other
 
                                 Expect.isLessThan
@@ -544,13 +544,13 @@ let tests =
                                 "matching structure opens regardless of unused version metadata"
 
                         updateDatabase
-                            "ALTER TABLE metadata DROP COLUMN format_version; PRAGMA wal_checkpoint(TRUNCATE);"
+                            "ALTER TABLE metadata DROP COLUMN format_version; ALTER TABLE metadata ADD COLUMN format_version INTEGER NOT NULL DEFAULT 1 CHECK (format_version = 1); PRAGMA wal_checkpoint(TRUNCATE);"
 
                         let before = File.ReadAllBytes database
 
                         Expect.isError
                             (Store.openDirectory directory)
-                            "the previous compaction format is refused before stored records are read"
+                            "format 1 is refused before incompatible error records are read"
 
                         Expect.equal
                             (File.ReadAllBytes database)

@@ -275,28 +275,81 @@ type TurnResponse =
       usage: ModelUsage }
 
 [<RequireQualifiedAccess>]
+type ExecutionEvidence =
+    | NotStarted
+    | Started
+    | Unknown
+
+[<RequireQualifiedAccess>]
+type ProviderErrorKind =
+    | Authentication
+    | Permission
+    | Quota
+    | RateLimit
+    | ContextLimit
+    | RequestTooLarge
+    | Unavailable
+    | InvalidRequest
+    | InvalidResponse
+    | Transport
+    | Unknown
+
+type ProviderError =
+    { kind: ProviderErrorKind
+      status: int option
+      code: string option
+      errorType: string option
+      parameter: string option
+      requestId: string option
+      retryAfter: System.TimeSpan option }
+
+module ProviderError =
+    let create kind =
+        { kind = kind
+          status = None
+          code = None
+          errorType = None
+          parameter = None
+          requestId = None
+          retryAfter = None }
+
+[<RequireQualifiedAccess>]
 type ProblemKind =
     | General
-    | TooLarge
+    | ContentLimit
     | Interrupted
+    | Provider of ProviderError
 
 [<Struct>]
 type Problem =
     { kind: ProblemKind
+      execution: ExecutionEvidence
       detail: AgentContent }
 
 module Problem =
     let create detail =
         { kind = ProblemKind.General
+          execution = ExecutionEvidence.Unknown
           detail = detail }
 
     let interrupted detail =
         { kind = ProblemKind.Interrupted
+          execution = ExecutionEvidence.Unknown
           detail = detail }
 
-    let tooLarge detail =
-        { kind = ProblemKind.TooLarge
+    let contentLimit detail =
+        { kind = ProblemKind.ContentLimit
+          execution = ExecutionEvidence.Started
           detail = detail }
+
+    let provider error execution detail =
+        { kind = ProblemKind.Provider error
+          execution = execution
+          detail = detail }
+
+    let notStarted problem =
+        { problem with
+            execution = ExecutionEvidence.NotStarted }
 
 [<RequireQualifiedAccess>]
 type CallOutcome<'output> =
@@ -378,16 +431,12 @@ type TextDelta =
       text: string }
 
 type OperationContext =
-    {
-        session: SessionId
-        binding: SessionBinding
-        callId: CallId
-        /// Initial invocation of this host-local response cycle, shared across model and tool steps.
-        executionId: CallId
-        deadline: Instant
-        stream: TextDelta -> unit
-        observeUsage: ModelUsage -> unit
-    }
+    { session: SessionId
+      binding: SessionBinding
+      callId: CallId
+      deadline: Instant
+      stream: TextDelta -> unit
+      observeUsage: ModelUsage -> unit }
 
 type ExecutionLimits =
     { maxRunningCalls: int

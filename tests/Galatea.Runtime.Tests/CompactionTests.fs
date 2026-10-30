@@ -335,7 +335,7 @@ let tests =
 
                         match completed.outcome with
                         | Some(CallOutcome.Failed problem) ->
-                            Expect.equal problem.kind ProblemKind.TooLarge "oversize is explicit"
+                            Expect.equal problem.kind ProblemKind.ContentLimit "oversize is explicit"
                         | other -> failtestf "Expected bounded output failure: %A" other
 
                         Expect.isLessThan
@@ -765,7 +765,12 @@ let tests =
 
                                         if turns = 2 then
                                             Task.FromResult(
-                                                CallOutcome.Refused(Problem.tooLarge (body "context too long"))
+                                                CallOutcome.Refused(
+                                                    Problem.provider
+                                                        (ProviderError.create ProviderErrorKind.ContextLimit)
+                                                        ExecutionEvidence.NotStarted
+                                                        (body "context too long")
+                                                )
                                             )
                                         else
                                             if turns = 3 then
@@ -804,7 +809,7 @@ let tests =
                         let session = seed store root
                         admit store root "main" "next" "continue" |> ignore
                         let requests = ResizeArray<TurnRequest>()
-                        let executions = ResizeArray<CallId>()
+                        let calls = ResizeArray<CallId>()
 
                         let model =
                             { turn =
@@ -816,7 +821,7 @@ let tests =
 
                                     Expect.equal request.binding.model "test" "summary uses the task model"
                                     requests.Add request
-                                    executions.Add context.executionId
+                                    calls.Add context.callId
 
                                     match request.purpose with
                                     | ModelPurpose.Compact _ ->
@@ -833,7 +838,12 @@ let tests =
                         let execution = Execution(store, settings model)
                         execution.RunUntilIdle(session, CancellationToken.None).GetAwaiter().GetResult()
                         Expect.equal requests.Count 2 "one summary then one task request"
-                        Expect.equal executions[0] executions[1] "compaction preserves the response execution"
+
+                        Expect.notEqual
+                            calls[0]
+                            calls[1]
+                            "compaction and task requests have distinct invocation identities"
+
                         Expect.equal requests[1].purpose ModelPurpose.Respond "task resumes after valid summary")
                 testCase "oversized accepted message suspends without discarding it or later guidance"
                 <| fun () ->

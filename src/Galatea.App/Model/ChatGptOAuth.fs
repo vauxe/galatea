@@ -7,6 +7,7 @@ open System.Security.Cryptography
 open System.Text.Json
 open System.Threading
 open Galatea.Core
+open Galatea.Runtime
 
 /// SIWC wire contracts. Tokens are opaque except for the verified OIDC identity.
 module internal ChatGptOAuth =
@@ -19,7 +20,7 @@ module internal ChatGptOAuth =
     let limit = 1024 * 1024
 
     let fail message =
-        raise (ProviderHttp.ProviderUnauthorized message)
+        raise (ProviderErrors.local ProviderErrorKind.Authentication message)
 
     let objectOf (raw: string) =
         use document = JsonDocument.Parse raw
@@ -312,7 +313,7 @@ module internal ChatGptOAuth =
             use! response = ProviderHttp.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
 
             if not response.IsSuccessStatusCode then
-                fail (sprintf "ChatGPT authentication discovery returned HTTP %d." (int response.StatusCode))
+                raise (ProviderErrors.statusFailure response "ChatGPT authentication discovery failed.")
 
             let! body = HttpBody.readUtf8 limit response.Content cancellation
             return objectOf body
@@ -323,7 +324,7 @@ module internal ChatGptOAuth =
 
     type GrantResult =
         | Granted of JsonElement
-        | Rejected of string * int
+        | Rejected of ProviderError
 
     let grant pairs cancellation =
         task {
@@ -353,5 +354,5 @@ module internal ChatGptOAuth =
                     else
                         "unknown_error"
 
-                return Rejected(safe, int response.StatusCode)
+                return Rejected(ProviderErrors.oauthError response safe)
         }

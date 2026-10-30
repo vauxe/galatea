@@ -34,7 +34,6 @@ let private invoke root (tool: ToolAdapter) raw =
               readScope = []
               writeScope = [] }
           callId = CallId.derive [ "skill" ] |> ok
-          executionId = CallId.derive [ "skill" ] |> ok
 
 
           deadline = Instant Int64.MaxValue

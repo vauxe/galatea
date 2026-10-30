@@ -82,7 +82,7 @@ module RecoveryStore =
                         if state = "running" then
                             CallOutcome.Indeterminate(Problem.interrupted detail)
                         else
-                            CallOutcome.Refused(Problem.create detail)
+                            CallOutcome.Refused(Problem.create detail |> Problem.notStarted)
 
                     let recordedState =
                         match call.target with

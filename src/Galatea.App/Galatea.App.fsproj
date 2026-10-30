@@ -109,6 +109,7 @@
     <Compile Include="AgentDirectory.fs" />
     <Compile Include="HttpBody.fs" />
     <Compile Include="Model/ProviderTypes.fs" />
+    <Compile Include="Model/ProviderErrors.fs" />
     <Compile Include="Model/ProviderHttp.fs" />
     <Compile Include="Model/ProviderMedia.fs" />
     <Compile Include="Model/ResponsesCodec.fs" />

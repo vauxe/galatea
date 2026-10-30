@@ -1597,7 +1597,12 @@ let tests =
                     for outcome in
                         [ CallOutcome.Refused(Problem.create (body "Retry later."))
                           CallOutcome.Indeterminate(Problem.interrupted (body "The response is unknown."))
-                          CallOutcome.Refused(Problem.tooLarge (body "Context repair is needed.")) ] do
+                          CallOutcome.Refused(
+                              Problem.provider
+                                  (ProviderError.create ProviderErrorKind.ContextLimit)
+                                  ExecutionEvidence.NotStarted
+                                  (body "Context repair is needed.")
+                          ) ] do
                         temporary (fun root ->
                             use store = Store.openDirectory root |> ok
                             let parent, calls = prepare store root 1

@@ -40,6 +40,7 @@ Runtime receives confirmed completion or a reason containing unresolved handles.
 | [BackendRequests.fs](BackendRequests.fs) | Handle each client request against the running backend, including capture tokens. |
 | [Config.fs](Config.fs), [AgentDirectory.fs](AgentDirectory.fs), [Maintenance.fs](Maintenance.fs) | Load configuration, initialize application data, and perform backup and restore. |
 | [Model/ProviderTypes.fs](Model/ProviderTypes.fs), [Model/ProviderFactory.fs](Model/ProviderFactory.fs), other `Model/` files | Classify and create providers. Handle codecs, streams, media, authentication, and transports. |
+| [Model/ProviderErrors.fs](Model/ProviderErrors.fs) | Classify native errors, retain diagnostics, and combine execution evidence with common outcomes. |
 | [FileTools.fs](FileTools.fs), `LocalFile*.fs` | Enforce file scopes and apply version-checked patches. |
 | [Shell.fs](Shell.fs), other `Shell*.fs` files, [DockerSandbox.fs](DockerSandbox.fs) | Run the shell adapter and durable worker. Check authority and connect to Docker Sandbox. |
 | [LinuxChildProcesses.fs](LinuxChildProcesses.fs) | Check Linux helper ownership, signal stable process handles, and reap adopted child exits. |

@@ -229,8 +229,6 @@ User-level `~/.galatea` also contains the runtime state listed above.
 
 The subscription adapter uses the official Sign in with ChatGPT flow.
 Use `galatea auth models` to list models available to the selected account.
-The legacy name `openai-chatgpt-lite` is accepted as an alias for `openai-chatgpt`.
-Settings output uses the canonical name `openai-chatgpt`.
 
 API keys come only from the named environment variable.
 Subscription adapters use an absolute `auth_file`, defaulting to `chatgpt/default.json` under the selected application directory.
@@ -264,7 +262,6 @@ Observed usage above the reservation still counts against the root budget.
 | field | meaning |
 |---|---|
 | `websockets` | API-key Responses defaults to `true`; ChatGPT plan requests default to `false`. Other dialects reject this field. |
-| `legacy_chat` | Chat Completions defaults to `false`. Set `true` for endpoints requiring `system` and `max_tokens`. Other dialects reject this field. |
 | `adaptive_thinking` | Messages defaults to `false`, which omits `thinking`. Set `true` only for models supporting adaptive thinking. Other dialects reject this field. |
 | `parallel_tool_calls` | Enable parallel tool generation where supported. |
 | `strict_schema` | Enable strict tool schemas under the [provider eligibility rules](providers.md#dialects). |
@@ -272,10 +269,8 @@ Observed usage above the reservation still counts against the root budget.
 | `reasoning_field` | Accepts `reasoning` or `reasoning_content`. |
 | `reasoning_summary` | Selects the displayable reasoning field; `none` disables it. |
 
-Chat Completions sends developer instructions by default.
-Modern Chat requests explicitly set `parallel_tool_calls` when tools exist.
-Legacy Chat omits this field unless the capability is enabled.
-Both modes omit empty tool catalogs.
+Chat Completions sends developer instructions and explicitly sets `parallel_tool_calls` when tools exist.
+It omits empty tool catalogs.
 Chat Completions defaults to conservative capabilities.
 Its reasoning replay requires a field name.
 Messages reasoning replay controls retained thinking, independently of `adaptive_thinking` generation.
@@ -640,7 +635,7 @@ SQL structure and stored records must match the current build.
 At store open, Runtime rejects incompatible schemas before it changes database settings or writes runtime records.
 
 Runtime validates serialized records when reading them. Malformed records cause a store failure.
-Runtime checks schema format 1 and its exact structure.
+Runtime checks schema format 2 and its exact structure.
 It does not migrate records or supply missing field defaults.
 
 Runtime owns transactions and content locks. App accesses store operations through the public API.

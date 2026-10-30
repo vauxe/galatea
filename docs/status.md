@@ -7,10 +7,10 @@ Update this page when a gap or qualification boundary changes.
 
 ## Design transition
 
-The store schema and host protocol each use format version 1.
+The store schema uses format version 2. The host protocol uses version 1.
 Clients reject missing or incompatible host versions.
 Stores require the exact current schema, including invocation resources and `calls.consumes_slot`.
-Earlier development stores can therefore be incompatible despite sharing the format number.
+Format 2 stores structured provider errors and execution evidence. Format 1 stores are incompatible.
 No automatic migration or importer exists; incompatible stores are rejected without modification.
 
 Stores containing the removed `tool_selections` table are incompatible.
@@ -36,12 +36,19 @@ See [layout and configuration](layout-and-config.md) for supported settings and 
   Active local writers can prevent a consistent backup; restore grants no authority over copied process handles.
 - Goal completion records model judgment. Checks and reviews do not lock shared files or certify their future state.
 
+The provider name `openai-chatgpt-lite` and capability `legacy_chat` are rejected.
+Use `openai-chatgpt` for subscription access. Chat Completions endpoints must accept developer instructions and `max_completion_tokens`.
+
 ## Tools and providers
 
 See [provider contracts](providers.md) and the [tool interface](tool-interface.md) for supported behavior.
 
 - Live-provider acceptance remains unqualified, including SIWC browser login, account eligibility, and subscription inference.
   Protocol fixtures do not establish backend acceptance or complete API feature parity.
+  Fixtures cover native error classification, partial-stream failures, and accounting after restart.
+  Request-size failures and confirmed context rejections have separate recovery behavior.
+  Fixtures also cover split SSE byte order marks, repeated output indexes, malformed metadata with valid usage, and terminal-error diagnostics.
+  Handshake fixtures distinguish failures before submission from uncertain HTTP fallback and WebSocket requests.
 - Messages server-tool continuation through `pause_turn` is unsupported and fails explicitly.
   Optional server tools, Responses multiplexing, and `generate=false` prewarming remain unimplemented.
 - `shell`, `delegate`, and `skill` schemas express per-operation fields through shared contract definitions.

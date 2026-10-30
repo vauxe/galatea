@@ -18,9 +18,7 @@ module internal ChatCodec =
 
     let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let messages = JsonArray()
-        let legacy = configuration.capabilities.legacyChat
-        let role = if legacy then "system" else "developer"
-        messages.Add(node [ "role", text role; "content", text (Content.preview request.prefix) ])
+        messages.Add(node [ "role", text "developer"; "content", text (Content.preview request.prefix) ])
         let mutable assistant: JsonObject option = None
         let images = ResizeArray<JsonObject>()
 
@@ -127,15 +125,14 @@ module internal ChatCodec =
             node
                 [ "model", text configuration.model
                   "messages", messages
-                  (if legacy then "max_tokens" else "max_completion_tokens"), number configuration.maxOutputTokens
+                  "max_completion_tokens", number configuration.maxOutputTokens
                   "stream", boolean true
                   "stream_options", node [ "include_usage", boolean true ] ]
 
         if tools.Count > 0 then
             root["tools"] <- tools
 
-            if not legacy || configuration.capabilities.parallelTools then
-                root["parallel_tool_calls"] <- boolean configuration.capabilities.parallelTools
+            root["parallel_tool_calls"] <- boolean configuration.capabilities.parallelTools
 
         configuration.reasoningEffort
         |> Option.iter (fun effort -> root["reasoning_effort"] <- text effort)
@@ -161,7 +158,7 @@ module internal ChatCodec =
         && optionalString value "object" = Some "chat.completion"
 
     let decode limits configuration request (root: JsonElement) =
-        ProviderHttp.checkResponseError root
+        ProviderErrors.checkResponseError root
 
         let choice =
             requiredField root "choices"
@@ -261,7 +258,6 @@ module internal ChatCodec =
                 false
             else
                 let event = parse raw
-                ProviderHttp.checkResponseError event
 
                 match optionalObject event "usage" with
                 | Some value ->
@@ -269,6 +265,8 @@ module internal ChatCodec =
                     usageNode <- JsonNode.Parse(value.GetRawText())
                     context.observeUsage observed
                 | _ -> ()
+
+                ProviderErrors.checkResponseError event
 
                 for choice in
                     field event "choices"

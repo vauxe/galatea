@@ -31,9 +31,9 @@ module internal ProviderFactory =
                         |> Option.filter (String.IsNullOrWhiteSpace >> not)
                         |> Option.defaultWith (fun () ->
                             raise (
-                                ProviderHttp.ProviderUnauthorized(
-                                    "Credential environment variable is not set: " + name
-                                )
+                                ProviderErrors.local
+                                    ProviderErrorKind.Authentication
+                                    ("Credential environment variable is not set: " + name)
                             ))
 
                     let headers =
@@ -88,7 +88,9 @@ module internal ProviderFactory =
 
             { turn =
                 fun context request cancellation ->
-                    ProviderHttp.captureOutcome limits cancellation (fun () ->
+                    let mutable execution = ExecutionEvidence.NotStarted
+
+                    ProviderErrors.captureOutcome limits cancellation (fun () -> execution) (fun () ->
                         task {
                             let media =
                                 ProviderMedia.bounded limits.maxReferencedBytes (resolve request.session)
@@ -137,14 +139,11 @@ module internal ProviderFactory =
                                 else
                                     let value = parse raw
 
+                                    if ProviderErrors.generated value then
+                                        execution <- ExecutionEvidence.Started
+
                                     // A provider can answer a streaming request with its complete reply.
                                     if isComplete value then
-                                        if ProviderKind.isSubscription configuration.kind then
-                                            raise (
-                                                JsonValue.InvalidJson
-                                                    "ChatGPT plan requests require a response.completed stream event."
-                                            )
-
                                         let usage =
                                             match configuration.kind with
                                             | ProviderKind.Anthropic -> MessagesCodec.usage value
@@ -152,6 +151,13 @@ module internal ProviderFactory =
                                             | _ -> ResponsesCodec.usage value
 
                                         context.observeUsage usage
+
+                                        if ProviderKind.isSubscription configuration.kind then
+                                            raise (
+                                                JsonValue.InvalidJson
+                                                    "ChatGPT plan requests require a response.completed stream event."
+                                            )
+
                                         let response = decode value
                                         complete <- Some response
 
@@ -162,18 +168,22 @@ module internal ProviderFactory =
                                     else
                                         receive raw
 
-                            do!
+                            let finishResponse () = complete |> Option.defaultWith finish
+
+                            return!
                                 ProviderHttp.withAuthorizationRecovery
                                     (authorize request.session)
                                     (fun authorization ->
+                                        execution <- ExecutionEvidence.Unknown
+
                                         if responses then
                                             connections.Read(
                                                 configuration,
                                                 request.session,
-                                                CallId.toText context.executionId,
                                                 authorization,
                                                 body,
                                                 onData,
+                                                finishResponse,
                                                 (fun () -> completeContinuation |> Option.orElseWith continuation),
                                                 cancellation
                                             )
@@ -184,10 +194,9 @@ module internal ProviderFactory =
                                                 authorization
                                                 body
                                                 onData
+                                                finishResponse
                                                 cancellation)
                                     cancellation
-
-                            return complete |> Option.defaultWith finish
                         }) }
 
     let private bind connections limits resolve configuration authorize =
@@ -202,10 +211,12 @@ module internal ProviderFactory =
                     then
                         Task.FromResult(
                             CallOutcome.Refused(
-                                Problem.create (
-                                    content
-                                        limits
-                                        "The requested model binding does not match the configured provider. Rebind the Session before continuing."
+                                Problem.notStarted (
+                                    Problem.create (
+                                        content
+                                            limits
+                                            "The requested model binding does not match the configured provider. Rebind the Session before continuing."
+                                    )
                                 )
                             )
                         )

@@ -372,7 +372,10 @@ module CallStore =
 
                 if not cancelled then
                     match outcome with
-                    | CallOutcome.Refused problem when problem.kind = ProblemKind.TooLarge ->
+                    | CallOutcome.Refused { kind = ProblemKind.Provider error
+                                            execution = ExecutionEvidence.NotStarted } when
+                        error.kind = ProviderErrorKind.ContextLimit
+                        ->
                         execute
                             transaction
                             "UPDATE calls SET context_wait = 1 WHERE id = @id;"

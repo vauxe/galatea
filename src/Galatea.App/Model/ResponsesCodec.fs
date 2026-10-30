@@ -226,7 +226,7 @@ module internal ResponsesCodec =
         | None -> ModelUsage.unknown
 
     let decode limits (configuration: ProviderConfiguration) (request: TurnRequest) (root: JsonElement) =
-        ProviderHttp.checkResponseError root
+        ProviderErrors.checkResponseError root
 
         let output =
             field root "output"
@@ -342,7 +342,7 @@ module internal ResponsesCodec =
             | Some "response.failed" -> optionalObject event "response" |> Option.iter (usage >> context.observeUsage)
             | _ -> ()
 
-            ProviderHttp.checkResponseError event
+            ProviderErrors.checkResponseError event
 
             match stringField event "type" with
             | "response.output_text.delta"
@@ -360,15 +360,12 @@ module internal ResponsesCodec =
                       reasoning = kind = "response.reasoning_summary_text.delta"
                       text = delta }
             | "response.output_item.done" ->
-                let index =
-                    field event "output_index"
-                    |> Option.map asInt32
-                    |> Option.defaultValue completed.Count
+                let index = requiredField event "output_index" |> asInt32
 
-                if index < 0 then
-                    raise (JsonValue.InvalidJson "Negative response output index.")
+                if index < 0 || completed.ContainsKey index then
+                    raise (JsonValue.InvalidJson "Invalid or repeated response output index.")
 
-                completed[index] <- (requiredField event "item").Clone()
+                completed.Add(index, (requiredField event "item").Clone())
             | "response.completed"
             | "response.incomplete" as terminalEvent ->
                 let response = requiredField event "response" |> asObject

@@ -12,6 +12,7 @@ open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
+open Galatea.Runtime
 
 module internal ResponsesTransport =
     type Continuation = string * JsonNode list
@@ -20,7 +21,7 @@ module internal ResponsesTransport =
         let value = JsonObject()
 
         for pair in request do
-            if pair.Key <> "input" && pair.Key <> "client_metadata" then
+            if pair.Key <> "input" then
                 value[pair.Key] <- pair.Value |> Option.ofObj |> Option.map _.DeepClone() |> Option.toObj
 
         value
@@ -78,6 +79,7 @@ module internal ResponsesTransport =
                 state: SessionState,
                 body: string,
                 onData: string -> bool,
+                finish: unit -> 'response,
                 completed: unit -> Continuation option,
                 cancellation: CancellationToken
             ) =
@@ -95,9 +97,13 @@ module internal ResponsesTransport =
                         reset ())
 
                 let full = (JsonNode.Parse(body) |> nonNull).AsObject()
+                let mutable submitted = false
 
-                let attempt canRecover =
+                let rec attempt canRecover =
                     task {
+                        // Each attempt follows either initial admission or a confirmed rejection.
+                        submitted <- false
+
                         if not state.httpOnly && configuration.capabilities.websockets then
                             let current =
                                 lock gate (fun () ->
@@ -138,21 +144,22 @@ module internal ResponsesTransport =
                                                 response.Headers.TryAddWithoutValidation(header.Key, header.Value)
                                                 |> ignore
 
-                                        raise (ProviderHttp.statusFailure response "")
+                                        raise (ProviderErrors.statusFailure response "")
                                     else
                                         raise failure
 
                         if state.httpOnly || not configuration.capabilities.websockets then
-                            do!
+                            submitted <- true
+
+                            return!
                                 ProviderHttp.readSse
                                     configuration.maxResponseBytes
                                     (configuration.baseUrl.TrimEnd('/') + "/responses")
                                     authorization
                                     (full.ToJsonString())
                                     onData
+                                    finish
                                     cancellation
-
-                            return false
                         else
                             let current = socket.Value
                             let request = properties full
@@ -172,6 +179,7 @@ module internal ResponsesTransport =
                             // Consume the baseline before sending. A failed or cancelled request cannot retain it.
                             previous <- None
                             let bytes = Utf8.encode (request.ToJsonString())
+                            submitted <- true
                             do! current.SendAsync(bytes.AsMemory(), WebSocketMessageType.Text, true, cancellation)
                             let buffer = Array.zeroCreate<byte> 8192
                             use message = new MemoryStream()
@@ -223,41 +231,31 @@ module internal ResponsesTransport =
                                     elif
                                         not outputObserved
                                         && kind = "error"
-                                        && ProviderHttp.responseStatus value = Some 401L
+                                        && ProviderErrors.responseStatus value = Some 401
                                     then
-                                        if ProviderKind.isSubscription configuration.kind then
-                                            ProviderHttp.checkResponseError value
-
-                                        raise (
-                                            ProviderHttp.ProviderUnauthorized(
-                                                "Responses rejected the request credential: "
-                                                + UnicodeText.prefixScalars 250 payload
-                                            )
-                                        )
+                                        try
+                                            ProviderErrors.checkResponseError value
+                                        with ProviderErrors.Failure _ as failure ->
+                                            if ProviderKind.isSubscription configuration.kind then
+                                                raise failure
+                                            else
+                                                raise (ProviderErrors.notStarted failure)
                                     else
-                                        outputObserved <-
-                                            outputObserved
-                                            || kind.StartsWith("response.output", StringComparison.Ordinal)
-                                            || kind.StartsWith("response.reasoning", StringComparison.Ordinal)
-                                            || kind.StartsWith("response.refusal", StringComparison.Ordinal)
-                                            || kind.StartsWith("response.function_call", StringComparison.Ordinal)
+                                        outputObserved <- outputObserved || ProviderErrors.generated value
 
                                         reading <- onData payload
 
                             if retry then
                                 lock gate reset
+                                return! attempt false
                             else
+                                let result = finish ()
                                 previous <- completed () |> Option.map (fun response -> full, response)
-
-                            return retry
+                                return result
                     }
 
                 try
-                    let! retry = attempt true
-
-                    if retry then
-                        let! _ = attempt false
-                        ()
+                    return! attempt true
                 with failure ->
                     match failure with
                     | :? WebSocketException
@@ -265,7 +263,12 @@ module internal ResponsesTransport =
                     | _ -> ()
 
                     lock gate reset
-                    return raise failure
+
+                    match failure with
+                    | :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                        return raise (OperationCanceledException cancellation)
+                    | _ when not submitted -> return raise (ProviderErrors.notStarted failure)
+                    | _ -> return raise failure
             }
 
         interface IDisposable with
@@ -311,10 +314,10 @@ module internal ResponsesTransport =
             (
                 configuration: ProviderConfiguration,
                 session,
-                _execution,
                 authorization: ProviderHttp.RequestAuthorization,
                 body,
                 onData,
+                finish,
                 completed,
                 cancellation: CancellationToken
             ) =
@@ -358,7 +361,17 @@ module internal ResponsesTransport =
                         value, state)
 
                 try
-                    do! connection.Read(configuration, authorization, state, body, onData, completed, cancellation)
+                    return!
+                        connection.Read(
+                            configuration,
+                            authorization,
+                            state,
+                            body,
+                            onData,
+                            finish,
+                            completed,
+                            cancellation
+                        )
                 finally
                     lock gate (fun () ->
                         active.Remove connection |> ignore
@@ -398,10 +411,3 @@ module internal ResponsesTransport =
 
                     idle.Clear()
                     states.Clear())
-
-    // One-shot callers explicitly scope their connection; hosted adapters use the shared pool.
-    let read configuration session authorization body onData cancellation =
-        task {
-            use pool = new Pool(0)
-            do! pool.Read(configuration, session, "", authorization, body, onData, (fun () -> None), cancellation)
-        }

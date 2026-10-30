@@ -16,7 +16,6 @@ type ReasoningReplay =
 
 type ProviderCapabilities =
     { websockets: bool
-      legacyChat: bool
       adaptiveThinking: bool
       parallelTools: bool
       strictSchema: bool
@@ -62,7 +61,6 @@ module internal ProviderKind =
         let reasoning = not chat && kind <> ProviderKind.Stub
 
         { websockets = kind = ProviderKind.Responses
-          legacyChat = false
           adaptiveThinking = false
           parallelTools = not chat
           strictSchema = not chat
@@ -88,8 +86,6 @@ type ProviderConfiguration =
       maxEnvelopeBytes: int }
 
 module internal ProviderJson =
-    exception InvalidRequest of string
-
     let require =
         function
         | Ok value -> value
