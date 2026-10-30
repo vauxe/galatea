@@ -3707,3 +3707,5 @@ let tests =
                             | _ -> failtestf "Unexpected status mapping: %d %A" status outcome
                     finally
                         Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior) ] ]
+    // These fixtures share one credential variable; unrelated tests can still run concurrently.
+    |> testSequencedGroup "provider-credential-environment"

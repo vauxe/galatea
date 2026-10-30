@@ -46,6 +46,7 @@ Runtime receives confirmed completion or a reason containing unresolved handles.
 | [LinuxChildProcesses.fs](LinuxChildProcesses.fs) | Check Linux helper ownership, signal stable process handles, and reap adopted child exits. |
 | [HelperProcess.fs](HelperProcess.fs) | Start the application helper from the current executable or assembly. |
 | [OwnedProcess.fs](OwnedProcess.fs) | Own Linux command lifetime and descendant cleanup through a separate control pipe. |
+| [WindowsProcessJob.fs](WindowsProcessJob.fs) | Create and assign process jobs that terminate their members when closed. |
 | [McpTools.fs](McpTools.fs), other `Mcp*.fs` files | Implement MCP transports, handshake, discovery, and tool adapters. |
 | [Skills.fs](Skills.fs), [AgentPlugins.fs](AgentPlugins.fs) | Load installed packages and Skills and read confined resources. |
 | [DelegateTool.fs](DelegateTool.fs) | Implements child Session creation, messages, follow-ups, inspection, waiting, and cancellation. |

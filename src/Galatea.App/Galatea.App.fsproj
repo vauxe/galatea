@@ -9,6 +9,7 @@
     <Compile Include="LinuxChildProcesses.fs" />
     <Compile Include="HelperProcess.fs" />
     <Compile Include="OwnedProcess.fs" />
+    <Compile Include="WindowsProcessJob.fs" />
     <Compile Include="Protocol/ClientValues.fs" />
     <Compile Include="Protocol/ClientContracts.fs" />
     <Compile Include="Protocol/HistorySlices.fs" />

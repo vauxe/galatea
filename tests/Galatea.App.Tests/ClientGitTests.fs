@@ -1,7 +1,6 @@
 module Galatea.App.ClientGitTests
 
 open System
-open System.Diagnostics
 open System.IO
 open System.Threading
 open Expecto
@@ -18,26 +17,7 @@ let private temporary action =
     finally
         Directory.Delete(root, true)
 
-let private git directory arguments =
-    let start =
-        ProcessStartInfo("git", UseShellExecute = false, WorkingDirectory = directory)
-
-    start.RedirectStandardOutput <- true
-    start.RedirectStandardError <- true
-
-    for argument in arguments do
-        start.ArgumentList.Add argument
-
-    use child = new Process(StartInfo = start)
-    Expect.isTrue (child.Start()) "Git fixture starts"
-    let output = child.StandardOutput.ReadToEndAsync()
-    let error = child.StandardError.ReadToEndAsync()
-
-    if not (child.WaitForExit 5000) then
-        child.Kill(true)
-        failtest "Git fixture timed out"
-
-    Expect.equal child.ExitCode 0 ("Git fixture succeeds: " + error.Result + output.Result)
+let private git = Galatea.GitFixture.run
 
 let private branch directory =
     ClientGit.readBranch directory CancellationToken.None

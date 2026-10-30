@@ -26,13 +26,12 @@ let projects prefix =
 
     paths
 
-let tests kinds =
-    for kind in kinds do
-        for project in projects "tests/" do
-            dotnet [ "run"; "--project"; project; "--no-build"; "--"; "--filter-test-list"; kind ]
+let testProjects = lazy (TestSuites.discover repo (projects "tests/"))
 
-[<EntryPoint>]
-let main argv =
+let tests kinds =
+    TestSuites.run repo testProjects.Value kinds
+
+let private run argv =
     Context.setExecutionContext (Context.Fake(Context.FakeExecutionContext.Create false "Build" (Array.toList argv)))
 
     Target.create "restore" (fun _ -> dotnet [ "restore"; solution; "--locked-mode" ])
@@ -87,3 +86,9 @@ let main argv =
         0
     with :? BuildFailedException ->
         1
+
+[<EntryPoint>]
+let main argv =
+    match TestProcess.tryRun argv with
+    | Some code -> code
+    | None -> run argv

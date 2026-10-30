@@ -152,33 +152,35 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
                 do! Task.Delay(20, cancellation)
         }
 
-    member this.TabToRegion(expected: string, cancellation: CancellationToken) =
+    member private this.TabTo(expected: string, current: unit -> string option, cancellation: CancellationToken) =
         let deadline = DateTime.UtcNow.AddSeconds 5.
+
+        let waitForFocusChange previous =
+            while (this.FocusedNode |> Option.map _.MetricName) = previous
+                  && DateTime.UtcNow < deadline do
+                Task.Delay(1, cancellation).GetAwaiter().GetResult()
+
+        // Wait for initial focus, then acknowledge each Tab before sending another.
+        waitForFocusChange None
+
         let mutable steps = 0
-        let mutable focused = this.FocusedRegion
+        let mutable focused = current ()
 
         while focused <> Some expected && steps < 64 && DateTime.UtcNow < deadline do
             cancellation.ThrowIfCancellationRequested()
+            let previous = this.FocusedNode |> Option.map _.MetricName
             this.Push("\t")
-            Task.Delay(30, cancellation).GetAwaiter().GetResult()
+            waitForFocusChange previous
             steps <- steps + 1
-            focused <- this.FocusedRegion
+            focused <- current ()
 
         Expect.equal focused (Some expected) (sprintf "Tab reaches %s after %d steps" expected steps)
+
+    member this.TabToRegion(expected: string, cancellation: CancellationToken) =
+        this.TabTo(expected, (fun () -> this.FocusedRegion), cancellation)
 
     member this.TabToMetric(expected: string, cancellation: CancellationToken) =
-        let deadline = DateTime.UtcNow.AddSeconds 5.
-        let mutable steps = 0
-        let mutable focused = this.FocusedNode |> Option.map _.MetricName
-
-        while focused <> Some expected && steps < 64 && DateTime.UtcNow < deadline do
-            cancellation.ThrowIfCancellationRequested()
-            this.Push("\t")
-            Task.Delay(30, cancellation).GetAwaiter().GetResult()
-            steps <- steps + 1
-            focused <- this.FocusedNode |> Option.map _.MetricName
-
-        Expect.equal focused (Some expected) (sprintf "Tab reaches %s after %d steps" expected steps)
+        this.TabTo(expected, (fun () -> this.FocusedNode |> Option.map _.MetricName), cancellation)
 
     member this.WaitForEditorCursor(expected: int, cancellation: CancellationToken) =
         let deadline = DateTime.UtcNow.AddSeconds 3.

@@ -1,7 +1,6 @@
 module Galatea.App.ClientWorkspaceTests
 
 open System
-open System.Diagnostics
 open System.IO
 open System.Text.Json
 open Galatea.Protocol
@@ -72,19 +71,7 @@ let private invoke store authority root reads writes raw =
         Expect.isOk (WorkspaceResponse.decode operation response) "backend emits a valid workspace response"
         response)
 
-let private git root args =
-    let info = ProcessStartInfo("git", UseShellExecute = false, WorkingDirectory = root)
-
-    for argument in args do
-        info.ArgumentList.Add argument
-
-    use gitProcess = new Process(StartInfo = info)
-
-    if not (gitProcess.Start()) then
-        failtest "Could not start Git fixture"
-
-    if not (gitProcess.WaitForExit 5000) || gitProcess.ExitCode <> 0 then
-        failtest "Git fixture failed"
+let private git = Galatea.GitFixture.run
 
 let tests =
     testList
