@@ -95,7 +95,7 @@ let private receive (socket: WebSocket) (token: CancellationToken) =
 let private send (socket: WebSocket) value token =
     socket.SendAsync((Utf8.encode value).AsMemory(), WebSocketMessageType.Text, true, token).AsTask()
 
-let private invoke (pool: ResponsesTransport.Pool) config session turn auth (body: JsonNode) token =
+let private invoke (pool: ResponsesTransport.Pool) config session auth (body: JsonNode) token =
     task {
         let mutable completed = None
 
@@ -106,17 +106,17 @@ let private invoke (pool: ResponsesTransport.Pool) config session turn auth (bod
                 completed <- ResponsesCodec.continuation (value.GetProperty "response")
                 false
             else
-                ProviderHttp.checkResponseError value
+                ProviderErrors.checkResponseError value
                 true
 
         do!
             pool.Read(
                 config,
                 SessionId.derive [ session ] |> ok,
-                turn,
                 auth,
                 body.ToJsonString(),
                 onData,
+                ignore,
                 (fun () -> completed),
                 token
             )
@@ -162,16 +162,61 @@ let private uncertainResponse () =
                         | None -> socket.Abort()
                     }
 
-                let mutable failed = false
+                let limits =
+                    { maxParts = 32
+                      maxInlineUtf8Bytes = 16_384L
+                      maxReferencedBytes = 65_536L
+                      maxPreviewUtf8Bytes = 1024L }
 
-                try
-                    do! invoke pool config "one" "call" (authorization "a") (request []) token
-                with
-                | :? IOException
-                | :? WebSocketException
-                | JsonValue.InvalidJson _ -> failed <- true
+                let mutable execution = ExecutionEvidence.Unknown
 
-                Expect.isTrue failed "uncertain or partially streamed work is not resent"
+                let onData raw =
+                    let value = ProviderJson.parse raw
+
+                    if ProviderErrors.generated value then
+                        execution <- ExecutionEvidence.Started
+
+                    ProviderErrors.checkResponseError value
+                    true
+
+                let! outcome =
+                    ProviderErrors.captureOutcome limits token (fun () -> execution) (fun () ->
+                        task {
+                            do!
+                                pool.Read(
+                                    config,
+                                    SessionId.derive [ "one" ] |> ok,
+                                    authorization "a",
+                                    (request []).ToJsonString(),
+                                    onData,
+                                    ignore,
+                                    (fun () -> None),
+                                    token
+                                )
+
+                            return
+                                { items = []
+                                  envelope = None
+                                  visibleReasoning = None
+                                  stopReason = StopReason.Natural
+                                  usage = ModelUsage.unknown }
+                        })
+
+                match partial, outcome with
+                | None, CallOutcome.Indeterminate problem ->
+                    Expect.equal problem.execution ExecutionEvidence.Unknown "a sent request retains its reservation"
+                | Some _, CallOutcome.Failed problem ->
+                    Expect.equal
+                        problem.execution
+                        ExecutionEvidence.Started
+                        "late rejection cannot erase generated work"
+
+                    Expect.stringContains
+                        (Content.preview problem.detail)
+                        "previous_response_not_found"
+                        "the late rejection retains its native code"
+                | _, other -> failtestf "Unexpected interrupted response outcome: %A" other
+
                 do! server
                 use noRetry = CancellationTokenSource.CreateLinkedTokenSource token
                 noRetry.CancelAfter(TimeSpan.FromMilliseconds 150.)
@@ -181,6 +226,54 @@ let private uncertainResponse () =
                     failtest "transport silently retried an uncertain request"
                 with :? OperationCanceledException when noRetry.IsCancellationRequested ->
                     ()
+        })
+
+let private finalizationFailure () =
+    run (fun token ->
+        task {
+            let listener, config = fixture ()
+            use listener = listener
+            use pool = new ResponsesTransport.Pool(1)
+
+            let server =
+                task {
+                    let! first = listener.GetContextAsync().WaitAsync token
+                    let! accepted = first.AcceptWebSocketAsync(null)
+                    use firstSocket = accepted.WebSocket
+                    let! _ = receive firstSocket token
+                    do! send firstSocket (response "resp_rejected" []) token
+
+                    let! next = listener.GetContextAsync().WaitAsync token
+                    let! accepted = next.AcceptWebSocketAsync(null)
+                    use nextSocket = accepted.WebSocket
+                    let! wire = receive nextSocket token
+
+                    Expect.isFalse
+                        ((wire.AsObject()).ContainsKey "previous_response_id")
+                        "failed validation cannot establish continuation"
+
+                    do! send nextSocket (response "resp_next" []) token
+                }
+
+            try
+                do!
+                    pool.Read(
+                        config,
+                        SessionId.derive [ "one" ] |> ok,
+                        authorization "a",
+                        (request []).ToJsonString(),
+                        (fun _ -> false),
+                        (fun () -> raise (JsonValue.InvalidJson "injected terminal failure")),
+                        (fun () -> failtest "continuation was read before successful finalization"),
+                        token
+                    )
+
+                failtest "Expected terminal validation failure"
+            with JsonValue.InvalidJson _ ->
+                ()
+
+            do! invoke pool config "one" (authorization "a") (request []) token
+            do! server
         })
 
 let private eviction () =
@@ -226,10 +319,10 @@ let private eviction () =
                     do! send reopened (response "resp_new" []) token
                 }
 
-            do! invoke pool config "first" "call" (authorization "a") (request []) token
+            do! invoke pool config "first" (authorization "a") (request []) token
             let! _ = firstSocket.Task
-            do! invoke pool config "second" "call" (authorization "a") (request []) token
-            do! invoke pool config "first" "next" (authorization "a") (request []) token
+            do! invoke pool config "second" (authorization "a") (request []) token
+            do! invoke pool config "first" (authorization "a") (request []) token
             do! server
         })
 
@@ -263,13 +356,13 @@ let private fallbackAfterFailure () =
             let mutable failed = false
 
             try
-                do! invoke pool config "one" "first" (authorization "a") (request []) token
+                do! invoke pool config "one" (authorization "a") (request []) token
             with
             | :? IOException
             | :? WebSocketException -> failed <- true
 
             Expect.isTrue failed "the uncertain request returns its failure before any retry"
-            do! invoke pool config "one" "resumed" (authorization "a") (request []) token
+            do! invoke pool config "one" (authorization "a") (request []) token
             do! server
         })
 
@@ -305,7 +398,7 @@ let private fallbackAfterEviction () =
                 }
 
             for session in [ "one"; "two"; "one" ] do
-                do! invoke pool config session "call" (authorization "a") (request []) token
+                do! invoke pool config session (authorization "a") (request []) token
 
             do! server
         })
@@ -373,7 +466,6 @@ let private publicRoundTrips () =
                     { session = session
                       binding = binding
                       callId = CallId.derive [ "public-call" ] |> ok
-                      executionId = CallId.derive [ "public-call" ] |> ok
                       deadline = Instant Int64.MaxValue
                       stream = ignore
                       observeUsage = ignore }
@@ -388,11 +480,6 @@ let private publicRoundTrips () =
                     task {
                         let! incoming = listener.GetContextAsync().WaitAsync token
                         Expect.equal incoming.Request.Headers["Authorization"] "Bearer public-fixture" "API credential"
-                        Expect.isNull incoming.Request.Headers["OpenAI-Beta"] "no subscription beta"
-
-                        Expect.isNull
-                            incoming.Request.Headers["x-openai-internal-codex-responses-lite"]
-                            "no Lite header"
 
                         let! accepted = incoming.AcceptWebSocketAsync(null)
                         use socket = accepted.WebSocket
@@ -400,9 +487,7 @@ let private publicRoundTrips () =
                         for index in 0..2 do
                             let! wire = receive socket token
                             Expect.isNull wire["stream"] "public WebSocket excludes HTTP streaming flag"
-                            Expect.isNull wire["client_metadata"] "no subscription metadata"
                             Expect.isNull wire["instructions"] "developer item owns instructions"
-                            Expect.isNull ((field "reasoning" wire)["context"]) "no Lite reasoning mode"
 
                             Expect.equal
                                 ((field "max_output_tokens" wire).GetValue<int64>())
@@ -510,15 +595,9 @@ let private publicHttpFallback () =
                             let! incoming = listener.GetContextAsync().WaitAsync token
                             Expect.equal incoming.Request.HttpMethod "POST" "HTTP fallback stays selected"
 
-                            Expect.isNull
-                                incoming.Request.Headers["Content-Encoding"]
-                                "public payload is not compressed"
-
-                            Expect.isNull incoming.Request.Headers["x-codex-turn-state"] "no subscription route"
                             use reader = new StreamReader(incoming.Request.InputStream)
                             let! raw = reader.ReadToEndAsync token
                             let wire = parse raw
-                            Expect.isNull wire["client_metadata"] "no subscription metadata in SSE body"
                             Expect.isTrue ((field "stream" wire).GetValue<bool>()) "SSE requests streaming"
                             incoming.Response.ContentType <- "text/event-stream"
                             let bytes = Utf8.encode ("data: " + response "resp_http" [] + "\n\n")
@@ -527,7 +606,7 @@ let private publicHttpFallback () =
                     }
 
                 for _ in 1..2 do
-                    do! invoke pool config "public-fallback" "call" auth (request [ user "hi" ]) token
+                    do! invoke pool config "public-fallback" auth (request [ user "hi" ]) token
 
                 do! server
             })
@@ -537,9 +616,84 @@ let tests =
         "responses connections"
         [ testList
               "integration"
-              [ testCase
-                    "public adapters reuse sockets and confirmed native output without Lite fields"
-                    publicRoundTrips
+              [ testCase "public adapters reuse sockets and confirmed native output" publicRoundTrips
+                testCase "caller cancellation during a handshake remains cancellation"
+                <| fun () ->
+                    run (fun token ->
+                        task {
+                            let listener, config = fixture ()
+                            use listener = listener
+                            use pool = new ResponsesTransport.Pool(1)
+                            use cancelled = CancellationTokenSource.CreateLinkedTokenSource token
+
+                            let pending =
+                                invoke pool config "cancel" (authorization "a") (request []) cancelled.Token
+
+                            let! incoming = listener.GetContextAsync().WaitAsync token
+                            cancelled.Cancel()
+
+                            try
+                                do! pending
+                                failtest "expected handshake cancellation"
+                            with :? OperationCanceledException as failure ->
+                                Expect.equal failure.CancellationToken cancelled.Token "caller token is preserved"
+
+                            incoming.Response.Abort()
+                        })
+                testCase "reconnection and HTTP fallback track their own submission boundary"
+                <| fun () ->
+                    run (fun token ->
+                        task {
+                            for reconnect in [ true; false ] do
+                                let listener, config = fixture ()
+                                use listener = listener
+                                use pool = new ResponsesTransport.Pool(1)
+
+                                let server =
+                                    task {
+                                        let! first = listener.GetContextAsync().WaitAsync token
+
+                                        if reconnect then
+                                            let! accepted = first.AcceptWebSocketAsync(null)
+                                            use socket = accepted.WebSocket
+                                            let! _ = receive socket token
+
+                                            do!
+                                                send
+                                                    socket
+                                                    """{"type":"error","error":{"code":"previous_response_not_found"}}"""
+                                                    token
+                                        else
+                                            first.Response.StatusCode <- 404
+                                            first.Response.Close()
+
+                                        let! second = listener.GetContextAsync().WaitAsync token
+
+                                        Expect.equal
+                                            second.Request.IsWebSocketRequest
+                                            reconnect
+                                            "expected recovery transport"
+
+                                        second.Response.StatusCode <- 503
+                                        second.Response.Close()
+                                    }
+
+                                try
+                                    do! invoke pool config "recovery" (authorization "a") (request []) token
+                                    failtest "expected recovery failure"
+                                with ProviderErrors.Failure(error, evidence, _) ->
+                                    Expect.equal error.kind ProviderErrorKind.Unavailable "status retains its category"
+
+                                    Expect.equal
+                                        evidence
+                                        (if reconnect then
+                                             ExecutionEvidence.NotStarted
+                                         else
+                                             ExecutionEvidence.Unknown)
+                                        "only the HTTP fallback submitted model input"
+
+                                do! server
+                        })
                 testCase "WebSocket status_code 401 shares the single authorization recovery allowance"
                 <| fun () ->
                     run (fun token ->
@@ -583,13 +737,13 @@ let tests =
                             do!
                                 ProviderHttp.withAuthorizationRecovery
                                     authorize
-                                    (fun auth -> invoke pool config "one" "call" auth (request []) token)
+                                    (fun auth -> invoke pool config "one" auth (request []) token)
                                     token
 
                             do! server
                             Expect.equal refreshes 1 "status_code invokes credential recovery once"
                         })
-                testCase "ended Sessions release their socket and routing state"
+                testCase "ended Sessions release their socket and continuation"
                 <| fun () ->
                     run (fun token ->
                         task {
@@ -605,17 +759,9 @@ let tests =
                                         use socket = accepted.WebSocket
                                         let! wire = receive socket token
 
-                                        Expect.isNull wire["client_metadata"] "forgotten routes cannot reappear"
-
                                         Expect.isNull
                                             wire["previous_response_id"]
                                             "forgotten continuations cannot reappear"
-
-                                        do!
-                                            send
-                                                socket
-                                                """{"type":"response.metadata","headers":{"x-codex-turn-state":"route"}}"""
-                                                token
 
                                         do! send socket (response ("resp_" + string index) []) token
                                         let buffer = Array.zeroCreate<byte> 16
@@ -628,7 +774,7 @@ let tests =
                                 }
 
                             for _ in 0..1 do
-                                do! invoke pool config "ended" "call" (authorization "a") (request []) token
+                                do! invoke pool config "ended" (authorization "a") (request []) token
                                 pool.ForgetSession(SessionId.derive [ "ended" ] |> ok)
 
                             do! server
@@ -637,6 +783,7 @@ let tests =
                 testCase "a later explicit request uses HTTP after an uncertain WebSocket failure" fallbackAfterFailure
                 testCase "Session HTTP fallback survives idle cache eviction" fallbackAfterEviction
                 testCase "uncertain or partially streamed requests are never silently resent" uncertainResponse
+                testCase "terminal validation failure discards the WebSocket and continuation" finalizationFailure
                 testCase "idle sockets are bounded and eviction discards continuation" eviction
                 testCase "incremental requests require matching properties and the complete confirmed prefix"
                 <| fun () ->
@@ -667,7 +814,7 @@ let tests =
                                                 token
                                 }
 
-                            let call = invoke pool config "one" "turn" (authorization "a")
+                            let call = invoke pool config "one" (authorization "a")
                             let first = request [ user "first" ]
                             do! call first token
                             let second = request [ user "first"; answer; user "next" ]
@@ -747,7 +894,7 @@ let tests =
                                         do! send replacement (response "resp_recovered" []) token
                                     }
 
-                                let call = invoke pool config "one" "turn" (authorization "a")
+                                let call = invoke pool config "one" (authorization "a")
                                 do! call (request [ user "first" ]) token
                                 do! call (request [ user "first"; user "next" ]) token
                                 do! server
@@ -783,12 +930,12 @@ let tests =
                                 }
 
                             let body = request [ user "first" ]
-                            do! invoke pool config "one" "turn" (authorization "a") body token
-                            do! invoke pool config "one" "turn" (authorization "b") body token
+                            do! invoke pool config "one" (authorization "a") body token
+                            do! invoke pool config "one" (authorization "b") body token
                             do! server
                         })
 
-                testCase "HTTP fallback persists and routing state does not cross model calls"
+                testCase "HTTP fallback persists across subsequent requests"
                 <| fun () ->
                     run (fun token ->
                         task {
@@ -807,24 +954,18 @@ let tests =
                                         let! incoming = listener.GetContextAsync().WaitAsync token
                                         Expect.isFalse incoming.Request.IsWebSocketRequest "fallback remains HTTP"
 
-                                        Expect.equal
-                                            (incoming.Request.Headers["x-codex-turn-state"] |> Option.ofObj)
-                                            None
-                                            "private routing headers are never replayed"
-
-                                        incoming.Response.Headers.Add("x-codex-turn-state", "route")
                                         incoming.Response.ContentType <- "text/event-stream"
                                         let bytes = Utf8.encode ("data: " + response "resp_http" [] + "\n\n")
                                         do! incoming.Response.OutputStream.WriteAsync(bytes.AsMemory(), token)
                                         incoming.Response.Close()
                                 }
 
-                            let call turn =
-                                invoke pool config "one" turn (authorization "a") (request []) token
+                            let call () =
+                                invoke pool config "one" (authorization "a") (request []) token
 
-                            do! call "call1"
-                            do! call "call1"
-                            do! call "call2"
+                            do! call ()
+                            do! call ()
+                            do! call ()
                             do! server
                         })
 
@@ -853,21 +994,13 @@ let tests =
                                 }
 
                             try
-                                do!
-                                    invoke
-                                        pool
-                                        config
-                                        "one"
-                                        "cancelled"
-                                        (authorization "a")
-                                        (request [])
-                                        cancelled.Token
+                                do! invoke pool config "one" (authorization "a") (request []) cancelled.Token
 
                                 failtest "request should be cancelled"
                             with :? OperationCanceledException ->
                                 ()
 
-                            do! invoke pool config "one" "retry" (authorization "a") (request []) token
+                            do! invoke pool config "one" (authorization "a") (request []) token
                             do! server
                         })
 
@@ -919,8 +1052,8 @@ let tests =
                                     closed.SetResult()
                                 }
 
-                            let a = invoke pool config "a" "call" (authorization "a") (request []) token
-                            let b = invoke pool config "b" "call" (authorization "a") (request []) token
+                            let a = invoke pool config "a" (authorization "a") (request []) token
+                            let b = invoke pool config "b" (authorization "a") (request []) token
                             let! _ = Task.WhenAll [| a; b |]
                             (pool :> IDisposable).Dispose()
                             do! closed.Task.WaitAsync token

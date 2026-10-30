@@ -215,8 +215,6 @@ type Execution
     let childCleanups = ConcurrentDictionary<SessionId, ChildCleanup>()
     let closedChildResources = ConcurrentDictionary<SessionId, CallId option>()
     let dispatchProblems = Dictionary<SessionId, string>()
-    // Scheduler-owned response cycles. Only their identity crosses asynchronous adapter calls.
-    let executions = Dictionary<SessionId, int64 * CallId>()
     let pulse = new SemaphoreSlim(0, 1)
     let mutable retentionAt = settings.clock ()
     let mutable historyLimit: RetentionReport option = None
@@ -357,20 +355,12 @@ type Execution
         | None -> Error "Tool adapter is unavailable."
         | Some adapter -> ToolAdapter.resources id call adapter
 
-    let executionFor (call: Call) cancelPosition =
-        match executions.TryGetValue call.session with
-        | true, (generation, id) when generation = cancelPosition -> id
-        | _ ->
-            executions[call.session] <- cancelPosition, call.id
-            call.id
-
-    let context executionId (call: Call) (observation: CallObservation) emit =
+    let context (call: Call) (observation: CallObservation) emit =
         let (Instant now) = settings.clock ()
 
         { session = call.session
           binding = observation.request |> Option.map _.binding |> Option.defaultValue call.binding
           callId = call.id
-          executionId = executionId
           deadline = Instant(now + int64 settings.operationTimeout.TotalMilliseconds)
           observeUsage =
             fun usage ->
@@ -404,7 +394,7 @@ type Execution
                 let reason =
                     problem "Execution was cancelled or its deadline expired before dispatch."
 
-                return CallOutcome.Refused reason, None
+                return CallOutcome.Refused(Problem.notStarted reason), None
             else
                 timeout.CancelAfter(TimeSpan.FromMilliseconds(float (due - now)))
 
@@ -418,8 +408,8 @@ type Execution
                 | failure -> return CallOutcome.Indeterminate(problem failure.Message), physicalWork
         }
 
-    let executeTool executionId (call: Call) (observation: CallObservation) cancellation =
-        let context = context executionId call observation ignore
+    let executeTool (call: Call) (observation: CallObservation) cancellation =
+        let context = context call observation ignore
 
         executeWithDeadline context cancellation (fun token ->
             match call.target with
@@ -443,14 +433,14 @@ type Execution
                 | _ -> Task.FromResult(CallOutcome.Refused(problem "The requested tool is no longer available."))
             | _ -> invalidOp "Only tool Calls use external tool execution.")
 
-    let executeModel executionId (call: Call) (observation: CallObservation) (request: TurnRequest) cancellation =
+    let executeModel (call: Call) (observation: CallObservation) (request: TurnRequest) cancellation =
         task {
             let streamGate = obj ()
             let mutable streaming = true
             let visibleReasoning = VisibleReasoningCapture(65_536)
 
             let context =
-                context executionId call observation (fun delta ->
+                context call observation (fun delta ->
                     lock streamGate (fun () ->
                         if streaming && request.purpose = ModelPurpose.Respond then
                             if delta.reasoning then
@@ -713,22 +703,6 @@ type Execution
 
         finishResult pending committed
 
-        if pending.call.target = CallTarget.Model then
-            let continues =
-                match committed.observation.outcome with
-                | Some(CallOutcome.Returned(InvocationOutput.Model response)) ->
-                    pending.observation.request
-                    |> Option.exists (fun request -> request.purpose <> ModelPurpose.Respond)
-                    || response.stopReason <> StopReason.Natural
-                    || response.items
-                       |> List.exists (function
-                           | ModelItem.Text _ -> false
-                           | _ -> true)
-                | _ -> false
-
-            if not continues then
-                executions.Remove pending.call.session |> ignore
-
         // Keep read-only clients busy between releasing this result and scanning
         // the child reports made ready by its commit.
         Volatile.Write(&completionNeedsScan, true)
@@ -760,14 +734,7 @@ type Execution
     let collectResult (pending: RunningOperation) =
         collectOutcome pending (pending.work.GetAwaiter().GetResult())
 
-    let registerOperation
-        cancelPosition
-        (call: Call)
-        observation
-        (invoke: CallId -> CancellationToken -> Task<OperationResult>)
-        cancellation
-        =
-        let executionId = executionFor call cancelPosition
+    let registerOperation (call: Call) observation (invoke: CancellationToken -> Task<OperationResult>) cancellation =
         lastAdmission <- Some call.session
         admittedInRound <- true
         notify (RuntimeEvent.CallChanged(call, Some observation, CallState.Running))
@@ -775,7 +742,7 @@ type Execution
         let cancel = OperationCancellation cancellation
 
         let work =
-            Task.Run<OperationResult>((fun () -> invoke executionId cancel.Token), CancellationToken.None)
+            Task.Run<OperationResult>((fun () -> invoke cancel.Token), CancellationToken.None)
 
         running[call.id] <-
             { call = call
@@ -792,26 +759,24 @@ type Execution
         )
         |> ignore
 
-    let startModel cancelPosition call observation request cancellation =
+    let startModel call observation request cancellation =
         registerOperation
-            cancelPosition
             call
             observation
-            (fun executionId token ->
+            (fun token ->
                 task {
-                    let! outcome, physical = executeModel executionId call observation request token
+                    let! outcome, physical = executeModel call observation request token
                     return ModelResult(outcome, physical)
                 })
             cancellation
 
-    let startTool cancelPosition call observation cancellation =
+    let startTool call observation cancellation =
         registerOperation
-            cancelPosition
             call
             observation
-            (fun executionId token ->
+            (fun token ->
                 task {
-                    let! outcome, physical = executeTool executionId call observation token
+                    let! outcome, physical = executeTool call observation token
                     return ToolResult(outcome, physical)
                 })
             cancellation
@@ -919,13 +884,13 @@ type Execution
             then
                 pending.cancellation.Cancel() |> ignore
 
-    let dispatchReadyTools sessionId cancelPosition cancellation =
+    let dispatchReadyTools sessionId cancellation =
         store.ReadyTools(sessionId)
         |> require
         |> List.exists (fun call ->
             if hasCapacity call.target call.resources && physicallyEligible call then
                 store.StartToolForDispatch(call.id, settings.clock ())
-                |> fun claimed -> launch sessionId (startTool cancelPosition) claimed cancellation
+                |> fun claimed -> launch sessionId startTool claimed cancellation
             else
                 false)
 
@@ -1030,7 +995,7 @@ type Execution
 
             launch
                 session.id
-                (fun call observation token -> startModel cancelPosition call observation request token)
+                (fun call observation token -> startModel call observation request token)
                 claimed
                 cancellation
 
@@ -1083,7 +1048,6 @@ type Execution
 
             startTurn session controls waitingForContext.IsSome cancellation
         else
-            executions.Remove sessionId |> ignore
             prepareGoalWork sessionId
 
     member _.Wake() = wake ()
@@ -1098,7 +1062,6 @@ type Execution
             invalidOp "Recovery requires an Execution with no active work."
 
         store.AbandonRunning(settings.contentLimits, settings.clock ()) |> require
-        executions.Clear()
 
     member internal this.Recover() =
         use _owner = ownScheduler ()
@@ -1119,18 +1082,6 @@ type Execution
         |> ignore
 
         Volatile.Write(&completionNeedsScan, false)
-
-        for KeyValue(session, (generation, _)) in executions |> Seq.toArray do
-            let controls = store.Controls session |> require
-
-            if
-                controls.ended
-                || controls.paused
-                || controls.stopped
-                || controls.budgetPaused
-                || controls.cancelPosition <> generation
-            then
-                executions.Remove session |> ignore
 
         for pair in estimates.ToArray() do
             match store.Session pair.Key |> require with
@@ -1200,7 +1151,7 @@ type Execution
                 || childCleanups.ContainsKey sessionId
             then
                 false
-            elif dispatchReadyTools sessionId controls.cancelPosition cancellation then
+            elif dispatchReadyTools sessionId cancellation then
                 true
             else
                 advanceSession sessionId controls cancellation
@@ -1342,7 +1293,6 @@ type Execution
 
     member private _.DrainCore(shutdown) =
         task {
-            executions.Clear()
             let elapsed = Stopwatch.StartNew()
             let failures = ResizeArray<exn>()
             let active = running.Values |> Seq.toArray

@@ -233,7 +233,7 @@ module internal MessagesCodec =
         optionalString value "type" = Some "message"
 
     let decode limits configuration request (root: JsonElement) =
-        ProviderHttp.checkResponseError root
+        ProviderErrors.checkResponseError root
         let result = ResizeArray<ModelItem>()
         let summaries = ResizeArray<string>()
         let continuity = JsonArray()
@@ -310,7 +310,7 @@ module internal MessagesCodec =
 
         member _.Receive raw =
             let event = parse raw
-            ProviderHttp.checkResponseError event
+            ProviderErrors.checkResponseError event
 
             match stringField event "type" with
             | "message_start" ->
@@ -442,7 +442,8 @@ module internal MessagesCodec =
             let atLimit =
                 root["stop_reason"]
                 |> Option.ofObj
-                |> Option.exists (fun reason -> reason.ToJsonString() = "\"max_tokens\"")
+                |> Option.exists (fun reason ->
+                    List.contains (reason.ToJsonString()) [ "\"max_tokens\""; "\"model_context_window_exceeded\"" ])
 
             root["content"] <-
                 blocks.Values

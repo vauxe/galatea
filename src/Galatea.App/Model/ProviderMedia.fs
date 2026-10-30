@@ -20,7 +20,11 @@ module internal ProviderMedia =
             let length = ExactContentRef.byteLength reference
 
             if length > remaining then
-                raise (ProviderHttp.ProviderTooLarge "Media in this request exceeds the content byte limit.")
+                raise (
+                    ProviderErrors.local
+                        ProviderErrorKind.RequestTooLarge
+                        "Media in this request exceeds the content byte limit."
+                )
 
             remaining <- remaining - length
             resolve reference
@@ -29,17 +33,17 @@ module internal ProviderMedia =
         let media = ExactContentRef.mediaType reference
 
         if not (List.contains media [ "image/png"; "image/jpeg"; "image/gif"; "image/webp" ]) then
-            raise (InvalidRequest("Unsupported model media type: " + media))
+            raise (ProviderErrors.local ProviderErrorKind.InvalidRequest ("Unsupported model media type: " + media))
 
         let bytes =
             resolve reference
-            |> Result.defaultWith (fun detail -> raise (InvalidRequest detail))
+            |> Result.defaultWith (fun detail -> raise (ProviderErrors.local ProviderErrorKind.InvalidRequest detail))
 
         if
             bytes.LongLength <> ExactContentRef.byteLength reference
             || ContentDigest.compute bytes <> ExactContentRef.digest reference
         then
-            raise (InvalidRequest "Stored media does not match its reference.")
+            raise (ProviderErrors.local ProviderErrorKind.InvalidRequest "Stored media does not match its reference.")
 
         media, Convert.ToBase64String bytes
 

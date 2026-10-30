@@ -10,6 +10,7 @@ open System.Threading
 open System.Threading.Tasks
 open Expecto
 open Galatea.Core
+open Galatea.Core
 open ChatGptOAuth
 
 let private registration (expires: DateTimeOffset) : Registration =
@@ -254,7 +255,14 @@ let private unitTests =
                         ChatGptCredentials.write path saved
 
                         let source =
-                            ChatGptAuth.createSourceWith (fun _ _ _ -> Task.FromResult ChatGptAuth.InvalidGrant) path
+                            ChatGptAuth.createSourceWith
+                                (fun _ _ _ ->
+                                    Task.FromResult(
+                                        ChatGptAuth.Rejected
+                                            { ProviderError.create ProviderErrorKind.Authentication with
+                                                code = Some "invalid_grant" }
+                                    ))
+                                path
                             |> Option.get
 
                         rejection (fun () -> source.authorize CancellationToken.None |> run |> ignore)
@@ -269,11 +277,24 @@ let private unitTests =
 
                         let source =
                             ChatGptAuth.createSourceWith
-                                (fun _ _ _ -> Task.FromResult(ChatGptAuth.Refused "temporarily unavailable"))
+                                (fun _ _ _ ->
+                                    Task.FromResult(
+                                        ChatGptAuth.Rejected(ProviderError.create ProviderErrorKind.Unavailable)
+                                    ))
                                 path
                             |> Option.get
 
-                        rejection (fun () -> source.authorize CancellationToken.None |> run |> ignore)
+                        try
+                            source.authorize CancellationToken.None |> run |> ignore
+                            failtest "Expected temporary refresh failure"
+                        with ProviderErrors.Failure(error, execution, _) ->
+                            Expect.equal
+                                error.kind
+                                ProviderErrorKind.Unavailable
+                                "temporary errors do not become authentication failures"
+
+                            Expect.equal execution ExecutionEvidence.NotStarted "inference was not submitted"
+
                         Expect.equal (ChatGptCredentials.read path) (Some saved) "credentials retained"
                         Expect.isFalse (File.Exists(path + ".refreshing")) "explicit refusal did not rotate")
                 testCase "uncertain refresh cannot reuse a possibly consumed refresh token"

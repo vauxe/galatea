@@ -894,7 +894,12 @@ module internal StoreRecords =
                     [ "@id", box (CallId.toText completed.id); "@charge", box (input + output) ]
                 |> ignore
             | _ -> ()
-        | CallOutcome.Refused _ when completed.usage = ModelUsage.unknown ->
+        | CallOutcome.Refused problem
+        | CallOutcome.Failed problem
+        | CallOutcome.Indeterminate problem when
+            completed.usage = ModelUsage.unknown
+            && problem.execution = ExecutionEvidence.NotStarted
+            ->
             execute
                 transaction
                 "UPDATE observations SET charge = 0 WHERE id = @id;"
@@ -933,7 +938,7 @@ module internal StoreRecords =
                     + " Pending input remains available. Resume after correcting the cause."
 
                 CallOutcome.Failed(
-                    Problem.tooLarge (content limits (ContentPreview.text limits.maxInlineUtf8Bytes detail))
+                    Problem.contentLimit (content limits (ContentPreview.text limits.maxInlineUtf8Bytes detail))
                 )
         | _ -> outcome
 
@@ -1016,7 +1021,12 @@ module internal StoreRecords =
                       request = None
                       usage = ModelUsage.unknown
                       outcome =
-                        Some(CallOutcome.Refused(Problem.create (content contentLimits "Cancelled before dispatch."))) }
+                        Some(
+                            CallOutcome.Refused(
+                                Problem.create (content contentLimits "Cancelled before dispatch.")
+                                |> Problem.notStarted
+                            )
+                        ) }
 
                 execute
                     transaction

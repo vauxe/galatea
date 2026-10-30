@@ -197,7 +197,7 @@ let tests =
         "scheduling"
         [ testList
               "e2e"
-              [ testCase "model and tool steps share an execution until the final response"
+              [ testCase "model and tool steps keep distinct invocation identities"
                 <| fun () ->
                     temporary (fun directory ->
                         use store = Store.openDirectory directory |> ok
@@ -240,22 +240,12 @@ let tests =
                         let execution = Execution(store, settings [ adapter ] model)
                         execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
                         Expect.equal seen.Count 6 "tool cycle and a queued new response"
-                        let first = seen[0].executionId
-                        Expect.equal first seen[0].callId "the first invocation anchors the execution"
-
-                        Expect.all
-                            (seen |> Seq.take 5)
-                            (fun context -> context.executionId = first)
-                            "steering and tool results stay in the same execution"
 
                         Expect.equal
                             (seen |> Seq.map _.callId |> Seq.distinct |> Seq.length)
                             6
-                            "invocations keep distinct identities"
-
-                        Expect.notEqual seen[5].executionId first "a final reply closes the previous execution"
-                        Expect.equal seen[5].executionId seen[5].callId "a new invocation anchors the next execution")
-                testCase "cancellation and observed pause close execution while old tools finish"
+                            "invocations keep distinct identities")
+                testCase "cancellation and pause allow explicit resume after tools finish"
                 <| fun () ->
                     for control in [ SessionControl.Cancel; SessionControl.Pause ] do
                         temporary (fun directory ->
@@ -323,11 +313,8 @@ let tests =
                             execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
                             Expect.equal seen.Count 2 "one model step before and after resume"
 
-                            Expect.notEqual
-                                seen[0].executionId
-                                seen[1].executionId
-                                "resume cannot inherit the old execution")
-                testCase "output repair keeps execution but a failed model step closes it"
+                            Expect.notEqual seen[0].callId seen[1].callId "resume starts a distinct invocation")
+                testCase "output repair suspends on model failure until explicit resume"
                 <| fun () ->
                     temporary (fun directory ->
                         use store = Store.openDirectory directory |> ok
@@ -355,7 +342,7 @@ let tests =
                         let execution = Execution(store, settings [] model)
                         execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
                         Expect.equal seen.Count 2 "failure suspends the repair loop"
-                        Expect.equal seen[0].executionId seen[1].executionId "repair stays in the current execution"
+                        Expect.notEqual seen[0].callId seen[1].callId "repair starts a distinct invocation"
 
                         store.ApplyControl(
                             contentLimits,
@@ -370,7 +357,7 @@ let tests =
 
                         execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
                         Expect.equal seen.Count 3 "explicit resume starts a new request"
-                        Expect.notEqual seen[2].executionId seen[1].executionId "failure retired the old execution")
+                        Expect.notEqual seen[2].callId seen[1].callId "resume starts a distinct invocation")
                 testCase "storage failure inside a tool stops dispatch without recording a refusal"
                 <| fun () ->
                     temporary (fun directory ->
@@ -2322,7 +2309,106 @@ let tests =
                                 running.GetAwaiter().GetResult()) ]
           testList
               "integration"
-              [ testCase "a model refusal cannot erase observed usage reservations"
+              [ testCase "failure accounting uses execution evidence and survives restart"
+                <| fun () ->
+                    for evidence in
+                        [ ExecutionEvidence.NotStarted
+                          ExecutionEvidence.Started
+                          ExecutionEvidence.Unknown ] do
+                        for reported in [ false; true ] do
+                            for outcome in [ CallOutcome.Refused; CallOutcome.Failed; CallOutcome.Indeterminate ] do
+                                temporary (fun directory ->
+                                    let error =
+                                        { ProviderError.create ProviderErrorKind.Unavailable with
+                                            status = Some 503
+                                            code = Some "server_error"
+                                            requestId = Some "req_accounting"
+                                            retryAfter = Some(TimeSpan.FromSeconds 2.0) }
+
+                                    let problem = Problem.provider error evidence (body "provider failed")
+
+                                    let expected, session =
+                                        use store = Store.openDirectory directory |> ok
+
+                                        let receipt =
+                                            store.AdmitMessage(contentLimits, message directory "evidence" "work")
+                                            |> ok
+
+                                        let _, started =
+                                            store.BeginModelStep(request store directory receipt, now ()) |> ok
+
+                                        let reserved = store.BudgetUsage receipt.session |> ok
+
+                                        if reported then
+                                            store.ObserveUsage(
+                                                started.id,
+                                                { ModelUsage.unknown with
+                                                    outputTokens = Some 3L }
+                                            )
+                                            |> ok
+                                            |> ignore
+
+                                        store.FailTurn(started.id, outcome problem, now ()) |> ok |> ignore
+
+                                        let expected =
+                                            if evidence = ExecutionEvidence.NotStarted && not reported then
+                                                0L
+                                            else
+                                                max reserved (if reported then 3L else 0L)
+
+                                        Expect.equal
+                                            (store.BudgetUsage receipt.session |> ok)
+                                            expected
+                                            "only proven unexecuted and uncharged work releases its reservation"
+
+                                        expected, receipt.session
+
+                                    use reopened = Store.openDirectory directory |> ok
+
+                                    Expect.equal
+                                        (reopened.BudgetUsage session |> ok)
+                                        expected
+                                        "restart preserves the charge"
+
+                                    let saved = (reopened.Observations() |> ok |> List.exactlyOne).outcome
+
+                                    match saved with
+                                    | Some(CallOutcome.Refused saved)
+                                    | Some(CallOutcome.Failed saved)
+                                    | Some(CallOutcome.Indeterminate saved) ->
+                                        Expect.equal saved problem "structured failure survives persistence"
+                                    | other -> failtestf "Unexpected persisted outcome %A" other)
+                testCase "only a confirmed context rejection requests compaction"
+                <| fun () ->
+                    for kind in [ ProviderErrorKind.ContextLimit; ProviderErrorKind.RequestTooLarge ] do
+                        for evidence in
+                            [ ExecutionEvidence.NotStarted
+                              ExecutionEvidence.Started
+                              ExecutionEvidence.Unknown ] do
+                            temporary (fun directory ->
+                                use store = Store.openDirectory directory |> ok
+
+                                let receipt =
+                                    store.AdmitMessage(contentLimits, message directory "size" "work") |> ok
+
+                                let _, started = store.BeginModelStep(request store directory receipt, now ()) |> ok
+
+                                let problem =
+                                    Problem.provider (ProviderError.create kind) evidence (body "size limit")
+
+                                store.FailTurn(started.id, CallOutcome.Refused problem, now ()) |> ok |> ignore
+                                let controls = store.Controls receipt.session |> ok
+
+                                let expected =
+                                    kind = ProviderErrorKind.ContextLimit && evidence = ExecutionEvidence.NotStarted
+
+                                Expect.equal
+                                    controls.compactRequested
+                                    expected
+                                    "byte limits and late failures do not request input compaction"
+
+                                Expect.equal controls.paused (not expected) "other failures wait for explicit recovery")
+                testCase "a model refusal cannot erase observed usage reservations"
                 <| fun () ->
                     for input, output in [ None, None; Some 50000L, None; Some 50000L, Some 60000L ] do
                         temporary (fun directory ->
@@ -2350,10 +2436,7 @@ let tests =
                             |> ignore
 
                             let expected =
-                                if usage = ModelUsage.unknown then
-                                    0L
-                                else
-                                    max reserved (Option.defaultValue 0L input + Option.defaultValue 0L output)
+                                max reserved (Option.defaultValue 0L input + Option.defaultValue 0L output)
 
                             Expect.equal
                                 (store.BudgetUsage receipt.session |> ok)

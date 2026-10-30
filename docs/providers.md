@@ -31,26 +31,48 @@ Complete responses use the same commit contract without streamed deltas.
 The Responses adapter assembles completed output items and terminal metadata.
 A Responses terminal event need not repeat the output array.
 Completed item events supply the final encrypted reasoning.
+Each completed output item requires an explicit, unique index. Repeated indexes fail the response instead of replacing earlier output.
+SSE decoding removes one leading UTF-8 byte order mark, including when its bytes arrive separately.
+
+`Problem` separates the failure reason, execution evidence, and bounded display detail.
+`ProblemKind.Provider` carries a `ProviderError` with a provider-independent category and optional native diagnostics.
+These diagnostics include HTTP or event status, code, error type, parameter, request ID, and `Retry-After`.
+HTTP, SSE, and WebSocket errors use one classifier.
+
+`ExecutionEvidence` describes whether generation started: `NotStarted`, `Started`, or `Unknown`.
+Local request rejection establishes `NotStarted`. Sending a request changes the evidence to `Unknown`.
+Observed output establishes `Started`, even if a later error claims rejection.
+An HTTP client-error rejection establishes `NotStarted`, except for an uncertain HTTP 408 timeout.
+Failed WebSocket handshakes establish `NotStarted` because no model request was sent.
+This includes connection failures and invalid upgrade responses, even without an HTTP error status.
+Each permitted reconnection resets submission evidence after the confirmed rejection.
+Once HTTP or WebSocket submission begins, transport failures retain `Unknown` evidence unless output establishes `Started`.
 
 The adapter maps provider responses to common outcomes:
 
 | response | outcome |
 |---|---|
 | valid native response | The adapter returns `Returned`. |
-| HTTP 413 or a dialect's context-limit error | The adapter returns `Refused` with `TooLarge`. |
-| HTTP 408, 425, 429, 5xx, or a provider-directed delay | The adapter returns `Refused`. Its diagnostic includes the suggested `Retry-After` delay. |
-| other non-success status | The adapter returns `Refused` with a typed reason. This includes 401 after request-scoped credential recovery. |
-| invalid response with a successful status | The adapter returns `Failed`. |
-| uncertain transport result | The adapter reports an unknown outcome. |
+| explicit rejection without observed generation | The adapter returns `Refused` with its execution evidence. |
+| native error after observed generation | The adapter returns `Failed` with `Started` evidence. |
+| invalid response | The adapter returns `Failed` with `InvalidResponse`. |
+| uncertain transport result | The adapter returns `Indeterminate` with `Transport`. |
 
-Stream error events use the same classification.
-The adapter reads their explicit native error type, code, or status.
-Without an HTTP retry header, temporary overload, rate-limit, and server errors report a default delay suggestion.
-This suggestion does not schedule another request. Runtime suspends the Session until explicit resume.
-Decoding does not infer retryability from exception text.
+Categories distinguish authentication, permission, quota, rate limits, context limits, request size, availability, invalid requests, invalid responses, transport uncertainty, and unknown errors.
+Native quota codes take precedence over HTTP 429. Quota errors do not imply a temporary rate limit.
+HTTP 413 and local media bounds use `RequestTooLarge`; explicit context exhaustion uses `ContextLimit`.
+Runtime compacts only a `Refused` context error with `NotStarted` evidence.
+Runtime uses `ProblemKind.ContentLimit` for generated output that exceeds local content bounds.
+
+Absent retry delays remain unknown. Temporary errors display a delay only when the provider supplies `Retry-After`.
+This hint does not schedule another request. Runtime suspends the Session until explicit resume.
+Malformed error fields remain invalid-response failures.
+An authentication error after streaming starts cannot trigger credential recovery or resend generated work.
 
 Missing required fields, wrong container types, and invalid stream indexes produce invalid-response errors.
 Absent or null usage remains unknown. Malformed completed items produce diagnostics; valid siblings remain eligible within the [response limits](#response-limits).
+Terminal validation runs before the transport releases response metadata or saves connection continuity.
+HTTP diagnostics therefore remain available when a stream ends without its required terminal event.
 
 Caller cancellation propagates through the token.
 Runtime records the observed outcome separately from the [cancellation decision](../ARCHITECTURE.md#session-state).
@@ -122,6 +144,7 @@ Before an output or context-limit stop, complete items remain eligible for admis
 The adapter discards an incomplete trailing item.
 Runtime reports that problem on the next turn.
 It does not refuse the entire response.
+For Messages, a trailing tool placeholder without streamed arguments is incomplete at either limit.
 
 A malformed call never passes admission.
 Chat streams retain unsupported tool types as invalid items and reject choice content after its finish reason.
@@ -133,6 +156,7 @@ Runtime does not fabricate native tool results for those diagnostics.
 
 Runtime records available usage per provider request, including retries and interrupted requests.
 The adapter observes complete-response usage before decoding output or classifying a terminal error.
+Execution-evidence inspection does not validate unrelated fields or prevent usage observation.
 It merges observed usage with final response usage.
 If a `Returned` response has a valid merged input/output total, Runtime settles that charge.
 A confirmed rejection before billable execution releases its reservation when no usage was reported.
@@ -164,14 +188,17 @@ Record a context-size rejection and compact before a smaller request.
 On other failures, report the typed reason and preserve observed usage.
 An incomplete response cannot authorize execution from its partial arguments.
 
-The adapter may retry an explicit transient rejection under its bounded transport policy.
+Only the explicit credential and WebSocket recovery cases above permit an immediate resend.
 Record each submitted request and its known or unknown usage for accounting.
 An unknown provider outcome may incur charges even when no response was retained.
 Do not assume a timeout means that the provider performed no work.
+When usage is unknown, only `NotStarted` evidence releases the budget reservation.
+Known usage remains chargeable regardless of the outcome category.
+Runtime persists error fields and execution evidence with the observation; restart preserves the accounting decision.
 
 A new model request after an uncertain result requires an explicit policy that permits another request and accounts for possible duplicate cost.
 No retained partial tool request is executed merely because a transport retry occurred.
-When the retry bound is reached, suspend the Session with the reason.
+When bounded recovery fails, suspend the Session with the reason.
 Provider-wide capacity bounds limit simultaneous requests across Sessions.
 
 On restart, an unfinished provider request remains an unknown observation.
@@ -356,7 +383,6 @@ The adapter preserves local tool names and rejects other namespaces.
 Empty tool declarations and top-level tools and instructions are omitted.
 API-key Responses uses flat tools and developer instructions in input.
 
-Both transports omit private Codex routing headers, metadata, and Lite markers.
 HTTP requests use `store=false`, `stream=true`, and complete local history without `previous_response_id`.
 WebSocket continuation stays within the same authenticated connection.
 Its payload omits the HTTP `stream` field.
@@ -366,11 +392,18 @@ ChatGPT plan inference succeeds only after a `response.completed` event.
 An incomplete response, plain JSON reply, or interrupted stream cannot establish subscription success.
 Subscription errors preserve their code and parameter when supplied.
 HTTP errors retain status, bounded response details, and request ID when available.
+
 A usage-limit error directs the user to ChatGPT usage settings.
+A subscription usage-limit error carries no assumed reset delay, including when its HTTP status is 429.
+Temporary subscription usage or account lookup failures retain a supplied retry delay without inventing a default.
 A subscription 401 requires account or permission diagnosis; it does not automatically rotate credentials or switch billing.
 
-Chat Completions uses developer instructions and `max_completion_tokens` by default.
-The explicit legacy option selects `system` and `max_tokens` for older compatible endpoints.
+OpenAI uses `x-request-id`; Messages uses `request-id`.
+The HTTP header takes precedence over the error body's `request_id`.
+Stream errors retain their event's `request_id`, with the HTTP header as a fallback.
+Malformed or absent request IDs do not change error classification.
+
+Chat Completions uses developer instructions and `max_completion_tokens`.
 The [Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) defines the modern fields.
 Model-specific tool support still applies. GPT-6 Astra and GPT-6.1 Sol require Responses for function calling, as the [function-calling guide](https://developers.openai.com/api/docs/guides/function-calling) specifies.
 
@@ -399,7 +432,7 @@ The host owns and closes one Responses connection pool for public and subscripti
 Connections belong to the provider kind, endpoint, credential selector, and durable Session identity.
 Concurrent requests lease separate connections. They cannot interleave frames on one socket.
 Idle connections are retained up to `model.max_concurrent_turns`, with the least recently used connection evicted first.
-An ended Session releases its cached connection, routing metadata, and fallback decision.
+An ended Session releases its cached connection and fallback decision.
 A released active lease cannot return to the idle cache.
 Host shutdown aborts active and idle connections.
 
@@ -418,29 +451,13 @@ Those rejections select HTTP before sending model input.
 The pool partitions fallback decisions using the same connection identity.
 An explicit capability setting can select HTTP directly.
 
-Subscription routing state from `x-codex-turn-state` belongs to one response cycle, identified by `OperationContext.executionId`.
-Runtime anchors that identity to the cycle's first dispatched invocation.
-Tool steps, output repair, and compaction retain it while that response continues.
-New guidance received during a tool loop joins the current cycle.
-A final response closes the cycle, even when another message is already pending.
-
-Failure, cancellation, observed suspension, recovery, and host shutdown retire the execution identity.
-The next cycle receives a new identity without a database record or schema change.
-Individual invocations retain their own `callId` for history, usage, and streaming.
-Connections and confirmed-response caches have separate lifetimes and can remain reusable across cycles.
-
-The adapter reads it from response headers or WebSocket `response.metadata` events.
-The pool retains routing separately from idle sockets, so eviction preserves the current execution's token.
-It preserves the token across model steps and permitted retries, and clears it before a different execution or credential.
-HTTP requests return it in a header; WebSocket requests return it in `client_metadata`.
-
 ### Request parts
 
 Adapters render request parts as follows:
 
 | part | Responses | Messages | Chat Completions |
 |---|---|---|---|
-| prefix | The adapter sends developer instructions and flat `tools`. ChatGPT plan requests use developer input items for both. | The adapter sends `tools`, then `system` with a cache breakpoint. | The adapter sends developer instructions and `tools`. Legacy mode uses `system`. |
+| prefix | The adapter sends developer instructions and flat `tools`. ChatGPT plan requests use developer input items for both. | The adapter sends `tools`, then `system` with a cache breakpoint. | The adapter sends developer instructions and `tools`. |
 | conversation | The adapter sends ordered items with valid envelopes merged back. | The adapter sends ordered messages with valid envelopes merged back. | The adapter sends ordered messages. |
 | results and other Inputs | The adapter sends call output items, then user items. | The adapter sends one trailing user message with `tool_result` blocks first. | The adapter sends tool messages, then one user message. |
 

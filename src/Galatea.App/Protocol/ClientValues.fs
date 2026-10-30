@@ -493,8 +493,7 @@ type ProviderKind =
         | "openai-responses" -> ProviderKind.Responses
         | "openai-chat" -> ProviderKind.Chat
         | "anthropic" -> ProviderKind.Anthropic
-        | "openai-chatgpt"
-        | "openai-chatgpt-lite" -> ProviderKind.ChatGpt
+        | "openai-chatgpt" -> ProviderKind.ChatGpt
         | _ -> invalidOp "Unknown ProviderKind."
 
 and ProviderKindConverter() =

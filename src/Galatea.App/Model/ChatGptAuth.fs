@@ -4,6 +4,7 @@ open System
 open System.IO
 open System.Threading
 open System.Threading.Tasks
+open Galatea.Core
 open ChatGptOAuth
 
 module internal ChatGptAuth =
@@ -12,8 +13,19 @@ module internal ChatGptAuth =
 
     type RefreshResult =
         | Refreshed of Tokens
-        | InvalidGrant
-        | Refused of string
+        | Rejected of ProviderError
+
+    let private invalidGrant error =
+        error.code
+        |> Option.exists (fun code ->
+            List.contains
+                code
+                [ "invalid_grant"
+                  "invalid_refresh_token"
+                  "token_expired"
+                  "refresh_token_expired"
+                  "refresh_token_invalidated"
+                  "refresh_token_reused" ])
 
     let private refresh (registration: Registration) (current: Tokens) cancellation =
         task {
@@ -30,19 +42,7 @@ module internal ChatGptAuth =
                     cancellation
 
             match result with
-            | Rejected(code, _) when
-                List.contains
-                    code
-                    [ "invalid_grant"
-                      "invalid_refresh_token"
-                      "token_expired"
-                      "refresh_token_expired"
-                      "refresh_token_invalidated"
-                      "refresh_token_reused" ]
-                ->
-                return InvalidGrant
-            | Rejected(code, status) ->
-                return Refused(sprintf "ChatGPT token refresh returned HTTP %d (%s)." status code)
+            | ChatGptOAuth.Rejected error -> return Rejected error
             | Granted root ->
                 let next = tokens DateTimeOffset.UtcNow (Some current) root
 
@@ -108,13 +108,19 @@ module internal ChatGptAuth =
                             ChatGptCredentials.write path { registration with tokens = Some next }
                             File.Delete marker
                             current <- next
-                        | InvalidGrant ->
-                            ChatGptCredentials.write path { registration with tokens = None }
+                        | Rejected error ->
+                            if invalidGrant error then
+                                ChatGptCredentials.write path { registration with tokens = None }
+
                             File.Delete marker
-                            fail "ChatGPT sign-in was revoked or expired. Run galatea auth login."
-                        | Refused detail ->
-                            File.Delete marker
-                            fail detail
+
+                            let detail =
+                                if invalidGrant error then
+                                    "ChatGPT sign-in was revoked or expired. Run galatea auth login."
+                                else
+                                    "ChatGPT token refresh was rejected."
+
+                            raise (ProviderErrors.Failure(error, ExecutionEvidence.NotStarted, detail))
 
                     cancellation.ThrowIfCancellationRequested()
 

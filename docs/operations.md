@@ -77,7 +77,6 @@ Keep registration files private; never place them in a repository.
 For migration, remove the old private `base_url` and Codex `auth_file` settings.
 Then complete `auth login` to create a Galatea registration.
 Galatea does not use, refresh, or import Codex credentials.
-The legacy `openai-chatgpt-lite` name selects the same official subscription adapter.
 
 ## Give the agent local file access
 
