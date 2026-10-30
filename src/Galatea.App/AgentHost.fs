@@ -584,12 +584,16 @@ module internal AgentHost =
     let standalone directory create cancellation =
         withTransportCore directory false create cancellation
 
-    let start directory cancellation =
-        withTransportCore directory false (fun config -> HttpInput.create directory config.maxClients) cancellation
+    let start directory ready cancellation =
+        withTransportCore
+            directory
+            false
+            (fun config -> HttpInput.create directory config.maxClients ready)
+            cancellation
 
     let serve directory cancellation =
         task {
-            let! result = start directory cancellation
+            let! result = start directory ignore cancellation
 
             return
                 result

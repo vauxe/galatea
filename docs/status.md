@@ -61,6 +61,8 @@ See [provider contracts](providers.md) and the [tool interface](tool-interface.m
   Integrated TUI account controls and automatic model pickers remain unimplemented.
 - SIWC credential transfer to self-hosted VMs has no dedicated import command.
   Browser sign-in requires a callback reachable on the browser's own computer.
+  SSH and headless Linux login display [manual forwarding steps](operations.md#sign-in-over-ssh) without starting a browser.
+  Real SSH forwarding and browser authorization remain unqualified.
 
 ## Client architecture
 

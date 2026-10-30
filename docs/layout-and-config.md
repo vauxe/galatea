@@ -84,6 +84,11 @@ The [tool authority contract](tool-interface.md#authority) defines that executio
 
 ## Commands
 
+Run `galatea --help` for command descriptions, configuration location, and startup requirements.
+Run `galatea auth --help` for authentication actions.
+Help does not initialize application data or contact a provider.
+Commands report failures with the affected configuration or registration path when available.
+
 With no arguments, Galatea runs Runtime and its client in one foreground process.
 Interactive input and output select the TUI.
 Redirecting either stream selects the script interface, which reads plain lines or JSONL and emits JSONL.
@@ -95,6 +100,7 @@ Work needing input, resources, or recovery produces a nonzero exit status.
 A signal or output failure starts shutdown.
 
 `serve` runs a shared host in the foreground until explicitly stopped.
+After initialization, it reports readiness, the application directory, and attachment and shutdown instructions on stderr.
 `open` connects to an existing shared host, using a TUI or script interface according to stream redirection.
 A failed connection does not start a host.
 Attached script EOF waits for pending request responses, then disconnects.
@@ -161,6 +167,8 @@ After you change configuration, restart the backend.
 ```
 
 The stub echoes user input and does not choose tools.
+The terminal UI identifies this demonstration mode and points to Settings.
+The standalone script interface reports it on stderr with the configuration path.
 
 ## Project configuration
 
@@ -670,6 +678,7 @@ Evidence is archived under `store/evidence/`; it is never restored as a live she
 
 Avoid editing notes during the snapshot.
 The snapshot excludes workspace files, live processes, configuration, credentials, packages, and user `AGENTS.md`.
+After backup, the command reports its destination and the excluded data.
 If necessary, preserve those items separately.
 
 `restore /absolute/backup` verifies the manifest and database before publishing them in the selected application data directory.
@@ -679,6 +688,7 @@ If necessary, restore user `AGENTS.md` separately.
 Before you resume work, configure the intended providers and tools.
 
 Every restored Session starts paused.
+After restore, the command reports the destination, paused state, and required provider and tool configuration.
 Children inherit the root pause and retain their own controls.
 Notes paths follow the restored directory.
 

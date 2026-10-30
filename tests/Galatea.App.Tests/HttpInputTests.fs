@@ -53,7 +53,7 @@ let private withBackend maximum action =
     configuration["limits"] <- JsonSerializer.SerializeToNode {| max_clients = maximum |}
     File.WriteAllText(configPath, configuration.ToJsonString())
     use stop = new CancellationTokenSource()
-    let server = AgentHost.start directory stop.Token
+    let server = AgentHost.start directory ignore stop.Token
 
     try
         action root directory (ready directory server) server stop
@@ -119,7 +119,7 @@ let tests =
                     use release = new ManualResetEventSlim()
 
                     try
-                        use transport = HttpInput.create directory 2
+                        use transport = HttpInput.create directory 2 ignore
                         let mutable joined = false
                         let fault = StoreFailure(InvalidOperationException "injected ledger fault")
 
@@ -576,7 +576,7 @@ let tests =
 
                         Expect.isNone (BackendDiscovery.read directory) "shutdown removes only its discovery record"
                         use restartStop = new CancellationTokenSource()
-                        let restarted = AgentHost.start directory restartStop.Token
+                        let restarted = AgentHost.start directory ignore restartStop.Token
 
                         try
                             let renewed = ready directory restarted
@@ -659,7 +659,7 @@ let tests =
 
                     try
                         use store = Store.openDirectory (Path.Combine(directory, "store")) |> ok
-                        use transport = HttpInput.create directory 1
+                        use transport = HttpInput.create directory 1 ignore
 
                         let handler =
                             { failed = ignore
