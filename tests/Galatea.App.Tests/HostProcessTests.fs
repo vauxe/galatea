@@ -315,6 +315,20 @@ let private withDirectory action =
     finally
         Directory.Delete(root, true)
 
+let private command data work arguments =
+    use child = start data work arguments
+    let output = child.StandardOutput.ReadToEndAsync()
+    let errors = child.StandardError.ReadToEndAsync()
+    child.StandardInput.Close()
+
+    try
+        Expect.isTrue (child.WaitForExit 10000) "command exits promptly"
+        child.ExitCode, output.GetAwaiter().GetResult(), errors.GetAwaiter().GetResult()
+    finally
+        if not child.HasExited then
+            child.Kill(true)
+            child.WaitForExit()
+
 let private stopHost (child: Process) =
     if not child.HasExited then
         kill (child.Id, 15) |> ignore
@@ -354,7 +368,209 @@ let tests =
         "host processes"
         [ testList
               "integration"
-              [ testCase "MCP setup failure and cancellation close all started mount processes"
+              [ testCase "CLI guidance help does not initialize application data"
+                <| fun () ->
+                    withDirectory (fun root ->
+                        let data = Path.Combine(root, "not-created")
+
+                        for arguments in [ [ "--help" ]; [ "-h" ]; [ "help" ]; [ "auth" ]; [ "auth"; "--help" ] ] do
+                            let code, output, errors = command data root arguments
+                            Expect.equal code 0 errors
+                            Expect.stringContains output "GALATEA_HOME" "help explains the configuration boundary"
+                            Expect.stringContains output "consent" "authentication actions are discoverable"
+                            Expect.isFalse (Directory.Exists data) "help creates no configuration or store")
+
+                testCase "CLI guidance identifies configuration failures before starting a host"
+                <| fun () ->
+                    withDirectory (fun root ->
+                        let config = Path.Combine(root, "config.json")
+                        let invalid = "{invalid configuration"
+                        File.WriteAllText(config, invalid)
+
+                        for arguments in [ [ "serve" ]; [ "auth"; "status" ] ] do
+                            let code, output, errors = command root root arguments
+                            Expect.equal code 2 "invalid configuration refuses startup"
+                            Expect.isEmpty output "errors do not enter machine-readable output"
+                            Expect.stringContains errors config "error identifies the selected configuration"
+                            Expect.stringContains errors "Fix this file" "error explains recovery"
+
+                            Expect.isFalse
+                                (File.Exists(Path.Combine(root, "backend.json")))
+                                "no ready host is published"
+
+                        Expect.equal
+                            (File.ReadAllText config)
+                            invalid
+                            "diagnostics do not replace broken configuration")
+
+                testCase "CLI guidance preserves explicit registration selection and does not expose tokens"
+                <| fun () ->
+                    withDirectory (fun root ->
+                        let selected = Path.Combine(root, "selected account.json")
+                        let defaultPath = Path.Combine(root, "chatgpt", "default.json")
+
+                        let tokens: ChatGptOAuth.Tokens =
+                            { accessToken = "fixture-secret-access"
+                              refreshToken = Some "fixture-secret-refresh"
+                              idToken = "fixture-secret-id"
+                              expiresAt = DateTimeOffset.UtcNow.AddHours 1.
+                              scopes = [ ChatGptOAuth.permission ] }
+
+                        let registration: ChatGptOAuth.Registration =
+                            { clientId = "oaiapp_fixture"
+                              subject = "fixture-subject"
+                              email = None
+                              tokens = Some tokens }
+
+                        ChatGptCredentials.write defaultPath registration
+                        let original = File.ReadAllBytes defaultPath
+
+                        for credentials, state, nextAction in
+                            [ None, "Signed out", "login"
+                              Some { tokens with scopes = [] }, "disabled", "consent"
+                              Some
+                                  { tokens with
+                                      expiresAt = DateTimeOffset.UtcNow.AddHours -1.
+                                      refreshToken = None },
+                              "expired",
+                              "login" ] do
+                            ChatGptCredentials.write
+                                selected
+                                { registration with
+                                    tokens = credentials }
+
+                            let code, output, errors = command root root [ "auth"; "status"; selected ]
+                            Expect.equal code 0 errors
+                            Expect.stringContains output state "status distinguishes the credential state"
+
+                            Expect.stringContains
+                                output
+                                ("galatea auth " + nextAction)
+                                "status provides the correct next action"
+
+                            Expect.stringContains output selected "follow-up keeps the selected registration"
+                            Expect.stringContains errors selected "command identifies the selected registration"
+
+                            Expect.isFalse
+                                ((output + errors).Contains "fixture-secret")
+                                "credentials stay out of diagnostics"
+
+                        Expect.sequenceEqual
+                            (File.ReadAllBytes defaultPath)
+                            original
+                            "another registration is untouched")
+
+                testCase "CLI status waits for credential transactions before diagnosing interrupted refreshes"
+                <| fun () ->
+                    for completed in [ true; false ] do
+                        withDirectory (fun root ->
+                            let path = Path.Combine(root, "account.json")
+                            let marker = path + ".refreshing"
+
+                            let tokens: ChatGptOAuth.Tokens =
+                                { accessToken = "fixture-access"
+                                  refreshToken = Some "fixture-refresh"
+                                  idToken = "fixture-id"
+                                  expiresAt = DateTimeOffset.UtcNow.AddHours -1.
+                                  scopes = [ ChatGptOAuth.permission ] }
+
+                            let registration: ChatGptOAuth.Registration =
+                                { clientId = "oaiapp_fixture"
+                                  subject = "fixture-subject"
+                                  email = None
+                                  tokens = Some tokens }
+
+                            ChatGptCredentials.write path registration
+
+                            use held =
+                                ChatGptCredentials.acquire path CancellationToken.None
+                                |> _.GetAwaiter().GetResult()
+
+                            ChatGptCredentials.writeText marker "Refresh in progress."
+                            use child = start root root [ "auth"; "status"; path ]
+                            let output = child.StandardOutput.ReadToEndAsync()
+                            child.StandardInput.Close()
+
+                            try
+                                let announced =
+                                    child.StandardError
+                                        .ReadLineAsync()
+                                        .WaitAsync(TimeSpan.FromSeconds 5.)
+                                        .GetAwaiter()
+                                        .GetResult()
+
+                                Expect.stringContains (nonNull announced) path "the status command has started"
+                                let errors = child.StandardError.ReadToEndAsync()
+                                Expect.isFalse (child.WaitForExit 500) "status waits for the credential lock"
+
+                                if completed then
+                                    ChatGptCredentials.write
+                                        path
+                                        { registration with
+                                            email = Some "refreshed@example.test"
+                                            tokens =
+                                                Some
+                                                    { tokens with
+                                                        expiresAt = DateTimeOffset.UtcNow.AddHours 1. } }
+
+                                    File.Delete marker
+
+                                let saved = File.ReadAllBytes path
+                                held.Dispose()
+
+                                Expect.isTrue
+                                    (child.WaitForExit 10000)
+                                    "status completes after the transaction releases its lock"
+
+                                Expect.equal child.ExitCode 0 (errors.GetAwaiter().GetResult())
+                                let text = output.GetAwaiter().GetResult()
+
+                                if completed then
+                                    Expect.stringContains
+                                        text
+                                        "refreshed@example.test"
+                                        "status reads the committed registration"
+
+                                    Expect.isFalse
+                                        (text.Contains "interrupted")
+                                        "a completed refresh needs no recovery"
+
+                                    Expect.isFalse (text.Contains "expired") "status reads the committed token expiry"
+                                else
+                                    Expect.stringContains
+                                        text
+                                        "refresh was interrupted"
+                                        "an abandoned journal requires recovery"
+
+                                    Expect.stringContains text "galatea auth login" "status explains recovery"
+
+                                Expect.sequenceEqual
+                                    (File.ReadAllBytes path)
+                                    saved
+                                    "status does not change credentials"
+
+                                Expect.equal
+                                    (File.Exists marker)
+                                    (not completed)
+                                    "status does not clear recovery evidence"
+                            finally
+                                if not child.HasExited then
+                                    child.Kill(true)
+                                    child.WaitForExit())
+
+                testCase "CLI guidance formats authentication failures without exception internals"
+                <| fun () ->
+                    withDirectory (fun root ->
+                        let missing = Path.Combine(root, "missing-account.json")
+                        let code, output, errors = command root root [ "auth"; "models"; missing ]
+                        Expect.equal code 2 "missing credentials fail without a provider request"
+                        Expect.isEmpty output "failed discovery emits no model rows"
+                        Expect.stringContains errors missing "failure identifies the registration"
+                        Expect.stringContains errors "galatea auth login" "failure explains recovery"
+                        Expect.isFalse (errors.Contains "kind =") "structured errors are rendered for users"
+                        Expect.isFalse (errors.Contains "NotStarted") "execution evidence is not a CLI instruction")
+
+                testCase "MCP setup failure and cancellation close all started mount processes"
                 <| fun () ->
                     if not (OperatingSystem.IsLinux()) then
                         skiptest "Linux process regression"

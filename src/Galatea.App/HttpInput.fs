@@ -15,7 +15,7 @@ open Galatea.Protocol
 module internal HttpInput =
     let private maximumInput = ClientLimits.maxObjectUtf8Bytes
 
-    let create directory maximumClients =
+    let create directory maximumClients ready =
         let instance = Guid.NewGuid().ToString("N")
         let accessKey = Convert.ToHexString(RandomNumberGenerator.GetBytes 32)
         let credential = SHA256.HashData(Utf8.encode accessKey)
@@ -247,6 +247,7 @@ module internal HttpInput =
                           accessKey = accessKey }
 
                     published <- true
+                    ready ()
                     use _stop = linked.Token.Register(fun () -> listener.Stop())
 
                     let! failure =

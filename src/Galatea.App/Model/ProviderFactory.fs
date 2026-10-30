@@ -33,7 +33,9 @@ module internal ProviderFactory =
                             raise (
                                 ProviderErrors.local
                                     ProviderErrorKind.Authentication
-                                    ("Credential environment variable is not set: " + name)
+                                    (sprintf
+                                        "Credential environment variable is not set: %s. Set it in the environment that starts the backend, then restart the backend. Galatea does not load .env files automatically."
+                                        name)
                             ))
 
                     let headers =
@@ -249,7 +251,11 @@ module internal ProviderFactory =
                     let source =
                         createSource path
                         |> Option.defaultWith (fun () ->
-                            invalidOp "The selected ChatGPT registration is unavailable. Run galatea auth login.")
+                            invalidOp (
+                                sprintf
+                                    "ChatGPT registration is unavailable: %s. Run galatea auth login with this absolute file path, then restart Galatea."
+                                    path
+                            ))
 
                     sources.Add(path, source)
                     source)

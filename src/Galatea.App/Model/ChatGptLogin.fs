@@ -239,12 +239,40 @@ module internal ChatGptLogin =
     let login path consent cancellation =
         let openBrowser url =
             eprintfn "Continue with ChatGPT: %s" url
+            eprintfn "This login expires in five minutes. Keep this terminal open."
 
-            try
-                use _browser = Process.Start(ProcessStartInfo(url, UseShellExecute = true))
-                ()
-            with _ ->
-                eprintfn "Open the local URL above in your browser."
+            let manualLogin () =
+                let port = Uri(url).Port
+                eprintfn "For a remote server, use the computer with your browser:"
+                eprintfn "1. Open another terminal and run:"
+
+                eprintfn "   ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:%d:127.0.0.1:%d user@server" port port
+
+                eprintfn "   Replace user@server with your SSH destination. Keep the SSH connection open."
+                eprintfn "2. Open the complete URL above in that computer's browser."
+                eprintfn "3. After login completes here, press Ctrl+C in the forwarding terminal."
+                eprintfn "If Galatea runs on your own computer, open the URL directly in its browser."
+                eprintfn "If login expires, rerun the login command and use its new port and URL."
+
+            let hasEnvironment name =
+                not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable name))
+
+            let remote =
+                [ "SSH_CONNECTION"; "SSH_CLIENT"; "SSH_TTY" ] |> List.exists hasEnvironment
+
+            let headless =
+                OperatingSystem.IsLinux()
+                && not (hasEnvironment "DISPLAY" || hasEnvironment "WAYLAND_DISPLAY")
+
+            if remote || headless then
+                manualLogin ()
+            else
+                try
+                    use _browser = Process.Start(ProcessStartInfo(url, UseShellExecute = true))
+                    ()
+                with _ ->
+                    eprintfn "The browser could not be opened automatically."
+                    manualLogin ()
 
         loginWith
             { hostId = ChatGptCredentials.hostId

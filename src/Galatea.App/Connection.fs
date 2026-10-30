@@ -209,7 +209,33 @@ type Connection
             timeout.CancelAfter(TimeSpan.FromSeconds 15.)
 
             match BackendDiscovery.read directory with
-            | None -> return invalidOp "No shared host is running. Start galatea serve, then use galatea open."
+            | None ->
+                return
+                    invalidOp (
+                        sprintf
+                            "No shared host was found for %s. Start galatea serve, then use galatea open with the same user and GALATEA_HOME."
+                            directory
+                    )
             | Some endpoint ->
-                return! Connection.Open(endpoint, (fun token -> Connection.Attach(directory, token)), timeout.Token)
+                try
+                    return! Connection.Open(endpoint, (fun token -> Connection.Attach(directory, token)), timeout.Token)
+                with
+                | :? HttpRequestException as failure ->
+                    return
+                        raise (
+                            InvalidOperationException(
+                                sprintf
+                                    "Cannot connect to the shared host for %s. Check that galatea serve is running with the same user and GALATEA_HOME. %s"
+                                    directory
+                                    failure.Message,
+                                failure
+                            )
+                        )
+                | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
+                    return
+                        invalidOp (
+                            sprintf
+                                "The shared host for %s did not respond within 15 seconds. Check its terminal and host.log before reconnecting with galatea open."
+                                directory
+                        )
         }

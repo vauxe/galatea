@@ -529,12 +529,17 @@ module Config =
             Error failure.Message
 
     let load directory =
-        try
-            BoundedIO.readFile 1_048_576 "configuration" (Path.Combine(directory, "config.json"))
-            |> Utf8.decode
-            |> parse
-        with failure ->
-            Error failure.Message
+        let path = Path.Combine(directory, "config.json")
+
+        let result =
+            try
+                BoundedIO.readFile 1_048_576 "configuration" path |> Utf8.decode |> parse
+            with failure ->
+                Error failure.Message
+
+        result
+        |> Result.mapError (fun detail ->
+            sprintf "Cannot load configuration at %s: %s Fix this file, then restart Galatea." path detail)
 
     let projectModel (applicationDirectory: string) (workingDirectory: string) (fallback: ProviderConfiguration) =
         try

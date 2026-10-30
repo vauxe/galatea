@@ -2178,7 +2178,7 @@ let tests =
                             let directory = Path.Combine(root, "galatea")
                             let path = Path.Combine(directory, "backend.json")
                             use hostStop = new CancellationTokenSource()
-                            let host = AgentHost.start directory hostStop.Token
+                            let host = AgentHost.start directory ignore hostStop.Token
 
                             use cleanup =
                                 { new IDisposable with
@@ -2380,7 +2380,7 @@ let tests =
                     use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
                     use hostStop = new CancellationTokenSource()
-                    let host = AgentHost.start directory hostStop.Token
+                    let host = AgentHost.start directory ignore hostStop.Token
                     let ready = DateTime.UtcNow.AddSeconds 5.
 
                     while not (File.Exists(Path.Combine(directory, "backend.json")))

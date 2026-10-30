@@ -45,8 +45,11 @@ dotnet run --project src/Galatea.App -- auth login
 dotnet run --project src/Galatea.App --no-build -- auth models
 ```
 
-The login command opens **Continue with ChatGPT** in your browser.
-If browser launch fails, open the displayed local URL on the same computer.
+The login command displays a **Continue with ChatGPT** URL.
+In an SSH session or Linux environment without display variables, it shows manual login steps instead of launching a browser.
+Otherwise, it tries to open your browser.
+If browser launch fails, open the displayed URL manually.
+For a remote server, follow [Sign in over SSH](#sign-in-over-ssh).
 The callback listens only on `127.0.0.1` and expires after five minutes.
 The model command lists model identifiers and display names for the selected account.
 It does not perform paid inference.
@@ -63,20 +66,66 @@ Eligible requests use your ChatGPT plan and its applicable limits.
 [ChatGPT usage settings](https://chatgpt.com/settings/usage) shows plan usage and app-specific limits.
 
 Use `auth status` to inspect the selected account and plan permission.
+Status also identifies signed-out registrations, interrupted refreshes, and expired credentials.
+Status waits for active credential transactions before checking for interrupted refreshes.
+An interrupted refresh can require `auth login` to recover.
+
 If plan permission is disabled, run `auth consent` to request it explicitly.
 Use `auth logout` to revoke the selected renewable session and clear its local tokens.
 If revocation cannot be confirmed, disconnect Galatea in ChatGPT Settings.
-An interrupted refresh can require `auth login` to recover.
 
 Each authentication command accepts an optional absolute registration-file path.
 For another account or workspace, run `auth login /absolute/path/account.json`.
 Set `model.auth_file` to that path to select the registration for inference.
 Without a path, commands select the configured subscription file or the documented default.
+Authentication commands display the selected registration path on stderr.
+After sign-in, the command displays model discovery and configuration steps for that registration.
+
 Keep registration files private; never place them in a repository.
 
 For migration, remove the old private `base_url` and Codex `auth_file` settings.
 Then complete `auth login` to create a Galatea registration.
 Galatea does not use, refresh, or import Codex credentials.
+
+### Sign in over SSH
+
+The server does not need a browser.
+SSH forwards the browser's local callback port to Galatea on the server.
+The login command displays a forwarding command with the current port.
+
+1. On the server, run this command from the repository root:
+
+   ```sh
+   dotnet run --project src/Galatea.App -- auth login
+   ```
+
+2. Keep the login terminal open.
+3. On the computer with your browser, open another terminal.
+4. Copy the displayed forwarding command into that terminal.
+5. Replace `user@server` with your SSH destination.
+6. Run the command.
+
+   For example, a login URL with port `45957` needs this command:
+
+   ```sh
+   ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:45957:127.0.0.1:45957 user@server
+   ```
+
+   Both port numbers must match the current login URL.
+   Use your usual SSH options for a custom SSH port or jump host.
+   A connected forwarding session usually displays no output.
+
+7. Keep the forwarding terminal open.
+8. Open the complete login URL in that computer's browser.
+9. Complete the ChatGPT authorization.
+10. Wait for the server terminal to show the account status.
+11. In the forwarding terminal, press Ctrl+C.
+
+If login expires, rerun `auth login` on the server.
+Use the new forwarding command and login URL.
+If SSH reports a local port conflict, stop the conflicting forward or restart login to obtain another port.
+Both the login listener and forwarding listener bind to `127.0.0.1`.
+No public callback port is needed.
 
 ## Give the agent local file access
 

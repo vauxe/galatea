@@ -321,6 +321,11 @@ module internal ProviderErrors =
                   yield "Manage usage: https://chatgpt.com/settings/usage."
               yield UnicodeText.prefixScalars 300 message ]
 
+    let describeException (error: exn) =
+        match error with
+        | Failure(provider, _, detail) -> describe (bounded provider) detail
+        | _ -> error.Message
+
     let captureOutcome
         (limits: ContentLimits)
         (cancellation: CancellationToken)

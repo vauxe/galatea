@@ -69,11 +69,27 @@ let private host shared =
     try
         let execution =
             if shared then
-                AgentHost.start directory shutdown.Token
+                AgentHost.start
+                    directory
+                    (fun () ->
+                        eprintfn "Shared host ready. Application data: %s" directory
+                        eprintfn "Attach with galatea open using the same user and GALATEA_HOME."
+                        eprintfn "Keep this terminal open. Ctrl+C stops the host and its running work.")
+                    shutdown.Token
             else
                 AgentHost.standalone
                     directory
-                    (fun _ ->
+                    (fun config ->
+                        if
+                            config.model.kind = ProviderKind.Stub
+                            && (Console.IsInputRedirected || Console.IsOutputRedirected)
+                        then
+                            eprintfn "Demo echo is active; it repeats input and does not choose tools."
+
+                            eprintfn
+                                "Configure a real model in %s, then restart Galatea."
+                                (Path.Combine(directory, "config.json"))
+
                         InProcessTransport.create (fun connection finish token ->
                             runClient directory connection (Some finish) token))
                     shutdown.Token
@@ -81,7 +97,9 @@ let private host shared =
         match execution.GetAwaiter().GetResult() with
         | Ok true -> 0
         | Ok false ->
-            eprintfn "galatea: another process owns this store. Use galatea open to attach to a shared host."
+            eprintfn "galatea: another process owns the store in %s." directory
+            eprintfn "For a shared host, use galatea open with the same GALATEA_HOME."
+            eprintfn "Otherwise, close the owning Galatea process before starting another."
             75
         | Error detail ->
             eprintfn "galatea: %s" detail
@@ -89,6 +107,36 @@ let private host shared =
     finally
         signals |> List.iter _.Dispose()
         Console.CancelKeyPress.RemoveHandler cancel
+
+let private usage (output: TextWriter) =
+    output.WriteLine
+        "Usage: galatea [open | serve | backup <destination> | restore <source> | auth <action> [absolute-auth-file]]"
+
+    output.WriteLine ""
+    output.WriteLine "  galatea          Start a conversation and its backend. Exiting stops its work."
+    output.WriteLine "  galatea serve    Start a shared host in the foreground. Ctrl+C stops its work."
+    output.WriteLine "  galatea open     Attach to a shared host. Exiting leaves the host running."
+    output.WriteLine "  galatea backup <destination>  Back up the store while its backend is stopped."
+    output.WriteLine "  galatea restore <source>      Restore into a new GALATEA_HOME directory that does not exist."
+    output.WriteLine ""
+    output.WriteLine "ChatGPT authentication actions:"
+    output.WriteLine "  login    Sign in; SSH and headless Linux sessions show forwarding instructions."
+    output.WriteLine "  consent  Request ChatGPT plan permission for a registration."
+    output.WriteLine "  status   Show the selected account and plan permission."
+    output.WriteLine "  models   List available models without inference."
+    output.WriteLine "  logout   Revoke the session and clear local tokens."
+    output.WriteLine "Use the same absolute-auth-file argument for commands on a separate registration."
+    output.WriteLine "Stop running backends before login, consent, or logout."
+    output.WriteLine ""
+    output.WriteLine "Configuration: ~/.galatea/config.json; set GALATEA_HOME to an absolute directory to change it."
+    output.WriteLine "The default model only echoes input. In the terminal UI, use /settings for a real model."
+
+    output.WriteLine
+        "Set API-key environment variables before starting the backend; .env files are not loaded automatically."
+
+    output.WriteLine "After changing backend configuration or credentials, restart the backend."
+    output.WriteLine "Use /help in the terminal UI for actions and keys."
+    output.WriteLine "Redirected input/output uses the script interface; diagnostics go to stderr."
 
 let private run arguments =
     let complete =
@@ -99,10 +147,38 @@ let private run arguments =
             2
 
     match arguments with
+    | [| "--help" |]
+    | [| "-h" |]
+    | [| "help" |]
+    | [| "auth" |]
+    | [| "auth"; "--help" |]
+    | [| "auth"; "-h" |] ->
+        usage Console.Out
+        0
     | [| "auth"; action |] -> AuthCommands.run action None
     | [| "auth"; action; path |] -> AuthCommands.run action (Some path)
-    | [| "backup"; destination |] -> Maintenance.backup (AgentDirectory.defaultPath ()) destination |> complete
-    | [| "restore"; source |] -> Maintenance.restore (AgentDirectory.defaultPath ()) source |> complete
+    | [| "backup"; destination |] ->
+        match Maintenance.backup (AgentDirectory.defaultPath ()) destination with
+        | Error detail -> complete (Error detail)
+        | Ok() ->
+            printfn "Backup saved to %s." (Path.GetFullPath destination)
+            printfn "It includes history, retained content, notes, and available shell evidence."
+
+            printfn
+                "Workspace files, configuration, credentials, packages, and user AGENTS.md require separate backups."
+
+            0
+    | [| "restore"; source |] ->
+        let directory = AgentDirectory.defaultPath ()
+
+        match Maintenance.restore directory source with
+        | Error detail -> complete (Error detail)
+        | Ok() ->
+            printfn "Backup restored to %s." directory
+            printfn "Restored Sessions are paused; interrupted external operations are not replayed."
+            printfn "Configure providers and tools in %s before resuming work." (Path.Combine(directory, "config.json"))
+            printfn "Restore workspace files, credentials, packages, and user AGENTS.md separately as needed."
+            0
     | [||] -> host false
     | [| "open" |] -> attach () |> fun work -> work.GetAwaiter().GetResult() |> complete
     | [| "serve" |] -> host true
@@ -113,9 +189,7 @@ let private run arguments =
             Error "Automatic detachment and idle exit are no longer supported. Run galatea serve in the foreground."
         )
     | _ ->
-        eprintfn
-            "Usage: galatea [open | serve | backup <destination> | restore <source> | auth <login|consent|status|models|logout> [absolute-auth-file]]"
-
+        usage Console.Error
         1
 
 [<EntryPoint>]
@@ -131,5 +205,5 @@ let main arguments =
                 | Some result -> result
                 | None -> run arguments
         with error ->
-            eprintfn "galatea: %s" error.Message
+            eprintfn "galatea: %s" (ProviderErrors.describeException error)
             2
