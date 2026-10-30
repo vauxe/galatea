@@ -217,7 +217,7 @@ module Shell =
                     with
                     | Ok header, Ok body ->
                         AgentContent.tryCreate limits [ ContentPart.Text header; ContentPart.Text body ]
-                        |> Result.mapError Failures.describe
+                        |> Result.mapError _.Message
                         |> Some
                     | _ -> None
                 with :? DecoderFallbackException ->
@@ -229,10 +229,10 @@ module Shell =
                 let reference = store.CaptureContent(limits, "application/octet-stream", output)
 
                 ExactText.tryCreate limits.maxInlineUtf8Bytes (metadata snapshot "content_ref")
-                |> Result.mapError Failures.describe
+                |> Result.mapError _.Message
                 |> Result.bind (fun header ->
                     AgentContent.tryCreate limits [ ContentPart.Text header; ContentPart.Reference reference ]
-                    |> Result.mapError Failures.describe)
+                    |> Result.mapError _.Message)
 
     let private workingDirectory localLimits authority (context: OperationContext) requested =
         LocalFilePath.resolve
@@ -240,7 +240,7 @@ module Shell =
             (ShellAuthority.local authority)
             context.binding.workingDirectory
             (Option.defaultValue "." requested)
-        |> Result.mapError (fun failure -> Failures.describe failure.reason)
+        |> Result.mapError (fun failure -> failure.reason.Message)
         |> Result.bind (fun path ->
             if Directory.Exists path then
                 Ok path

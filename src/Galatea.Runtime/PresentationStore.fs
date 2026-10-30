@@ -151,12 +151,16 @@ module PresentationStore =
 
                     presentations
                     |> List.iter (fun (name, body) ->
-                        ContentPart.validateAll limits (AgentContent.parts body) |> Database.require
+                        ContentPart.validateAll limits (AgentContent.parts body)
+                        |> Result.mapError _.Message
+                        |> Database.require
+
                         let position = nextPosition transaction
 
                         let input =
                             { id =
                                 EntryId.derive [ "presentation"; SessionId.toText session; string position; name ]
+                                |> Result.mapError _.Message
                                 |> Database.require
                               session = session
                               position = position

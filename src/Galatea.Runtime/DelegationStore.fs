@@ -6,7 +6,9 @@ open StoreRecords
 
 module internal Delegation =
     let childId call =
-        SessionId.derive [ "child"; CallId.toText call ] |> Database.require
+        SessionId.derive [ "child"; CallId.toText call ]
+        |> Result.mapError _.Message
+        |> Database.require
 
     let presentation limits (assignment: ChildAssignment) =
         let heading =
@@ -18,6 +20,7 @@ module internal Delegation =
                  + ExactText.value assignment.grant.definition.objective)
 
         AgentContent.tryCreate limits (AgentContent.parts heading @ AgentContent.parts assignment.grant.inputs)
+        |> Result.mapError _.Message
         |> Database.require
 
     let meaning value =
@@ -88,6 +91,7 @@ module internal Delegation =
                 [ "@session", box (SessionId.toText child.id) ]
             |> unbox<string>
             |> CallId.tryParse
+            |> Result.mapError _.Message
             |> Database.require
 
         let executionPosition =
@@ -129,7 +133,7 @@ module internal Delegation =
                 "SELECT a.payload FROM observations a JOIN calls c ON c.id = a.id WHERE c.session_id = @session AND c.position > @execution_position AND a.purpose = 'respond' AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
                 [ "@session", box (SessionId.toText child.id)
                   "@execution_position", box executionPosition ]
-                (fun reader -> decodeObservation transaction (reader.GetFieldValue<byte[]> 0))
+                (fun reader -> Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 0))
             |> List.tryHead
 
         let goal =
@@ -146,7 +150,7 @@ module internal Delegation =
         let final =
             match latest with
             | Some { request = Some { purpose = ModelPurpose.Respond }
-                     outcome = Some(CallOutcome.Returned(InvocationOutput.Model response)) } ->
+                     completion = Some { outcome = CallOutcome.Returned(InvocationOutput.Model response) } } ->
                 response.stopReason = StopReason.Natural
                 && (response.items
                     |> List.exists (function
@@ -272,6 +276,7 @@ module DelegationStore =
                         let input =
                             { id =
                                 EntryId.derive [ "child-cleanup"; SessionId.toText session; string position ]
+                                |> Result.mapError _.Message
                                 |> Database.require
                               session = session
                               position = position
@@ -437,6 +442,7 @@ module DelegationStore =
                             { id =
                                 EntryId.derive
                                     [ SessionId.toText child.id; string state.executionPosition; "child-report" ]
+                                |> Result.mapError _.Message
                                 |> Database.require
                               session = assignment.parent
                               position = nextPosition transaction
@@ -546,7 +552,10 @@ module DelegationStore =
                     |> ignore
 
                     let input =
-                        { id = EntryId.derive [ CallId.toText sourceCall; "assignment" ] |> Database.require
+                        { id =
+                            EntryId.derive [ CallId.toText sourceCall; "assignment" ]
+                            |> Result.mapError _.Message
+                            |> Database.require
                           session = id
                           position = nextPosition transaction
                           source = InputSource.Session parent.id
@@ -583,11 +592,15 @@ module DelegationStore =
                 let caller, _recipient =
                     Delegation.sessionTarget transaction sourceCall target (not followup)
 
-                ContentPart.validateAll limits (AgentContent.parts body) |> Dispatch.require
+                ContentPart.validateAll limits (AgentContent.parts body)
+                |> Result.mapError _.Message
+                |> Dispatch.require
+
                 Delegation.validateReferences transaction caller.session body
 
                 let id =
                     EntryId.derive [ CallId.toText sourceCall; "delegate-message" ]
+                    |> Result.mapError _.Message
                     |> Database.require
 
                 let meaning = Delegation.meaning (target, body, followup, goalChange)
@@ -706,6 +719,7 @@ module DelegationStore =
                                         id
                                         { objective =
                                             ExactText.tryCreate limits.maxInlineUtf8Bytes "Cleared goal."
+                                            |> Result.mapError _.Message
                                             |> Database.require }
 
                                     GoalRecords.retireContinuation transaction target

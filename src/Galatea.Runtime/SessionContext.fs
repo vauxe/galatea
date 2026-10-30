@@ -17,9 +17,18 @@ module internal SessionContext =
             [ "@session", box (SessionId.toText session) ]
             (fun reader ->
                 if not (reader.IsDBNull 0) then
-                    Input(EntryId.tryParse (reader.GetString 0) |> Database.require)
+                    Input(
+                        EntryId.tryParse (reader.GetString 0)
+                        |> Result.mapError _.Message
+                        |> Database.require
+                    )
                 else
-                    Response(CallId.tryParse (reader.GetString 1) |> Database.require, reader.GetInt32 2))
+                    Response(
+                        CallId.tryParse (reader.GetString 1)
+                        |> Result.mapError _.Message
+                        |> Database.require,
+                        reader.GetInt32 2
+                    ))
 
     let private readInput transaction session id =
         query
@@ -45,7 +54,11 @@ module internal SessionContext =
             "SELECT observation_id, start_index, predecessors_removed FROM context_envelopes WHERE session_id = @session ORDER BY start_index, observation_id;"
             [ "@session", box (SessionId.toText session) ]
             (fun reader ->
-                CallId.tryParse (reader.GetString 0) |> Database.require, reader.GetInt32 1, reader.GetInt64 2 <> 0L)
+                CallId.tryParse (reader.GetString 0)
+                |> Result.mapError _.Message
+                |> Database.require,
+                reader.GetInt32 1,
+                reader.GetInt64 2 <> 0L)
 
     let read transaction session =
         let observations = Dictionary<CallId, CallObservation>()

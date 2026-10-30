@@ -285,6 +285,7 @@ let tests =
                     let displayed =
                         ItemCaptureSource.fromContext "call:record-1" None true None
                         |> CaptureSource.toJson
+                        |> JsonSerializer.SerializeToElement
 
                     Expect.equal
                         (ClientJson.text "kind" displayed)
@@ -308,12 +309,14 @@ let tests =
                                       ItemState.Complete with
                                     call = Some "call-id" })
                         |> CaptureSource.toJson
+                        |> JsonSerializer.SerializeToElement
 
                     Expect.equal (ClientJson.text "kind" rawCall) "log" "whole raw Call retains log provenance"
 
                     let rawMessage =
                         ItemCaptureSource.fromContext "input:record-2" None false None
                         |> CaptureSource.toJson
+                        |> JsonSerializer.SerializeToElement
 
                     Expect.equal
                         (ClientJson.text "kind" rawMessage)

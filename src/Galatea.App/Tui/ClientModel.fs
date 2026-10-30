@@ -220,11 +220,6 @@ module ClientItem =
         else
             text
 
-type CapturedReference =
-    { token: string
-      label: string
-      source: CapturedContent }
-
 [<RequireQualifiedAccess>]
 type ClientPanelData =
     | Question of QuestionSnapshot
@@ -232,41 +227,25 @@ type ClientPanelData =
     | Settings of SettingsSnapshot
     | Workspace of WorkspaceReply
     | Sessions of SessionPage
-    | WorkspaceText of WorkspaceText
 
 module ClientPanelData =
     let sessions =
         function
         | ClientPanelData.Sessions data -> Some data
-        | ClientPanelData.Question _ -> None
-        | ClientPanelData.History _ -> None
-        | ClientPanelData.Workspace _
-        | ClientPanelData.Settings _
-        | ClientPanelData.WorkspaceText _ -> None
+        | _ -> None
 
     let settings =
         function
         | ClientPanelData.Settings value -> Some value
         | _ -> None
 
-    let workspaceText =
-        function
-        | ClientPanelData.WorkspaceText page -> Some page
-        | ClientPanelData.Question _ -> None
-        | ClientPanelData.History _ -> None
-        | ClientPanelData.Workspace _
-        | ClientPanelData.Settings _
-        | ClientPanelData.Sessions _ -> None
-
     let workspace =
         function
         | ClientPanelData.Workspace reply -> Some reply
         | _ -> None
 
-    let ofWorkspace reply =
-        match WorkspaceReply.text reply with
-        | Some page -> ClientPanelData.WorkspaceText page
-        | None -> ClientPanelData.Workspace reply
+    let workspaceText data =
+        workspace data |> Option.bind WorkspaceReply.text
 
 type ClientReader =
     { kind: PanelKind
@@ -333,7 +312,7 @@ type Conversation =
       shareShell: bool
       shellRunning: string option
       shellPending: bool
-      references: CapturedReference list
+      references: CapturedContent list
       reader: ClientReader option
       readerVisible: bool }
 
@@ -663,10 +642,9 @@ module ConfigurationDraft =
 
         match name with
         | SettingField.Kind ->
-            try
-                Ok(SettingEdit.Kind(value |> Option.map ProviderKind.ofKey))
-            with :? System.InvalidOperationException as error ->
-                Error error.Message
+            match value with
+            | None -> Ok(SettingEdit.Kind None)
+            | Some value -> ProviderKind.tryParse value |> Result.map (Some >> SettingEdit.Kind)
         | SettingField.Model -> Ok(SettingEdit.Model value)
         | SettingField.BaseUrl -> Ok(SettingEdit.BaseUrl value)
         | SettingField.KeyEnvironment -> Ok(SettingEdit.KeyEnvironment value)
@@ -928,6 +906,7 @@ module TerminalPanelModel =
         else
             resetWorkspace owner model
 
+/// A projection of the pending protocol request, not separately stored state.
 type RecordRead =
     { source: RetainedEntry
       field: RecordField
@@ -938,12 +917,10 @@ type PendingCopy =
       source: RetainedEntry
       field: CopyContent }
 
-type ContentRead =
+type ContentReadTarget =
     { entry: string
       record: RecordId option
-      part: int
-      digest: string
-      offset: int64 }
+      part: int }
 
 [<RequireQualifiedAccess>]
 type MessageOrigin =
@@ -962,8 +939,7 @@ type QueuedMessage =
 [<RequireQualifiedAccess>]
 type PendingPurpose =
     | Message of MessageOrigin
-    | RecordText of RecordRead
-    | ContentBytes of ContentRead
+    | ContentBytes of ContentReadTarget
     | Capture of draft: (EditorKey * int64 * int * int) option
     | SettingsRead of panel: PanelKind
     | Configuration
@@ -976,7 +952,6 @@ type PendingPurpose =
     member this.operation ordinary =
         match this with
         | PendingPurpose.Message _ -> ClientOperation.Message
-        | PendingPurpose.RecordText _ -> ClientOperation.RecordText
         | PendingPurpose.ContentBytes _ -> ClientOperation.ContentBytes
         | PendingPurpose.Capture _ -> (ClientOperation.Workspace WorkspaceOperation.Capture)
         | PendingPurpose.SettingsRead _ -> (ClientOperation.Settings SettingsOperation.Get)
@@ -1005,13 +980,18 @@ type PendingRequest =
         | _ -> MessageOrigin.Composer
 
     member this.recordRead =
-        match this.purpose with
-        | PendingPurpose.RecordText read -> Some read
+        match this.request with
+        | Request.ReadHistory(_, { view = HistoryReadView.RecordText(record, Some entry, field, range) }) ->
+            Some
+                { source = { record = record; entry = entry }
+                  field = field
+                  offset = range.offset }
         | _ -> None
 
     member this.contentRead =
-        match this.purpose with
-        | PendingPurpose.ContentBytes read -> Some read
+        match this.request, this.purpose with
+        | Request.ReadHistory(_, { view = HistoryReadView.ContentBytes(digest, range) }),
+          PendingPurpose.ContentBytes target -> Some(target, digest, range)
         | _ -> None
 
     member this.referenceDraft =
@@ -1020,21 +1000,21 @@ type PendingRequest =
         | _ -> None
 
 type SubmittedDraft =
-    { references: CapturedReference list
+    { references: CapturedContent list
       editor: (TextEditor * int64) option
       recoveryPresented: bool }
 
 type RecoveredDraft =
     { target: string
       text: string
-      references: CapturedReference list
+      references: CapturedContent list
       editor: TextEditor
       admission: AdmissionState }
 
 type RetainedNewerDraft =
     { recovered: RecoveredDraft
       editor: TextEditor
-      references: CapturedReference list }
+      references: CapturedContent list }
 
 type CapabilityView =
     { query: string
@@ -1202,7 +1182,7 @@ type ClientAction =
         editorKey: EditorKey *
         text: string *
         editorVersion: int64 *
-        references: CapturedReference list
+        references: CapturedContent list
     | RetryPending of id: string
     | RestoreRecovered of id: string
     | ReturnNewerDraft of id: string

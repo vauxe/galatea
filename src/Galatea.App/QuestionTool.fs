@@ -61,7 +61,10 @@ module internal QuestionTool =
                     | Error reason ->
                         return CallOutcome.Refused(ToolContracts.refusal limits "ask_user" "invalid_arguments" reason)
                     | Ok(question, options) ->
-                        if (store.PendingQuestions context.session |> Failures.require).Length >= 32 then
+                        if
+                            (store.PendingQuestions context.session |> Result.defaultWith invalidOp).Length
+                            >= 32
+                        then
                             return
                                 CallOutcome.Refused(
                                     ToolContracts.refusal
@@ -83,7 +86,7 @@ module internal QuestionTool =
 
                             return
                                 CallOutcome.Returned(
-                                    ToolOutput.Content(Some(Content.text limits result |> Failures.require))
+                                    ToolOutput.Content(Some(Content.text limits result |> Result.defaultWith invalidOp))
                                 )
                 } }
 
@@ -100,7 +103,6 @@ module internal QuestionTool =
                         (JsonSerializer.Serialize
                             {| question_id = CallId.toText question
                                answer = text |})
-                    |> Result.mapError Failures.describe
                     |> Result.bind (fun content ->
                         store.AdmitMessage(
                             limits,

@@ -199,10 +199,15 @@ module SessionStore =
         =
         let session =
             target
-            |> Option.defaultWith (fun () -> SessionId.ofSelector admission.selector |> Database.require)
+            |> Option.defaultWith (fun () ->
+                SessionId.ofSelector admission.selector
+                |> Result.mapError _.Message
+                |> Database.require)
 
         let input =
-            InputSource.request InputSource.User admission.requestId |> Database.require
+            InputSource.request InputSource.User admission.requestId
+            |> Result.mapError _.Message
+            |> Database.require
 
         let meaning =
             Canonical.encodeFields
@@ -222,6 +227,41 @@ module SessionStore =
 
         session, input, meaning
 
+    let private controlRequestIn transaction sessionId requestId source control =
+        requireAdmission transaction
+
+        let session =
+            sessionIn transaction sessionId
+            |> Option.defaultWith (fun () -> Dispatch.reject "Session not found.")
+
+        Admission.source source |> Dispatch.require |> ignore
+
+        // The user and Runtime control every Session. A parent controls only its child's lifecycle.
+        let authorized =
+            match source, session.assignment, control with
+            | InputSource.User, _, _
+            | InputSource.Runtime _, _, _ -> true
+            | InputSource.Session parent,
+              Some assignment,
+              (SessionControl.Pause | SessionControl.Resume | SessionControl.Cancel | SessionControl.Compact) ->
+                assignment.parent = parent
+            | _ -> false
+
+        if not authorized then
+            Dispatch.reject "Control source does not own this Session."
+
+        let id =
+            InputSource.request source requestId
+            |> Result.mapError _.Message
+            |> Database.require
+
+        let meaning =
+            Serialization.encode (sessionId, source, control)
+            |> ContentDigest.compute
+            |> ContentDigest.toText
+
+        session, id, meaning
+
     type Store with
         member private this.AdmitPreparedMessage
             (
@@ -232,7 +272,8 @@ module SessionStore =
                 meaning,
                 (target: SessionId option),
                 (contextOnly: string option),
-                (question: CallId option)
+                (question: CallId option),
+                expectedBinding
             ) =
             this.Transact(fun transaction ->
                 requireAdmission transaction
@@ -257,6 +298,12 @@ module SessionStore =
                 with
                 | Some receipt -> receipt
                 | None ->
+                    let currentBinding =
+                        effectiveSessionIn transaction sessionId |> Option.map _.binding
+
+                    if currentBinding <> expectedBinding then
+                        Dispatch.reject "Session binding changed during message preparation. Submit the message again."
+
                     question
                     |> Option.iter (fun id ->
                         let call, state = callIn transaction id
@@ -382,16 +429,15 @@ module SessionStore =
                 ?requestedReasoningEffort: string,
                 ?question: CallId
             ) =
-            // Capture reads client files and retains content without holding Store locks. Content is addressed by
-            // digest, online cleanup keeps unreferenced content, and the admission transaction repeats the duplicate
-            // check, so a concurrent redelivery at most retains the same bytes twice.
-            try
-                let attachments = defaultArg attachments []
-                let captures = defaultArg captures []
+            // Protect preparation without holding Store locks. Commit checks both the
+            // receipt and the binding snapshot before publishing captured content.
+            use captureScope = this.BeginContentCapture()
+            let attachments = defaultArg attachments []
+            let captures = defaultArg captures []
 
-                if (not attachments.IsEmpty || not captures.IsEmpty) && capture.IsNone then
-                    Dispatch.reject "Attachments need a content capture."
-
+            if (not attachments.IsEmpty || not captures.IsEmpty) && capture.IsNone then
+                Error "Attachments need a content capture."
+            else
                 let sessionId, inputId, meaning =
                     messageIdentity
                         admission
@@ -402,37 +448,45 @@ module SessionStore =
                         requestedModel
                         requestedReasoningEffort
 
-                match
-                    this.Transact(fun transaction ->
-                        requireAdmission transaction
+                this.Transact(fun transaction ->
+                    requireAdmission transaction
 
+                    let receipt =
                         EntryReceipt.duplicateIn
                             transaction
                             inputId
                             meaning
                             (Some sessionId)
-                            "Request identity was reused for different content or a different target.")
-                    |> Dispatch.require
-                with
-                | Some receipt -> Ok receipt
-                | None ->
-                    let content =
-                        capture
-                        |> Option.map (fun read -> read () |> Dispatch.require)
-                        |> Option.defaultValue admission.content
+                            "Request identity was reused for different content or a different target."
 
-                    this.AdmitPreparedMessage(
-                        limits,
-                        { admission with content = content },
-                        sessionId,
-                        inputId,
-                        meaning,
-                        target,
-                        contextOnly,
-                        question
-                    )
-            with :? DispatchException as error ->
-                Error error.Message
+                    receipt, (effectiveSessionIn transaction sessionId |> Option.map _.binding))
+                |> Result.bind (function
+                    | Some receipt, _ -> Ok receipt
+                    | None, expectedBinding ->
+                        if
+                            attachments.Length + captures.Length > limits.maxParts
+                                                                   - (AgentContent.parts admission.content).Length
+                        then
+                            Error "Too many attachments."
+                        else
+                            let content =
+                                match capture with
+                                | Some read -> read ()
+                                | None -> Ok admission.content
+
+                            content
+                            |> Result.bind (fun content ->
+                                this.AdmitPreparedMessage(
+                                    limits,
+                                    { admission with content = content },
+                                    sessionId,
+                                    inputId,
+                                    meaning,
+                                    target,
+                                    contextOnly,
+                                    question,
+                                    expectedBinding
+                                )))
 
         member this.Session(id) =
             this.Transact(fun transaction -> effectiveSessionIn transaction id)
@@ -453,7 +507,7 @@ module SessionStore =
                                     if reader.IsDBNull 2 then
                                         None
                                     else
-                                        Some(decodeObservation transaction (reader.GetFieldValue<byte[]> 2))
+                                        Some(Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 2))
 
                                 let state =
                                     match reader.GetString 1 with
@@ -520,7 +574,9 @@ module SessionStore =
         member this.Sessions() =
             this.Transact(fun transaction ->
                 query transaction "SELECT id FROM sessions WHERE ended = 0 ORDER BY id;" [] (fun reader ->
-                    SessionId.tryParse (reader.GetString 0) |> Database.require)
+                    SessionId.tryParse (reader.GetString 0)
+                    |> Result.mapError _.Message
+                    |> Database.require)
                 |> List.choose (effectiveSessionIn transaction))
 
         member internal this.SchedulingSessions() =
@@ -542,7 +598,10 @@ module SessionStore =
                                      WHERE source.session_id = s.id AND source.cancelled <> 1 AND child.report_input IS NULL)
                        ))
                     ORDER BY s.id;
-                    """ [] (fun reader -> SessionId.tryParse (reader.GetString 0) |> Database.require))
+                    """ [] (fun reader ->
+                    SessionId.tryParse (reader.GetString 0)
+                    |> Result.mapError _.Message
+                    |> Database.require))
 
         member this.ListSessions
             (
@@ -655,7 +714,9 @@ module SessionStore =
                           "@ended", box (if includeEnded then 1 else 0) ]
                         (fun reader ->
                             reader.GetInt64 0,
-                            SessionId.tryParse (reader.GetString 1) |> Database.require,
+                            SessionId.tryParse (reader.GetString 1)
+                            |> Result.mapError _.Message
+                            |> Database.require,
                             reader.GetInt64 2)
 
                 let ordered =
@@ -763,6 +824,7 @@ module SessionStore =
                 let input =
                     { id =
                         EntryId.derive [ "context-problem"; SessionId.toText session; string position ]
+                        |> Result.mapError _.Message
                         |> Database.require
                       session = session
                       position = position
@@ -796,7 +858,7 @@ module SessionStore =
                 |> unbox<int64>
                 <> 0L)
 
-        member this.ApplyControl
+        member private this.ApplyPreparedControl
             (
                 contentLimits,
                 sessionId,
@@ -804,38 +866,12 @@ module SessionStore =
                 source: InputSource,
                 control,
                 now,
-                ?validateBinding: SessionBinding -> Result<SessionBinding, string>,
+                preparedBinding: (SessionBinding * SessionBinding) option,
                 ?sourceCall: CallId
             ) =
             this.Transact(fun transaction ->
-                requireAdmission transaction
-
-                let session =
-                    sessionIn transaction sessionId
-                    |> Option.defaultWith (fun () -> Dispatch.reject "Session not found.")
-
-                Admission.source source |> Dispatch.require |> ignore
-
-                // The user and Runtime control every Session. A parent controls only its child's lifecycle.
-                let authorized =
-                    match source, session.assignment, control with
-                    | InputSource.User, _, _
-                    | InputSource.Runtime _, _, _ -> true
-                    | InputSource.Session parent,
-                      Some assignment,
-                      (SessionControl.Pause | SessionControl.Resume | SessionControl.Cancel | SessionControl.Compact) ->
-                        assignment.parent = parent
-                    | _ -> false
-
-                if not authorized then
-                    Dispatch.reject "Control source does not own this Session."
-
-                let id = InputSource.request source requestId |> Database.require
-
-                let meaning =
-                    Serialization.encode (sessionId, source, control)
-                    |> ContentDigest.compute
-                    |> ContentDigest.toText
+                let session, id, meaning =
+                    controlRequestIn transaction sessionId requestId source control
 
                 match
                     EntryReceipt.duplicateIn
@@ -958,13 +994,13 @@ module SessionStore =
                             ChildMessages.activate transaction sessionId position
                             { controls with stopped = false }
                         | SessionControl.Goal(_, None) -> controls
-                        | SessionControl.Bind change ->
-                            let binding = BindingChange.apply session.binding change
-
+                        | SessionControl.Bind _ ->
                             let binding =
-                                validateBinding
-                                |> Option.map (fun validate -> validate binding |> Dispatch.require)
-                                |> Option.defaultValue binding
+                                match preparedBinding with
+                                | Some(expected, binding) when session.binding = expected -> binding
+                                | _ ->
+                                    Dispatch.reject
+                                        "Session binding changed during validation. Submit the change again."
 
                             if
                                 String.IsNullOrWhiteSpace binding.model
@@ -1035,3 +1071,53 @@ module SessionStore =
                       session = sessionId
                       position = position
                       duplicate = false })
+
+
+        member this.ApplyControl
+            (
+                contentLimits,
+                sessionId,
+                requestId,
+                source,
+                control,
+                now,
+                ?validateBinding: SessionBinding -> Result<SessionBinding, string>,
+                ?sourceCall: CallId
+            ) =
+            let commit prepared =
+                this.ApplyPreparedControl(
+                    contentLimits,
+                    sessionId,
+                    requestId,
+                    source,
+                    control,
+                    now,
+                    prepared,
+                    ?sourceCall = sourceCall
+                )
+
+            match control with
+            | SessionControl.Bind change ->
+                this.Transact(fun transaction ->
+                    let session, id, meaning =
+                        controlRequestIn transaction sessionId requestId source control
+
+                    let receipt =
+                        EntryReceipt.duplicateIn
+                            transaction
+                            id
+                            meaning
+                            None
+                            "Request identity was reused for a different control."
+
+                    session, receipt)
+                |> Result.bind (fun (session, receipt) ->
+                    match receipt with
+                    | Some receipt -> Ok receipt
+                    | None ->
+                        let binding = BindingChange.apply session.binding change
+                        let validate = defaultArg validateBinding Ok
+
+                        validate binding
+                        |> Result.bind (fun binding -> commit (Some(session.binding, binding))))
+            | _ -> commit None

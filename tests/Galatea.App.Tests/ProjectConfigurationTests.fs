@@ -243,7 +243,7 @@ let tests =
                             explicit
                             explicit.Replace("medium", "high")
                             explicit.Replace("explicit", "new-selection")
-                            message "followup" "a" a None
+                            """{"kind":"message","id":"followup","session":"a","text":"saved context","context_only":true}"""
                             message "invalid" "new" a None
                             """{"kind":"sessions","id":"resumed"}""" ]
 
@@ -271,6 +271,13 @@ let tests =
                            item.GetProperty("kind").GetString() = "problem"
                            && item.GetProperty("id").GetString() = "new-selection"))
                       "new requests cannot select a model on an existing Session"
+
+                  Expect.isTrue
+                      (resumed
+                       |> List.exists (fun item ->
+                           item.GetProperty("kind").GetString() = "accepted"
+                           && item.GetProperty("id").GetString() = "followup"))
+                      "existing Session accepts new input without preparing project defaults"
 
                   let current = sessions resumed
 

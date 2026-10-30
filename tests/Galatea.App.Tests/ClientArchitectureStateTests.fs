@@ -981,10 +981,7 @@ let tests =
                 testCase "session switch does not retarget a captured submission"
                 <| fun _ ->
 
-                    let reference =
-                        { token = "captured-file"
-                          label = "file.txt"
-                          source = WorkspaceResponseFixtures.captured "captured-file" "file.txt" "" }
+                    let reference = WorkspaceResponseFixtures.captured "captured-file" "file.txt" ""
 
                     let editor = TextEditor("from main")
 
@@ -1035,10 +1032,7 @@ let tests =
                         ClientState.create (absolutePath "/project") "main"
                         |> withEditor (EditorKey.Message "main") editor
 
-                    let reference =
-                        { token = "capture"
-                          label = "file"
-                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
+                    let reference = WorkspaceResponseFixtures.captured "capture" "file" ""
 
                     let view = initial.conversations["main"]
 
@@ -1092,12 +1086,9 @@ let tests =
 
                 testCase "accepted receipt leaves references captured after submission alone"
                 <| fun _ ->
-                    let oldReference =
-                        { token = "same-token"
-                          label = "old"
-                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
+                    let oldReference = WorkspaceResponseFixtures.captured "same-token" "old" ""
 
-                    let freshReference = { oldReference with label = "new" }
+                    let freshReference = WorkspaceResponseFixtures.captured "same-token" "new" ""
                     let editor = TextEditor("message")
 
                     let initial =
@@ -1152,15 +1143,9 @@ let tests =
 
                 testCase "rejection retains submitted text and references beside later input"
                 <| fun _ ->
-                    let oldReference =
-                        { token = "old-token"
-                          label = "old"
-                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
+                    let oldReference = WorkspaceResponseFixtures.captured "old-token" "old" ""
 
-                    let newReference =
-                        { oldReference with
-                            token = "new-token"
-                            label = "new" }
+                    let newReference = WorkspaceResponseFixtures.captured "new-token" "new" ""
 
                     let editor = TextEditor("first")
 
@@ -2240,10 +2225,7 @@ let tests =
                 <| fun _ ->
                     let editor = TextEditor("Inspect these files")
 
-                    let ready =
-                        { token = "ready-token"
-                          label = "ready.txt"
-                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
+                    let ready = WorkspaceResponseFixtures.captured "ready-token" "ready.txt" ""
 
                     let initial =
                         ClientState.create (absolutePath "/project") "main"

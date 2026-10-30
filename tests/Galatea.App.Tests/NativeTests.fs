@@ -462,6 +462,21 @@ let tests =
                         Expect.stringContains reason "no longer supported" "obsolete settings fail explicitly"
                         Expect.stringContains reason "adapter handle" "the error describes the replacement"
                     | Ok _ -> failtest "removed result window must not be ignored"
+                testCase "content capacity is independent from history capacity"
+                <| fun () ->
+                    let config =
+                        Config.parse
+                            """{"model":{"kind":"stub"},"limits":{"max_content_bytes":0,"max_history_bytes":123}}"""
+                        |> ok
+
+                    Expect.equal config.contentBytes (Some 0L) "zero disables new nonempty content"
+                    Expect.equal config.historyBytes (Some 123L) "history retains its own budget"
+                    let defaults = Config.parse """{"model":{"kind":"stub"}}""" |> ok
+                    Expect.isNone defaults.contentBytes "existing configuration stays unlimited"
+
+                    Expect.isError
+                        (Config.parse """{"model":{"kind":"stub"},"limits":{"max_content_bytes":-1}}""")
+                        "negative capacity refused"
                 testCase "configuration rejects the removed automatic observation limit"
                 <| fun () ->
                     match Config.parse """{"model":{"kind":"stub"},"limits":{"max_attempts":3}}""" with
@@ -630,9 +645,9 @@ let tests =
                                           through = None
                                           pageSize = 32 } }
 
-                            let reply = ClientHistory.read store request
+                            let reply = ClientHistory.read store request |> ok
                             let wire = Protocol.encode (Notification.History("history-page", reply))
-                            let page = HistoryReply.encode reply
+                            let page = HistoryReply.encode reply |> JsonSerializer.SerializeToElement
 
                             Expect.isLessThanOrEqual
                                 (Utf8.byteCount wire)

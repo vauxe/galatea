@@ -26,14 +26,17 @@ module internal GoalQueries =
             transaction
             "SELECT id FROM calls WHERE session_id = @session AND state <> 'settled' AND cancelled = 0 UNION SELECT s.execution_call FROM sessions s JOIN calls c ON c.id = s.execution_call WHERE c.session_id = @session AND c.cancelled <> 1 AND s.report_input IS NULL ORDER BY 1;"
             [ "@session", box (SessionId.toText session) ]
-            (fun reader -> CallId.tryParse (reader.GetString 0) |> Database.require)
+            (fun reader ->
+                CallId.tryParse (reader.GetString 0)
+                |> Result.mapError _.Message
+                |> Database.require)
 
     let stoppingObservation transaction session (goal: Goal) =
         query
             transaction
             "SELECT a.payload FROM observations a JOIN calls c ON c.id = a.id WHERE c.session_id = @session AND c.goal_revision = @revision AND c.cancelled = 0 AND a.purpose = 'respond' AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
             [ "@session", box (SessionId.toText session); "@revision", box goal.revision ]
-            (fun reader -> decodeObservation transaction (reader.GetFieldValue<byte[]> 0))
+            (fun reader -> Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 0))
         |> List.tryHead
         |> Option.filter (fun observation ->
             match observation.outcome with
@@ -53,6 +56,7 @@ module internal GoalQueries =
     let hasContinuation transaction (observation: CallObservation) =
         let id =
             EntryId.derive [ CallId.toText observation.id; continuationKey observation ]
+            |> Result.mapError _.Message
             |> Database.require
 
         scalar transaction "SELECT COUNT(*) FROM entries WHERE id = @id;" [ "@id", box (EntryId.toText id) ]
@@ -82,7 +86,7 @@ module internal GoalTransitions =
                 transaction
                 "SELECT payload FROM observations WHERE id = @id AND context_committed = 1 LIMIT 1;"
                 [ "@id", box (CallId.toText parentId) ]
-                (fun reader -> decodeObservation transaction (reader.GetFieldValue<byte[]> 0))
+                (fun reader -> Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 0))
             |> List.tryHead
             |> Option.defaultWith (fun () -> Dispatch.reject "The parent response is not committed.")
 
@@ -112,6 +116,7 @@ module internal GoalTransitions =
 
         let identity =
             CallId.derive [ CallId.toText parentId; "tool:" + providerId ]
+            |> Result.mapError _.Message
             |> Database.require
 
         if
@@ -140,16 +145,6 @@ module internal GoalTransitions =
         let revision =
             scalar transaction "SELECT goal_revision FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
 
-        if
-            revision <> box goal.revision
-            || callCancelled transaction call
-            || callCancelled transaction parent
-        then
-            Dispatch.reject "The goal decision belongs to an obsolete goal revision."
-
-        if GoalQueries.hasUnseenGuidance transaction call.session requestPosition then
-            Dispatch.reject "New guidance must be read before deciding the goal."
-
         let newerModel =
             scalar
                 transaction
@@ -158,8 +153,17 @@ module internal GoalTransitions =
                   "@position", box requestPosition ]
             |> unbox<int64>
 
-        if newerModel <> 0L then
-            Dispatch.reject "A newer model request superseded this goal decision."
+        Goal.validateContext
+            goal
+            { revision =
+                if revision = box DBNull.Value then
+                    None
+                else
+                    Some(unbox<int64> revision)
+              cancelled = callCancelled transaction call || callCancelled transaction parent
+              unseenGuidance = GoalQueries.hasUnseenGuidance transaction call.session requestPosition
+              newerRequest = newerModel <> 0L }
+        |> Dispatch.require
 
         goal
 
@@ -265,7 +269,9 @@ module internal GoalTransitions =
                 cancelSessionWork transaction limits session now
 
                 let reason =
-                    ExactText.tryCreate limits.maxInlineUtf8Bytes reason |> Database.require
+                    ExactText.tryCreate limits.maxInlineUtf8Bytes reason
+                    |> Result.mapError _.Message
+                    |> Database.require
 
                 Goal.finish outcome reason work |> GoalRecords.save transaction session
                 true

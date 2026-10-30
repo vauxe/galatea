@@ -9,6 +9,14 @@ open Galatea.Core
 
 module internal LocalFilePath =
 
+    let fullPath (path: string) =
+        try
+            Ok(Path.GetFullPath path)
+        with
+        | :? ArgumentException as failure -> Error failure.Message
+        | :? NotSupportedException as failure -> Error failure.Message
+        | :? PathTooLongException as failure -> Error failure.Message
+
     let internal error path reason = Error { path = path; reason = reason }
 
     let internal comparison =

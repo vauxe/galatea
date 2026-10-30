@@ -190,7 +190,10 @@ module internal ChatCodec =
                     ModelItem.ToolCall
                         { providerCallId = stringField call "id"
                           name = stringField definition "name"
-                          arguments = ExactText.tryCreate limits.maxInlineUtf8Bytes arguments |> require }
+                          arguments =
+                            ExactText.tryCreate limits.maxInlineUtf8Bytes arguments
+                            |> Result.mapError _.Message
+                            |> require }
                 )
             with JsonValue.InvalidJson detail ->
                 result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
@@ -262,7 +265,7 @@ module internal ChatCodec =
                 match optionalObject event "usage" with
                 | Some value ->
                     observed <- ModelUsage.merge observed (usage event)
-                    usageNode <- JsonNode.Parse(value.GetRawText())
+                    usageNode <- JsonSerializer.SerializeToNode value
                     context.observeUsage observed
                 | _ -> ()
 

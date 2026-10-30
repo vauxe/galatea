@@ -71,7 +71,10 @@ module internal GoalRecords =
                 { goal with
                     revision = goal.revision + 1L
                     state = GoalState.Cancelled
-                    reason = ExactText.tryCreate limits.maxInlineUtf8Bytes reason |> Database.require }
+                    reason =
+                        ExactText.tryCreate limits.maxInlineUtf8Bytes reason
+                        |> Result.mapError _.Message
+                        |> Database.require }
 
             save transaction session ended
         | _ -> ()
@@ -98,6 +101,7 @@ module internal GoalRecords =
               observations = []
               reason =
                 ExactText.tryCreate limits.maxInlineUtf8Bytes "Authorized goal."
+                |> Result.mapError _.Message
                 |> Database.require
               lastDecision = None
               continuations = 0 }
@@ -106,7 +110,10 @@ module internal GoalRecords =
 
         let continuation =
             { session = session
-              id = EntryId.derive [ "goal"; EntryId.toText source ] |> Database.require
+              id =
+                EntryId.derive [ "goal"; EntryId.toText source ]
+                |> Result.mapError _.Message
+                |> Database.require
               position = nextPosition transaction
               source = InputSource.Runtime "goal"
               kind = InputKind.Continuation

@@ -149,7 +149,7 @@ let private recordDecision store session raw =
     finish store (List.exactlyOne calls) |> ok |> ignore
 
 let private refused result message =
-    let completed, _ = result |> ok
+    let (completed: CallObservation), _ = result |> ok
 
     match completed.outcome with
     | Some(CallOutcome.Refused _) -> ()

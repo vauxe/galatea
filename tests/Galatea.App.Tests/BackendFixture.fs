@@ -14,7 +14,8 @@ module internal RequestFixtures =
 
     let (|ControlRequest|_|) =
         function
-        | Request.Control(id, request) -> Some(id, ControlRequest.toJson id request)
+        | Request.Control(id, request) ->
+            Some(id, ControlRequest.toJson id request |> JsonSerializer.SerializeToElement)
         | _ -> None
 
     let (|WorkspaceRequest|_|) =

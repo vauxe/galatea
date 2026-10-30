@@ -44,7 +44,7 @@ module Canonical =
 
 module internal Sha256 =
     let digestBytes (bytes: byte[]) =
-        SHA256.HashData bytes |> Convert.ToHexString |> _.ToLowerInvariant()
+        SHA256.HashData bytes |> Convert.ToHexStringLower
 
     let isDigestText (value: string | null) =
         match value with

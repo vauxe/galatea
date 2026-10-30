@@ -711,7 +711,7 @@ module ClientState =
 
     let private beginMessage
         (target: string)
-        (references: CapturedReference list)
+        (references: CapturedContent list)
         (id: string)
         (text: string)
         (origin: MessageOrigin)
@@ -1607,8 +1607,7 @@ module ClientState =
                                         { kind = PanelKind.Reference
                                           path = reference.label
                                           request = None
-                                          data =
-                                            Some(ClientPanelData.Workspace(WorkspaceReply.Capture reference.source))
+                                          data = Some(ClientPanelData.Workspace(WorkspaceReply.Capture reference))
                                           notice = None } })
                         next,
                     []
@@ -2010,14 +2009,9 @@ module ClientState =
                 let operation = ClientOperation.Workspace(WorkspaceAction.operation request.action)
 
                 let validation =
-                    try
-                        match request.action with
-                        | WorkspaceAction.CaptureText(_, source) -> CaptureSource.validate source
-                        | _ -> ()
-
-                        Ok()
-                    with :? InvalidOperationException as failure ->
-                        Error failure.Message
+                    match request.action with
+                    | WorkspaceAction.CaptureText(_, source) -> CaptureSource.validate source
+                    | _ -> Ok()
 
                 match validation with
                 | Error reason -> apply (ClientEvent.Act(ClientAction.ValidationFailed(operation, reason))) state
@@ -2617,126 +2611,40 @@ module ClientState =
 
             next, []
         | ClientEvent.ShellOutput(target, id, text) ->
-            let view = state.conversations[target]
-
-            match view.items.TryFind("shell:" + id) with
-            | Some previous ->
-                let prior = previous.text
-
-                let content =
-                    if text.StartsWith(prior, StringComparison.Ordinal) then
-                        ClientText.append (text.Substring prior.Length) previous.textContent
-                    else
-                        ClientText.ofString text
-
-                add target { previous with textContent = content } state, []
+            match state.conversations[target].items.TryFind("shell:" + id) with
+            | Some previous -> add target (ClientShell.append text previous) state, []
             | None -> state, []
         | ClientEvent.ShellFinished(target, id, share, result) ->
-            let text =
-                [ if result.captured && result.output <> "" then
-                      result.output
-                  if not result.captured then
-                      "[Command output was not captured]"
-                  if result.screenOmitted then
-                      "[Screen-control output omitted]"
-                  if result.partial then
-                      "[Command output capture partial]"
-                  if result.truncated then
-                      "[Output capture limit reached]" ]
-                |> String.concat "\n"
-
-            let outcome =
-                result.problem
-                |> Option.defaultValue (
-                    if result.interrupted then
-                        "Interrupted"
-                    else
-                        result.exitCode
-                        |> Option.map (sprintf "Exit %d")
-                        |> Option.defaultValue "Outcome unknown"
-                )
-
-            // The model's sourced execution record and the displayed output have
-            // different purposes. Keep exact boundaries so reopening can project
-            // the output without parsing or removing command-produced text.
-            let prefix =
-                "User shell: "
-                + result.command
-                + "\nDirectory: "
-                + result.directory
-                + "\n"
-                + outcome
-                + "\n"
-
-            let metadata =
-                JsonSerializer.SerializeToElement
-                    {| command = result.command
-                       directory = result.directory
-                       host = state.machineName
-                       exit_code = result.exitCode
-                       interrupted = result.interrupted
-                       captured = result.captured
-                       truncated = result.truncated
-                       output_kind = "stdio"
-                       screen_omitted = result.screenOmitted
-                       partial = result.partial
-                       problem = result.problem
-                       output_offset = prefix.Length
-                       output_length = result.output.Length |}
+            let entry, message = ClientShell.capture state.machineName id share result
 
             let next =
                 change
                     target
-                    (fun v ->
-                        { v with
+                    (fun view ->
+                        { view with
                             shellRunning = None
                             shellPending = false })
                     state
-                |> add
-                    target
-                    { item
-                          ("shell:" + id)
-                          ItemKind.Shell
-                          "User shell"
-                          result.output
-                          ClientItemSource.Local
-                          (if share then ItemState.NotShared else ItemState.LocalOnly) with
-                        metadata = Some metadata }
+                |> add target entry
 
             if not share then
                 next, []
             else
+                let origin = MessageOrigin.Shell entry.id
+
                 let sent, effects =
-                    beginMessage
-                        target
-                        []
-                        ("shell-" + id)
-                        (prefix + text)
-                        (MessageOrigin.Shell("shell:" + id))
-                        (Some metadata)
-                        next
+                    beginMessage target [] ("shell-" + id) message origin entry.metadata next
 
                 let accepted =
                     sent.pending.ContainsKey("shell-" + id)
                     || (sent.queued.TryFind target
                         |> Option.exists (List.exists (fun queued -> queued.message.id = "shell-" + id)))
 
-                if accepted then
-                    sent, effects
-                else
-                    change
-                        target
-                        (fun view ->
-                            { view with
-                                items =
-                                    view.items
-                                    |> Map.change
-                                        ("shell:" + id)
-                                        (Option.map (fun item ->
-                                            { item with
-                                                state = ItemState.NotShared })) })
-                        sent,
-                    effects
+                (if accepted then
+                     sent
+                 else
+                     shellDelivery target origin ItemState.NotShared sent),
+                effects
         | ClientEvent.Received notification ->
             match notification with
             | Notification.Diagnostics _ -> state, []
@@ -3185,7 +3093,7 @@ module ClientState =
                     | _ when
                         request.purpose = PendingPurpose.Operation
                         && (match request.request with
-                            | Request.ReadHistory _ -> true
+                            | Request.ReadHistory(_, { view = HistoryReadView.Conversation _ }) -> true
                             | _ -> false)
                         ->
                         let id = problem.id.Value
@@ -3328,14 +3236,13 @@ module ClientState =
                         { state with
                             pending = state.pending.Remove id }
 
-                    let panelData = ClientPanelData.ofWorkspace reply
+                    let panelData = ClientPanelData.Workspace reply
 
                     match reply with
                     | WorkspaceReply.Capture captured ->
                         let next =
                             ClientPanels.reply pending id (fun panel -> { panel with request = None }) next
 
-                        let token = captured.token
 
                         let matchingDraft =
                             pending.referenceDraft
@@ -3360,22 +3267,17 @@ module ClientState =
                                     |> Option.exists (fun panel ->
                                         panel.name = PanelKind.Reference && panel.request = Some id))
 
-                            let reference =
-                                { token = token
-                                  label = captured.label
-                                  source = captured }
-
                             let next =
                                 change
                                     pending.target
                                     (fun v ->
                                         { v with
-                                            references = v.references @ [ reference ] })
+                                            references = v.references @ [ captured ] })
                                     { next with
                                         feedback =
                                             if pending.target = next.selected then
                                                 ClientFeedback.progress
-                                                    ("Added " + reference.label + " to message.")
+                                                    ("Added " + captured.label + " to message.")
                                                     next.feedback
                                             else
                                                 next.feedback }
@@ -3440,8 +3342,20 @@ module ClientState =
                             pending = state.pending.Remove id }
 
                     match reply with
-                    | HistoryReply.ContentBytes slice -> ClientReads.contentReceived pending id (Some slice) next
-                    | HistoryReply.RecordText slice -> ClientReads.textReceived pending id (Some slice) next
+                    | HistoryReply.ContentBytes slice ->
+                        match pending.contentRead with
+                        | Some read -> ClientReads.contentReceived pending id read slice next
+                        | None ->
+                            { next with
+                                feedback = requestFeedback pending id "Content response has no matching reader." next },
+                            []
+                    | HistoryReply.RecordText slice ->
+                        match pending.recordRead with
+                        | Some read -> ClientReads.textReceived pending id read slice next
+                        | None ->
+                            { next with
+                                feedback = requestFeedback pending id "Record response has no matching reader." next },
+                            []
                     | HistoryReply.Conversation data ->
                         if
                             pending.purpose = PendingPurpose.Operation

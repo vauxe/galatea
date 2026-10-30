@@ -26,12 +26,6 @@ type ProviderCapabilities =
 module internal ProviderKind =
     let name (kind: ProviderKind) = kind.key
 
-    let parse value =
-        try
-            Ok(ProviderKind.ofKey value)
-        with :? InvalidOperationException ->
-            Error "Unknown model dialect."
-
     let isSubscription =
         function
         | ProviderKind.ChatGpt -> true
@@ -86,10 +80,8 @@ type ProviderConfiguration =
       maxEnvelopeBytes: int }
 
 module internal ProviderJson =
-    let require =
-        function
-        | Ok value -> value
-        | Error error -> raise (JsonValue.InvalidJson(sprintf "%A" error))
+    let require (result: Result<'value, string>) =
+        result |> Result.defaultWith (JsonValue.InvalidJson >> raise)
 
     let node (fields: (string * (JsonNode | null)) list) =
         let value = JsonObject()
@@ -114,7 +106,7 @@ module internal ProviderJson =
         array
 
     let objectNode value =
-        (JsonNode.Parse((JsonValue.asObject value).GetRawText()) |> nonNull).AsObject()
+        (JsonSerializer.SerializeToNode(JsonValue.asObject value) |> nonNull).AsObject()
 
     let count value name =
         JsonValue.field value name

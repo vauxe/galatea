@@ -10,6 +10,8 @@ This document defines the adapter and conversation formats.
 
 App parses each configured provider name into one `ProviderKind`.
 Configuration defaults, credential selection, dialect selection, and transport construction use this classification.
+Provider-name parsing returns `Result` for configuration and editor validation.
+JSON and configuration decoding adapt failures to their existing boundary error handling.
 If a name is unknown, configuration loading fails.
 The provider kind remains in App.
 
@@ -225,7 +227,9 @@ Every dialect can produce it.
 
 The **native envelope** stores provider-specific data needed for the next request.
 Runtime retains it alongside the neutral transcript when available.
-It passes the native content unchanged to the adapter that produced it:
+It passes the native content unchanged to the adapter that produced it.
+Adapters copy validated JSON values directly into replay nodes, retaining unknown fields without an intermediate text parse.
+The envelope contains these values:
 
 | dialect | envelope content |
 |---|---|

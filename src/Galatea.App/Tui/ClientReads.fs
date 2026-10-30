@@ -51,9 +51,9 @@ module internal ClientReads =
                         ) }
                 )
 
-            sendAs target None (PendingPurpose.RecordText read) request state
+            sendAs target None PendingPurpose.Operation request state
 
-    let private loadContentPart target (read: ContentRead) state =
+    let private loadContentPart target (source: ContentReadTarget) digest offset state =
         match state.conversations[target].session with
         | None -> state, []
         | Some session ->
@@ -65,13 +65,13 @@ module internal ClientReads =
                     { session = session
                       view =
                         HistoryReadView.ContentBytes(
-                            read.digest,
-                            { offset = read.offset
+                            digest,
+                            { offset = offset
                               maximumBytes = 16384 }
                         ) }
                 )
 
-            sendAs target None (PendingPurpose.ContentBytes read) request state
+            sendAs target None (PendingPurpose.ContentBytes source) request state
 
     let private copyFieldText (item: ClientItem) field text =
         if field = CopyContent.ShellOutput then
@@ -123,7 +123,7 @@ module internal ClientReads =
                 |> Map.exists (fun _ pending ->
                     pending.target = state.selected
                     && (pending.contentRead
-                        |> Option.exists (fun read ->
+                        |> Option.exists (fun (read, _, _) ->
                             read.entry = displayId && read.record = record && read.part = index)))
 
             if alreadyLoading then
@@ -146,9 +146,9 @@ module internal ClientReads =
                         state.selected
                         { entry = displayId
                           record = record
-                          part = index
-                          digest = digest
-                          offset = offset }
+                          part = index }
+                        digest
+                        offset
                         state
         | _ -> state, []
 
@@ -214,11 +214,14 @@ module internal ClientReads =
                         state },
             []
 
-    let contentReceived (pending: PendingRequest) id data (next: ClientSnapshot) =
-
-        let read = pending.contentRead.Value
+    let contentReceived
+        (pending: PendingRequest)
+        id
+        (read: ContentReadTarget, digest, range: HistoryRange)
+        (slice: ContentSlice)
+        (next: ClientSnapshot)
+        =
         let displayId, record, index = read.entry, read.record, read.part
-        let digest, offset = read.digest, read.offset
 
         let currentSource =
             next.conversations.TryFind pending.target
@@ -227,15 +230,9 @@ module internal ClientReads =
                 item.record = record
                 && (item.parts |> List.tryItem index |> Option.bind _.digest) = Some digest)
 
-        let slice: ContentSlice option = data
-
         if not currentSource then
             next, []
-        elif
-            slice
-            |> Option.exists (fun value -> value.digest = digest && value.range_start = offset)
-            |> not
-        then
+        elif slice.digest <> digest || slice.range_start <> range.offset then
             { next with
                 feedback = requestFeedback pending id ("Content bytes did not match the requested range.") next },
             []
@@ -244,21 +241,17 @@ module internal ClientReads =
                 pending.target
                 (mapItem displayId (fun item ->
                     { item with
-                        contentSlices = item.contentSlices.Add(index, slice.Value) }))
+                        contentSlices = item.contentSlices.Add(index, slice) }))
                 next,
             []
 
-    let textReceived (pending: PendingRequest) id data (next: ClientSnapshot) =
-
-        let read = pending.recordRead.Value
+    let textReceived (pending: PendingRequest) id (read: RecordRead) (slice: RecordTextSlice) (next: ClientSnapshot) =
         let displayId, field = read.source.entry, read.field
         let key = pending.target, read.source, field
 
         let offset, previous =
             next.recordProgress.TryFind key
             |> Option.defaultValue (0L, ClientText.ofString "")
-
-        let slice: RecordTextSlice option = data
 
         let copyField = pendingCopyField pending.target read.source field next
 
@@ -280,20 +273,16 @@ module internal ClientReads =
                         next.feedback },
             []
         elif
-            slice
-            |> Option.exists (fun value ->
-                value.entry = displayId
-                && value.field = field
-                && value.range_start = read.offset
-                && value.range_start = offset)
-            |> not
+            slice.entry <> displayId
+            || slice.field <> field
+            || slice.range_start <> read.offset
+            || slice.range_start <> offset
         then
             { next with
                 pendingCopy = if copying then None else next.pendingCopy
                 feedback = requestFeedback pending id ("Record text response did not match the requested range.") next },
             []
         else
-            let slice = slice.Value
             let accumulated = ClientText.append slice.text previous
 
             if slice.complete then

@@ -626,12 +626,23 @@ Protected context can leave usage above the limit.
 The host reports changes to that condition, including recovery, and sends its current state when clients connect.
 See [retention](memory.md#retention) for the protection rules.
 
-Content cleanup runs only at startup and shutdown, when no work can produce an uncommitted result.
-It removes unreferenced bytes and recognized orphan files in bounded passes.
+Content cleanup also runs online, independently of the history payload limit.
+Each pass removes at most 128 unreferenced content objects or recognized orphan files.
+The scheduler yields between full batches and checks again after one minute.
+Unfinished Calls, useful pending input, compaction requests, and active content preparation defer content collection.
+Pending capture tokens protect their content after preparation finishes.
 The database records unavailability before files are deleted.
-Online passes preserve content captured by clients before message admission.
 Retention keeps record identities and diagnostic metadata after payload removal.
 History reads report removed detail as `unavailable`.
+
+`limits.max_content_bytes` optionally limits the total bytes of available content objects.
+It accepts a nonnegative byte count and defaults to unset.
+Repeated references to the same digest count once.
+Runtime checks capacity before writing new content; existing available objects remain reusable.
+Message captures fail explicitly when new bytes would exceed the limit.
+Tool observations retain their result identity and report unavailable content when capture fails.
+Lowering the limit does not discard protected data; additional content must fit before storage resumes.
+This limit excludes database files, metadata, notes, staging files, and unavailable files awaiting deletion.
 
 ## Store and backup
 
@@ -640,11 +651,14 @@ Portable backup preserves unknown observations and available local execution evi
 `Store` owns SQLite and content files.
 [Schema.fs](../src/Galatea.Runtime/Schema.fs) contains the complete SQL schema.
 SQL structure and stored records must match the current build.
-At store open, Runtime rejects incompatible schemas before it changes database settings or writes runtime records.
+At store open, Runtime checks SQL structure and the store format version before changing database settings or writing runtime records.
 
 Runtime validates serialized records when reading them. Malformed records cause a store failure.
-Runtime checks schema format 2 and its exact structure.
-It does not migrate records or supply missing field defaults.
+Validated identities and content values pass through their constructors during decoding. Text lengths are recomputed from the saved text.
+
+Store format 3 covers SQL structure, stored records, and their codecs.
+Increment `Schema.formatVersion` for incompatible changes to any of these, even when SQL structure remains unchanged.
+Runtime does not migrate records or supply missing field defaults.
 
 Runtime owns transactions and content locks. App accesses store operations through the public API.
 Expected contract rejections return errors. Unexpected transaction exceptions raise `StoreFailure`, preserve their cause, and stop dispatch.

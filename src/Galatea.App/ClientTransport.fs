@@ -19,15 +19,13 @@ type internal ClientHandlers =
 
 module internal ClientHandlers =
     let respond handle request cancellation =
-        try
-            handle request cancellation
-        with
-        | :? StoreFailure -> reraise ()
-        | failure ->
+        match handle request cancellation with
+        | Ok notification -> notification
+        | Error detail ->
             Notification.Problem
                 { id = Some(Request.id request)
                   session = None
-                  text = failure.Message }
+                  text = detail }
 
 type internal ClientTransport =
     inherit IDisposable

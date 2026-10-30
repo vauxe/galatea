@@ -331,7 +331,9 @@ Remote operations can remain active after backup or restore.
 The model uses active context, summaries, ordinary file tools, and authorized content reads.
 A dedicated history-search model tool is not part of the baseline.
 
-Model calls, tool I/O, and content preparation run outside database transactions.
+Model calls, tool I/O, content preparation, and binding validation run outside database transactions.
+Message and binding commits reject preparation based on changed Session bindings.
+Committed request receipts take precedence over preparation, so redelivery does not repeat external reads or validation.
 Storage failures stop new dispatch rather than pretending that an outcome was recorded.
 
 For an identical request identity and payload, redelivery returns the saved admission receipt.

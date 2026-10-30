@@ -42,7 +42,24 @@ type GoalDecision =
       reason: ExactText
       observations: CallId list }
 
+/// Facts read together before accepting a decision from a model request.
+type GoalDecisionContext =
+    { revision: int64 option
+      cancelled: bool
+      unseenGuidance: bool
+      newerRequest: bool }
+
 module Goal =
+    let validateContext (goal: Goal) context =
+        if context.revision <> Some goal.revision || context.cancelled then
+            Error "The goal decision belongs to an obsolete goal revision."
+        elif context.unseenGuidance then
+            Error "New guidance must be read before deciding the goal."
+        elif context.newerRequest then
+            Error "A newer model request superseded this goal decision."
+        else
+            Ok()
+
     let isOpen (goal: Goal) =
         goal.state = GoalState.Active || goal.state = GoalState.Waiting
 

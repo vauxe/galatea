@@ -118,6 +118,7 @@ module CompactionStore =
                 let call =
                     { id =
                         CallId.derive [ "compact"; SessionId.toText request.session; string (position: int64) ]
+                        |> Result.mapError _.Message
                         |> Database.require
                       session = request.session
                       position = position
@@ -126,7 +127,10 @@ module CompactionStore =
                             transaction
                             "SELECT id FROM calls WHERE session_id = @session AND context_wait = 1 AND state = 'settled';"
                             [ "@session", box (SessionId.toText request.session) ]
-                            (fun reader -> CallId.tryParse (reader.GetString 0) |> Database.require)
+                            (fun reader ->
+                                CallId.tryParse (reader.GetString 0)
+                                |> Result.mapError _.Message
+                                |> Database.require)
                         |> List.tryHead
                       target = CallTarget.Model
                       binding = request.binding
@@ -144,7 +148,10 @@ module CompactionStore =
                     transaction
                     "SELECT id FROM calls WHERE session_id = @session AND context_wait = 1 AND state = 'settled';"
                     [ "@session", box (SessionId.toText session) ]
-                    (fun reader -> CallId.tryParse (reader.GetString 0) |> Database.require)
+                    (fun reader ->
+                        CallId.tryParse (reader.GetString 0)
+                        |> Result.mapError _.Message
+                        |> Database.require)
                 |> List.tryHead)
 
         member this.CompleteCompaction

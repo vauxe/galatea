@@ -6,57 +6,69 @@ open Galatea.Protocol
 open Galatea.Runtime
 
 module internal ClientControl =
-
     let resolveSession (store: Store) (selected: string) =
         let identity =
             match SessionId.tryParse selected with
-            | Ok id -> id
-            | Error _ -> SessionId.ofSelector selected |> Failures.require
+            | Ok id -> Ok id
+            | Error _ -> SessionId.ofSelector selected
 
-        store.Session identity
-        |> Failures.require
-        |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
+        identity
+        |> Result.mapError _.Message
+        |> Result.bind store.Session
+        |> Result.bind (function
+            | Some session -> Ok session
+            | None -> Error "Session is unavailable.")
 
     let admit limits (store: Store) validateBinding id request =
-        try
-            let now = Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+        let parsed =
+            match request with
+            | ControlRequest.Pause session -> Ok(session, SessionControl.Pause)
+            | ControlRequest.Resume session -> Ok(session, SessionControl.Resume)
+            | ControlRequest.Cancel session -> Ok(session, SessionControl.Cancel)
+            | ControlRequest.Close session -> Ok(session, SessionControl.Close)
+            | ControlRequest.Compact session -> Ok(session, SessionControl.Compact)
+            | ControlRequest.WithdrawInput(session, input) ->
+                EntryId.tryParse input
+                |> Result.mapError _.Message
+                |> Result.map (fun entry -> session, SessionControl.WithdrawInput entry)
+            | ControlRequest.Budget(session, tokens) -> Ok(session, SessionControl.Budget tokens)
+            | ControlRequest.Bind(session, binding) ->
+                let change =
+                    { model = binding.model
+                      reasoningEffort = binding.reasoning_effort
+                      workingDirectory = binding.workdir
+                      tools = binding.tools |> Option.map Set.ofList
+                      readScope = binding.read_scope
+                      writeScope = binding.write_scope }
 
-            let selected, control =
-                match request with
-                | ControlRequest.Pause session -> session, SessionControl.Pause
-                | ControlRequest.Resume session -> session, SessionControl.Resume
-                | ControlRequest.Cancel session -> session, SessionControl.Cancel
-                | ControlRequest.Close session -> session, SessionControl.Close
-                | ControlRequest.Compact session -> session, SessionControl.Compact
-                | ControlRequest.WithdrawInput(session, input) ->
-                    session, SessionControl.WithdrawInput(EntryId.tryParse input |> Failures.require)
-                | ControlRequest.Budget(session, tokens) -> session, SessionControl.Budget tokens
-                | ControlRequest.Bind(session, binding) ->
-                    let change =
-                        { model = binding.model
-                          reasoningEffort = binding.reasoning_effort
-                          workingDirectory = binding.workdir
-                          tools = binding.tools |> Option.map Set.ofList
-                          readScope = binding.read_scope
-                          writeScope = binding.write_scope }
+                if change = BindingChange.empty then
+                    Error "bind requires an execution setting to change."
+                else
+                    Ok(session, SessionControl.Bind change)
+            | ControlRequest.Goal goal ->
+                let definition: Result<TaskDefinition option, string> =
+                    match goal.definition with
+                    | None -> Ok None
+                    | Some definition ->
+                        ExactText.tryCreate limits.maxInlineUtf8Bytes definition.objective
+                        |> Result.mapError _.Message
+                        |> Result.map (fun objective -> Some { objective = objective })
 
-                    if change = BindingChange.empty then
-                        invalidOp "bind requires an execution setting to change."
+                definition
+                |> Result.map (fun definition -> goal.session, SessionControl.Goal(goal.expected_revision, definition))
 
-                    session, SessionControl.Bind change
-                | ControlRequest.Goal goal ->
-                    let definition: TaskDefinition option =
-                        goal.definition
-                        |> Option.map (fun definition ->
-                            { objective =
-                                ExactText.tryCreate limits.maxInlineUtf8Bytes definition.objective
-                                |> Failures.require })
+        parsed
+        |> Result.bind (fun (selected, control) ->
+            resolveSession store selected
+            |> Result.bind (fun session ->
+                let now = Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
 
-                    goal.session, SessionControl.Goal(goal.expected_revision, definition)
-
-            let session = (resolveSession store selected).id
-
-            store.ApplyControl(limits, session, id, InputSource.User, control, now, validateBinding = validateBinding)
-        with
-        | :? StoreFailure -> reraise ()
-        | failure -> Error failure.Message
+                store.ApplyControl(
+                    limits,
+                    session.id,
+                    id,
+                    InputSource.User,
+                    control,
+                    now,
+                    validateBinding = validateBinding
+                )))

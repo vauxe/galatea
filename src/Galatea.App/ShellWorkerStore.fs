@@ -5,7 +5,6 @@ open System.Diagnostics
 open System.Globalization
 open System.IO
 open System.Runtime.InteropServices
-open System.Security.Cryptography
 open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
@@ -447,7 +446,6 @@ module internal ShellWorkerStore =
     let deriveSession actionId =
         CallId.toText actionId
         |> Utf8.encode
-        |> SHA256.HashData
-        |> Convert.ToHexString
-        |> _.ToLowerInvariant()
+        |> ContentDigest.compute
+        |> ContentDigest.toText
         |> fun digest -> "session_" + digest

@@ -12,10 +12,11 @@ module internal Maintenance =
             if not (File.Exists(Path.Combine(directory, "store", "agent.sqlite"))) then
                 invalidOp "There is no store to back up."
 
-            let config = Config.load directory |> Failures.require
+            let config = Config.load directory |> Result.defaultWith invalidOp
 
             use store =
-                Store.openDirectory (Path.Combine(directory, "store")) |> Failures.require
+                Store.openDirectory (Path.Combine(directory, "store"))
+                |> Result.defaultWith invalidOp
 
             let shells = Path.Combine(store.Directory, "shell-sessions")
 
@@ -71,7 +72,8 @@ module internal Maintenance =
                   maxReferencedBytes = 64L * 1024L * 1024L
                   maxPreviewUtf8Bytes = 4096L }
 
-            Backup.restore limits (Path.GetFullPath source) directory |> Failures.require
+            Backup.restore limits (Path.GetFullPath source) directory
+            |> Result.defaultWith invalidOp
             // A restore is an explicit new installation. Use the credential-free
             // profile until the operator configures providers and integrations.
             AgentDirectory.installDefaults directory

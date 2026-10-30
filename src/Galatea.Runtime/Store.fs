@@ -2,6 +2,7 @@ namespace Galatea.Runtime
 
 open System
 open System.IO
+open System.Collections.Generic
 open Microsoft.Data.Sqlite
 open Galatea.Core
 
@@ -22,7 +23,10 @@ module EntryReceipt =
             "SELECT session_id, position, meaning_digest FROM entries WHERE id = @id;"
             [ "@id", box (EntryId.toText inputId) ]
             (fun reader ->
-                let session = SessionId.tryParse (reader.GetString 0) |> Database.require
+                let session =
+                    SessionId.tryParse (reader.GetString 0)
+                    |> Result.mapError _.Message
+                    |> Database.require
 
                 if
                     reader.GetString 2 <> meaning
@@ -49,6 +53,11 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
     let mutable stopping = false
 
     let contentGate = obj ()
+    let mutable contentCaptures = 0
+    let mutable maximumContentBytes: int64 option = None
+    let captures = Dictionary<string, SessionId option * string * string * int64>()
+    let captureOrder = Queue<string>()
+    let mutable capturedBytes = 0L
 
     let mutable contentReadCache: ((ContentDigest * int64 * DateTime * DateTime) * byte[]) option =
         None
@@ -89,6 +98,67 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
     member internal _.Changed = changed.Publish
 
     member internal _.WithContentLock(action) = lock contentGate action
+
+    /// Protect uncommitted content without holding a lock during preparation.
+    member _.BeginContentCapture() =
+        lock contentGate (fun () -> contentCaptures <- contentCaptures + 1)
+        let mutable disposed = false
+
+        { new IDisposable with
+            member _.Dispose() =
+                lock contentGate (fun () ->
+                    if not disposed then
+                        disposed <- true
+                        contentCaptures <- contentCaptures - 1) }
+
+    // Retention reads these only while holding the content lock.
+    member internal _.ContentCaptureActive = contentCaptures <> 0
+
+    member internal _.PendingCaptureDigests =
+        captures.Values
+        |> Seq.map (fun (_, _, digest, _) -> digest)
+        |> Seq.distinct
+        |> Seq.toArray
+
+    member internal _.MaximumContentBytes = maximumContentBytes
+
+    member _.ConfigureContent(maximumBytes) =
+        if maximumBytes |> Option.exists (fun value -> value < 0L) then
+            invalidArg "maximumBytes" "Content byte limit must be nonnegative."
+
+        lock contentGate (fun () -> maximumContentBytes <- maximumBytes)
+
+    /// Tokens and the bytes they protect have the same Store owner and lifetime.
+    member _.IssueCapture(target, workdir, digest, byteLength) =
+        lock contentGate (fun () ->
+            if byteLength < 0L || byteLength > 64L * 1024L * 1024L then
+                Error "Capture is too large for the pending capture limit."
+            else
+                while captureOrder.Count >= 128 || capturedBytes + byteLength > 64L * 1024L * 1024L do
+                    let old = captureOrder.Dequeue()
+                    let _, _, _, length = captures[old]
+                    capturedBytes <- capturedBytes - length
+                    captures.Remove old |> ignore
+
+                let token = Guid.NewGuid().ToString("N")
+                captures[token] <- target, workdir, digest, byteLength
+                captureOrder.Enqueue token
+                capturedBytes <- capturedBytes + byteLength
+                Ok token)
+
+    member _.RedeemCaptures(target, workdir, tokens) =
+        lock contentGate (fun () ->
+            let rec redeem reversed =
+                function
+                | [] -> Ok(List.rev reversed)
+                | token :: rest ->
+                    match captures.TryGetValue token with
+                    | true, (selected, directory, digest, _) when selected = target && directory = workdir ->
+                        redeem (digest :: reversed) rest
+                    | _ -> Error "Captured reference is unavailable for this message target."
+
+            redeem [] tokens)
+
     // Accessed only while holding the content lock; callers receive copied ranges.
     member internal _.ContentReadCache
         with get () = contentReadCache
@@ -216,7 +286,9 @@ module Store =
                     "SELECT session_id, position, cancelled FROM calls WHERE id = @id;"
                     [ "@id", box (CallId.toText callId) ]
                     (fun reader ->
-                        (SessionId.tryParse (reader.GetString 0) |> Database.require),
+                        (SessionId.tryParse (reader.GetString 0)
+                         |> Result.mapError _.Message
+                         |> Database.require),
                         reader.GetInt64 1,
                         reader.GetInt64 2 <> 0L)
                 |> List.tryHead

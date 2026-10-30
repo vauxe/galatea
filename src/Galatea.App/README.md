@@ -37,7 +37,8 @@ Runtime receives confirmed completion or a reason containing unresolved handles.
 | [Program.fs](Program.fs), [InProcessTransport.fs](InProcessTransport.fs), [LocalClient.fs](LocalClient.fs) | Own foreground execution, connect direct clients, and apply script EOF policies. |
 | [Connection.fs](Connection.fs), [BackendDiscovery.fs](BackendDiscovery.fs) | Discover the private endpoint and share bounded HTTP communication between clients. |
 | [AgentHost.fs](AgentHost.fs), [ResourceCleanup.fs](ResourceCleanup.fs) | Assemble backend services, manage host lifetime, and bound resource cleanup waits. |
-| [BackendRequests.fs](BackendRequests.fs) | Handle each client request against the running backend, including capture tokens. |
+| [ResultWorkflow.fs](ResultWorkflow.fs) | Compose request and response validation with short-circuiting and resource cleanup. |
+| [BackendRequests.fs](BackendRequests.fs) | Handle each client request against the running backend and return expected failures as results, including capture-token refusals. |
 | [Config.fs](Config.fs), [AgentDirectory.fs](AgentDirectory.fs), [Maintenance.fs](Maintenance.fs) | Load configuration, initialize application data, and perform backup and restore. |
 | [Model/ProviderTypes.fs](Model/ProviderTypes.fs), [Model/ProviderFactory.fs](Model/ProviderFactory.fs), other `Model/` files | Classify and create providers. Handle codecs, streams, media, authentication, and transports. |
 | [Model/ProviderErrors.fs](Model/ProviderErrors.fs) | Classify native errors, retain diagnostics, and combine execution evidence with common outcomes. |

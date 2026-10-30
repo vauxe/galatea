@@ -39,6 +39,7 @@ module CallStore =
                 let call =
                     { id =
                         CallId.derive [ "model"; SessionId.toText request.session; string (position: int64) ]
+                        |> Result.mapError _.Message
                         |> Database.require
                       session = request.session
                       position = position
@@ -171,7 +172,10 @@ module CallStore =
                         |> List.mapi (fun ordinal action ->
                             let create identity target resources =
                                 let child =
-                                    { id = CallId.derive [ CallId.toText call.id; identity ] |> Database.require
+                                    { id =
+                                        CallId.derive [ CallId.toText call.id; identity ]
+                                        |> Result.mapError _.Message
+                                        |> Database.require
                                       session = call.session
                                       position = nextPosition transaction
                                       parent = Some call.id
@@ -187,6 +191,7 @@ module CallStore =
                             | ItemAdmission.Tool(_, tool) ->
                                 let toolId =
                                     CallId.derive [ CallId.toText call.id; "tool:" + tool.providerCallId ]
+                                    |> Result.mapError _.Message
                                     |> Database.require
 
                                 match toolResources toolId (ToolRequest.ofNative tool) with

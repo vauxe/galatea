@@ -500,7 +500,7 @@ let tests =
                               request = None
                               data =
                                 Some(
-                                    ClientPanelData.WorkspaceText
+                                    (WorkspaceReply.Preview >> ClientPanelData.Workspace)
                                         { path = "sample.txt"
                                           version = text
                                           text = Some text
@@ -568,7 +568,7 @@ let tests =
                           notice = None
                           data =
                             Some(
-                                ClientPanelData.WorkspaceText
+                                (WorkspaceReply.Preview >> ClientPanelData.Workspace)
                                     { path = "sample.txt"
                                       version = version
                                       text = Some text

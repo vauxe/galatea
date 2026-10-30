@@ -46,7 +46,7 @@ type private ChunkedStream(bytes: byte[], chunkSize: int) =
 
 let private configuration kind =
     let source =
-        if kind |> ProviderKind.parse |> ok |> ProviderKind.isSubscription then
+        if kind |> ProviderKind.tryParse |> ok |> ProviderKind.isSubscription then
             JsonSerializer.Serialize
                 {| model =
                     {| kind = kind
@@ -393,7 +393,70 @@ let tests =
         "providers"
         [ testList
               "unit"
-              [ testCase "SSE strips only the leading BOM across byte boundaries"
+              [ testCase "provider decoding preserves diagnostic text without debug quoting"
+                <| fun () ->
+                    let mutable observed = None
+
+                    try
+                        ProviderJson.parse "{" |> ignore
+                    with JsonValue.InvalidJson detail ->
+                        observed <- Some detail
+
+                    Expect.equal
+                        observed
+                        (Some "Provider JSON must be valid JSON")
+                        "decoder reports the original refusal"
+                testCase "native JSON copies retain opaque fields after the source document closes"
+                <| fun () ->
+                    let first, second, replay =
+                        use document =
+                            JsonDocument.Parse
+                                """{"status":"completed","id":"response","output":[{"id":"item","type":"future","opaque":{"integer":123456789012345678901234567890,"decimal":1.2300e+45,"missing":null,"text":"中文🙂\n","items":[false,null,{"x":"y"}]}}]}"""
+
+                        let item = document.RootElement.GetProperty("output")[0]
+
+                        ProviderJson.objectNode item,
+                        ProviderJson.objectNode item,
+                        (ResponsesCodec.continuation document.RootElement
+                         |> Option.get
+                         |> snd
+                         |> List.exactlyOne)
+
+                    // Editing one replay copy must not alter another copy or retain the source document.
+                    first.Remove "opaque" |> ignore
+
+                    for node in [ second :> System.Text.Json.Nodes.JsonNode; replay ] do
+                        use document = JsonDocument.Parse(node.ToJsonString())
+                        let opaque = document.RootElement.GetProperty "opaque"
+
+                        Expect.equal
+                            (document.RootElement.GetProperty("type").GetString())
+                            "future"
+                            "unknown item type retained"
+
+                        Expect.equal
+                            (opaque.GetProperty("integer").GetRawText())
+                            "123456789012345678901234567890"
+                            "large number stays exact"
+
+                        Expect.equal
+                            (opaque.GetProperty("decimal").GetRawText())
+                            "1.2300e+45"
+                            "numeric token stays exact"
+
+                        Expect.equal
+                            (opaque.GetProperty("missing").ValueKind)
+                            JsonValueKind.Null
+                            "explicit null retained"
+
+                        Expect.equal (opaque.GetProperty("text").GetString()) "中文🙂\n" "Unicode and escapes retained"
+                        let items = opaque.GetProperty "items"
+                        Expect.equal (items.GetArrayLength()) 3 "array shape retained"
+                        Expect.equal (items[0].GetBoolean()) false "boolean retained"
+                        Expect.equal (items[1].ValueKind) JsonValueKind.Null "array null retained"
+                        Expect.equal (items[2].GetProperty("x").GetString()) "y" "nested field retained"
+
+                testCase "SSE strips only the leading BOM across byte boundaries"
                 <| fun () ->
                     for prefix in [ ""; "\uFEFF" ] do
                         for chunkSize in [ 1; 2; 3; 8192 ] do
@@ -1859,7 +1922,7 @@ let tests =
 
                     for kind in [ "openai-responses"; "openai-chatgpt" ] do
                         Expect.equal
-                            (ProviderKind.defaultCapabilities (ProviderKind.parse kind |> ok)).websockets
+                            (ProviderKind.defaultCapabilities (ProviderKind.tryParse kind |> ok)).websockets
                             (kind = "openai-responses")
                             "subscription defaults to HTTP; API Responses uses sockets"
                 testCase "a changed model binding is refused before credential lookup or network access"

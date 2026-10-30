@@ -31,9 +31,9 @@ module HistoryReply =
 
     let encode =
         function
-        | HistoryReply.Conversation value -> JsonSerializer.SerializeToElement value
-        | HistoryReply.RecordText value -> JsonSerializer.SerializeToElement value
-        | HistoryReply.ContentBytes value -> JsonSerializer.SerializeToElement value
+        | HistoryReply.Conversation value -> JsonSerializer.SerializeToNode value |> nonNull
+        | HistoryReply.RecordText value -> JsonSerializer.SerializeToNode value |> nonNull
+        | HistoryReply.ContentBytes value -> JsonSerializer.SerializeToNode value |> nonNull
 
     let decode view (root: JsonElement) =
         try

@@ -88,15 +88,15 @@ module internal InProcessTransport =
                                           session = None
                                           text = "Request exceeds its byte limit." }
                             else
+                                let current =
+                                    lock gate (fun () ->
+                                        if closed then
+                                            raise (IOException "The standalone client has closed.")
+
+                                        handlers
+                                        |> Option.defaultWith (fun () -> invalidOp "The application is not ready."))
+
                                 try
-                                    let current =
-                                        lock gate (fun () ->
-                                            if closed then
-                                                raise (IOException "The standalone client has closed.")
-
-                                            handlers
-                                            |> Option.defaultWith (fun () -> invalidOp "The application is not ready."))
-
                                     let! result =
                                         Task.Run<Notification>(
                                             (fun () -> current.request request linked.Token),
@@ -110,8 +110,12 @@ module internal InProcessTransport =
 
                                     publish result
                                     return Ok()
-                                with :? Galatea.Runtime.StoreFailure as failure ->
-                                    handlers |> Option.iter (fun current -> current.failed failure)
+                                with
+                                | :? OperationCanceledException as failure when linked.IsCancellationRequested ->
+                                    return raise failure
+                                | failure ->
+                                    current.failed failure
+
                                     return raise failure
                         finally
                             if not urgent then

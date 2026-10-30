@@ -259,7 +259,8 @@ module TerminalPanelState =
         |> Option.map (fun data ->
             let identity, text =
                 match data with
-                | ClientPanelData.WorkspaceText page ->
+                | ClientPanelData.Workspace(WorkspaceReply.Preview page)
+                | ClientPanelData.Workspace(WorkspaceReply.GitDiff(_, page)) ->
                     JsonSerializer.Serialize(
                         (reader.kind.key, page.path, page.version, page.comparison, page.rangeStart)
                     ),
@@ -2373,8 +2374,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 (list (
                     references
                     |> List.map (fun reference ->
-                        let media = reference.source.media_type
-                        let size = reference.source.byte_length
+                        let media = reference.media_type
+                        let size = reference.byte_length
 
                         reference.token,
                         sprintf "%s · %s · %d bytes" reference.label media size,

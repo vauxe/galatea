@@ -59,6 +59,12 @@ module internal JsonValue =
         tryString value
         |> Option.defaultWith (fun () -> raise (InvalidJson "Expected a JSON string."))
 
+    let asBoolean (value: JsonElement) =
+        match value.ValueKind with
+        | JsonValueKind.True -> true
+        | JsonValueKind.False -> false
+        | _ -> raise (InvalidJson "Expected a JSON boolean.")
+
     let stringField value name =
         match requiredField value name |> tryString with
         | Some text -> text
@@ -77,6 +83,20 @@ module internal JsonValue =
             raise (InvalidJson "Expected a JSON array.")
 
         value.EnumerateArray() |> Seq.toList
+
+/// Decode only cursor syntax here; callers check snapshot identity and range.
+module internal JsonCursor =
+    let decode maximum (name: string) read (value: string) =
+        if Text.Encoding.UTF8.GetByteCount value > maximum then
+            Error(name + " cursor is too large.")
+        else
+            try
+                use document = JsonDocument.Parse(Convert.FromBase64String value)
+                Ok(read document.RootElement)
+            with
+            | :? FormatException
+            | :? JsonException
+            | JsonValue.InvalidJson _ -> Error("Invalid " + name.ToLowerInvariant() + " cursor.")
 
 module MachineJson =
 

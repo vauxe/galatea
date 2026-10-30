@@ -133,7 +133,7 @@ let private retainedInput (store: Store) session id =
         |> List.exactlyOne)
     |> ok
 
-let private execution store clock notify =
+let private executionWithHistory historyBytes store clock notify =
     Execution(
         store,
         { context = ContextPolicy.defaults
@@ -149,8 +149,10 @@ let private execution store clock notify =
           inlineResultBytes = 1024L
 
           limits = ExecutionLimits.defaults },
-        historyBytes = 0L
+        ?historyBytes = historyBytes
     )
+
+let private execution = executionWithHistory (Some 0L)
 
 let tests =
     testList
@@ -177,6 +179,15 @@ let tests =
                             store.RetainContent(1024L, "text/plain", None, Utf8.encode "unsent attachment")
                             |> ok
 
+                        store.IssueCapture(
+                            None,
+                            store.Directory,
+                            ContentDigest.toText (ExactContentRef.digest capture),
+                            ExactContentRef.byteLength capture
+                        )
+                        |> ok
+                        |> ignore
+
                         let remaining () =
                             store.WithConnection(fun connection ->
                                 use command = connection.CreateCommand()
@@ -202,6 +213,38 @@ let tests =
                                 (store.ReadContent(capture, 0L, 1024, 1024) |> ok |> Utf8.decode)
                                 "unsent attachment"
                                 "online cleanup does not collect unadmitted captures"
+                        finally
+                            stop.Cancel()
+                            running.GetAwaiter().GetResult())
+                testCase "scheduler collects multiple content batches without a history budget"
+                <| fun () ->
+                    temporary (fun _ store _ _ ->
+                        for index in 1..260 do
+                            store.RetainContent(1024L, "text/plain", None, Utf8.encode (string index))
+                            |> ok
+                            |> ignore
+
+                        let remaining () =
+                            store.WithConnection(fun connection ->
+                                use command = connection.CreateCommand()
+                                command.CommandText <- "SELECT COUNT(*) FROM content_objects WHERE available = 1;"
+                                command.ExecuteScalar() |> unbox<int64>)
+
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+                        let running =
+                            (executionWithHistory None store (fun () -> Instant 0L) ignore).Run stop.Token
+
+                        try
+                            while remaining () > 0L && not running.IsCompleted && not stop.IsCancellationRequested do
+                                Thread.Sleep 10
+
+                            Expect.equal
+                                (remaining ())
+                                0L
+                                "all orphan batches collected without a restart or history budget"
+
+                            Expect.isFalse running.IsCompleted "maintenance keeps the scheduler available"
                         finally
                             stop.Cancel()
                             running.GetAwaiter().GetResult())

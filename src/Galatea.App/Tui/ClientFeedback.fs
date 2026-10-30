@@ -38,6 +38,8 @@ type ClientOperation =
         | Request.Sessions _ -> ClientOperation.Sessions
         | Request.Rename _ -> ClientOperation.Rename
         | Request.Control _ -> ClientOperation.Control
+        | Request.ReadHistory(_, { view = HistoryReadView.RecordText _ }) -> ClientOperation.RecordText
+        | Request.ReadHistory(_, { view = HistoryReadView.ContentBytes _ }) -> ClientOperation.ContentBytes
         | Request.ReadHistory _ -> ClientOperation.History
         | Request.Settings(_, request) -> ClientOperation.Settings(SettingsRequest.operation request)
         | Request.Workspace(_, request) -> ClientOperation.Workspace(WorkspaceAction.operation request.action)

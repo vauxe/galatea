@@ -157,10 +157,8 @@ let private shown (presentation: TestPresentation) (token: CancellationToken) va
 let private absent (presentation: TestPresentation) (token: CancellationToken) value =
     presentation.WaitForAbsent(value, token).GetAwaiter().GetResult()
 
-let private click (presentation: TestPresentation) key =
-    let bounds =
-        presentation.Bounds key
-        |> Option.defaultWith (fun () -> failwith ("Missing control: " + key))
+let private click (presentation: TestPresentation) token key =
+    let bounds = presentation.WaitForBounds(key, token).GetAwaiter().GetResult()
 
     let x, y = bounds.X + 1, bounds.Y + 1
     presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
@@ -215,7 +213,7 @@ let tests =
 
                     inspectSized 110 72 state (fun presentation token _ _ snapshot ->
                         shown presentation token "Key bindings (comma-separated keys)"
-                        click presentation "preferences:list"
+                        click presentation token "preferences:list"
 
                         Expect.isTrue
                             (SpinWait.SpinUntil(
@@ -224,7 +222,7 @@ let tests =
                             ))
                             "first key action is selected"
 
-                        click presentation "preferences:entry:keys"
+                        click presentation token "preferences:entry:keys"
                         presentation.Push "F9"
 
                         Expect.isTrue
@@ -236,7 +234,7 @@ let tests =
                             ))
                             "key editor receives text"
 
-                        click presentation "preferences:button:Apply keys"
+                        click presentation token "preferences:button:Apply keys"
 
                         Expect.isTrue
                             (SpinWait.SpinUntil(
@@ -266,7 +264,7 @@ let tests =
                             ))
                             "switching options loads the second action's keys"
 
-                        click presentation "preferences:button:Discard changes"
+                        click presentation token "preferences:button:Discard changes"
 
                         Expect.isTrue
                             (SpinWait.SpinUntil(
@@ -474,7 +472,7 @@ let tests =
 
                     inspectSized 110 50 state (fun presentation token act _ snapshot ->
                         shown presentation token "model:"
-                        click presentation "setup:entry:model"
+                        click presentation token "setup:entry:model"
                         presentation.Push "\u001b[H"
 
                         let focused () =
@@ -550,10 +548,10 @@ let tests =
 
                     inspect state (fun presentation token _ _ snapshot ->
                         shown presentation token "Model:"
-                        click presentation "model:entry:Model"
+                        click presentation token "model:entry:Model"
                         presentation.Push "\u001b[Hnew-"
                         shown presentation token "new-"
-                        click presentation "model:button:Use in this Session"
+                        click presentation token "model:button:Use in this Session"
 
                         let submitted () =
                             let _, effects = snapshot ()
@@ -592,7 +590,7 @@ let tests =
                             { kind = PanelKind.Files
                               path = file
                               request = None
-                              data = Some(ClientPanelData.WorkspaceText page)
+                              data = Some((WorkspaceReply.Preview >> ClientPanelData.Workspace) page)
                               notice = None }
 
                         let model =
@@ -614,7 +612,7 @@ let tests =
 
                         inspectSized 110 50 state (fun presentation token _ _ snapshot ->
                             shown presentation token "Go to byte"
-                            click presentation "reader-actions:button:Go"
+                            click presentation token "reader-actions:button:Go"
 
                             let submitted =
                                 SpinWait.SpinUntil(
@@ -666,7 +664,7 @@ let tests =
                         inspectSized 110 50 state (fun presentation token _ _ snapshot ->
                             shown presentation token "Saved model: echo"
                             shown presentation token buttonName
-                            click presentation (panelName.key + ":button:" + buttonName)
+                            click presentation token (panelName.key + ":button:" + buttonName)
 
                             let submitted =
                                 SpinWait.SpinUntil(
@@ -713,7 +711,7 @@ let tests =
 
                     inspect state (fun presentation token act _ snapshot ->
                         shown presentation token "Edit access"
-                        click presentation "tools:button:Edit access"
+                        click presentation token "tools:button:Edit access"
                         shown presentation token "Current Session. Changes are refused"
 
                         let opened, _ = snapshot ()
@@ -731,7 +729,7 @@ let tests =
                         )
 
                         shown presentation token "read_scope:"
-                        click presentation "settings:button:Apply"
+                        click presentation token "settings:button:Apply"
 
                         let submitted =
                             SpinWait.SpinUntil(
@@ -782,7 +780,7 @@ let tests =
                             shown presentation token unavailableText
                             absent presentation token falseClaim
                             shown presentation token "Refresh Session details"
-                            click presentation (panelName.key + ":button:Refresh Session details")
+                            click presentation token (panelName.key + ":button:Refresh Session details")
 
                             let requested =
                                 SpinWait.SpinUntil(
@@ -825,7 +823,7 @@ let tests =
 
                     inspect state (fun presentation token _ _ snapshot ->
                         shown presentation token "Return to newer draft"
-                        click presentation "recovered.return:request-1"
+                        click presentation token "recovered.return:request-1"
                         absent presentation token "Return to newer draft"
 
                         let returned, _ = snapshot ()
@@ -891,7 +889,7 @@ let tests =
 
                     inspect state (fun presentation token _ _ snapshot ->
                         shown presentation token "Open attention reason"
-                        click presentation "sessions:button:Open attention reason"
+                        click presentation token "sessions:button:Open attention reason"
                         shown presentation token "Session details are loading"
 
                         let opened, effects = snapshot ()

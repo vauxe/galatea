@@ -23,7 +23,4 @@ module internal Dispatch =
     let reject detail =
         raise (DispatchException(DispatchError.Rejected detail))
 
-    let require =
-        function
-        | Ok value -> value
-        | Error error -> reject (sprintf "%A" error)
+    let require (result: Result<'value, string>) = Result.defaultWith reject result

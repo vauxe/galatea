@@ -227,10 +227,7 @@ let tests =
                     let second = String.replicate 25_537 "b"
                     let editor = TextEditor(first).Insert(second).SetCursor(12)
 
-                    let reference =
-                        { token = "ready"
-                          label = "file"
-                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
+                    let reference = WorkspaceResponseFixtures.captured "ready" "file" ""
 
                     let initial = ClientState.create "/project" "main"
 
@@ -277,10 +274,7 @@ let tests =
                     let full = ClientState.create "/project" "main" |> fill
                     let editor = TextEditor("keep this draft").SetCursor(4)
 
-                    let reference =
-                        { token = "ready"
-                          label = "file"
-                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
+                    let reference = WorkspaceResponseFixtures.captured "ready" "file" ""
 
                     let full =
                         { full with
@@ -434,15 +428,9 @@ let tests =
 
                 testCase "new reference-only draft keeps older recovery separate on refusal or disconnect"
                 <| fun () ->
-                    let oldReference =
-                        { token = "old"
-                          label = "old.txt"
-                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
+                    let oldReference = WorkspaceResponseFixtures.captured "old" "old.txt" ""
 
-                    let newReference =
-                        { token = "new"
-                          label = "new.txt"
-                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
+                    let newReference = WorkspaceResponseFixtures.captured "new" "new.txt" ""
 
                     for disconnect in [ false; true ] do
                         let initial = ClientState.create "/project" "main"
@@ -746,10 +734,7 @@ let tests =
                 <| fun () ->
                     let editor = TextEditor("uncertain").SetCursor(3)
 
-                    let reference =
-                        { token = "capture"
-                          label = "file"
-                          source = WorkspaceResponseFixtures.captured "fixture" "/fixture" "" }
+                    let reference = WorkspaceResponseFixtures.captured "capture" "file" ""
 
                     let initial = ClientState.create "/project" "main"
 

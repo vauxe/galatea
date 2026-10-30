@@ -9,7 +9,8 @@ let main argv =
         argv
         (testList
             "Galatea.Runtime"
-            [ SessionListTests.tests
+            [ SerializationTests.tests
+              SessionListTests.tests
               NativeTests.tests
               SchedulingTests.tests
               ContentTests.tests

@@ -227,7 +227,7 @@ module internal AgentHost =
                         let publish notification = transport.Publish notification
 
                         store.AbandonRunning(limits, Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
-                        |> Failures.require
+                        |> Result.defaultWith invalidOp
 
                         let resolveMedia session reference =
                             match store.CanReadContent(session, ExactContentRef.digest reference) with
@@ -281,7 +281,8 @@ module internal AgentHost =
                                 | false, _ -> WorkspaceAccess.Disabled
                                 | true, Some root ->
                                     LocalAuthority.tryCreate root excluded
-                                    |> Failures.require
+                                    |> Result.mapError _.Message
+                                    |> Result.defaultWith invalidOp
                                     |> WorkspaceAccess.Root
                                 | true, None -> WorkspaceAccess.SessionScopes
                               excluded = excluded
@@ -291,7 +292,8 @@ module internal AgentHost =
 
                         let plugins =
                             AgentPlugins.activate (Path.Combine(directory, "plugins")) config.plugins
-                            |> Failures.require
+                            |> Result.mapError _.Message
+                            |> Result.defaultWith invalidOp
 
                         for notice in plugins.notices do
                             publish (
@@ -307,7 +309,8 @@ module internal AgentHost =
                                  :: (plugins.plugins |> List.choose _.skillsDirectory))
                                 limits
                                 store
-                            |> Failures.require
+                            |> Result.mapError _.Message
+                            |> Result.defaultWith invalidOp
 
                         for notice in skills.notices do
                             publish (
@@ -352,11 +355,19 @@ module internal AgentHost =
                                     | WorkspaceAccess.Disabled ->
                                         invalidOp "The sandbox requires local file authority."
                                     | WorkspaceAccess.SessionScopes ->
-                                        LocalAuthority.tryCreate configuration.workspace excluded |> Failures.require
+                                        LocalAuthority.tryCreate configuration.workspace excluded
+                                        |> Result.mapError _.Message
+                                        |> Result.defaultWith invalidOp
 
-                                let binding = DockerSandbox.activate directory configuration |> Failures.require
+                                let binding =
+                                    DockerSandbox.activate directory configuration
+                                    |> Result.mapError _.Message
+                                    |> Result.defaultWith invalidOp
 
-                                let authority = ShellAuthority.tryCreateDocker binding local |> Failures.require
+                                let authority =
+                                    ShellAuthority.tryCreateDocker binding local
+                                    |> Result.mapError _.Message
+                                    |> Result.defaultWith invalidOp
 
                                 let bounds =
                                     ShellWorkerLimits.tryCreate
@@ -366,10 +377,13 @@ module internal AgentHost =
                                         65_536
                                         60_000
                                         64
-                                    |> Failures.require
+                                    |> Result.mapError _.Message
+                                    |> Result.defaultWith invalidOp
 
                                 let mount =
-                                    Shell.create bounds FileTools.limits limits authority store |> Failures.require
+                                    Shell.create bounds FileTools.limits limits authority store
+                                    |> Result.mapError _.Message
+                                    |> Result.defaultWith invalidOp
 
                                 resources.Add("shell", mount.close)
                                 mount)
@@ -393,6 +407,8 @@ module internal AgentHost =
                                 (Seq.toList unavailableMounts)
 
                         let validateBinding = BindingValidation.validate config.model fileAccess tools
+
+                        store.ConfigureContent config.contentBytes
 
                         let execution =
                             Execution(
@@ -422,7 +438,9 @@ module internal AgentHost =
                             lock publicationGate (fun () ->
                                 // List queries may have sampled this Session before another
                                 // client changed it. Read the current projection before stamping it.
-                                let status = store.SessionStatus session.id |> Failures.require |> Option.get
+                                let status =
+                                    store.SessionStatus session.id |> Result.defaultWith invalidOp |> Option.get
+
                                 let basic = ClientPresentation.session limits config.context.windowTokens status
                                 let estimate = execution.EstimateContext status.session.id
                                 snapshotRevision <- snapshotRevision + 1L
@@ -439,7 +457,7 @@ module internal AgentHost =
                                 publicationGate
                                 (fun id ->
                                     store.Session id
-                                    |> Failures.require
+                                    |> Result.defaultWith invalidOp
                                     |> Option.map (fun session ->
                                         let current = snapshot session
 
@@ -450,17 +468,15 @@ module internal AgentHost =
                                 (Notification.Session >> publish)
 
                         let cleanHistory () =
-                            config.historyBytes
-                            |> Option.iter (fun maximum ->
-                                match store.CleanHistory(maximum, 128) with
-                                | Ok _ -> ()
-                                | Error detail ->
-                                    publish (
-                                        Notification.Problem
-                                            { id = None
-                                              session = None
-                                              text = "History cleanup: " + detail }
-                                    ))
+                            match store.CleanHistory(defaultArg config.historyBytes Int64.MaxValue, 128) with
+                            | Ok _ -> ()
+                            | Error detail ->
+                                publish (
+                                    Notification.Problem
+                                        { id = None
+                                          session = None
+                                          text = "History cleanup: " + detail }
+                                )
 
                         let backend: BackendRequests.Backend =
                             { directory = directory
@@ -472,7 +488,6 @@ module internal AgentHost =
                               capabilities = capabilities
                               fileAccess = fileAccess
                               validateBinding = validateBinding
-                              captures = BackendRequests.CaptureGrants()
                               snapshot = snapshot
                               publishSession = publishSession
                               quitAgent = quitAgent }
@@ -496,10 +511,10 @@ module internal AgentHost =
 
                                                     let unfinished =
                                                         store.Sessions()
-                                                        |> Failures.require
+                                                        |> Result.defaultWith invalidOp
                                                         |> List.map (fun session ->
                                                             store.SessionStatus session.id
-                                                            |> Failures.require
+                                                            |> Result.defaultWith invalidOp
                                                             |> Option.get)
                                                         |> acceptedWorkIncomplete accepted
 
@@ -521,7 +536,7 @@ module internal AgentHost =
                                                             mode = transport.Mode }
                                                   yield!
                                                       store.Sessions()
-                                                      |> Failures.require
+                                                      |> Result.defaultWith invalidOp
                                                       |> List.map (snapshot >> Notification.Session)
                                                   yield historyLimit execution.HistoryLimit ] },
                                         token
@@ -555,9 +570,12 @@ module internal AgentHost =
         task {
             try
                 AgentDirectory.initialize directory
-                let config = Config.load directory |> Failures.require
+                let config = Config.load directory |> Result.defaultWith invalidOp
 
-                match Store.tryOpenDirectory (Path.Combine(directory, "store")) |> Failures.require with
+                match
+                    Store.tryOpenDirectory (Path.Combine(directory, "store"))
+                    |> Result.defaultWith invalidOp
+                with
                 | None -> return Ok false
                 | Some owned ->
                     use store = owned

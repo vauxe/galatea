@@ -56,18 +56,19 @@ let private invoke store authority root reads writes raw =
 
     decoded
     |> Result.bind (fun action ->
-        ClientWorkspace.handle limits store authority root reads writes action Threading.CancellationToken.None)
+        ClientWorkspace.handle
+            limits
+            store
+            authority
+            root
+            reads
+            writes
+            (fun _ _ -> Ok "host-issued-token")
+            action
+            Threading.CancellationToken.None)
 
     |> Result.map (fun reply ->
-        let reply =
-            match reply with
-            | WorkspaceReply.Capture capture ->
-                WorkspaceReply.Capture
-                    { capture with
-                        token = "host-issued-token" }
-            | reply -> reply
-
-        let response = WorkspaceReply.toJson reply
+        let response = WorkspaceReply.toJson reply |> JsonSerializer.SerializeToElement
         Expect.isOk (WorkspaceResponse.decode operation response) "backend emits a valid workspace response"
         response)
 
@@ -160,6 +161,18 @@ let tests =
 
                   Expect.equal (first.GetProperty("items").GetArrayLength()) 1 "one item per page"
                   let cursor = first.GetProperty("cursor") |> asText
+
+                  for raw in [ "null"; "[]"; "{}"; """{"path":false}""" ] do
+                      let malformed = Utf8.encode raw |> Convert.ToBase64String
+
+                      let request =
+                          JsonSerializer.Serialize
+                              {| operation = "list"
+                                 cursor = malformed |}
+
+                      Expect.isError
+                          (invoke store authority root [ root ] [] request)
+                          "malformed cursor is a request error"
 
                   let next =
                       JsonSerializer.Serialize
@@ -374,6 +387,88 @@ let tests =
                   with
                   | Error problem -> Expect.stringContains problem "16 MiB" "bounded scan failure is explicit"
                   | Ok _ -> failtest "Line beyond scan limit unexpectedly succeeded")
+          testCase "capture replies bind retained bytes before returning and preserve issuance refusals"
+          <| fun () ->
+              temporary (fun root ->
+                  let data = Path.Combine(root, "data")
+                  use store = Store.openDirectory data |> ok
+                  let authority = LocalAuthority.tryCreate root [ data ] |> ok
+                  let path = Path.Combine(root, "note.txt")
+                  File.WriteAllText(path, "retained bytes")
+
+                  let source =
+                      { kind = CaptureKind.Text
+                        id = "selection"
+                        version = None
+                        path = None
+                        baseVersion = None
+                        target = None
+                        rangeStart = None
+                        rangeEnd = None }
+
+                  let run issue action =
+                      ClientWorkspace.handle
+                          limits
+                          store
+                          authority
+                          root
+                          [ root ]
+                          []
+                          issue
+                          action
+                          Threading.CancellationToken.None
+
+                  for action in
+                      [ WorkspaceAction.CaptureFile(path, 0L, None, None)
+                        WorkspaceAction.CaptureText("retained bytes", source) ] do
+                      let reply =
+                          run
+                              (fun digest byteLength ->
+                                  let reference =
+                                      store.ContentReference(ContentDigest.tryParse digest |> ok) |> ok |> Option.get
+
+                                  Expect.equal
+                                      (ExactContentRef.byteLength reference)
+                                      byteLength
+                                      "bytes exist before issuance"
+
+                                  store.IssueCapture(None, root, digest, byteLength))
+                              action
+                          |> ok
+
+                      match reply with
+                      | WorkspaceReply.Capture captured ->
+                          Expect.equal
+                              (store.RedeemCaptures(None, root, [ captured.token ]))
+                              (Ok [ captured.digest ])
+                              "returned token binds the retained bytes"
+
+                          Expect.isError
+                              (store.RedeemCaptures(None, data, [ captured.token ]))
+                              "token remains bound to the selected directory"
+
+                          Expect.isOk
+                              (WorkspaceResponse.decode
+                                  WorkspaceOperation.Capture
+                                  (WorkspaceReply.toJson reply |> JsonSerializer.SerializeToElement))
+                              "reply is complete without token replacement"
+                      | _ -> failtest "Expected capture reply"
+
+                      Expect.equal
+                          (run (fun _ _ -> Error "issuance refused") action)
+                          (Error "issuance refused")
+                          "issuance refusal produces no capture reply"
+
+                  let unexpectedIssue _ _ =
+                      failtest "Rejected captures must not issue a token"
+
+                  Expect.isError
+                      (run unexpectedIssue (WorkspaceAction.CaptureText("", source)))
+                      "empty selection is refused before issuance"
+
+                  Expect.isError
+                      (run unexpectedIssue (WorkspaceAction.CaptureFile(path, 0L, None, Some "stale")))
+                      "stale file is refused before issuance")
           testCase "capture is immutable and mkdir needs write scope"
           <| fun () ->
               temporary (fun root ->
@@ -547,6 +642,7 @@ let tests =
                           root
                           [ root ]
                           []
+                          (fun _ _ -> failtest "Invalid provenance must not issue a token")
                           (WorkspaceAction.CaptureText("x", invalidSource))
                           Threading.CancellationToken.None)
                       "direct typed calls enforce the same provenance contract"
@@ -848,6 +944,18 @@ let tests =
                       "status response fits line envelope"
 
                   let cursor = first.GetProperty("cursor") |> asText
+
+                  for raw in [ "null"; "[]"; "{}"; """{"directory":false}""" ] do
+                      let malformed = Utf8.encode raw |> Convert.ToBase64String
+
+                      let request =
+                          JsonSerializer.Serialize
+                              {| operation = "git_status"
+                                 cursor = malformed |}
+
+                      Expect.isError
+                          (invoke store authority root [ root ] [] request)
+                          "malformed cursor is a request error"
 
                   let nextRequest =
                       JsonSerializer.Serialize

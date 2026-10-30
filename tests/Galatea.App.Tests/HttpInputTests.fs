@@ -108,95 +108,100 @@ let tests =
         "HTTP input"
         [ testList
               "integration"
-              [ testCase "a request store failure stops the host without another connection"
+              [ testCase "request faults stop the host without another connection"
                 <| fun () ->
-                    let directory =
-                        Path.Combine(Path.GetTempPath(), "galatea-http-fatal-" + Guid.NewGuid().ToString("N"))
+                    for fault in
+                        ([ StoreFailure(InvalidOperationException "injected ledger fault")
+                           IOException "injected ledger fault"
+                           InvalidDataException "injected ledger fault"
+                           ArgumentException "injected ledger fault"
+                           JsonException "injected ledger fault" ]
+                        : exn list) do
+                        let directory =
+                            Path.Combine(Path.GetTempPath(), "galatea-http-fatal-" + Guid.NewGuid().ToString("N"))
 
-                    Directory.CreateDirectory directory |> ignore
-                    use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                    use entered = new ManualResetEventSlim()
-                    use release = new ManualResetEventSlim()
-
-                    try
-                        use transport = HttpInput.create directory 2 ignore
-                        let mutable joined = false
-                        let fault = StoreFailure(InvalidOperationException "injected ledger fault")
-
-                        let handlers =
-                            { request =
-                                ClientHandlers.respond (fun request _ ->
-                                    if Request.id request = "hold" then
-                                        entered.Set()
-
-                                        if not (release.Wait(TimeSpan.FromSeconds 5.)) then
-                                            failtest "scheduler was not cancelled before transport cleanup"
-
-                                        Notification.Problem
-                                            { id = Some "hold"
-                                              session = None
-                                              text = "stopped" }
-                                    else
-                                        raise fault)
-                              failed = ignore
-                              waitForCompletion = fun _ _ -> Task.FromResult(Ok())
-                              snapshots = fun () -> [] }
-
-                        let scheduler token =
-                            task {
-                                try
-                                    do! Task.Delay(Timeout.Infinite, token)
-                                with :? OperationCanceledException ->
-                                    ()
-
-                                joined <- true
-                                release.Set()
-                            }
-
-                        let server =
-                            AgentHost.runLifecycle
-                                scheduler
-                                (fun failed token -> transport.Run({ handlers with failed = failed }, token))
-                                (fun () -> false)
-                                ignore
-                                stop.Token
-
-                        let endpoint = ready directory server
-                        use caller = client endpoint endpoint.accessKey
-
-                        let held =
-                            Task.Run(fun () ->
-                                try
-                                    post caller """{"kind":"control","id":"hold","control":"pause","session":"main"}"""
-                                    |> ignore
-                                with :? HttpRequestException ->
-                                    ())
-
-                        Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 3.)) "another request is still running"
+                        Directory.CreateDirectory directory |> ignore
+                        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                        use entered = new ManualResetEventSlim()
+                        use release = new ManualResetEventSlim()
 
                         try
-                            post caller """{"kind":"control","id":"fault","control":"pause","session":"main"}"""
-                            |> ignore
-                        with :? HttpRequestException ->
-                            ()
+                            use transport = HttpInput.create directory 2 ignore
+                            let mutable joined = false
 
-                        let result = server.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+                            let handlers =
+                                { request =
+                                    ClientHandlers.respond (fun request _ ->
+                                        if Request.id request = "hold" then
+                                            entered.Set()
 
-                        match result with
-                        | Error message ->
-                            Expect.stringContains
-                                message
-                                "injected ledger fault"
-                                "the original failure survives shutdown"
-                        | Ok() -> failtest "fatal store failure was hidden"
+                                            if not (release.Wait(TimeSpan.FromSeconds 5.)) then
+                                                failtest "scheduler was not cancelled before transport cleanup"
 
-                        held.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
-                        Expect.isTrue joined "host cancels and joins its scheduler"
-                        Expect.isNone (BackendDiscovery.read directory) "failed endpoint is removed"
-                    finally
-                        release.Set()
-                        stop.Cancel()
-                        Directory.Delete(directory, true)
+                                            Error "stopped"
+                                        else
+                                            raise fault)
+                                  failed = ignore
+                                  waitForCompletion = fun _ _ -> Task.FromResult(Ok())
+                                  snapshots = fun () -> [] }
+
+                            let scheduler token =
+                                task {
+                                    try
+                                        do! Task.Delay(Timeout.Infinite, token)
+                                    with :? OperationCanceledException ->
+                                        ()
+
+                                    joined <- true
+                                    release.Set()
+                                }
+
+                            let server =
+                                AgentHost.runLifecycle
+                                    scheduler
+                                    (fun failed token -> transport.Run({ handlers with failed = failed }, token))
+                                    (fun () -> false)
+                                    ignore
+                                    stop.Token
+
+                            let endpoint = ready directory server
+                            use caller = client endpoint endpoint.accessKey
+
+                            let held =
+                                Task.Run(fun () ->
+                                    try
+                                        post
+                                            caller
+                                            """{"kind":"control","id":"hold","control":"pause","session":"main"}"""
+                                        |> ignore
+                                    with :? HttpRequestException ->
+                                        ())
+
+                            Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 3.)) "another request is still running"
+
+                            try
+                                post caller """{"kind":"control","id":"fault","control":"pause","session":"main"}"""
+                                |> ignore
+                            with :? HttpRequestException ->
+                                ()
+
+                            let result = server.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+
+                            match result with
+                            | Error message ->
+                                Expect.stringContains
+                                    message
+                                    "injected ledger fault"
+                                    "the original failure survives shutdown"
+                            | Ok() -> failtest "handler failure was hidden"
+
+                            held.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+                            Expect.isTrue joined "host cancels and joins its scheduler"
+                            Expect.isNone (BackendDiscovery.read directory) "failed endpoint is removed"
+                        finally
+                            release.Set()
+                            stop.Cancel()
+                            Directory.Delete(directory, true)
 
                 testCase "authorized quit stops the shared host and preserves unfinished Goals"
                 <| fun () ->

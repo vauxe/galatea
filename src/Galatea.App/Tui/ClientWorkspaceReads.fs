@@ -3,179 +3,201 @@ namespace Galatea.Tui
 open System
 open System.IO
 open Galatea.Protocol
+open Galatea.App.ResultWorkflow
 
 /// Validate workspace responses before they can change client state.
 module internal ClientWorkspaceReads =
-    let private validate pending (page: WorkspaceText) (state: ClientSnapshot) =
-        match pending.request with
-        | Request.Workspace(_, request) ->
-            let view = state.conversations[pending.target]
-            let path = WorkspaceAction.path request.action
-            let expectedPath = Path.GetFullPath((if path = "" then "." else path), view.workdir)
+    let private resolve workdir path =
+        try
+            Ok(Path.GetFullPath((if path = "" then "." else path), workdir))
+        with
+        | :? ArgumentException
+        | :? NotSupportedException
+        | :? PathTooLongException -> Error "Workspace response has an invalid file identity."
 
-            let diff, offset, maximum, expectedVersion, line, staged =
-                match request.action with
-                | WorkspaceAction.Preview(_, PreviewPosition.Offset offset, maximum) ->
-                    false, offset, int64 maximum, None, None, false
-                | WorkspaceAction.Preview(_, PreviewPosition.Line line, maximum) ->
-                    false, 0L, int64 maximum, None, Some(int64 line), false
-                | WorkspaceAction.GitDiff(_, staged, offset, maximum, version) ->
-                    true, offset, int64 maximum, version, None, staged
-                | _ -> invalidOp "Expected a preview or diff request."
-
-            let samePath =
-                String.Equals(
-                    page.path,
-                    expectedPath,
-                    if OperatingSystem.IsWindows() then
-                        StringComparison.OrdinalIgnoreCase
-                    else
-                        StringComparison.Ordinal
-                )
-
-            if not samePath then
-                Error "Workspace response refers to a different file."
-            elif page.rangeEnd - page.rangeStart > maximum then
-                Error "Workspace response exceeds the requested byte limit."
-            elif not diff && page.lineStart <> line then
-                Error "Preview response does not match the requested line."
-            elif
-                line.IsNone
-                && (page.rangeStart < offset
-                    || page.rangeStart - offset > (if diff then 0L else 3L)
-                    || page.rangeEnd - offset > maximum)
-            then
-                Error "Workspace response does not match the requested range."
-            elif diff && (expectedVersion |> Option.exists ((<>) page.version)) then
-                Error "Diff changed; refresh its first page."
-            elif diff && (page.comparison = Some DiffComparison.HeadToIndex) <> staged then
-                Error "Diff response does not match the requested comparison."
-            elif diff && offset > 0L then
-                match
-                    (ClientPanels.pending pending.target (Request.id pending.request) state
-                     |> Option.bind _.data
-                     |> Option.orElseWith (fun () ->
-                         view.reader
-                         |> Option.filter (fun reader -> reader.request = Some(Request.id pending.request))
-                         |> Option.bind _.data))
-                    |> Option.bind ClientPanelData.workspaceText
-                with
-                | Some previous when
-                    expectedVersion.IsSome
-                    && previous.path = page.path
-                    && previous.version = page.version
-                    && previous.comparison = page.comparison
-                    && previous.totalBytes = page.totalBytes
-                    && previous.rangeEnd = page.rangeStart
-                    ->
-                    Ok
-                        { page with
-                            rangeStart = previous.rangeStart
-                            text = Some(defaultArg previous.text "" + defaultArg page.text "") }
-                | _ -> Error "Diff continuation has no matching first page; refresh the diff."
+    let private samePath left right =
+        String.Equals(
+            left,
+            right,
+            if OperatingSystem.IsWindows() then
+                StringComparison.OrdinalIgnoreCase
             else
-                Ok page
-        | _ -> Error "Workspace response has no matching request."
+                StringComparison.Ordinal
+        )
 
-    let private validateResponse (pending: PendingRequest) action reply (state: ClientSnapshot) =
-        let require condition message =
-            if not condition then
-                invalidOp message
+    let private validate
+        (pending: PendingRequest)
+        action
+        (page: WorkspaceText)
+        (view: Conversation)
+        (state: ClientSnapshot)
+        =
+        result {
+            let! expectedPath = resolve view.workdir (WorkspaceAction.path action)
 
-        let view = state.conversations[pending.target]
+            do! check (samePath page.path expectedPath) "Workspace response refers to a different file."
 
-        let panel = pending.view |> Option.bind state.panels.TryFind
+            let byteLimit maximum =
+                check
+                    (page.rangeEnd - page.rangeStart <= int64 maximum)
+                    "Workspace response exceeds the requested byte limit."
 
-        let resolve path =
-            Path.GetFullPath((if path = "" then "." else path), view.workdir)
-            |> Path.TrimEndingDirectorySeparator
+            let offsetRange offset maximum alignment =
+                check
+                    (page.rangeStart >= offset
+                     && page.rangeStart - offset <= alignment
+                     && page.rangeEnd - offset <= int64 maximum)
+                    "Workspace response does not match the requested range."
 
-        let expectedPath path =
-            require
-                (String.Equals(
-                    resolve (WorkspaceAction.path action),
-                    resolve path,
-                    if OperatingSystem.IsWindows() then
-                        StringComparison.OrdinalIgnoreCase
-                    else
-                        StringComparison.Ordinal
-                ))
-                "Workspace response refers to a different path."
+            match action with
+            | WorkspaceAction.Preview(_, position, maximum) ->
+                do! byteLimit maximum
 
-        match action, reply with
-        | WorkspaceAction.List(_, cursor, limit, _), WorkspaceReply.List page ->
-            expectedPath page.path
-            require (page.items.Length <= limit) "Directory page exceeds the requested limit."
+                match position with
+                | PreviewPosition.Offset offset ->
+                    do! check page.lineStart.IsNone "Preview response does not match the requested line."
+                    do! offsetRange offset maximum 3L
+                | PreviewPosition.Line line ->
+                    do! check (page.lineStart = Some(int64 line)) "Preview response does not match the requested line."
 
-            if cursor.IsSome then
-                require
-                    (panel
-                     |> Option.bind (fun panel -> panel.tree.pages.TryFind page.path)
-                     |> Option.exists (fun saved -> saved.cursor = cursor))
-                    "Directory continuation has no matching page; refresh the directory."
+                return page
+            | WorkspaceAction.GitDiff(_, staged, offset, maximum, expectedVersion) ->
+                do! byteLimit maximum
+                do! offsetRange offset maximum 0L
+                do! check (expectedVersion |> Option.forall ((=) page.version)) "Diff changed; refresh its first page."
 
-                require (page.cursor <> cursor) "Directory continuation makes no progress."
-        | WorkspaceAction.GitStatus(_, cursor, limit), WorkspaceReply.GitStatus page ->
-            require (page.entries.Length <= limit) "Git page exceeds the requested limit."
-            let count = int64 page.entries.Length
+                do!
+                    check
+                        ((page.comparison = Some DiffComparison.HeadToIndex) = staged)
+                        "Diff response does not match the requested comparison."
 
-            let accumulated =
-                if cursor.IsNone then
-                    count
+                if offset = 0L then
+                    return page
                 else
-                    let previous = panel |> Option.bind _.gitStatus
+                    match
+                        (ClientPanels.pending pending.target (Request.id pending.request) state
+                         |> Option.bind _.data
+                         |> Option.orElseWith (fun () ->
+                             view.reader
+                             |> Option.filter (fun reader -> reader.request = Some(Request.id pending.request))
+                             |> Option.bind _.data))
+                        |> Option.bind ClientPanelData.workspaceText
+                    with
+                    | Some previous when
+                        expectedVersion.IsSome
+                        && previous.path = page.path
+                        && previous.version = page.version
+                        && previous.comparison = page.comparison
+                        && previous.totalBytes = page.totalBytes
+                        && previous.rangeEnd = page.rangeStart
+                        ->
+                        return
+                            { page with
+                                rangeStart = previous.rangeStart
+                                text = Some(defaultArg previous.text "" + defaultArg page.text "") }
+                    | _ -> return! Error "Diff continuation has no matching first page; refresh the diff."
+            | _ -> return! Error "Expected a preview or diff request."
+        }
 
-                    require
-                        (previous |> Option.exists (fun page -> page.cursor = cursor))
-                        "Git continuation has no matching page; refresh Changes."
+    let private validateResponse (pending: PendingRequest) action reply (view: Conversation) (state: ClientSnapshot) =
+        result {
+            let panel = pending.view |> Option.bind state.panels.TryFind
 
-                    let previous = previous.Value
+            let expectedPath path =
+                result {
+                    let! expected = resolve view.workdir (WorkspaceAction.path action)
+                    let! actual = resolve view.workdir path
 
-                    require
-                        (previous.repository = page.repository
-                         && previous.source_version = page.source_version
-                         && previous.total_entries = page.total_entries)
-                        "Git status changed; refresh Changes."
+                    return!
+                        check
+                            (samePath
+                                (Path.TrimEndingDirectorySeparator expected)
+                                (Path.TrimEndingDirectorySeparator actual))
+                            "Workspace response refers to a different path."
+                }
 
-                    let entries = previous.entries |> List.map _.path |> Set.ofList
+            match action, reply with
+            | WorkspaceAction.List(_, cursor, limit, _), WorkspaceReply.List page ->
+                do! expectedPath page.path
+                do! check (page.items.Length <= limit) "Directory page exceeds the requested limit."
 
-                    require
-                        (page.entries |> List.forall (fun entry -> not (entries.Contains entry.path)))
-                        "Git continuation repeats an earlier entry."
+                if cursor.IsSome then
+                    do!
+                        check
+                            (panel
+                             |> Option.bind (fun panel -> panel.tree.pages.TryFind page.path)
+                             |> Option.exists (fun saved -> saved.cursor = cursor))
+                            "Directory continuation has no matching page; refresh the directory."
 
-                    require (page.cursor <> cursor) "Git continuation makes no progress."
-                    int64 entries.Count + count
+                    do! check (page.cursor <> cursor) "Directory continuation makes no progress."
+            | WorkspaceAction.GitStatus(_, cursor, limit), WorkspaceReply.GitStatus page ->
+                do! check (page.entries.Length <= limit) "Git page exceeds the requested limit."
+                let count = int64 page.entries.Length
 
-            require
-                (accumulated <= page.total_entries
-                 && (not page.complete || accumulated = page.total_entries))
-                "Git page disagrees with the accumulated total."
-        | WorkspaceAction.Search(_, _, _, _, limit), WorkspaceReply.Search page ->
-            require (page.hits.Length <= limit) "Search page exceeds the requested limit."
-        | WorkspaceAction.Mkdir _, WorkspaceReply.Mkdir(path, _) -> expectedPath path
-        | WorkspaceAction.CaptureText(text, source), WorkspaceReply.Capture capture ->
-            require (capture.origin = CaptureOrigin.Text source) "Capture source differs from the selection."
+                let! accumulated =
+                    if cursor.IsNone then
+                        Ok count
+                    else
+                        result {
+                            let! previous =
+                                panel
+                                |> Option.bind _.gitStatus
+                                |> Option.filter (fun page -> page.cursor = cursor)
+                                |> ofOption "Git continuation has no matching page; refresh Changes."
 
-            require
-                (capture.byte_length = int64 (System.Text.Encoding.UTF8.GetByteCount text))
-                "Capture size differs from the selected text."
-        | WorkspaceAction.CaptureFile(_, offset, maximum, version), WorkspaceReply.Capture capture ->
-            match capture.origin with
-            | CaptureOrigin.File(path, first, _) ->
-                expectedPath path
-                require (first = offset) "Capture range differs from the requested offset."
-            | _ -> invalidOp "File capture requires a verified source."
+                            do!
+                                check
+                                    (previous.repository = page.repository
+                                     && previous.source_version = page.source_version
+                                     && previous.total_entries = page.total_entries)
+                                    "Git status changed; refresh Changes."
 
-            require
-                (maximum |> Option.forall (fun value -> capture.byte_length <= int64 value))
-                "Capture exceeds the requested limit."
+                            let entries = previous.entries |> List.map _.path |> Set.ofList
 
-            require
-                (version |> Option.forall (fun value -> Some value = capture.sourceVersion))
-                "Captured file changed; refresh its preview."
-        | _ -> invalidOp "Workspace response has no matching operation."
+                            do!
+                                check
+                                    (page.entries |> List.forall (fun entry -> not (entries.Contains entry.path)))
+                                    "Git continuation repeats an earlier entry."
 
-        Ok reply
+                            do! check (page.cursor <> cursor) "Git continuation makes no progress."
+                            return int64 entries.Count + count
+                        }
+
+                do!
+                    check
+                        (accumulated <= page.total_entries
+                         && (not page.complete || accumulated = page.total_entries))
+                        "Git page disagrees with the accumulated total."
+            | WorkspaceAction.Search(_, _, _, _, limit), WorkspaceReply.Search page ->
+                do! check (page.hits.Length <= limit) "Search page exceeds the requested limit."
+            | WorkspaceAction.Mkdir _, WorkspaceReply.Mkdir(path, _) -> do! expectedPath path
+            | WorkspaceAction.CaptureText(text, source), WorkspaceReply.Capture capture ->
+                do! check (capture.origin = CaptureOrigin.Text source) "Capture source differs from the selection."
+
+                do!
+                    check
+                        (capture.byte_length = int64 (System.Text.Encoding.UTF8.GetByteCount text))
+                        "Capture size differs from the selected text."
+            | WorkspaceAction.CaptureFile(_, offset, maximum, version), WorkspaceReply.Capture capture ->
+                match capture.origin with
+                | CaptureOrigin.File(path, first, _) ->
+                    do! expectedPath path
+                    do! check (first = offset) "Capture range differs from the requested offset."
+                | _ -> return! Error "File capture requires a verified source."
+
+                do!
+                    check
+                        (maximum |> Option.forall (fun value -> capture.byte_length <= int64 value))
+                        "Capture exceeds the requested limit."
+
+                do!
+                    check
+                        (version |> Option.forall (fun value -> Some value = capture.sourceVersion))
+                        "Captured file changed; refresh its preview."
+            | _ -> return! Error "Workspace response has no matching operation."
+
+            return reply
+        }
 
     let prepare event (state: ClientSnapshot) =
         match event with
@@ -185,21 +207,27 @@ module internal ClientWorkspaceReads =
                 match pending.request with
                 | Request.Workspace(_, request) ->
                     let decoded =
-                        try
+                        result {
+                            let! view =
+                                state.conversations.TryFind pending.target
+                                |> ofOption "Workspace response has no matching source."
+
+                            do!
+                                check
+                                    (WorkspaceAction.operation request.action = WorkspaceReply.operation reply)
+                                    "Workspace response has no matching operation."
+
                             match reply with
                             | WorkspaceReply.Preview page ->
-                                validate pending page state |> Result.map WorkspaceReply.Preview
+                                return!
+                                    validate pending request.action page view state
+                                    |> Result.map WorkspaceReply.Preview
                             | WorkspaceReply.GitDiff(repository, page) ->
-                                validate pending page state
-                                |> Result.map (fun page -> WorkspaceReply.GitDiff(repository, page))
-                            | _ -> validateResponse pending request.action reply state
-                        with
-                        | :? ArgumentException
-                        | :? NotSupportedException
-                        | :? PathTooLongException -> Error "Workspace response has an invalid file identity."
-                        | :? InvalidOperationException as error -> Error error.Message
-                        | :? Collections.Generic.KeyNotFoundException ->
-                            Error "Workspace response has no matching source."
+                                return!
+                                    validate pending request.action page view state
+                                    |> Result.map (fun page -> WorkspaceReply.GitDiff(repository, page))
+                            | _ -> return! validateResponse pending request.action reply view state
+                        }
 
                     match decoded with
                     | Ok reply -> ClientEvent.Received(Notification.Workspace(id, reply))

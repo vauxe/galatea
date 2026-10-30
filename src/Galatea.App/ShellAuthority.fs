@@ -56,7 +56,7 @@ module ShellAuthority =
                   terminationIsConclusive = true }
         | ShellTarget.DockerSandbox binding ->
             DockerSandbox.validatePolicy binding
-            |> Result.mapError Failures.describe
+            |> Result.mapError _.Message
             |> Result.map (fun () ->
                 { program = DockerSandbox.cli binding
                   arguments = DockerSandbox.execArguments binding workingDirectory command

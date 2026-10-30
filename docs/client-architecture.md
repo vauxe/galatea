@@ -233,12 +233,21 @@ The default draft owns its selected field. Session settings retain a separate se
 Workspace requests use `WorkspaceRequest` and operation-specific `WorkspaceAction` values through App and pending client state.
 Client actions construct typed requests directly, and the transition allocates their request identities.
 Request construction does not round-trip through JSON.
+Protocol encoders compose fresh JSON nodes and serialize the complete message at the transport boundary.
+Capture-source validation separately measures encoded bytes to enforce its size limit.
 Response matching reads typed paths, positions, limits, cursors, and capture provenance from the pending request.
 It does not decode those arguments again from JSON.
+History reads also derive their source, field, digest, and range from the pending protocol request.
+Content reads retain only their display target separately, so late responses can verify the current item and part.
+Successful history responses pass concrete slice types to readers.
+Preview and diff validation match their request cases directly, sharing only path and byte-bound checks.
 
 Workspace replies use `WorkspaceReply` from App through client validation and panel state.
+Preview and diff readers project text from that same reply, preserving its operation and repository identity.
+Response validation returns explicit refusals before changing reader state.
 Directory trees, search hits, Git entries, and captured references retain typed records.
 Views read those records directly; they do not reinterpret response JSON.
+Drafts and recovered submissions keep `CapturedContent` directly; its origin determines the display label.
 File captures retain observed ranges and digests; supplied text retains unverified provenance.
 Capture actions carry typed `CaptureSource` values from selection through submission.
 The client and backend validate these values before sending requests or retaining content.

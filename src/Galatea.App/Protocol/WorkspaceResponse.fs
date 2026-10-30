@@ -115,14 +115,15 @@ module WorkspaceReply =
         | WorkspaceReply.GitDiff(_, page) -> Some page
         | _ -> None
 
-    let toJson =
-        function
-        | WorkspaceReply.List page -> JsonSerializer.SerializeToElement page
-        | WorkspaceReply.Search page -> JsonSerializer.SerializeToElement page
-        | WorkspaceReply.GitStatus page -> JsonSerializer.SerializeToElement page
-        | WorkspaceReply.Mkdir(path, created) -> JsonSerializer.SerializeToElement {| path = path; created = created |}
+    let toJson reply : JsonNode =
+        match reply with
+        | WorkspaceReply.List page -> JsonSerializer.SerializeToNode page |> nonNull
+        | WorkspaceReply.Search page -> JsonSerializer.SerializeToNode page |> nonNull
+        | WorkspaceReply.GitStatus page -> JsonSerializer.SerializeToNode page |> nonNull
+        | WorkspaceReply.Mkdir(path, created) ->
+            JsonSerializer.SerializeToNode {| path = path; created = created |} |> nonNull
         | WorkspaceReply.Preview page ->
-            JsonSerializer.SerializeToElement
+            JsonSerializer.SerializeToNode
                 {| path = page.path
                    source_version = page.version
                    file_byte_length = page.totalBytes
@@ -132,8 +133,9 @@ module WorkspaceReply =
                    complete = page.complete
                    text = page.text
                    media_type = page.mediaType |}
+            |> nonNull
         | WorkspaceReply.GitDiff(repository, page) ->
-            JsonSerializer.SerializeToElement
+            JsonSerializer.SerializeToNode
                 {| repository = repository
                    path = page.path
                    comparison = page.comparison
@@ -143,6 +145,7 @@ module WorkspaceReply =
                    total_bytes = page.totalBytes
                    source_version = page.version
                    complete = page.complete |}
+            |> nonNull
         | WorkspaceReply.Capture capture ->
             let root = JsonObject()
             root["token"] <- JsonValue.Create capture.token
@@ -162,9 +165,9 @@ module WorkspaceReply =
                 root["range_end"] <- JsonValue.Create ending
             | CaptureOrigin.Text source ->
                 root["source_verified"] <- JsonValue.Create false
-                root["source"] <- JsonNode.Parse((CaptureSource.toJson source).GetRawText())
+                root["source"] <- CaptureSource.toJson source
 
-            JsonSerializer.SerializeToElement root
+            root
 
 /// Decode workspace replies once, before client state accepts their fields.
 module WorkspaceResponse =

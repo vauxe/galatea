@@ -189,7 +189,10 @@ module Backup =
 
                         while reader.Read() do
                             let digest =
-                                ContentDigest.tryParse (reader.GetString 0) |> require |> ContentDigest.toText
+                                ContentDigest.tryParse (reader.GetString 0)
+                                |> Result.mapError _.Message
+                                |> require
+                                |> ContentDigest.toText
 
                             let relative = "store/content/" + digest
 
@@ -342,7 +345,10 @@ module Backup =
             if parts.Length <> 3 then
                 invalidOp "Invalid content entry path."
 
-            ContentDigest.tryParse parts[2] |> require |> ignore
+            ContentDigest.tryParse parts[2]
+            |> Result.mapError _.Message
+            |> require
+            |> ignore
 
         if
             relative <> "store/agent.sqlite"
@@ -404,7 +410,11 @@ module Backup =
                     if not (identities.Add targetPath) || entry.byteLength < 0L then
                         invalidOp "Duplicate or invalid backup entry."
 
-                    ContentDigest.tryParse entry.digest |> require |> ignore
+                    ContentDigest.tryParse entry.digest
+                    |> Result.mapError _.Message
+                    |> require
+                    |> ignore
+
                     let copied = copyFile sourcePath targetPath entry.path
 
                     if copied.byteLength <> entry.byteLength || copied.digest <> entry.digest then
@@ -499,6 +509,7 @@ module Backup =
                                       SessionId.toText session.id
                                       string position
                                       Guid.NewGuid().ToString("N") ]
+                                |> Result.mapError _.Message
                                 |> require
                               session = session.id
                               position = position

@@ -442,15 +442,9 @@ let tests =
                     Expect.equal reopened.state (Some SessionRunState.Idle) "retains active state filter"
                 testCase "duplicate display labels keep the selected reference identity through refresh"
                 <| fun _ ->
-                    let first =
-                        { token = "first"
-                          label = "same.txt"
-                          source = WorkspaceResponseFixtures.captured "first" "same.txt" "first" }
+                    let first = WorkspaceResponseFixtures.captured "first" "same.txt" "first"
 
-                    let second =
-                        { token = "second"
-                          label = "same.txt"
-                          source = WorkspaceResponseFixtures.captured "second" "same.txt" "other" }
+                    let second = WorkspaceResponseFixtures.captured "second" "same.txt" "other"
 
                     let mutable state = ClientState.create (absolutePath "/project") "draft"
                     let conversation = ClientState.conversation state

@@ -1543,7 +1543,7 @@ let private runKeyboardWorkflow () =
                         priority = 2L
                         last_activity = 3L } ]
                   cursor = None }
-            |> fun page -> page.GetRawText()
+            |> fun page -> page.ToJsonString()
 
         sessionsResponse <- sessionsBody
         respond "sessions" (text "id" sessionList) sessionsBody

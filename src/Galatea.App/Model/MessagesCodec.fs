@@ -135,7 +135,7 @@ module internal MessagesCodec =
 
                 for entry in document.RootElement.EnumerateArray() do
                     if envelope.startIndex + entry.GetProperty("offset").GetInt32() = index then
-                        add "assistant" (JsonNode.Parse(entry.GetProperty("item").GetRawText()) |> nonNull)
+                        add "assistant" (JsonSerializer.SerializeToNode(entry.GetProperty("item")) |> nonNull)
 
         request.conversation
         |> List.iteri (fun index item ->
@@ -250,7 +250,10 @@ module internal MessagesCodec =
                         ModelItem.ToolCall
                             { providerCallId = stringField item "id"
                               name = stringField item "name"
-                              arguments = ExactText.tryCreate limits.maxInlineUtf8Bytes arguments |> require }
+                              arguments =
+                                ExactText.tryCreate limits.maxInlineUtf8Bytes arguments
+                                |> Result.mapError _.Message
+                                |> require }
                     )
                 | "thinking"
                 | "redacted_thinking" as kind ->
@@ -260,7 +263,7 @@ module internal MessagesCodec =
                     continuity.Add(
                         node
                             [ "offset", number (int64 result.Count)
-                              "item", JsonNode.Parse(item.GetRawText()) ]
+                              "item", JsonSerializer.SerializeToNode item ]
                     )
                 | _ -> result.Add(ModelItem.Invalid "Unsupported or incomplete Messages content block.")
             with JsonValue.InvalidJson detail ->
@@ -393,7 +396,7 @@ module internal MessagesCodec =
 
                 if block.arguments.Length > 0 then
                     match MachineJson.parseObject "tool arguments" (block.arguments.ToString()) with
-                    | Ok parsed -> block.value["input"] <- JsonNode.Parse(parsed.GetRawText())
+                    | Ok parsed -> block.value["input"] <- JsonSerializer.SerializeToNode parsed
                     | Error _ -> block.value["type"] <- text "invalid"
 
                 block.closed <- true
@@ -401,7 +404,7 @@ module internal MessagesCodec =
                 let root = current ()
 
                 for property in (requiredField event "delta" |> asObject).EnumerateObject() do
-                    root[property.Name] <- JsonNode.Parse(property.Value.GetRawText())
+                    root[property.Name] <- JsonSerializer.SerializeToNode property.Value
 
                 match optionalObject event "usage" with
                 | Some usage ->
@@ -415,7 +418,7 @@ module internal MessagesCodec =
                         | _ -> raise (JsonValue.InvalidJson "Expected a usage object.")
 
                     for property in usage.EnumerateObject() do
-                        saved[property.Name] <- JsonNode.Parse(property.Value.GetRawText())
+                        saved[property.Name] <- JsonSerializer.SerializeToNode property.Value
                 | None -> ()
             | "message_stop" -> terminal <- true
             | "error" -> raise (JsonValue.InvalidJson "Messages provider returned an error event.")
