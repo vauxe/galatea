@@ -8,6 +8,7 @@ open System.Runtime.InteropServices
 open System.Threading
 open System.Threading.Tasks
 open Microsoft.Win32.SafeHandles
+open Galatea.App
 
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type private CommandSecurityAttributes =
@@ -48,36 +49,6 @@ type private CommandProcessInformation =
     val mutable ProcessId: uint32
     val mutable ThreadId: uint32
 
-[<Struct; StructLayout(LayoutKind.Sequential)>]
-type private CommandJobBasicLimitInformation =
-    val mutable PerProcessUserTimeLimit: int64
-    val mutable PerJobUserTimeLimit: int64
-    val mutable LimitFlags: uint32
-    val mutable MinimumWorkingSetSize: unativeint
-    val mutable MaximumWorkingSetSize: unativeint
-    val mutable ActiveProcessLimit: uint32
-    val mutable Affinity: unativeint
-    val mutable PriorityClass: uint32
-    val mutable SchedulingClass: uint32
-
-[<Struct; StructLayout(LayoutKind.Sequential)>]
-type private CommandJobIoCounters =
-    val mutable ReadOperationCount: uint64
-    val mutable WriteOperationCount: uint64
-    val mutable OtherOperationCount: uint64
-    val mutable ReadTransferCount: uint64
-    val mutable WriteTransferCount: uint64
-    val mutable OtherTransferCount: uint64
-
-[<Struct; StructLayout(LayoutKind.Sequential)>]
-type private CommandJobExtendedLimitInformation =
-    val mutable BasicLimitInformation: CommandJobBasicLimitInformation
-    val mutable IoInfo: CommandJobIoCounters
-    val mutable ProcessMemoryLimit: unativeint
-    val mutable JobMemoryLimit: unativeint
-    val mutable PeakProcessMemoryUsed: unativeint
-    val mutable PeakJobMemoryUsed: unativeint
-
 module private WindowsCommandNative =
     [<Literal>]
     let GenericRead = 0x80000000u
@@ -110,12 +81,6 @@ module private WindowsCommandNative =
     let ProcThreadAttributeHandleList = 0x00020002
 
     [<Literal>]
-    let JobObjectExtendedLimitInformation = 9
-
-    [<Literal>]
-    let JobObjectLimitKillOnJobClose = 0x00002000u
-
-    [<Literal>]
     let Infinite = 0xFFFFFFFFu
 
     [<DllImport("kernel32.dll",
@@ -132,24 +97,6 @@ module private WindowsCommandNative =
         uint32 flags,
         nativeint template
     )
-
-    [<DllImport("kernel32.dll",
-                EntryPoint = "CreateJobObjectW",
-                CharSet = CharSet.Unicode,
-                SetLastError = true,
-                ExactSpelling = true)>]
-    extern nativeint CreateJobObject(nativeint attributes, nativeint name)
-
-    [<DllImport("kernel32.dll", SetLastError = true)>]
-    extern bool SetInformationJobObject(
-        nativeint job,
-        int informationClass,
-        CommandJobExtendedLimitInformation& information,
-        uint32 informationLength
-    )
-
-    [<DllImport("kernel32.dll", SetLastError = true)>]
-    extern bool AssignProcessToJobObject(nativeint job, nativeint childProcess)
 
     [<DllImport("kernel32.dll", SetLastError = true)>]
     extern bool TerminateJobObject(SafeFileHandle job, uint32 exitCode)
@@ -418,22 +365,7 @@ type WindowsCommandProcess
             if standardInput = 0n || standardInput = nativeint -1 then
                 raise (WindowsCommandNative.lastError ())
 
-            jobHandle <- WindowsCommandNative.CreateJobObject(0n, 0n)
-
-            if jobHandle = 0n then
-                raise (WindowsCommandNative.lastError ())
-
-            let mutable jobLimits = Unchecked.defaultof<CommandJobExtendedLimitInformation>
-            jobLimits.BasicLimitInformation.LimitFlags <- WindowsCommandNative.JobObjectLimitKillOnJobClose
-
-            WindowsCommandNative.require (
-                WindowsCommandNative.SetInformationJobObject(
-                    jobHandle,
-                    WindowsCommandNative.JobObjectExtendedLimitInformation,
-                    &jobLimits,
-                    uint32 (Marshal.SizeOf<CommandJobExtendedLimitInformation>())
-                )
-            )
+            jobHandle <- WindowsProcessJob.create ()
 
             let mutable attributeSize = 0n
 
@@ -505,7 +437,7 @@ type WindowsCommandProcess
             processHandle <- processInfo.Process
             threadHandle <- processInfo.Thread
 
-            WindowsCommandNative.require (WindowsCommandNative.AssignProcessToJobObject(jobHandle, processHandle))
+            WindowsProcessJob.assign jobHandle processHandle
 
             if WindowsCommandNative.ResumeThread(threadHandle) = WindowsCommandNative.Infinite then
                 raise (WindowsCommandNative.lastError ())

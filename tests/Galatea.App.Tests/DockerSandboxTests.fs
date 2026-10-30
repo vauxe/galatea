@@ -368,9 +368,12 @@ let tests =
               [ testCase
                     "activation verifies one exact shell sandbox and its policy"
                     ``activation verifies one exact shell sandbox and its policy``
-                testCase
-                    "activation recognizes the Windows UNC form of its WSL workspace"
-                    ``activation recognizes the Windows UNC form of its WSL workspace``
+                // WSL_DISTRO_NAME is process-wide and is read by other sandbox and clipboard tests.
+                testSequenced (
+                    testCase
+                        "activation recognizes the Windows UNC form of its WSL workspace"
+                        ``activation recognizes the Windows UNC form of its WSL workspace``
+                )
                 testCase
                     "activation fails closed on overlap or a changed binding"
                     ``activation fails closed on overlap or a changed binding``

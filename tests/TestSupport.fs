@@ -3,36 +3,107 @@ module Galatea.TestSupport
 // Shared runner configuration, linked into every test project.
 
 open System
+open System.Text.Json
 open Expecto
 
-let validateKnownTestFilter (argv: string[]) : int option =
-    let known = set [ "unit"; "integration"; "e2e"; "live" ]
-    let expected = "unit|integration|e2e|live"
+let private known = set [ "unit"; "integration"; "e2e"; "live" ]
 
-    let rec scan i =
-        if i >= argv.Length then
-            None
-        elif argv.[i] = "--filter-test-list" then
-            let value = if i + 1 < argv.Length then argv.[i + 1] else ""
+let private kindsFor path =
+    path
+    |> List.take (max 0 (List.length path - 1))
+    |> List.collect (fun label -> (label: string).Split([| '/'; '.' |]) |> Array.toList)
+    |> Set.ofList
+    |> Set.intersect known
 
-            if Set.contains value known then
-                scan (i + 2)
+let selectKind kind tests =
+    let rec select path =
+        function
+        | TestCase _ as test ->
+            if Set.contains kind (kindsFor path) then
+                test
             else
-                Some value
-        else
-            scan (i + 1)
+                TestList([], Normal)
+        | TestLabel(label, test, state) -> TestLabel(label, select (path @ [ label ]) test, state)
+        | TestList(tests, state) -> TestList(List.map (select path) tests, state)
+        | Test.Sequenced(order, test) -> Test.Sequenced(order, select path test)
 
-    match scan 0 with
-    | Some value ->
-        eprintfn "unknown --filter-test-list '%s' (expected: %s)" value expected
-        Some 2
-    | None -> None
+    select [] tests
 
-let expectoDefaults = [ Sequenced; No_Spinner; Colours 0 ]
+let testKinds tests =
+    let cases = Test.toTestCodeList tests
+
+    if Test.isFocused tests then
+        Error "Focused tests are not allowed. Remove ftestCase, ftestList, or ftestProperty."
+    elif List.isEmpty cases then
+        Error "The test suite is empty."
+    else
+        cases
+        |> List.fold
+            (fun result test ->
+                result
+                |> Result.bind (fun kinds ->
+                    let selected = kindsFor test.name
+
+                    if selected.Count = 1 then
+                        Ok(Set.union kinds selected)
+                    else
+                        Error(
+                            sprintf
+                                "Test %s must belong to exactly one of unit|integration|e2e|live."
+                                (String.concat "/" test.name)
+                        )))
+            (Ok Set.empty)
+
+let private arguments argv =
+    let rec scan selected remaining kept =
+        match remaining with
+        | "--filter-test-list" :: kind :: rest when Set.contains kind known -> scan (Some kind) rest kept
+        | "--filter-test-list" :: _ -> Error "--filter-test-list requires unit|integration|e2e|live."
+        | argument :: rest -> scan selected rest (argument :: kept)
+        | [] -> Ok(selected, kept |> List.rev |> List.toArray)
+
+    scan None (Array.toList argv) []
+
+// Bound process and socket pressure; tests that mutate process-wide state opt out locally.
+let private expectoDefaults =
+    // Expecto's filter supplies complete names to XML reporters instead of formatting name lists.
+    [ Parallel
+      Parallel_Workers 4
+      Fail_On_Focused_Tests
+      Filter ""
+      No_Spinner
+      Colours 0 ]
 
 // The macOS per-user temp root is long and lies under the /var link. Production
 // refuses linked authority roots, and terminal fixtures expect a short workdir,
 // so test processes and their children use the physical /tmp, as on Linux CI.
-let usePhysicalTempRoot () =
+let private usePhysicalTempRoot () =
     if OperatingSystem.IsMacOS() then
         Environment.SetEnvironmentVariable("TMPDIR", "/private/tmp/")
+
+let runTests argv tests =
+    usePhysicalTempRoot ()
+
+    match testKinds tests with
+    | Error detail ->
+        eprintfn "%s" detail
+        2
+    | Ok kinds when argv = [| "--list-test-kinds" |] ->
+        printfn "%s" (JsonSerializer.Serialize(Set.toArray kinds))
+        0
+    | Ok _ ->
+        match arguments argv with
+        | Error detail ->
+            eprintfn "%s" detail
+            2
+        | Ok(kind, remaining) ->
+            let selected =
+                kind
+                |> Option.map (fun kind -> selectKind kind tests)
+                |> Option.defaultValue tests
+
+            if Test.toTestCodeList selected |> List.isEmpty then
+                eprintfn "No tests match the selected kind."
+                2
+            else
+                runTestsWithCLIArgs expectoDefaults remaining selected

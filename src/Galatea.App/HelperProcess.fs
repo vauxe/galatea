@@ -10,14 +10,10 @@ module internal HelperProcess =
         let assembly = Assembly.GetExecutingAssembly().Location
         let directory = Path.GetDirectoryName assembly |> Option.ofObj |> Option.get
 
+        let name = Path.GetFileNameWithoutExtension assembly |> nonNull
+
         let executable =
-            Path.Combine(
-                directory,
-                if OperatingSystem.IsWindows() then
-                    "Galatea.App.exe"
-                else
-                    "Galatea.App"
-            )
+            Path.Combine(directory, name + (if OperatingSystem.IsWindows() then ".exe" else ""))
 
         let info =
             ProcessStartInfo(

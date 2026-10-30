@@ -5,8 +5,6 @@ open Galatea.TestSupport
 
 [<EntryPoint>]
 let main argv =
-    usePhysicalTempRoot ()
-
-    match validateKnownTestFilter argv with
+    match TestInfrastructureTests.tryRun argv with
     | Some code -> code
-    | None -> runTestsWithCLIArgs expectoDefaults argv (testList "Galatea.Build" [ AvatarGlyphsTests.tests ])
+    | None -> runTests argv (testList "Galatea.Build" [ AvatarGlyphsTests.tests; TestInfrastructureTests.tests ])

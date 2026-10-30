@@ -70,6 +70,8 @@ module internal OwnedProcess =
 
 
                         while not child.HasExited && not stopping.IsCompleted do
+                            // Reap adopted exits while the command is alive; zombie PIDs must not look like live work.
+                            LinuxChildProcesses.hasDescendants child |> ignore
                             do! Task.Delay 20
 
                         let! cleared = clearChildren (Some child)
@@ -129,14 +131,18 @@ module internal OwnedProcess =
           stop: unit -> unit
           close: unit -> unit }
 
-    let start (command: ProcessStartInfo) =
-        if not (OperatingSystem.IsLinux() || OperatingSystem.IsAndroid()) then
-            raise (PlatformNotSupportedException "This process owner requires Linux.")
-
+    let startWithHelper argument expectedExit (command: ProcessStartInfo) =
         if command.UseShellExecute || not (String.IsNullOrEmpty command.Arguments) then
             invalidArg (nameof command) "Owned processes require direct execution with ArgumentList."
 
         let name = "galatea-process-" + Guid.NewGuid().ToString("N")
+
+        // macOS's per-user temp directory can exceed the Unix socket path limit before tests start.
+        let name =
+            if OperatingSystem.IsMacOS() then
+                Path.Combine("/private/tmp", name)
+            else
+                name
 
         let control =
             new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, options)
@@ -210,7 +216,7 @@ module internal OwnedProcess =
                         do! child.WaitForExitAsync().WaitAsync(timeout)
                         let status = BinaryPrimitives.ReadInt32LittleEndian(reply.AsSpan(0, 4))
 
-                        if status <> 0 || child.ExitCode <> 0 then
+                        if status <> 0 || expectedExit |> Option.exists ((<>) child.ExitCode) then
                             let prefix =
                                 if status = 3 then
                                     "Owned process startup failed: "
@@ -267,3 +273,9 @@ module internal OwnedProcess =
           completion = completion
           stop = stop
           close = fun () -> close.Value }
+
+    let start command =
+        if not (OperatingSystem.IsLinux() || OperatingSystem.IsAndroid()) then
+            raise (PlatformNotSupportedException "This process owner requires Linux.")
+
+        startWithHelper argument (Some 0) command
