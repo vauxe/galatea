@@ -290,7 +290,7 @@ module Store =
                          |> Result.mapError _.Message
                          |> Database.require),
                         reader.GetInt64 1,
-                        reader.GetInt64 2 <> 0L)
+                        reader.GetInt64 2 <> CallCancellation.Active)
                 |> List.tryHead
                 |> Option.defaultWith (fun () -> invalidOp "Call owner is unavailable: Call not found.")
 

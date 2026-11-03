@@ -590,10 +590,10 @@ module SessionStore =
                            OR EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id
                                      AND g.state IN ('active', 'waiting'))
                            OR EXISTS(SELECT 1 FROM sessions child JOIN calls source ON source.id = child.execution_call
-                                     WHERE source.session_id = s.id AND source.cancelled <> 1 AND child.report_input IS NULL)
+                                     WHERE source.session_id = s.id AND source.cancelled <> @revoked AND child.report_input IS NULL)
                        ))
                     ORDER BY s.id;
-                    """ [] (fun reader ->
+                    """ [ "@revoked", box CallCancellation.AuthorityRevoked ] (fun reader ->
                     SessionId.tryParse (reader.GetString 0)
                     |> Result.mapError _.Message
                     |> Database.require))
