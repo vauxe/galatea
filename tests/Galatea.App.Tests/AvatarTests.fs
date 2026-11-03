@@ -1146,7 +1146,8 @@ let tests =
                             waitFor "six visible input rows" (fun () ->
                                 editorHeight () = Some 6 && List.forall device.Contains lines)
 
-                            Expect.isLessThan renderer.Request.Rows initialRows "avatar yields space to the editor"
+                            // Layout and the renderer publish independently; observe the resized worker request.
+                            waitFor "avatar yields space to the editor" (fun () -> renderer.Request.Rows < initialRows)
                             device.Resize(80, 27)
 
                             waitFor "small window keeps six input rows" (fun () ->

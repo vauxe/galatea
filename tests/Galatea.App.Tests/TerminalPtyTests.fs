@@ -35,6 +35,12 @@ type private PtyScreen() =
     member _.Contains(text: string) = terminal.Contains text
     member _.Rows = terminal.Text.Split('\n')
 
+    member _.Cursor =
+        if terminal.CursorVisible then
+            Some terminal.Cursor
+        else
+            None
+
     member _.Cell(x, y) =
         let cell = terminal[x, y]
 
@@ -1464,9 +1470,14 @@ let private runKeyboardWorkflow () =
         until (fun () -> screen.Contains "workflow diff marker") "visible Git diff"
         // The first Escape closes the reader. The second returns focus to the composer.
         write "\u001b"
-        settle ()
+        until (fun () -> not (screen.Contains "workflow diff marker")) "diff reader dismissed"
         write "\u001b"
-        settle ()
+
+        until
+            (fun () ->
+                screen.Cursor
+                |> Option.exists (fun struct (_, row) -> screen.Rows[row].Contains('>')))
+            "composer cursor after dismissing the diff"
 
         write "@note\r"
 
