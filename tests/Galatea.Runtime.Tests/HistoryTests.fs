@@ -58,7 +58,28 @@ let tests =
         "history"
         [ testList
               "integration"
-              [ testCase "malformed cursors are rejected without poisoning the store"
+              [ testCase "batch context reads preserve order and reject foreign or missing inputs"
+                <| fun () ->
+                    temporary (fun store admit ->
+                        let first = admit "main" "first" (body "first")
+                        let second = admit "main" "second" (body "second")
+                        let foreign = admit "other" "foreign" (body "private")
+
+                        let read ids =
+                            store.Transact(fun tx -> SessionContext.readInputs tx first.session ids)
+
+                        let order = [ second.entry; first.entry; second.entry ]
+                        Expect.equal (read order |> ok |> List.map _.id) order "requested order and duplicates survive"
+                        Expect.isEmpty (read [] |> ok) "empty batch stays empty"
+                        Expect.isError (read [ foreign.entry ]) "another Session cannot supply context"
+                        let missing = EntryId.derive [ "missing" ] |> ok
+                        Expect.isError (read [ first.entry; missing ]) "a partial batch cannot silently omit a source"
+
+                        Expect.equal
+                            (read [ first.entry ] |> ok |> List.map _.id)
+                            [ first.entry ]
+                            "refusal leaves store usable")
+                testCase "malformed cursors are rejected without poisoning the store"
                 <| fun () ->
                     temporary (fun store admit ->
                         let receipt = admit "main" "1" (body "retained")

@@ -30,24 +30,21 @@ module internal SessionContext =
                     ))
 
     let readInputs transaction session ids =
-        let inputs =
-            query
-                transaction
-                "SELECT payload FROM entries WHERE session_id = @session AND id IN (SELECT value FROM json_each(@ids));"
-                [ "@ids", box (ids |> List.map EntryId.toText |> Serialization.encode |> Utf8.decode)
-                  "@session", box (SessionId.toText session) ]
-                (fun reader ->
-                    if reader.IsDBNull 0 then
-                        Dispatch.reject "Current context references unavailable input."
+        query
+            transaction
+            "SELECT requested.value, i.payload FROM json_each(@ids) requested LEFT JOIN entries i ON i.id = requested.value AND i.session_id = @session ORDER BY requested.key;"
+            [ "@ids", box (ids |> List.map EntryId.toText |> Serialization.encode |> Utf8.decode)
+              "@session", box (SessionId.toText session) ]
+            (fun reader ->
+                if reader.IsDBNull 1 then
+                    Dispatch.reject "Current context references missing or unavailable input."
 
-                    let input = Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0)
-                    input.id, input)
-            |> Map.ofList
+                let input = Serialization.decode<Input> (reader.GetFieldValue<byte[]> 1)
 
-        ids
-        |> List.map (fun id ->
-            inputs.TryFind id
-            |> Option.defaultWith (fun () -> Dispatch.reject "Current context input is missing."))
+                if EntryId.toText input.id <> reader.GetString 0 then
+                    invalidOp "Stored input identity does not match its context reference."
+
+                input)
 
     let private response (observation: CallObservation) =
         match observation.outcome with
@@ -79,7 +76,7 @@ module internal SessionContext =
             |> List.map (fun input -> input.id, input)
             |> Map.ofList
 
-        let observations =
+        let responses =
             query
                 transaction
                 "SELECT payload FROM observations WHERE id IN (SELECT observation_id FROM session_context WHERE session_id = @session UNION SELECT observation_id FROM context_envelopes WHERE session_id = @session);"
@@ -89,11 +86,12 @@ module internal SessionContext =
                         Dispatch.reject "Current context response is unavailable."
 
                     let value = Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 0)
-                    value.id, value)
+                    let output = response value
+                    value.id, (List.toArray output.items, output.envelope))
             |> Map.ofList
 
-        let observation id =
-            observations.TryFind id
+        let output id =
+            responses.TryFind id
             |> Option.defaultWith (fun () -> Dispatch.reject "Current context response is missing.")
 
         let history =
@@ -101,7 +99,7 @@ module internal SessionContext =
             |> List.map (function
                 | Input id -> Transcript.input inputs[id]
                 | Response(id, index) ->
-                    match (observation id |> response).items |> List.tryItem index with
+                    match output id |> fst |> Array.tryItem index with
                     | Some(ModelItem.Text body) -> TranscriptItem.AssistantText body
                     | Some(ModelItem.ToolCall call) -> TranscriptItem.ToolCall call
                     | _ -> Dispatch.reject "Current context response item is unavailable.")
@@ -110,7 +108,8 @@ module internal SessionContext =
             native
             |> List.map (fun (id, start, removed) ->
                 let original =
-                    (observation id |> response).envelope
+                    output id
+                    |> snd
                     |> Option.defaultWith (fun () -> Dispatch.reject "Current native envelope is unavailable.")
 
                 { original with
@@ -170,7 +169,13 @@ module internal SessionContext =
         |> ignore
 
     let append transaction session (observation: CallObservation) inputs (output: TurnResponse) actions =
-        let existing = references transaction session |> List.length
+        let existing =
+            scalar
+                transaction
+                "SELECT COUNT(*) FROM session_context WHERE session_id = @session;"
+                [ "@session", box (SessionId.toText session) ]
+            |> unbox<int64>
+            |> int
 
         let added =
             [ yield!

@@ -70,7 +70,7 @@ type ConversationPage
 
 [<AutoOpen>]
 module HistoryStore =
-    let private readRecord transaction (reader: Microsoft.Data.Sqlite.SqliteDataReader) =
+    let private readRecord (reader: Microsoft.Data.Sqlite.SqliteDataReader) =
         let kind = reader.GetString 0
 
         let payload =
@@ -90,24 +90,43 @@ module HistoryStore =
           position = reader.GetInt64 2
           recordedAt = reader.GetInt64 3
           inputState = if kind = "input" then Some(reader.GetString 5) else None
-          includedInputs =
-            if kind = "call" then
+          includedInputs = []
+          call =
+            match payload with
+            | ConversationPayload.Call(call, _) -> Some call
+            | _ when reader.IsDBNull 6 -> None
+            | _ -> Some(Serialization.decode<Call> (reader.GetFieldValue<byte[]> 6))
+          payload = payload }
+
+    let private withInputs transaction session records =
+        let calls =
+            records |> List.filter (fun record -> record.kind = "call") |> List.map _.id
+
+        if calls.IsEmpty then
+            records
+        else
+            let inputs =
                 query
                     transaction
-                    "SELECT id FROM entries WHERE dispatched_by = @call ORDER BY position;"
-                    [ "@call", box (reader.GetString 1) ]
-                    (fun row ->
-                        EntryId.tryParse (row.GetString 0)
-                        |> Result.mapError _.Message
-                        |> Database.require)
-            else
-                []
-          call =
-            if reader.IsDBNull 6 then
-                None
-            else
-                Some(Serialization.decode<Call> (reader.GetFieldValue<byte[]> 6))
-          payload = payload }
+                    "SELECT dispatched_by, id FROM entries WHERE session_id = @session AND dispatched_by IN (SELECT value FROM json_each(@calls)) ORDER BY position;"
+                    [ "@session", box (SessionId.toText session)
+                      "@calls", box (calls |> Serialization.encode |> Utf8.decode) ]
+                    (fun reader ->
+                        reader.GetString 0,
+                        (EntryId.tryParse (reader.GetString 1)
+                         |> Result.mapError _.Message
+                         |> Database.require))
+                |> List.groupBy fst
+                |> List.map (fun (call, entries) -> call, entries |> List.map snd)
+                |> Map.ofList
+
+            records
+            |> List.map (fun record ->
+                if record.kind = "call" then
+                    { record with
+                        includedInputs = inputs.TryFind record.id |> Option.defaultValue [] }
+                else
+                    record)
 
     type Store with
         member this.ConversationRecord(session: SessionId, identity: string) =
@@ -134,7 +153,8 @@ module HistoryStore =
                     [ "@session", box (SessionId.toText session)
                       "@id", box identity
                       "@kind", box kind ]
-                    (readRecord transaction)
+                    readRecord
+                |> withInputs transaction session
                 |> List.tryHead)
 
         /// Model-visible payload only; never returns provider envelopes or request configuration.
@@ -270,16 +290,26 @@ module HistoryStore =
                 let sql =
                     """
                     WITH records AS (
-                        SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, i.recorded_at, i.payload, CASE WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END AS state, NULL AS owner, NULL AS call_payload FROM entries i WHERE i.session_id = @session
+                        SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, NULL AS owner FROM entries i WHERE i.session_id = @session
                         UNION ALL
-                        SELECT 'call', c.id, c.position, c.recorded_at, c.payload, c.state, c.parent_id, c.payload FROM calls c WHERE c.session_id = @session
+                        SELECT 'call', c.id, c.position, c.parent_id FROM calls c WHERE c.session_id = @session
                         UNION ALL
-                        SELECT 'observation', a.id, a.position, a.recorded_at, a.payload, '', a.id, c.payload FROM observations a JOIN calls c ON c.id = a.id WHERE c.session_id = @session AND a.completed = 1
+                        SELECT 'observation', a.id, a.position, a.id FROM observations a JOIN calls c ON c.id = a.id WHERE c.session_id = @session AND a.completed = 1
+                    ), page AS MATERIALIZED (
+                        SELECT kind, id, position FROM records
+                        WHERE position < @before AND position <= @snapshot AND position > @after
+                          AND (@id IS NULL OR id = @id OR owner = @id)
+                        ORDER BY position DESC LIMIT @limit
                     )
-                    SELECT kind, id, position, recorded_at, payload, state, call_payload FROM records
-                    WHERE position < @before AND position <= @snapshot AND position > @after
-                      AND (@id IS NULL OR id = @id OR owner = @id)
-                    ORDER BY position DESC LIMIT @limit;
+                    SELECT p.kind, p.id, p.position, COALESCE(i.recorded_at, a.recorded_at, c.recorded_at),
+                           CASE WHEN p.kind IN ('input', 'control') THEN i.payload WHEN p.kind = 'call' THEN c.payload ELSE a.payload END,
+                           CASE WHEN p.kind = 'call' THEN c.state WHEN p.kind = 'observation' THEN '' WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END,
+                           c.payload
+                    FROM page p
+                    LEFT JOIN entries i ON p.kind IN ('input', 'control') AND i.id = p.id
+                    LEFT JOIN observations a ON p.kind = 'observation' AND a.id = p.id
+                    LEFT JOIN calls c ON p.kind IN ('call', 'observation') AND c.id = p.id
+                    ORDER BY p.position DESC;
                     """
 
                 // Bound examined records, including searches with no matches.
@@ -304,14 +334,10 @@ module HistoryStore =
                                     && (Utf8.decode (reader.GetFieldValue<byte[]> 4))
                                         .Contains(text, StringComparison.Ordinal)
 
-                            reader.GetInt64 2,
-                            if matches then
-                                Some(readRecord transaction reader)
-                            else
-                                None)
+                            reader.GetInt64 2, if matches then Some(readRecord reader) else None)
 
                 let entries = scanned |> List.choose snd
-                let page = entries |> List.truncate pageSize
+                let page = entries |> List.truncate pageSize |> withInputs transaction session
 
                 let continuation =
                     (if entries.Length > pageSize then
