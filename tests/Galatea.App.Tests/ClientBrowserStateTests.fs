@@ -15,6 +15,9 @@ let private transition event state =
 let private act action state =
     transition (ClientEvent.Act action) state
 
+let private updatePage action (state: ClientSnapshot) =
+    act (ClientAction.UpdatePage(state.activePanel.Value, action)) state
+
 let private sentId effects =
     effects
     |> List.pick (function
@@ -52,6 +55,19 @@ let rec private findList key (element: Element) =
         | Placed(_, _, child) -> findList key child
         | _ -> None
 
+let rec private findButton label (element: Element) =
+    match element.Node with
+    | Button spec when spec.Label = label -> Some spec.Activate
+    | Stack(_, children)
+    | Flow children -> children |> List.tryPick (findButton label)
+    | Layers layers -> layers |> List.tryPick (fun layer -> findButton label layer.Content)
+    | Padded(_, _, _, _, child)
+    | Bordered(_, child)
+    | Painted(_, child)
+    | Scroll child
+    | Placed(_, _, child) -> findButton label child
+    | _ -> None
+
 let rec private visibleText (element: Element) =
     match element.Node with
     | Label(lines, _) -> lines |> List.collect id |> List.map _.Text |> String.concat " "
@@ -65,6 +81,49 @@ let rec private visibleText (element: Element) =
     | Scroll child
     | Placed(_, _, child) -> visibleText child
     | _ -> ""
+
+let private referencePicker state =
+    let opened = state |> act (ClientAction.OpenPanel PanelKind.Reference) |> fst
+
+    let page =
+        { hits =
+            [ "first.fs"; "second.fs" ]
+            |> List.map (fun path ->
+                { path = path
+                  kind = SearchHitKind.File
+                  line = None
+                  column = None
+                  preview = None
+                  preview_truncated = false })
+          continuation = None
+          skipped_excluded = 0L
+          skipped_links = 0L
+          skipped_binary = 0L
+          skipped_oversized = 0L }
+
+    ClientPanels.update
+        opened.activePanel.Value
+        (fun panel ->
+            { panel with
+                request = None
+                searchSource = Some("", ".")
+                data = Some(ClientPanelData.Workspace(WorkspaceReply.Search page)) })
+        opened
+
+let private referenceList state dispatch =
+    let actions =
+        { target = state.selected
+          current = (fun () -> state)
+          dispatch = dispatch
+          append = (fun _ _ -> ())
+          palette = (fun () -> TerminalTheme.create None)
+          openLink = ignore
+          reconnect = ignore
+          revealResult = ignore }
+
+    TerminalPanels(actions).Render(state)
+    |> findList "reference:completion"
+    |> Option.get
 
 let tests =
     testList
@@ -94,12 +153,9 @@ let tests =
 
                         let filtered =
                             initial
-                            |> act (
-                                ClientAction.UpdatePanel(
-                                    "draft",
-                                    TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "original")
-                                )
-                            )
+                            |> act (ClientAction.OpenPanel PanelKind.Sessions)
+                            |> fst
+                            |> updatePage (TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "original"))
                             |> fst
 
                         let sessions, effects = act (ClientAction.OpenPanel PanelKind.Sessions) filtered
@@ -121,7 +177,7 @@ let tests =
 
                         let returned, _ = act ClientAction.ClosePanel loaded
                         Expect.equal returned.activePanel (Some originalId) "return to original page identity"
-                        Expect.equal (ClientState.panelModel returned).sessionQuery "original" "restore original query"
+                        Expect.equal (ClientState.pageState returned).sessionQuery "original" "restore original query"
 
                         Expect.equal
                             returned.panel.Value.sessionPage
@@ -274,6 +330,292 @@ let tests =
                     Expect.isSome state.notice "missing provenance is explained"
                     Expect.isEmpty state.pending "no read is sent"
 
+                testCase "reference pointer activation captures its row while keyboard follows the current selection"
+                <| fun () ->
+                    let opened = ClientState.create (absolutePath "/project") "draft" |> referencePicker
+                    let queued = ResizeArray<ClientAction>()
+                    let list = referenceList opened queued.Add
+                    list.OnFocus 1
+                    let selected = opened |> act queued[0] |> fst
+
+                    let keyboard =
+                        ClientComposer.acceptReference opened.activePanel.Value selected |> Option.get
+
+                    let _, keyboardEffects = act keyboard selected
+
+                    Expect.equal
+                        (ClientJson.text "path" (workspacePayload keyboardEffects))
+                        "second.fs"
+                        "keyboard uses the current selection on its page"
+
+                    list.OnActivate 0
+                    let _, pointerEffects = act queued[1] selected
+
+                    Expect.equal
+                        (ClientJson.text "path" (workspacePayload pointerEffects))
+                        "first.fs"
+                        "pointer uses the displayed row rather than another selected row"
+
+                testCase
+                    "reference callbacks cannot capture after covering dismissal reopening or a conversation switch"
+                <| fun () ->
+                    let opened = ClientState.create (absolutePath "/project") "draft" |> referencePicker
+                    let page = opened.activePanel.Value
+                    let queued = ResizeArray<ClientAction>()
+                    let list = referenceList opened queued.Add
+                    list.OnActivate 0
+                    let pointer = queued[0]
+                    let keyboard = ClientComposer.acceptReference page opened |> Option.get
+                    let closed = opened |> act ClientAction.ClosePanel |> fst
+                    let reopened = closed |> referencePicker
+
+                    let other =
+                        opened |> act (ClientAction.NewSession "other") |> fst |> referencePicker
+
+                    let covered = opened |> act (ClientAction.OpenPanel PanelKind.Sessions) |> fst
+
+                    for current in [ covered; closed; reopened; other ] do
+                        Expect.isNone
+                            (ClientComposer.acceptReference page current)
+                            "an old key binding cannot resolve another page's selection"
+
+                        queued.Clear()
+                        list.OnFocus 1
+                        list.OnActivate 1
+
+                        for action in [ pointer; keyboard ] @ List.ofSeq queued do
+                            let unchanged, effects = act action current
+                            Expect.equal unchanged current "old callbacks preserve the current page and conversation"
+                            Expect.isEmpty effects "old callbacks cannot issue a file capture"
+
+                testCase "page buttons retain their owner through covering dismissal reopening and queued dispatch"
+                <| fun () ->
+                    let mutable state =
+                        ClientState.create (absolutePath "/project") "draft"
+                        |> act (ClientAction.OpenPanel PanelKind.Sessions)
+                        |> fst
+                        |> updatePage (TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "original"))
+                        |> fst
+
+                    let originalId = state.activePanel.Value
+                    let queued = ResizeArray<ClientAction>()
+
+                    let actions =
+                        { target = state.selected
+                          current = (fun () -> state)
+                          dispatch = queued.Add
+                          append = (fun _ _ -> ())
+                          palette = (fun () -> TerminalTheme.create None)
+                          openLink = ignore
+                          reconnect = ignore
+                          revealResult = ignore }
+
+                    let search =
+                        TerminalPanels(actions)
+                            .Render(
+                                state,
+                                pageId = originalId,
+                                panel =
+                                    { state.panel.Value with
+                                        notice = Some "Snapshot copy" }
+                            )
+                        |> findButton "Search"
+                        |> Option.get
+
+                    search ()
+                    let query = queued[0]
+                    let accepted, effects = act query state
+                    Expect.isNonEmpty effects "the active page can search"
+                    Expect.isSome accepted.panel.Value.request "query belongs to the active page"
+
+                    state <- state |> act ClientAction.OpenAttention |> fst
+
+                    let reject expected action =
+                        let actual, effects = act action expected
+                        Expect.equal actual expected "stale callbacks leave the entire snapshot unchanged"
+                        Expect.isEmpty effects "stale callbacks cannot issue requests"
+
+                    reject state query
+                    queued.Clear()
+                    search ()
+                    Expect.isEmpty queued "covered button callbacks cannot invoke host actions"
+
+                    state <-
+                        state
+                        |> act ClientAction.ClosePanel
+                        |> fst
+                        |> act ClientAction.ClosePanel
+                        |> fst
+
+                    reject state query
+                    state <- state |> act (ClientAction.OpenPanel PanelKind.Sessions) |> fst
+                    Expect.notEqual state.activePanel (Some originalId) "reopening gets a new action owner"
+                    reject state query
+
+                testCase "covered Settings reject queued edits and accept them after return"
+                <| fun () ->
+                    let settings =
+                        ClientState.create (absolutePath "/project") "draft"
+                        |> act ClientAction.OpenSettings
+                        |> fst
+
+                    let edit =
+                        ClientAction.FromPage(
+                            settings.settingsView,
+                            [ ClientAction.UpdatePanel(
+                                  settings.selected,
+                                  TerminalPanelAction.SetFieldText(PanelField.Model, "candidate")
+                              ) ]
+                        )
+
+                    let accepted = settings |> act edit |> fst
+
+                    Expect.equal
+                        (ClientState.panelModel accepted).fields[PanelField.Model].Text
+                        "candidate"
+                        "active Settings accept edits"
+
+                    let covered = settings |> act (ClientAction.OpenPanel PanelKind.Model) |> fst
+                    let unchanged, effects = act edit covered
+                    Expect.equal unchanged covered "covered Settings cannot change the shared configuration draft"
+                    Expect.isEmpty effects "the rejected edit has no effects"
+                    let returned = covered |> act ClientAction.ClosePanel |> fst |> act edit |> fst
+
+                    Expect.equal
+                        (ClientState.panelModel returned).fields[PanelField.Model].Text
+                        "candidate"
+                        "return restores the Settings action owner"
+
+                testCase "page action sequence can close before copying but cannot run after dismissal"
+                <| fun () ->
+                    let opened =
+                        ClientState.create (absolutePath "/project") "draft"
+                        |> act (ClientAction.OpenPanel PanelKind.Item)
+                        |> fst
+
+                    let action =
+                        ClientAction.FromPage(
+                            opened.activePanel.Value,
+                            [ ClientAction.ClosePanel; ClientAction.Copy "chosen" ]
+                        )
+
+                    let closed, effects = act action opened
+                    Expect.isNone closed.activePanel "the sequence closes its originating page"
+                    Expect.contains effects (ClientEffect.Copy "chosen") "copy still runs after that page closes"
+                    let unchanged, staleEffects = act action closed
+                    Expect.equal unchanged closed "the dismissed page cannot start another sequence"
+                    Expect.isEmpty staleEffects "stale copy is refused"
+
+                testCase "opening the visible Question refreshes its data without another return frame"
+                <| fun () ->
+                    let question id =
+                        { id = id
+                          text = id
+                          options = [ "Yes"; "No" ] }
+
+                    let session =
+                        { QueryResponseFixtures.snapshot "session" with
+                            selector = "draft"
+                            question = Some(question "first") }
+
+                    let initial = ClientState.create (absolutePath "/project") "draft"
+
+                    let initial =
+                        { initial with
+                            sessions = Map.ofList [ session.session, session ]
+                            conversations =
+                                initial.conversations.Add(
+                                    "draft",
+                                    { initial.conversations["draft"] with
+                                        session = Some session.session }
+                                ) }
+
+                    let browser = initial |> act (ClientAction.OpenPanel PanelKind.Sessions) |> fst
+                    let opened = browser |> act (ClientAction.OpenPanel PanelKind.Question) |> fst
+
+                    let changed =
+                        { opened with
+                            sessions =
+                                opened.sessions.Add(
+                                    session.session,
+                                    { session with
+                                        question = Some(question "next") }
+                                ) }
+
+                    let refreshed = changed |> act (ClientAction.OpenPanel PanelKind.Question) |> fst
+                    Expect.equal refreshed.activePanel opened.activePanel "refresh retains the page identity"
+
+                    Expect.equal
+                        refreshed.interaction.navigation
+                        opened.interaction.navigation
+                        "refresh adds no return frame"
+
+                    Expect.equal
+                        refreshed.panel.Value.data
+                        (Some(ClientPanelData.Question(question "next")))
+                        "refresh shows the current question"
+
+                    let returned = refreshed |> act ClientAction.ClosePanel |> fst
+                    Expect.equal returned.activePanel browser.activePanel "one close returns to the preceding browser"
+                    let reopened = returned |> act (ClientAction.OpenPanel PanelKind.Question) |> fst
+
+                    Expect.notEqual
+                        reopened.activePanel
+                        opened.activePanel
+                        "opening after dismissal allocates a new identity"
+
+                testCase "page edits cannot escape a covered dismissed or reopened page"
+                <| fun () ->
+                    let original =
+                        ClientState.create (absolutePath "/project") "draft"
+                        |> act (ClientAction.OpenPanel PanelKind.Sessions)
+                        |> fst
+
+                    let original =
+                        original
+                        |> updatePage (TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "keep"))
+                        |> fst
+
+                    let originalId = original.activePanel.Value
+                    let attention = original |> act ClientAction.OpenAttention |> fst
+                    let attentionId = attention.activePanel.Value
+
+                    let stale id state =
+                        state
+                        |> act (
+                            ClientAction.UpdatePage(
+                                id,
+                                TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "stale")
+                            )
+                        )
+                        |> fst
+
+                    let covered = stale originalId attention
+
+                    Expect.equal covered.panels[originalId].view.sessionQuery "keep" "covered filter is unchanged"
+                    Expect.equal (ClientState.pageState covered).sessionQuery "" "attention has independent fields"
+                    let returned = covered |> act ClientAction.ClosePanel |> fst |> stale attentionId
+
+                    Expect.equal
+                        (ClientState.pageState returned).sessionQuery
+                        "keep"
+                        "dismissed callback cannot modify the returning page"
+
+                    let reopened =
+                        returned
+                        |> act ClientAction.ClosePanel
+                        |> fst
+                        |> act (ClientAction.OpenPanel PanelKind.Sessions)
+                        |> fst
+                        |> stale originalId
+
+                    Expect.notEqual reopened.activePanel (Some originalId) "reopening allocates a new event owner"
+
+                    Expect.equal
+                        (ClientState.pageState reopened).sessionQuery
+                        "keep"
+                        "saved fields survive but old callbacks do not"
+
                 testCase "attention opened inside Sessions returns to its prior results and filters"
                 <| fun _ ->
                     let original =
@@ -283,17 +625,12 @@ let tests =
 
                     let original =
                         original
-                        |> act (
-                            ClientAction.UpdatePanel(
-                                "draft",
-                                TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "original")
-                            )
-                        )
+                        |> updatePage (TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "original"))
                         |> fst
 
                     let previousModel =
-                        { (ClientState.panelModel original
-                           |> TerminalPanelModel.setText PanelField.DirectoryFilter (absolutePath "/project")) with
+                        { (ClientState.pageState original
+                           |> PanelViewState.setText PanelField.DirectoryFilter (absolutePath "/project")) with
                             stateFilter = Some SessionRunState.Idle
                             focusedSessionId = Some "session-a"
                             listSelections =
@@ -304,7 +641,12 @@ let tests =
 
                     let original =
                         { original with
-                            panelModels = original.panelModels.Add("draft", previousModel)
+                            panels =
+                                original.panels.Add(
+                                    original.activePanel.Value,
+                                    { original.panel.Value with
+                                        view = previousModel }
+                                )
                             interaction =
                                 { original.interaction with
                                     terminal =
@@ -316,7 +658,7 @@ let tests =
                                                 ) } } }
 
                     let attention = original |> act ClientAction.OpenAttention |> fst
-                    Expect.isTrue (ClientState.panelModel attention).attentionOnly "attention filter active"
+                    Expect.isTrue (ClientState.pageState attention).attentionOnly "attention filter active"
 
                     let attention =
                         { attention with
@@ -337,27 +679,27 @@ let tests =
                         (Some PanelKind.Sessions)
                         "original browser remains open"
 
-                    Expect.equal (ClientState.panelModel restored).sessionQuery "original" "original query returns"
-                    Expect.isFalse (ClientState.panelModel restored).attentionOnly "original filter returns"
+                    Expect.equal (ClientState.pageState restored).sessionQuery "original" "original query returns"
+                    Expect.isFalse (ClientState.pageState restored).attentionOnly "original filter returns"
 
                     Expect.equal
-                        (ClientState.panelModel restored).directoryFilter
+                        (ClientState.pageState restored).directoryFilter
                         (absolutePath "/project")
                         "directory returns"
 
                     Expect.equal
-                        (ClientState.panelModel restored).stateFilter
+                        (ClientState.pageState restored).stateFilter
                         (Some SessionRunState.Idle)
                         "state filter returns"
 
                     Expect.equal
-                        (ClientState.panelModel restored).focusedSessionId
+                        (ClientState.pageState restored).focusedSessionId
                         (Some "session-a")
                         "selected Session returns"
 
                     Expect.equal
-                        (ClientState.panelModel restored).listSelections[{ panel = PanelKind.Sessions
-                                                                           slot = PanelListSlot.Main }]
+                        (ClientState.pageState restored).listSelections[{ panel = PanelKind.Sessions
+                                                                          slot = PanelListSlot.Main }]
                         "session-a"
                         "selection identity returns"
 
@@ -437,26 +779,13 @@ let tests =
 
                     let filtered =
                         opened
-                        |> act (
-                            ClientAction.UpdatePanel(
-                                "draft",
-                                TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "hello")
-                            )
+                        |> updatePage (TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "hello"))
+                        |> fst
+                        |> updatePage (
+                            TerminalPanelAction.SetFieldText(PanelField.DirectoryFilter, absolutePath "/project")
                         )
                         |> fst
-                        |> act (
-                            ClientAction.UpdatePanel(
-                                "draft",
-                                TerminalPanelAction.SetFieldText(PanelField.DirectoryFilter, absolutePath "/project")
-                            )
-                        )
-                        |> fst
-                        |> act (
-                            ClientAction.UpdatePanel(
-                                "draft",
-                                TerminalPanelAction.SetStateFilter(Some SessionRunState.Idle)
-                            )
-                        )
+                        |> updatePage (TerminalPanelAction.SetStateFilter(Some SessionRunState.Idle))
                         |> fst
                         |> act ClientAction.ClosePanel
                         |> fst
@@ -489,7 +818,9 @@ let tests =
                                 Map.ofList
                                     [ 0L, state.settings
                                       1L,
-                                      { viewIdentity = 0L
+                                      { saveOnClose = true
+                                        view = PanelViewState.Empty
+                                        viewIdentity = 0L
                                         owner = state.selected
                                         tree = DirectoryTree.empty
                                         searchSource = None
@@ -520,8 +851,8 @@ let tests =
                     original.OnFocus 1
 
                     Expect.equal
-                        (ClientState.panelModel state).listSelections[{ panel = PanelKind.References
-                                                                        slot = PanelListSlot.Main }]
+                        (ClientState.pageState state).listSelections[{ panel = PanelKind.References
+                                                                       slot = PanelListSlot.Main }]
                         "second"
                         "selection stores token"
 
@@ -600,14 +931,11 @@ let tests =
                             loading
 
                     let selected, _ =
-                        act
-                            (ClientAction.UpdatePanel(
-                                "first",
-                                TerminalPanelAction.SelectList(
-                                    { panel = PanelKind.Files
-                                      slot = PanelListSlot.Main },
-                                    "src/One.fs"
-                                )
+                        updatePage
+                            (TerminalPanelAction.SelectList(
+                                { panel = PanelKind.Files
+                                  slot = PanelListSlot.Main },
+                                "src/One.fs"
                             ))
                             child
 
@@ -641,7 +969,7 @@ let tests =
                             reading
 
                     let reopened, reopenEffects = act (ClientAction.OpenPanel PanelKind.Files) reading
-                    let model = ClientState.panelModel reopened
+                    let model = ClientState.pageState reopened
 
                     Expect.equal
                         model.listSelections[{ panel = PanelKind.Files
@@ -696,8 +1024,8 @@ let tests =
                     Expect.notEqual restored.activePanel reopened.activePanel "reopening allocates a fresh page"
 
                     Expect.equal
-                        (ClientState.panelModel restored).listSelections[{ panel = PanelKind.Files
-                                                                           slot = PanelListSlot.Main }]
+                        (ClientState.pageState restored).listSelections[{ panel = PanelKind.Files
+                                                                          slot = PanelListSlot.Main }]
                         "src/One.fs"
                         "first Session selection survives"
 
@@ -713,9 +1041,7 @@ let tests =
                     let opened, _ = act (ClientAction.OpenPanel PanelKind.Files) initial
 
                     let searching, _ =
-                        act
-                            (ClientAction.UpdatePanel("first", TerminalPanelAction.SetFileSearch("needle", "src")))
-                            opened
+                        updatePage (TerminalPanelAction.SetFileSearch("needle", "src")) opened
 
                     let search =
                         WorkspaceResponseFixtures.query
@@ -747,14 +1073,11 @@ let tests =
                     let hitId = String.concat "\u0000" [ "src/One.fs"; "Text"; "3"; "7" ]
 
                     let selected, _ =
-                        act
-                            (ClientAction.UpdatePanel(
-                                "first",
-                                TerminalPanelAction.SelectList(
-                                    { panel = PanelKind.Files
-                                      slot = PanelListSlot.Main },
-                                    hitId
-                                )
+                        updatePage
+                            (TerminalPanelAction.SelectList(
+                                { panel = PanelKind.Files
+                                  slot = PanelListSlot.Main },
+                                hitId
                             ))
                             result
 
@@ -781,8 +1104,8 @@ let tests =
                         "saved hits remain visible"
 
                     Expect.equal
-                        (ClientState.panelModel reopened).listSelections[{ panel = PanelKind.Files
-                                                                           slot = PanelListSlot.Main }]
+                        (ClientState.pageState reopened).listSelections[{ panel = PanelKind.Files
+                                                                          slot = PanelListSlot.Main }]
                         hitId
                         "hit identity remains selected"
                 testCase "overlapping directory expansions keep both child listings"
@@ -1044,9 +1367,7 @@ let tests =
                     let opened, _ = act (ClientAction.OpenPanel PanelKind.Files) initial
 
                     let searching, _ =
-                        act
-                            (ClientAction.UpdatePanel("first", TerminalPanelAction.SetFileSearch("alpha", "src")))
-                            opened
+                        updatePage (TerminalPanelAction.SetFileSearch("alpha", "src")) opened
 
                     let alpha =
                         WorkspaceResponseFixtures.query
@@ -1076,7 +1397,7 @@ let tests =
                             loading
 
                     let betaReady, _ =
-                        act (ClientAction.UpdatePanel("first", TerminalPanelAction.SetFileSearch("beta", "src"))) found
+                        updatePage (TerminalPanelAction.SetFileSearch("beta", "src")) found
 
                     let beta =
                         WorkspaceResponseFixtures.query
@@ -1202,14 +1523,11 @@ let tests =
                             opened
 
                     let selected, _ =
-                        act
-                            (ClientAction.UpdatePanel(
-                                "first",
-                                TerminalPanelAction.SelectList(
-                                    { panel = PanelKind.Changes
-                                      slot = PanelListSlot.Main },
-                                    "src/One.fs"
-                                )
+                        updatePage
+                            (TerminalPanelAction.SelectList(
+                                { panel = PanelKind.Changes
+                                  slot = PanelListSlot.Main },
+                                "src/One.fs"
                             ))
                             listed
 
@@ -1236,7 +1554,7 @@ let tests =
                     let reopened, refreshEffects =
                         act (ClientAction.OpenPanel PanelKind.Changes) reading
 
-                    let model = ClientState.panelModel reopened
+                    let model = ClientState.pageState reopened
 
                     Expect.equal
                         model.listSelections[{ panel = PanelKind.Changes

@@ -60,7 +60,9 @@ let private withItemMenu source selected contextText code check =
             session = Some "session" }
 
     let panel =
-        { viewIdentity = 0L
+        { saveOnClose = true
+          view = PanelViewState.Empty
+          viewIdentity = 0L
           owner = "draft"
           tree = DirectoryTree.empty
           searchSource = None

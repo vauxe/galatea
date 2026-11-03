@@ -89,6 +89,9 @@ module ClientState =
         state.panelModels.TryFind state.selected
         |> Option.defaultValue TerminalPanelModel.empty
 
+    let pageState (state: ClientSnapshot) =
+        state.panel |> Option.map _.view |> Option.defaultValue PanelViewState.Empty
+
     let internal refreshGitBranch state =
         let view = state.conversations[state.selected]
 
@@ -247,7 +250,7 @@ module ClientState =
                    |> Option.exists (fun view -> view.session.IsNone && view.workdir = directory))
            | _ -> false
 
-    let sessionQuery (model: TerminalPanelModel) =
+    let sessionQuery (model: PanelViewState) =
         { SessionsQuery.empty with
             include_ended = true
             attention_only = model.attentionOnly
@@ -1088,19 +1091,24 @@ module ClientState =
                 let arrived, nextEffects = apply (ClientEvent.Act destination) selected
                 arrived, firstEffects @ nextEffects
             | ClientAction.OpenPanel name ->
+                let data =
+                    if name = PanelKind.Question then
+                        selectedSession state
+                        |> Option.bind _.question
+                        |> Option.map ClientPanelData.Question
+                    else
+                        None
+
                 let next =
                     match state.panel with
-                    | _ when name = PanelKind.Question ->
-                        let question =
-                            selectedSession state
-                            |> Option.bind _.question
-                            |> Option.map ClientPanelData.Question
+                    | Some panel when panel.name = name && panel.owner = state.selected ->
+                        if name = PanelKind.Question then
+                            ClientPanels.update state.activePanel.Value (fun panel -> { panel with data = data }) state
+                        else
+                            state
+                    | _ -> ClientPanels.openPanel name data state
 
-                        ClientPanels.openPanel name question state
-                    | Some panel when panel.name = name && panel.owner = state.selected -> state
-                    | _ -> ClientPanels.openPanel name None state
-
-                let model = panelModel next
+                let model = pageState next
                 let panel = next.panel.Value
 
                 let requested =
@@ -1142,33 +1150,21 @@ module ClientState =
                     apply (ClientEvent.Act(ClientAction.RefreshCapabilities("", None))) next
                 | None -> next, []
             | ClientAction.OpenAttention ->
-                let model = panelModel state
-
-                let prior =
-                    model.attentionPrevious
-                    |> Option.defaultValue (
-                        model.sessionQuery,
-                        model.directoryFilter,
-                        model.stateFilter,
-                        model.attentionOnly,
-                        model.focusedSessionId,
-                        model.listSelections.TryFind
-                            { panel = PanelKind.Sessions
-                              slot = PanelListSlot.Main }
-                    )
-
-                let model =
-                    { (model
-                       |> TerminalPanelModel.setText PanelField.SessionQuery ""
-                       |> TerminalPanelModel.setText PanelField.DirectoryFilter "") with
-                        attentionOnly = true
-                        attentionPrevious = Some prior
-                        stateFilter = None }
-
                 let next =
-                    { state with
-                        activePanel = None
-                        panelModels = state.panelModels.Add(state.selected, model) }
+                    if
+                        state.panel
+                        |> Option.exists (fun panel -> panel.name = PanelKind.Sessions && panel.view.attentionOnly)
+                    then
+                        state
+                    else
+                        let opened = ClientPanels.openFresh PanelKind.Sessions None state
+
+                        ClientPanels.update
+                            opened.activePanel.Value
+                            (fun panel ->
+                                { panel with
+                                    view = { panel.view with attentionOnly = true } })
+                            opened
 
                 apply (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Sessions)) next
             | ClientAction.OpenCall callId ->
@@ -1269,7 +1265,7 @@ module ClientState =
                         if state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference) then
                             model.referenceQuery
                         else
-                            model.path
+                            (pageState state).path
 
                     let directory =
                         state.panel
@@ -1278,14 +1274,18 @@ module ClientState =
                         |> Option.defaultValue "."
 
                     let next =
-                        { state with
-                            panelModels =
-                                state.panelModels.Add(
-                                    target,
-                                    TerminalPanelModel.update
-                                        (TerminalPanelAction.SetFileSearch(queryText, directory))
-                                        model
-                                ) }
+                        match state.activePanel with
+                        | Some id ->
+                            ClientPanels.update
+                                id
+                                (fun panel ->
+                                    { panel with
+                                        view =
+                                            PanelViewState.update
+                                                (TerminalPanelAction.SetFileSearch(queryText, directory))
+                                                panel.view })
+                                state
+                        | None -> state
 
                     apply
                         (ClientEvent.Act(
@@ -1501,6 +1501,17 @@ module ClientState =
                         { panel with tree = tree })
                     state,
                 []
+            | ClientAction.UpdatePage(id, action) ->
+                if ClientPanels.isActive id state then
+                    ClientPanels.update
+                        id
+                        (fun panel ->
+                            { panel with
+                                view = PanelViewState.update action panel.view })
+                        state,
+                    []
+                else
+                    state, []
             | ClientAction.UpdatePanel(target, action) ->
                 let model =
                     state.panelModels.TryFind target |> Option.defaultValue TerminalPanelModel.empty
@@ -1508,39 +1519,9 @@ module ClientState =
                 { state with
                     panelModels = state.panelModels.Add(target, TerminalPanelModel.update action model) },
                 []
+            | ClientAction.FromPage _ -> invalidOp "ClientTransition must validate page actions before reduction."
             | ClientAction.ClosePanel ->
-                let model = panelModel state
-
-                let model =
-                    match state.panel, model.attentionPrevious with
-                    | Some panel, Some(query, directory, stateFilter, attention, focused, selected) when
-                        panel.name = PanelKind.Sessions
-                        ->
-                        { (model
-                           |> TerminalPanelModel.setText PanelField.SessionQuery query
-                           |> TerminalPanelModel.setText PanelField.DirectoryFilter directory) with
-                            stateFilter = stateFilter
-                            attentionOnly = attention
-                            focusedSessionId = focused
-                            listSelections =
-                                match selected with
-                                | Some id ->
-                                    model.listSelections.Add(
-                                        { panel = PanelKind.Sessions
-                                          slot = PanelListSlot.Main },
-                                        id
-                                    )
-                                | None ->
-                                    model.listSelections.Remove
-                                        { panel = PanelKind.Sessions
-                                          slot = PanelListSlot.Main }
-                            attentionPrevious = None }
-                    | _ -> model
-
-                let closed =
-                    { state with
-                        activePanel = None
-                        panelModels = state.panelModels.Add(state.selected, model) }
+                let closed = { state with activePanel = None }
 
                 let returnOwner =
                     state.interaction.panelReturn |> Option.map (fun (owner, _, _) -> owner)
@@ -2365,7 +2346,7 @@ module ClientState =
                    |> Option.exists (fun editor -> editor.Version = version)
                 && model.referenceQuery = queryText
                 && not (
-                    model.fileSearch = queryText
+                    (pageState state).fileSearch = queryText
                     && (state.panel |> Option.exists (fun panel -> panel.request.IsSome)
                         || state.panel
                            |> Option.bind _.searchSource

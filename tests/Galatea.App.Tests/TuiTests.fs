@@ -2122,7 +2122,9 @@ let tests =
                         )
 
                     let panel =
-                        { viewIdentity = 0L
+                        { saveOnClose = true
+                          view = PanelViewState.Empty
+                          viewIdentity = 0L
                           owner = initial.selected
                           tree = DirectoryTree.empty
                           searchSource = None

@@ -95,7 +95,8 @@ The transition rejects stale delay events before sending a search.
 
 Editors and readers expose immutable values from the client snapshot.
 Each form field owns one editor containing its text, cursor, selection, and undo history.
-Each conversation owns its field editors. Typed field keys identify their scope and purpose.
+Each conversation owns its drafts and configuration editors.
+Each browser page owns its filter and path editors. Typed field keys identify their scope and purpose.
 
 Page kinds, settings scopes, and setting fields use closed types.
 Labels and terminal control keys are produced at presentation boundaries.
@@ -202,14 +203,24 @@ Each opened panel has a client-local page identity and one entry in the page tab
 Pending requests store that identity. Read responses update the matching page, whether visible or covered.
 A dismissed page cannot receive data or be restored through its old identity.
 Reopening allocates a new identity; refreshing the visible page keeps its identity.
+Opening the visible Question panel refreshes its question without adding a navigation frame.
 
-Each browser page owns its results, continuation cursors, and directory tree.
+Each browser page owns its results, continuation cursors, directory tree, filters, and selected items.
+Page actions carry their originating identity through the event queue, including queries and navigation.
+The transition accepts actions only from the active page; covered and dismissed pages cannot affect another page.
+A compound action validates its originating page once, then applies its steps in order.
+This permits operations such as closing a menu before copying its selected content.
+Reference choices use the same page renderer and action validation.
+Pointer activation captures the displayed row; keyboard activation resolves the current selection only within its originating page.
+The attention browser opens as a temporary page with independent filters.
+Closing it reveals the preceding page without copying or restoring its fields.
 List view identities belong to their pages, independently of terminal focus keys.
 Terminal view state retains each list's selection position and scroll offset under that identity.
 Reopening a saved browser preserves its view identity; covered pages keep separate identities.
 Discarding a page also discards its list view state, unless a saved browser retains it.
 Rendering and continuation validation read that same page, including while another page covers it.
 Closing the last page of a browser kind can retain its snapshot for that conversation.
+Temporary pages do not replace saved browser snapshots.
 Reopening transfers the snapshot to a new page and removes the saved copy.
 Saved snapshots contain no pending requests and cannot receive replies for dismissed pages.
 

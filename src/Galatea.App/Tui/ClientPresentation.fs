@@ -571,8 +571,8 @@ module ClientPresentation =
                                 |> Option.exists (fun panel -> panel.name = PanelKind.Search))
                             ->
                             let query =
-                                state.panelModels.TryFind owner
-                                |> Option.map _.queryText
+                                state.panels.TryFind panel
+                                |> Option.map (fun page -> page.view.queryText)
                                 |> Option.filter (String.IsNullOrEmpty >> not)
 
                             match

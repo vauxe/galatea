@@ -1587,15 +1587,17 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "main"
 
                     let model =
-                        { (TerminalPanelModel.empty
-                           |> TerminalPanelModel.setText PanelField.SessionQuery "keep"
-                           |> TerminalPanelModel.setText PanelField.DirectoryFilter (absolutePath "/project")) with
+                        { (PanelViewState.Empty
+                           |> PanelViewState.setText PanelField.SessionQuery "keep"
+                           |> PanelViewState.setText PanelField.DirectoryFilter (absolutePath "/project")) with
                             stateFilter = Some SessionRunState.Running }
 
-                    let initial =
-                        { initial with
-                            panelModels = initial.panelModels.Add("main", model) }
+                    let initial, _ = apply (ClientAction.OpenPanel PanelKind.Sessions) initial
 
+                    let initial =
+                        ClientPanels.update initial.activePanel.Value (fun panel -> { panel with view = model }) initial
+
+                    let initial, _ = apply ClientAction.ClosePanel initial
                     let opened, effects = apply ClientAction.OpenAttention initial
 
                     let payload =
@@ -1607,7 +1609,8 @@ let tests =
                     Expect.isTrue payload.attention_only "server filters before paging"
                     Expect.equal payload.query (Some "") "attention shows the full set"
                     let closed, _ = apply ClientAction.ClosePanel opened
-                    let restored = ClientState.panelModel closed
+                    let reopened, _ = apply (ClientAction.OpenPanel PanelKind.Sessions) closed
+                    let restored = ClientState.pageState reopened
                     Expect.equal restored.sessionQuery "keep" "prior search is restored"
                     Expect.equal restored.directoryFilter (absolutePath "/project") "prior directory is restored"
                     Expect.equal restored.stateFilter (Some SessionRunState.Running) "prior state filter is restored"
@@ -1839,14 +1842,19 @@ let tests =
                     let sessions = step (ClientAction.OpenPanel PanelKind.Sessions) initial
 
                     let model =
-                        { (ClientState.panelModel sessions
-                           |> TerminalPanelModel.setText PanelField.SessionQuery "child"
-                           |> TerminalPanelModel.setText PanelField.DirectoryFilter (absolutePath "/project")) with
+                        { (ClientState.pageState sessions
+                           |> PanelViewState.setText PanelField.SessionQuery "child"
+                           |> PanelViewState.setText PanelField.DirectoryFilter (absolutePath "/project")) with
                             focusedSessionId = Some "child" }
 
                     let sessions =
                         { sessions with
-                            panelModels = sessions.panelModels.Add("main", model)
+                            panels =
+                                sessions.panels.Add(
+                                    sessions.activePanel.Value,
+                                    { sessions.panel.Value with
+                                        view = model }
+                                )
                             interaction =
                                 { sessions.interaction with
                                     terminal =
@@ -1866,17 +1874,14 @@ let tests =
                         (Some PanelKind.Sessions)
                         "Sessions overview returns"
 
-                    Expect.equal (ClientState.panelModel returned).sessionQuery "child" "search remains"
+                    Expect.equal (ClientState.pageState returned).sessionQuery "child" "search remains"
 
                     Expect.equal
-                        (ClientState.panelModel returned).directoryFilter
+                        (ClientState.pageState returned).directoryFilter
                         (absolutePath "/project")
                         "filter remains"
 
-                    Expect.equal
-                        (ClientState.panelModel returned).focusedSessionId
-                        (Some "child")
-                        "selected row remains"
+                    Expect.equal (ClientState.pageState returned).focusedSessionId (Some "child") "selected row remains"
 
                     Expect.equal returned.interaction.terminal.FocusedKey "sessions:row:child" "focus remains"
 

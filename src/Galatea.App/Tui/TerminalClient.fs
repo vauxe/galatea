@@ -825,22 +825,16 @@ module TerminalClient =
                     let referenceCandidates () =
                         ClientComposer.referenceCandidates state
 
-                    let referenceSelected () =
-                        let candidates = referenceCandidates ()
+                    let referenceSelected () = ClientComposer.referenceSelected state
 
-                        let selected =
-                            (ClientState.panelModel state).listSelections.TryFind
-                                { panel = PanelKind.Reference
-                                  slot = PanelListSlot.Completion }
-
-                        candidates
-                        |> List.tryFind (fun item -> Some(item.path) = selected)
-                        |> Option.orElse (List.tryHead candidates)
+                    let actReference create =
+                        snapshot.activePanel
+                        |> Option.iter (fun page -> act (ClientAction.FromPage(page, [ create page ])))
 
                     let acceptReference () =
-                        referenceSelected ()
-                        |> Option.iter (fun item ->
-                            act (ClientState.workspace (WorkspaceAction.CaptureFile(item.path, 0L, None, None)) state))
+                        snapshot.activePanel
+                        |> Option.bind (fun page -> ClientComposer.acceptReference page state)
+                        |> Option.iter act
 
                     let submitMessage () =
                         let current = ClientState.conversation state
@@ -852,7 +846,8 @@ module TerminalClient =
                                 not (TerminalLayout.isWorkArea panel.name || TerminalLayout.isInline panel.name))
 
                         match blockingPanel with
-                        | Some panel when panel.name = PanelKind.Reference -> (panels ()).SearchReference()
+                        | Some panel when panel.name = PanelKind.Reference ->
+                            actReference (fun _ -> ClientAction.SearchReferences snapshot.selected)
                         | Some _ -> ()
                         | None when
                             not current.shellMode
@@ -868,9 +863,9 @@ module TerminalClient =
                     let submit () =
                         if state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference) then
                             if ClientState.hasPendingCapture state.selected state then
-                                act (ClientAction.Progress "Attaching reference…")
+                                actReference (fun _ -> ClientAction.Progress "Attaching reference…")
                             elif (referenceCandidates ()).IsEmpty then
-                                (panels ()).SearchReference()
+                                actReference (fun _ -> ClientAction.SearchReferences snapshot.selected)
                             else
                                 acceptReference ()
                         else
@@ -932,16 +927,15 @@ module TerminalClient =
 
                                                 let next = (index - direction + candidates.Length) % candidates.Length
 
-                                                act (
-                                                    ClientAction.UpdatePanel(
-                                                        state.selected,
+                                                actReference (fun page ->
+                                                    ClientAction.UpdatePage(
+                                                        page,
                                                         TerminalPanelAction.SelectList(
                                                             { panel = PanelKind.Reference
                                                               slot = PanelListSlot.Completion },
                                                             candidates[next].path
                                                         )
-                                                    )
-                                                )
+                                                    ))
                                         elif completionVisible () then
                                             changeCompletion (fun value -> value.Move(-direction))
                                         elif not (browseInput direction) then
@@ -1243,100 +1237,42 @@ module TerminalClient =
                         @ (extraActions |> List.map (suggestion None))
 
 
-                    let panelWidget (panel: ClientPanel) =
-                        if panel.name = PanelKind.Reference then
-                            let candidates = referenceCandidates ()
-                            let selected = referenceSelected () |> Option.map _.path
-
-                            Ui.vertical
-                                [ Ui.text (
-                                      if panel.request.IsSome then
-                                          "Searching references…"
-                                      else
-                                          let action = if candidates.IsEmpty then " search" else " attach"
-
-                                          let accept =
-                                              ClientPreferences.bindingsFor
-                                                  snapshot.interaction.preferences
-                                                  KeyActionId.ComposerSend
-                                              |> String.concat "/"
-
-                                          let back =
-                                              ClientPreferences.bindingsFor
-                                                  snapshot.interaction.preferences
-                                                  KeyActionId.PanelDismiss
-                                              |> String.concat "/"
-
-                                          "References · " + accept + action + " · " + back + " close"
-                                  )
-                                  if candidates.IsEmpty && panel.request.IsNone then
-                                      Ui.text "No matching references"
-                                  Ui.listBox
-                                      { Items = candidates |> List.map _.path
-                                        ViewKey = None
-                                        Selected =
-                                          candidates
-                                          |> List.tryFindIndex (fun item -> Some(item.path) = selected)
-                                          |> Option.defaultValue 0
-                                        OnFocus =
-                                          fun index ->
-                                              if index >= 0 && index < candidates.Length then
-                                                  act (
-                                                      ClientAction.UpdatePanel(
-                                                          state.selected,
-                                                          TerminalPanelAction.SelectList(
-                                                              { panel = PanelKind.Reference
-                                                                slot = PanelListSlot.Completion },
-                                                              candidates[index].path
-                                                          )
-                                                      )
-                                                  )
-                                        OnActivate = fun _ -> acceptReference () }
-                                  |> Ui.key "reference:completion"
-                                  |> Ui.fixedHeight (max 1 (min 6 candidates.Length))
-                                  match panel.notice with
-                                  | Some message -> Ui.wrapped message
-                                  | None -> Ui.text "" ]
-                        else
-                            (panels ())
-                                .Render(
-                                    snapshot,
-                                    panel = panel,
-                                    prepareReader =
-                                        (fun key reader -> preparedReaders <- preparedReaders.Add(key, reader)),
-                                    width =
-                                        (if TerminalLayout.isBrowser panel.name then
-                                             columns - 2
-                                         elif
-                                             panel.name = PanelKind.Settings || TerminalLayout.isWorkArea panel.name
-                                         then
-                                             columns
-                                         elif panel.name = PanelKind.Reader then
-                                             match layout.reader with
-                                             | ReaderLayout.Beside width -> columns - width - 1
-                                             | _ -> columns
-                                         else
-                                             layout.pickerWidth - 5),
-                                    height =
-                                        (if TerminalLayout.isBrowser panel.name then
-                                             max 1 (lines - 4)
-                                         elif
-                                             panel.name = PanelKind.Settings || TerminalLayout.isWorkArea panel.name
-                                         then
-                                             layout.workRows
-                                         elif panel.name = PanelKind.Reader then
-                                             match layout.reader with
-                                             | ReaderLayout.Below rows -> layout.workRows - rows - 1
-                                             | _ -> layout.workRows
-                                         else
-                                             layout.pickerRows - 2),
-                                    unread = snapshot.interaction.unreadConversations.Contains snapshot.selected,
-                                    capabilities =
-                                        (app
-                                         |> Option.map _.Capabilities
-                                         |> Option.defaultValue TerminalCapabilities.Unknown),
-                                    persistPreferences = preferencesPath.IsSome
-                                )
+                    let panelWidget pageId (panel: ClientPanel) =
+                        (panels ())
+                            .Render(
+                                snapshot,
+                                panel = panel,
+                                ?pageId = pageId,
+                                prepareReader = (fun key reader -> preparedReaders <- preparedReaders.Add(key, reader)),
+                                width =
+                                    (if TerminalLayout.isBrowser panel.name then
+                                         columns - 2
+                                     elif panel.name = PanelKind.Settings || TerminalLayout.isWorkArea panel.name then
+                                         columns
+                                     elif panel.name = PanelKind.Reader then
+                                         match layout.reader with
+                                         | ReaderLayout.Beside width -> columns - width - 1
+                                         | _ -> columns
+                                     else
+                                         layout.pickerWidth - 5),
+                                height =
+                                    (if TerminalLayout.isBrowser panel.name then
+                                         max 1 (lines - 4)
+                                     elif panel.name = PanelKind.Settings || TerminalLayout.isWorkArea panel.name then
+                                         layout.workRows
+                                     elif panel.name = PanelKind.Reader then
+                                         match layout.reader with
+                                         | ReaderLayout.Below rows -> layout.workRows - rows - 1
+                                         | _ -> layout.workRows
+                                     else
+                                         layout.pickerRows - 2),
+                                unread = snapshot.interaction.unreadConversations.Contains snapshot.selected,
+                                capabilities =
+                                    (app
+                                     |> Option.map _.Capabilities
+                                     |> Option.defaultValue TerminalCapabilities.Unknown),
+                                persistPreferences = preferencesPath.IsSome
+                            )
 
                     let conversationView =
                         let padding = if layout.workRows >= 8 then 1 else 0
@@ -1344,8 +1280,8 @@ module TerminalClient =
 
                         Ui.pad horizontal horizontal padding padding conversationWidget |> Ui.fill
 
-                    let renderPanel regionName scrolling panel =
-                        let content = panelWidget panel
+                    let renderPanel regionName scrolling pageId panel =
+                        let content = panelWidget pageId panel
 
                         let content =
                             if scrolling then
@@ -1370,22 +1306,23 @@ module TerminalClient =
                             snapshot.panel
                             |> Option.exists (fun panel -> TerminalLayout.isWorkArea panel.name)
                         then
-                            renderPanel "panel" true snapshot.panel.Value
+                            renderPanel "panel" true snapshot.activePanel snapshot.panel.Value
                         elif snapshot.workView = ClientWorkView.Settings then
-                            renderPanel "settings" true snapshot.settings
+                            renderPanel "settings" true (Some snapshot.settingsView) snapshot.settings
                         elif
                             snapshot.panel
                             |> Option.exists (fun panel -> TerminalLayout.isInline panel.name)
                         then
                             Ui.vertical
                                 [ conversationView
-                                  renderPanel "panel" false snapshot.panel.Value |> Ui.fixedHeight 5 ]
+                                  renderPanel "panel" false snapshot.activePanel snapshot.panel.Value
+                                  |> Ui.fixedHeight 5 ]
                             |> Ui.fill
                         else
                             match ClientState.readerPanel snapshot with
                             | Some saved when conversation.readerVisible ->
                                 let readerPanel = { saved with name = PanelKind.Reader }
-                                let readerView = renderPanel "reader" false readerPanel
+                                let readerView = renderPanel "reader" false None readerPanel
                                 let separator = TerminalTheme.foreground palette.Outline
 
                                 match layout.reader with
@@ -1549,14 +1486,16 @@ module TerminalClient =
                             [ Ui.layer screen ]
                         | Some panel when panel.name = PanelKind.Reference ->
                             let height =
-                                min (max 1 layout.workRows) (UiMeasure.height (panelWidget panel) (columns - 2) + 2)
+                                min
+                                    (max 1 layout.workRows)
+                                    (UiMeasure.height (panelWidget snapshot.activePanel panel) (columns - 2) + 2)
 
                             [ Ui.layer screen
                               Ui.layer (
                                   Ui.placed
                                       1
                                       (max 0 (layout.workRows - height))
-                                      (TerminalTheme.raised palette (panelWidget panel)
+                                      (TerminalTheme.raised palette (panelWidget snapshot.activePanel panel)
                                        |> Ui.fixedWidth (max 1 (columns - 2))
                                        |> Ui.fixedHeight height)
                               ) ]
@@ -1578,7 +1517,7 @@ module TerminalClient =
                                                 Clip
                                                 [ ClientChrome.statusSpans palette (max 1 (columns - 2)) snapshot ]
                                             |> Ui.fixedHeight 1
-                                            renderPanel "panel" false panel
+                                            renderPanel "panel" false snapshot.activePanel panel
                                             Ui.flow
                                                 [ button "browser.status" "Status" openStatus
                                                   if
@@ -1604,12 +1543,13 @@ module TerminalClient =
                                         { Style = TerminalTheme.foreground palette.Outline
                                           FocusedStyle = None
                                           Title = "" }
-                                        (Ui.pad 1 1 0 0 (renderPanel "panel" true panel)))
+                                        (Ui.pad 1 1 0 0 (renderPanel "panel" true snapshot.activePanel panel)))
 
                             let height =
                                 min
                                     (max 3 (lines - (lines - layout.workRows)))
-                                    (UiMeasure.height (panelWidget panel) (layout.pickerWidth - 4) + 2)
+                                    (UiMeasure.height (panelWidget snapshot.activePanel panel) (layout.pickerWidth - 4)
+                                     + 2)
                                 |> max 3
 
                             // Short choices are anchored immediately above their input surface.
