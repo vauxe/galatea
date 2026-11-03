@@ -146,6 +146,17 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
             return bounds.Value
         }
 
+    member this.WaitForNoBounds(key: string, cancellation: CancellationToken) =
+        task {
+            let deadline = DateTime.UtcNow.AddSeconds 5.
+
+            while (this.Bounds key).IsSome do
+                if DateTime.UtcNow >= deadline then
+                    failtestf "Expected control %s to disappear. Screen:\n%s" key this.Screen
+
+                do! Task.Delay(20, cancellation)
+        }
+
     member this.FocusBounds =
         this.FocusedNode
         |> Option.map (fun node -> sprintf "%s %A" node.MetricName node.Bounds)

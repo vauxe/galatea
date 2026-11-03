@@ -59,6 +59,9 @@ let ``an MCP deadline ends one call and keeps the connection`` () =
     let received =
         TaskCompletionSource<string option>(TaskCreationOptions.RunContinuationsAsynchronously)
 
+    let ended =
+        TaskCompletionSource<string option>(TaskCreationOptions.RunContinuationsAsynchronously)
+
     let sent = Collections.Concurrent.ConcurrentQueue<JsonElement>()
     let mutable disposals = 0
 
@@ -86,13 +89,19 @@ let ``an MCP deadline ends one call and keeps the connection`` () =
                     first <- false
                     received.Task
                 else
-                    Task.Delay(Threading.Timeout.Infinite).ContinueWith(fun (_: Task) -> None)
+                    ended.Task
           dispose =
             fun () ->
                 disposals <- disposals + 1
-                received.TrySetResult None |> ignore }
+                received.TrySetResult None |> ignore
+                ended.TrySetResult None |> ignore }
 
-    let client = McpJsonRpcClient.connect (TimeSpan.FromMilliseconds 50.0) transport
+    // The first request deliberately expires; the healthy second response needs normal CI scheduling time.
+    let client = McpJsonRpcClient.connect (TimeSpan.FromSeconds 1.0) transport
+
+    use _cleanup =
+        { new IDisposable with
+            member _.Dispose() = client.dispose () }
 
     let failure =
         try
@@ -126,7 +135,6 @@ let ``an MCP deadline ends one call and keeps the connection`` () =
         |> _.GetAwaiter().GetResult()
 
     Expect.equal (result.GetProperty("tools").GetArrayLength()) 0 "a later call still receives its response"
-    client.dispose ()
 
 let ``a failed transport cleanup does not replace the reason calls failed`` () =
     let received =

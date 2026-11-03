@@ -697,6 +697,11 @@ let tests =
 
                             shown presentation token "Saving defaults. New edits remain in the draft."
 
+                            presentation
+                                .WaitForNoBounds(panelName.key + ":button:" + buttonName, token)
+                                .GetAwaiter()
+                                .GetResult()
+
                             Expect.isNone
                                 (presentation.Bounds(panelName.key + ":button:" + buttonName))
                                 "the form shows its pending save instead of another save button")

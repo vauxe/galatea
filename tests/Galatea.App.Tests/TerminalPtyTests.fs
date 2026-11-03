@@ -1017,18 +1017,6 @@ let private runKeyboardWorkflow () =
             let written = Linux.write (master, bytes, nativeint bytes.Length)
             Expect.equal written (nativeint bytes.Length) "PTY accepted keyboard input"
 
-        let clickTextButton button (label: string) =
-            let rows = screen.Rows
-
-            let row =
-                rows
-                |> Array.tryFindIndex (fun line -> line.Contains(label, StringComparison.Ordinal))
-                |> Option.defaultWith (fun () -> failtestf "Missing %s. Screen:\n%s" label (String.Join("\n", rows)))
-
-            let column = rows[row].IndexOf(label, StringComparison.Ordinal) + 1
-            let line = row + 1
-            write (sprintf "\u001b[<%d;%d;%dM\u001b[<%d;%d;%dm" button column line button column line)
-
         let clickTextInRow button (rowLabel: string) (label: string) =
             let rows = screen.Rows
 
@@ -1112,6 +1100,28 @@ let private runKeyboardWorkflow () =
                     stableSince <- None
 
                 pump false
+
+        let clickTextButton button (label: string) =
+            let mutable location = None
+
+            // A PTY read can expose part of a frame before an anchored menu reaches its final position.
+            untilStable
+                (fun () ->
+                    let rows = screen.Rows
+
+                    let next =
+                        rows
+                        |> Array.tryFindIndex (fun line -> line.Contains(label, StringComparison.Ordinal))
+                        |> Option.map (fun row -> rows[row].IndexOf(label, StringComparison.Ordinal) + 1, row + 1)
+
+                    let stable = next.IsSome && next = location
+                    location <- next
+                    stable)
+                (TimeSpan.FromMilliseconds 100.)
+                ("stable click target " + label)
+
+            let column, line = location.Value
+            write (sprintf "\u001b[<%d;%d;%dM\u001b[<%d;%d;%dm" button column line button column line)
 
         let settle () =
             let deadline = DateTime.UtcNow.AddMilliseconds 250.
