@@ -258,7 +258,7 @@ let tests =
 
                         Expect.equal
                             (restored.CallState calls.Head.id |> ok)
-                            "blocked"
+                            CallState.Blocked
                             "interrupted external work remains unknown"
 
                         Expect.isFalse executed "restart does not execute an interrupted operation")

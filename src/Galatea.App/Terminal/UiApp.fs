@@ -449,7 +449,7 @@ type UiApp
             target.Click <-
                 Some(fun args ->
                     let top =
-                        match (inputView ()).Scrolls.TryGetValue key with
+                        match (inputView ()).Scrolls.TryGetValue(spec.StateKey key) with
                         | true, value -> value
                         | _ -> 0
 

@@ -318,6 +318,10 @@ let tests =
 
                         for raw in
                             [ "{}"
+                              "[]"
+                              """{"question":"Q","question":"Other"}"""
+                              """{"question":"Q","options":null}"""
+                              """{"question":"Q","options":[null]}"""
                               """{"question":7}"""
                               """{"question":"Q","options":true}"""
                               """{"question":"Q","options":["same","same"]}"""

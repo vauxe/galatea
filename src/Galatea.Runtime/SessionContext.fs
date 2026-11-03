@@ -1,6 +1,5 @@
 namespace Galatea.Runtime
 
-open System.Collections.Generic
 open Galatea.Core
 open StoreRecords
 
@@ -30,18 +29,25 @@ module internal SessionContext =
                         reader.GetInt32 2
                     ))
 
-    let private readInput transaction session id =
-        query
-            transaction
-            "SELECT payload FROM entries WHERE id = @id AND session_id = @session;"
-            [ "@id", box (EntryId.toText id); "@session", box (SessionId.toText session) ]
-            (fun reader ->
-                if reader.IsDBNull 0 then
-                    Dispatch.reject "Current context references unavailable input."
+    let readInputs transaction session ids =
+        let inputs =
+            query
+                transaction
+                "SELECT payload FROM entries WHERE session_id = @session AND id IN (SELECT value FROM json_each(@ids));"
+                [ "@ids", box (ids |> List.map EntryId.toText |> Serialization.encode |> Utf8.decode)
+                  "@session", box (SessionId.toText session) ]
+                (fun reader ->
+                    if reader.IsDBNull 0 then
+                        Dispatch.reject "Current context references unavailable input."
 
-                Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
-        |> List.tryHead
-        |> Option.defaultWith (fun () -> Dispatch.reject "Current context input is missing.")
+                    let input = Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0)
+                    input.id, input)
+            |> Map.ofList
+
+        ids
+        |> List.map (fun id ->
+            inputs.TryFind id
+            |> Option.defaultWith (fun () -> Dispatch.reject "Current context input is missing."))
 
     let private response (observation: CallObservation) =
         match observation.outcome with
@@ -61,20 +67,39 @@ module internal SessionContext =
                 reader.GetInt64 2 <> 0L)
 
     let read transaction session =
-        let observations = Dictionary<CallId, CallObservation>()
+        let retained = references transaction session
+        let native = envelopeRows transaction session
+
+        let inputs =
+            retained
+            |> List.choose (function
+                | Input id -> Some id
+                | _ -> None)
+            |> readInputs transaction session
+            |> List.map (fun input -> input.id, input)
+            |> Map.ofList
+
+        let observations =
+            query
+                transaction
+                "SELECT payload FROM observations WHERE id IN (SELECT observation_id FROM session_context WHERE session_id = @session UNION SELECT observation_id FROM context_envelopes WHERE session_id = @session);"
+                [ "@session", box (SessionId.toText session) ]
+                (fun reader ->
+                    if reader.IsDBNull 0 then
+                        Dispatch.reject "Current context response is unavailable."
+
+                    let value = Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 0)
+                    value.id, value)
+            |> Map.ofList
 
         let observation id =
-            match observations.TryGetValue id with
-            | true, value -> value
-            | _ ->
-                let value = observationIn transaction id
-                observations.Add(id, value)
-                value
+            observations.TryFind id
+            |> Option.defaultWith (fun () -> Dispatch.reject "Current context response is missing.")
 
         let history =
-            references transaction session
+            retained
             |> List.map (function
-                | Input id -> readInput transaction session id |> Transcript.input
+                | Input id -> Transcript.input inputs[id]
                 | Response(id, index) ->
                     match (observation id |> response).items |> List.tryItem index with
                     | Some(ModelItem.Text body) -> TranscriptItem.AssistantText body
@@ -82,7 +107,7 @@ module internal SessionContext =
                     | _ -> Dispatch.reject "Current context response item is unavailable.")
 
         let envelopes =
-            envelopeRows transaction session
+            native
             |> List.map (fun (id, start, removed) ->
                 let original =
                     (observation id |> response).envelope
@@ -96,7 +121,7 @@ module internal SessionContext =
 
     let private orderedInputs transaction session ids =
         ids
-        |> List.map (readInput transaction session)
+        |> readInputs transaction session
         |> List.sortBy (fun input ->
             let rank =
                 match input.kind with

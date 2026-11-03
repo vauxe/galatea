@@ -381,6 +381,9 @@ Capability kinds and activation states decode into explicit client values.
 Their wire values remain strings. Unknown response values remain available for display.
 Pagination binds scope, filters, and a fixed history boundary.
 Later commits require a new search.
+History search examines at most 128 retained records per request.
+A page can contain no matches and still provide a continuation cursor.
+Continue until the cursor is absent to exhaust the captured history range.
 A late read cannot replace a newer observation in the same display item.
 
 Content reads verify authorization, digest, byte range, and size limits.

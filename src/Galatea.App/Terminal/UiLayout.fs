@@ -284,6 +284,8 @@ type UiViewState =
           EditorSeen = Map.empty }
 
     member this.ListIndex(key: string, spec: ListSpec) =
+        let key = spec.StateKey key
+
         let current =
             match this.Lists.TryGetValue key with
             | true, struct (owner, current) when owner = spec.Selected -> current
@@ -292,6 +294,7 @@ type UiViewState =
         max 0 (min (spec.Items.Length - 1) current)
 
     member this.MoveList(key: string, spec: ListSpec, index: int) =
+        let key = spec.StateKey key
         let index = max 0 (min (spec.Items.Length - 1) index)
 
         { this with
@@ -862,12 +865,13 @@ module internal UiPrepare =
         let state =
             match element.Node with
             | ListBox spec ->
+                let key = spec.StateKey element.Key
                 let count = spec.Items.Length
                 let current = state.ListIndex(element.Key, spec)
                 let height = max 1 arranged.Bounds.Height
 
                 let mutable top =
-                    match state.Scrolls.TryGetValue element.Key with
+                    match state.Scrolls.TryGetValue key with
                     | true, value -> value
                     | _ -> 0
 
@@ -880,8 +884,8 @@ module internal UiPrepare =
                 top <- max 0 (min (max 0 (count - height)) top)
 
                 { state with
-                    Lists = state.Lists.Add(element.Key, struct (spec.Selected, current))
-                    Scrolls = state.Scrolls.Add(element.Key, top) }
+                    Lists = state.Lists.Add(key, struct (spec.Selected, current))
+                    Scrolls = state.Scrolls.Add(key, top) }
 
             | Edit spec ->
                 let editor = spec.Editor
@@ -1104,7 +1108,11 @@ module internal UiDraw =
             let count = spec.Items.Length
             let current = state.ListIndex(element.Key, spec)
             let height = max 1 painter.Height
-            let top = state.Scrolls |> Map.tryFind element.Key |> Option.defaultValue 0
+
+            let top =
+                state.Scrolls
+                |> Map.tryFind (spec.StateKey element.Key)
+                |> Option.defaultValue 0
 
             for y = 0 to height - 1 do
                 let index = top + y

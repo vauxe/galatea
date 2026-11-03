@@ -60,7 +60,8 @@ let private withItemMenu source selected contextText code check =
             session = Some "session" }
 
     let panel =
-        { owner = "draft"
+        { viewIdentity = 0L
+          owner = "draft"
           tree = DirectoryTree.empty
           searchSource = None
           name = PanelKind.Item

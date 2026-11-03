@@ -204,6 +204,10 @@ A dismissed page cannot receive data or be restored through its old identity.
 Reopening allocates a new identity; refreshing the visible page keeps its identity.
 
 Each browser page owns its results, continuation cursors, and directory tree.
+List view identities belong to their pages, independently of terminal focus keys.
+Terminal view state retains each list's selection position and scroll offset under that identity.
+Reopening a saved browser preserves its view identity; covered pages keep separate identities.
+Discarding a page also discards its list view state, unless a saved browser retains it.
 Rendering and continuation validation read that same page, including while another page covers it.
 Closing the last page of a browser kind can retain its snapshot for that conversation.
 Reopening transfers the snapshot to a new page and removes the saved copy.

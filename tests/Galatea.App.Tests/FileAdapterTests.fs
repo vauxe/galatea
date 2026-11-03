@@ -90,7 +90,31 @@ let tests =
         "file adapters"
         [ testList
               "integration"
-              [ testCase "open continuation preserves path entry and digest sources across ranges"
+              [ testCase "invalid file arguments are refused before filesystem effects"
+                <| fun () ->
+                    temporary (fun work _ _ _ invoke ->
+                        let path = Path.Combine(work, "existing.txt")
+                        File.WriteAllText(path, "original")
+
+                        for name, arguments in
+                            [ "open", """{"path":"existing.txt","extra":true}"""
+                              "search", """{"path":".","query":"original"}"""
+                              "search", """{"path":".","mode":"text","query":"original","extra":true}"""
+                              "apply_patch", """{}"""
+                              "apply_patch",
+                              """{"changes":[{"kind":"create","path":"new.txt","content":"new"}],"extra":true}""" ] do
+                            use document = JsonDocument.Parse arguments
+
+                            match
+                                invoke name (box document.RootElement)
+                                |> fun pending -> pending.GetAwaiter().GetResult()
+                            with
+                            | CallOutcome.Refused _ -> ()
+                            | other -> failtestf "Invalid %s arguments were accepted: %A" name other
+
+                        Expect.equal (File.ReadAllText path) "original" "existing file survives"
+                        Expect.isFalse (File.Exists(Path.Combine(work, "new.txt"))) "invalid patch creates no file")
+                testCase "open continuation preserves path entry and digest sources across ranges"
                 <| fun () ->
                     temporary (fun work store _ context invoke ->
                         let path = Path.Combine(work, "source.txt")

@@ -294,6 +294,7 @@ There is no dedicated `recall` model tool or automatic search of old conversatio
 
 History pages retain a fixed snapshot and continuation cursor.
 Later commits require a new query.
+Search uses [bounded scan pages](client.md#history-and-workspace), including pages without matching records.
 Malformed or mismatched cursors reject the request without becoming storage failures.
 Exact reads retain source identity, byte ranges, completeness, and availability.
 

@@ -48,7 +48,9 @@ module RetentionStore =
                                 if retained <= maximumBytes then
                                     []
                                 else
-                                    query transaction """
+                                    query
+                                        transaction
+                                        """
                                         WITH RECURSIVE
                                         boundaries AS (
                                             SELECT s.id AS session_id, s.ended,
@@ -62,7 +64,7 @@ module RetentionStore =
                                             UNION
                                             SELECT c.id FROM calls c JOIN sessions s ON s.id = c.session_id JOIN observations a ON a.id = c.id
                                             WHERE s.ended = 0 AND c.position > COALESCE(json_extract(s.controls, '$.cancelPosition'), 0)
-                                            AND json_extract(c.metadata, '$.name') = 'ask_user' AND json_extract(c.metadata, '$.answer_entry') IS NULL
+                                            AND json_extract(c.metadata, '$.name') = @questionTool AND json_extract(c.metadata, '$.answer_entry') IS NULL
                                             AND json_extract(a.metadata, '$.outcome') = 'returned'
                                             UNION
                                             SELECT a.id FROM observations a JOIN session_context x ON x.observation_id = a.id
@@ -104,8 +106,9 @@ module RetentionStore =
                                             WHERE a.payload IS NOT NULL AND a.position <= b.cut AND a.completed = 1
                                             AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id = c.id)
                                         ) SELECT kind, id, size FROM candidates ORDER BY position LIMIT @limit;
-                                        """ [ "@limit", box maximumRecords ] (fun reader ->
-                                        reader.GetString 0, reader.GetString 1, reader.GetInt64 2)
+                                        """
+                                        [ "@limit", box maximumRecords; "@questionTool", box UserQuestions.toolName ]
+                                        (fun reader -> reader.GetString 0, reader.GetString 1, reader.GetInt64 2)
 
                             let mutable removed = 0
 

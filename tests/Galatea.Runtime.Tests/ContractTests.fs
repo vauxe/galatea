@@ -1305,7 +1305,10 @@ let tests =
                             let original = store.Observations() |> ok |> List.exactlyOne
                             Expect.isNone original.completedAt "the failed completion rolls back"
 
-                            Expect.equal (store.CallState original.id |> ok) "running" "the durable claim is retained"
+                            Expect.equal
+                                (store.CallState original.id |> ok)
+                                CallState.Running
+                                "the durable claim is retained"
 
                             Expect.isTrue execution.HasPendingWork "an uncommitted result still needs coordination"
                             Expect.equal (store.Calls() |> ok |> List.length) 1 "rollback admits no result actions"

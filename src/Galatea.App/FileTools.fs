@@ -123,10 +123,6 @@ module internal FileTools =
     let private number name fallback root =
         optional name root |> Option.map _.GetInt64() |> Option.defaultValue fallback
 
-    let private args call =
-        MachineJson.parseObject "tool arguments" (ExactText.value call.arguments)
-        |> Result.defaultWith invalidOp
-
     let create contentLimits (store: Store) (access: FileAuthority) =
         let body text =
             Content.text contentLimits text |> Result.defaultWith invalidOp
@@ -240,6 +236,7 @@ module internal FileTools =
 
         let adapter name description schema execute =
             let declaration = ToolContracts.declaration name description schema
+            let arguments = ToolContracts.objectArguments declaration
 
             { declaration = declaration
               isAvailable = fun session -> name <> "apply_patch" || ToolAdapter.writable session.binding
@@ -252,7 +249,8 @@ module internal FileTools =
                         let mutable effectStarted = false
 
                         try
-                            return execute context (args call) (fun () -> effectStarted <- true) cancellation
+                            let root = arguments call.arguments |> Result.defaultWith invalidOp
+                            return execute context root (fun () -> effectStarted <- true) cancellation
                         with
                         | :? OperationCanceledException -> return raise (OperationCanceledException(cancellation))
                         | :? StoreFailure as failure -> return raise failure
@@ -266,7 +264,6 @@ module internal FileTools =
                 "Read a byte range of an authorized file, retained content digest, or current Session entry_id. For a content sha256 reference, pass its digest with offset 0 and max_bytes 4096. Entry reads without part return bounded part metadata. A digest identifies only the returned range; read the whole file before using its digest in apply_patch. Use next_read to continue the original source; large text includes a preview and a retained content digest."
                 """{"type":"object","properties":{"path":{"type":"string"},"digest":{"type":"string"},"entry_id":{"type":"string"},"part":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":262144}},"additionalProperties":false}"""
                 (fun context root _ _ ->
-                    fields [ "path"; "digest"; "entry_id"; "part"; "offset"; "max_bytes" ] root
                     let offset = number "offset" 0L root
                     let count = number "max_bytes" 16_384L root
 
@@ -443,7 +440,6 @@ module internal FileTools =
                 "Search authorized paths or UTF-8 text. Use next_read for the next page. The cursor tracks scan progress; files can change between pages."
                 """{"type":"object","properties":{"path":{"type":"string"},"mode":{"type":"string","enum":["paths","text"]},"query":{"type":"string"},"continuation":{"type":"string"},"page_size":{"type":"integer","minimum":1,"maximum":128}},"required":["path","mode","query"],"additionalProperties":false}"""
                 (fun context root _ (cancellation: CancellationToken) ->
-                    fields [ "path"; "mode"; "query"; "continuation"; "page_size" ] root
                     let path = required "path" root
                     let authority, path = bound context false path
                     let pageSize = number "page_size" 32L root
@@ -501,7 +497,6 @@ module internal FileTools =
                 "Create, update, or delete UTF-8 files. Update and delete require expected_digest of the entire file. Update replaces one unique old_text with new_text. All paths are validated before writing; multi-file changes may report a partial outcome. Parent directories must exist."
                 """{"type":"object","properties":{"changes":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","properties":{"kind":{"type":"string","enum":["create","update","delete"]},"path":{"type":"string"},"content":{"type":"string"},"expected_digest":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["kind","path"],"additionalProperties":false}}},"required":["changes"],"additionalProperties":false}"""
                 (fun context root beginEffect _ ->
-                    fields [ "changes" ] root
                     let changes = root.GetProperty("changes").EnumerateArray() |> Seq.toList
 
                     if changes.IsEmpty || changes.Length > 32 then

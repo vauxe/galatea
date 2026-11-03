@@ -7,49 +7,12 @@ open Galatea.Runtime
 
 /// Questions are retained tool calls; answers use ordinary, deduplicated user admission.
 module internal QuestionTool =
-    let private parse input =
-        MachineJson.parseObject "ask_user arguments" (ExactText.value input)
-        |> Result.bind (fun root ->
-            try
-                for field in root.EnumerateObject() do
-                    if field.Name <> "question" && field.Name <> "options" then
-                        invalidOp ("Unknown question field: " + field.Name)
-
-                let question = JsonValue.stringField root "question"
-
-                if String.IsNullOrWhiteSpace question || Utf8.byteCount question > 4096 then
-                    invalidOp "question must be nonempty and at most 4096 UTF-8 bytes."
-
-                let options =
-                    JsonValue.field root "options"
-                    |> Option.map (fun value -> JsonValue.items value |> List.map JsonValue.asString)
-                    |> Option.defaultValue []
-
-                if options.Length > 6 || (List.distinct options).Length <> options.Length then
-                    invalidOp "options must contain at most six distinct choices."
-
-                if
-                    options
-                    |> List.exists (fun value -> String.IsNullOrWhiteSpace value || Utf8.byteCount value > 256)
-                then
-                    invalidOp "Each option must be nonempty and at most 256 UTF-8 bytes."
-
-                Ok(question, options)
-            with
-            | JsonValue.InvalidJson reason -> Error reason
-            | :? InvalidOperationException as error -> Error error.Message
-            | :? ArgumentException as error -> Error error.Message)
-
     let create limits (store: Store) =
-        { declaration =
-            ToolContracts.declaration
-                "ask_user"
-                "Ask one decision or clarification the user must supply. Optional choices never exclude free text. The result records a question, not an answer or approval. The client presents choices and a free-text answer field. If no independent work remains, end the turn; with an active Goal use goal_decide waiting. Only an explicit user answer resolves the question."
-                """{"type":"object","properties":{"question":{"type":"string","minLength":1,"description":"At most 4096 UTF-8 bytes."},"options":{"type":"array","maxItems":6,"uniqueItems":true,"items":{"type":"string","minLength":1,"description":"At most 256 UTF-8 bytes."}}},"required":["question"],"additionalProperties":false}"""
+        { declaration = UserQuestions.declaration
           isAvailable = fun _ -> true
           resources =
-            fun _ call ->
-                parse call.arguments
+            fun id call ->
+                UserQuestions.decode id call.arguments
                 |> Result.map (fun _ -> CallResources.execution (Some "user-questions"))
                 |> Result.mapError (ToolContracts.diagnosticText "ask_user" "invalid_arguments")
           execute =
@@ -57,13 +20,13 @@ module internal QuestionTool =
                 task {
                     cancellation.ThrowIfCancellationRequested()
 
-                    match parse call.arguments with
+                    match UserQuestions.decode context.callId call.arguments with
                     | Error reason ->
                         return CallOutcome.Refused(ToolContracts.refusal limits "ask_user" "invalid_arguments" reason)
-                    | Ok(question, options) ->
+                    | Ok question ->
                         if
                             (store.PendingQuestions context.session |> Result.defaultWith invalidOp).Length
-                            >= 32
+                            >= UserQuestions.maximumPending
                         then
                             return
                                 CallOutcome.Refused(
@@ -80,8 +43,8 @@ module internal QuestionTool =
                                 JsonSerializer.Serialize
                                     {| status = "awaiting_answer"
                                        question_id = identity
-                                       question = question
-                                       options = options
+                                       question = question.text
+                                       options = question.options
                                        free_text = true |}
 
                             return

@@ -46,63 +46,6 @@ module ClientNavigation =
                             browserFocus = next.interaction.browserFocus.Add((before.selected, panel.name), focus) } }
         | _ -> next
 
-    let private rememberBrowserScroll (before: ClientSnapshot) (next: ClientSnapshot) =
-        match before.panel with
-        | Some panel when TerminalLayout.isBrowser panel.name ->
-            let source =
-                if
-                    before.selected = next.selected
-                    && next.panel |> Option.exists (fun current -> current.name = panel.name)
-                then
-                    next
-                else
-                    before
-
-            let offset =
-                source.interaction.terminal.View.Scrolls.TryFind(
-                    { panel = panel.name
-                      slot = PanelListSlot.Main }
-                        .terminalKey
-                )
-
-            match offset with
-            | None -> next
-            | Some offset ->
-                let model =
-                    next.panelModels.TryFind before.selected
-                    |> Option.defaultValue TerminalPanelModel.empty
-
-                { next with
-                    panelModels =
-                        next.panelModels.Add(
-                            before.selected,
-                            { model with
-                                browserScrolls = model.browserScrolls.Add(panel.name, offset) }
-                        ) }
-        | _ -> next
-
-    let private restoreBrowserScroll (state: ClientSnapshot) =
-        match state.panel with
-        | Some panel when TerminalLayout.isBrowser panel.name ->
-            let offset =
-                ClientState.panelModel state
-                |> fun model -> model.browserScrolls.TryFind panel.name
-                |> Option.defaultValue 0
-
-            { state with
-                interaction =
-                    { state.interaction with
-                        terminal =
-                            { state.interaction.terminal with
-                                View =
-                                    state.interaction.terminal.View.WithScroll(
-                                        { panel = panel.name
-                                          slot = PanelListSlot.Main }
-                                            .terminalKey,
-                                        offset
-                                    ) } } }
-        | _ -> state
-
     let private requestFocus (focus: ClientFocus) (state: ClientSnapshot) =
         { state with
             interaction =
@@ -224,19 +167,7 @@ module ClientNavigation =
             | ClientEvent.Act(ClientAction.InspectReference _) -> true
             | _ -> false
 
-        let returningFromAttention =
-            match event, before.panel with
-            | ClientEvent.Act ClientAction.ClosePanel, Some panel when panel.name = PanelKind.Sessions ->
-                (ClientState.panelModel before).attentionPrevious.IsSome
-            | _ -> false
-
-        let next =
-            let focused = rememberBrowserFocus before next
-
-            if returningFromAttention then
-                focused
-            else
-                rememberBrowserScroll before focused
+        let next = rememberBrowserFocus before next
 
         let next =
             match event with
@@ -327,16 +258,6 @@ module ClientNavigation =
                     next |> clearOrigin |> requestFocus focus
             else
                 next
-
-        let result =
-            if
-                before.selected <> result.selected
-                || oldPanel <> newPanel
-                || returningFromAttention
-            then
-                restoreBrowserScroll result
-            else
-                result
 
         ClientRequests.retainPages (ClientPanels.retain result)
 

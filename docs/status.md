@@ -56,7 +56,8 @@ See [provider contracts](providers.md) and the [tool interface](tool-interface.m
 - Messages server-tool continuation through `pause_turn` is unsupported and fails explicitly.
   Optional server tools, Responses multiplexing, and `generate=false` prewarming remain unimplemented.
 - `shell`, `delegate`, and `skill` schemas express per-operation fields through shared contract definitions.
-  Other built-in tools still validate arguments beside their declared schemas.
+  File tools derive permitted and required top-level fields from their declarations.
+  Adapters still validate field values and nested objects.
 - Request diagnostics retain dispatch estimates and expose a client protocol query.
   Exact historical provider requests and a dedicated terminal diagnostics view remain unavailable.
 - Structured questions support keyboard choice selection and free-text answers through a dedicated terminal panel and the client protocol.
@@ -76,6 +77,7 @@ The [client architecture](client-architecture.md) and [terminal scope](terminal-
   Framework replacement and language migration have no comparative benchmark; they remain conditional options.
 - Protocol errors contain text and request correlation, without stable machine-readable error codes.
 - History search matches serialized retained record text.
+  Each request scans at most 128 records; a continuation cursor can accompany an empty result page.
   Decoded-value search, external content bodies, and precise UI match locations remain unqualified.
 - Binary or undecoded attachments expose only the latest loaded byte slice; completeness feedback across readers remains unqualified.
 - Ordinary key events carry no reliable paste identity.

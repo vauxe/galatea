@@ -177,7 +177,8 @@ module internal StoreRecords =
                 if reader.IsDBNull 0 then
                     Dispatch.reject "Call detail is unavailable after retention."
 
-                Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
+                Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
+                (CallState.parse (reader.GetString 1) |> Database.require))
         |> List.tryHead
         |> Option.defaultWith (fun () -> Dispatch.reject "Call not found.")
 
@@ -199,7 +200,7 @@ module internal StoreRecords =
     let requireDelegationCall transaction id =
         let call, state = callIn transaction id
 
-        if state <> "running" || callCancelled transaction call then
+        if state <> CallState.Running || callCancelled transaction call then
             Dispatch.reject "This delegation Call can no longer change work."
 
         let current = effectiveSessionIn transaction call.session |> Option.get
@@ -479,8 +480,9 @@ module internal StoreRecords =
 
         query
             transaction
-            "SELECT c.payload FROM calls c JOIN observations a ON a.id = c.id WHERE c.session_id = @session AND c.position > @stopped AND c.state = 'settled' AND json_extract(c.metadata, '$.name') = 'ask_user' AND json_extract(c.metadata, '$.answer_entry') IS NULL AND json_extract(a.metadata, '$.outcome') = 'returned' AND c.payload IS NOT NULL ORDER BY c.position LIMIT @limit;"
-            [ "@limit", box maximum
+            "SELECT c.payload FROM calls c JOIN observations a ON a.id = c.id WHERE c.session_id = @session AND c.position > @stopped AND c.state = 'settled' AND json_extract(c.metadata, '$.name') = @questionTool AND json_extract(c.metadata, '$.answer_entry') IS NULL AND json_extract(a.metadata, '$.outcome') = 'returned' AND c.payload IS NOT NULL ORDER BY c.position LIMIT @limit;"
+            [ "@questionTool", box UserQuestions.toolName
+              "@limit", box maximum
               "@session", box (SessionId.toText session)
               "@stopped",
               box (
@@ -493,25 +495,11 @@ module internal StoreRecords =
                 let call = Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)
 
                 match call.target with
-                | CallTarget.Tool(tool, _) ->
-                    use document = System.Text.Json.JsonDocument.Parse(ExactText.value tool.arguments)
-                    let question = document.RootElement.GetProperty("question").GetString() |> nonNull
-
-                    let options =
-                        match document.RootElement.TryGetProperty "options" with
-                        | true, value ->
-                            value.EnumerateArray()
-                            |> Seq.map (fun item -> item.GetString() |> nonNull)
-                            |> Seq.toList
-                        | _ -> []
-
-                    { id = call.id
-                      text = question
-                      options = options }
+                | CallTarget.Tool(tool, _) -> UserQuestions.decode call.id tool.arguments |> Database.require
                 | _ -> invalidOp "Invalid retained question.")
 
     let pendingQuestionsIn transaction session =
-        pendingQuestionDataIn transaction session 32
+        pendingQuestionDataIn transaction session UserQuestions.maximumPending
         |> List.map (fun question ->
             let preview = ContentPreview.text 256L question.text
 
@@ -659,9 +647,9 @@ module internal StoreRecords =
             let _, state = callIn transaction call.id
 
             match state with
-            | "running" -> ToolReadiness.Running
-            | "settled" -> ToolReadiness.Settled
-            | "admitted" ->
+            | CallState.Running -> ToolReadiness.Running
+            | CallState.Settled -> ToolReadiness.Settled
+            | CallState.Admitted ->
                 let controls = dispatchControlsIn transaction call.session
 
                 if
@@ -853,7 +841,7 @@ module internal StoreRecords =
 
         let call, current = callIn transaction observation.id
 
-        if current <> "running" then
+        if current <> CallState.Running then
             Dispatch.reject "Call is no longer running."
 
         let completed =
@@ -904,7 +892,7 @@ module internal StoreRecords =
         execute
             transaction
             "UPDATE calls SET state = @state WHERE id = @id;"
-            [ "@state", box state; "@id", box (CallId.toText call.id) ]
+            [ "@state", box (CallState.name state); "@id", box (CallId.toText call.id) ]
         |> ignore
 
         recordObservationEvidence transaction completed
@@ -1007,10 +995,12 @@ module internal StoreRecords =
                 transaction
                 "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled <> 0 AND state IN ('admitted', 'blocked');"
                 [ "@session", box (SessionId.toText sessionId) ]
-                (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
+                (fun reader ->
+                    Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
+                    (CallState.parse (reader.GetString 1) |> Database.require))
 
         for call, state in unstarted do
-            if state = "admitted" then
+            if state = CallState.Admitted then
                 let observation =
                     { id = call.id
                       position = nextPosition transaction
@@ -1040,7 +1030,7 @@ module internal StoreRecords =
 
                 recordObservationEvidence transaction observation
 
-            if state <> "blocked" || call.target = CallTarget.Model then
+            if state <> CallState.Blocked || call.target = CallTarget.Model then
                 execute
                     transaction
                     "UPDATE calls SET state = 'settled' WHERE id = @id;"
@@ -1052,13 +1042,15 @@ module internal StoreRecords =
                 transaction
                 "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled <> 0 AND kind = 'tool' AND initial_result = 0;"
                 [ "@session", box (SessionId.toText sessionId) ]
-                (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
+                (fun reader ->
+                    Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
+                    (CallState.parse (reader.GetString 1) |> Database.require))
 
         for call, state in unpaired do
             match call.target with
             | CallTarget.Tool(_, Some providerCallId) ->
                 let kind, detail =
-                    if state = "settled" then
+                    if state = CallState.Settled then
                         InputKind.ToolResult providerCallId, "Cancelled before dispatch."
                     else
                         InputKind.ToolResult providerCallId,

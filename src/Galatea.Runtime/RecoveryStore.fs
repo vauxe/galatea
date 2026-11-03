@@ -90,8 +90,8 @@ module RecoveryStore =
 
                     let recordedState =
                         match call.target with
-                        | CallTarget.Tool _ when state = "running" -> "blocked"
-                        | _ -> "settled"
+                        | CallTarget.Tool _ when state = "running" -> CallState.Blocked
+                        | _ -> CallState.Settled
 
                     if state = "running" then
                         let observation =

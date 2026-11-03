@@ -455,7 +455,11 @@ let tests =
                                 before
                                 "original transcript and native envelopes survive"
 
-                            Expect.equal (store.CallState call.id |> ok) "settled" "failed summary cannot retry itself"
+                            Expect.equal
+                                (store.CallState call.id |> ok)
+                                CallState.Settled
+                                "failed summary cannot retry itself"
+
                             Expect.isTrue (store.Controls session |> ok).paused "failure requires explicit resume"
 
                             Expect.isFalse
@@ -674,7 +678,11 @@ let tests =
                             "old context remains selected"
 
                         Expect.isTrue (reopened.Controls session |> ok).paused "restart suspension is explicit"
-                        Expect.equal (reopened.CallState call.id |> ok) "settled" "interrupted request cannot replay"
+
+                        Expect.equal
+                            (reopened.CallState call.id |> ok)
+                            CallState.Settled
+                            "interrupted request cannot replay"
 
                         reopened.ApplyControl(limits, session, "resume", source, SessionControl.Resume, now ())
                         |> ok

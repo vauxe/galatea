@@ -1576,7 +1576,7 @@ let tests =
 
                                 Expect.equal
                                     (store.CallState model.id |> ok)
-                                    "settled"
+                                    CallState.Settled
                                     "failed request is retained without replay"
 
                                 Expect.isTrue (store.Controls child |> ok).paused "child is suspended"
@@ -1618,7 +1618,7 @@ let tests =
 
                             Expect.equal
                                 (store.CallState model.id |> ok)
-                                "settled"
+                                CallState.Settled
                                 "failed requests are saved without replay"
 
                             Expect.isFalse

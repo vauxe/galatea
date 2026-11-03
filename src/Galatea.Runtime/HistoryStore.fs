@@ -282,7 +282,10 @@ module HistoryStore =
                     ORDER BY position DESC LIMIT @limit;
                     """
 
-                let readPage before =
+                // Bound examined records, including searches with no matches.
+                let scanLimit = if queryText.IsSome then 128 else pageSize + 1
+
+                let scanned =
                     query
                         transaction
                         sql
@@ -291,56 +294,38 @@ module HistoryStore =
                           "@snapshot", box snapshot
                           "@after", box (defaultArg after 0L)
                           "@id", Database.optionalText identity
-                          "@limit", box (if queryText.IsSome then 128 else pageSize + 1) ]
-                        (readRecord transaction)
+                          "@limit", box scanLimit ]
+                        (fun reader ->
+                            let matches =
+                                match queryText with
+                                | None -> true
+                                | Some text ->
+                                    not (reader.IsDBNull 4)
+                                    && (Utf8.decode (reader.GetFieldValue<byte[]> 4))
+                                        .Contains(text, StringComparison.Ordinal)
 
-                let entries =
-                    match queryText with
-                    | None -> readPage before
-                    | Some text ->
-                        let found = ResizeArray<ConversationRecord>()
-                        let mutable before = before
-                        let mutable more = true
+                            reader.GetInt64 2,
+                            if matches then
+                                Some(readRecord transaction reader)
+                            else
+                                None)
 
-                        while more && found.Count <= pageSize do
-                            let batch = readPage before
-
-                            for entry in batch do
-                                let bytes =
-                                    match entry.payload with
-                                    | ConversationPayload.Input value -> Some(Serialization.encode value)
-                                    | ConversationPayload.Control value -> Some(Serialization.encode value)
-                                    | ConversationPayload.Call(value, _) -> Some(Serialization.encode value)
-                                    | ConversationPayload.CallObservation value -> Some(Serialization.encode value)
-                                    | ConversationPayload.Unavailable -> None
-
-                                if
-                                    bytes
-                                    |> Option.exists (fun bytes ->
-                                        (Utf8.decode bytes).Contains(text, StringComparison.Ordinal))
-                                then
-                                    found.Add entry
-
-                            more <- batch.Length = 128
-                            batch |> List.tryLast |> Option.iter (fun entry -> before <- entry.position)
-
-                        List.ofSeq found
-
+                let entries = scanned |> List.choose snd
                 let page = entries |> List.truncate pageSize
 
                 let continuation =
-                    if entries.Length > pageSize then
-                        page
-                        |> List.last
-                        |> fun last ->
-                            { filter = filter
-                              snapshot = snapshot
-                              before = last.position }
-                            |> Serialization.encode
-                            |> Convert.ToBase64String
-                            |> Some
-                    else
-                        None
+                    (if entries.Length > pageSize then
+                         Some((List.last page).position)
+                     elif queryText.IsSome && scanned.Length = scanLimit then
+                         scanned |> List.tryLast |> Option.map fst
+                     else
+                         None)
+                    |> Option.map (fun before ->
+                        { filter = filter
+                          snapshot = snapshot
+                          before = before }
+                        |> Serialization.encode
+                        |> Convert.ToBase64String)
 
                 ConversationPage(
                     { filter = filter
@@ -523,7 +508,9 @@ module HistoryStore =
                     transaction
                     "SELECT payload, state FROM calls WHERE payload IS NOT NULL ORDER BY position;"
                     []
-                    (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1))
+                    (fun reader ->
+                        Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
+                        (CallState.parse (reader.GetString 1) |> Database.require)))
 
         member this.ActiveCalls(?session: SessionId) =
             this.Transact(fun transaction ->
@@ -535,7 +522,9 @@ module HistoryStore =
                     (session
                      |> Option.map (fun id -> [ "@session", box (SessionId.toText id) ])
                      |> Option.defaultValue [])
-                    (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1))
+                    (fun reader ->
+                        Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
+                        (CallState.parse (reader.GetString 1) |> Database.require)))
 
         member this.CallState(id) =
             this.Transact(fun transaction -> callIn transaction id |> snd)
