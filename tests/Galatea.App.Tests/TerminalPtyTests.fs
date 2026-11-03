@@ -52,6 +52,34 @@ type private PtyScreen() =
     interface IDisposable with
         member _.Dispose() = ()
 
+// PTY reads can expose a partial frame; clicks need coordinates from a stable visible layout.
+let private clickStableText (screen: PtyScreen) pump write button (label: string) =
+    let deadline = DateTime.UtcNow.AddSeconds 8.
+    let mutable location = None
+    let mutable stableSince = DateTime.UtcNow
+    let mutable ready = false
+
+    while not ready do
+        if DateTime.UtcNow >= deadline then
+            failtestf "Unstable click target %s. Screen:\n%s" label (String.Join("\n", screen.Rows))
+
+        pump ()
+        let rows = screen.Rows
+
+        let next =
+            rows
+            |> Array.tryFindIndex (fun line -> line.Contains(label, StringComparison.Ordinal))
+            |> Option.map (fun row -> rows[row].IndexOf(label, StringComparison.Ordinal) + 1, row + 1)
+
+        if next.IsNone || next <> location then
+            stableSince <- DateTime.UtcNow
+
+        location <- next
+        ready <- next.IsSome && DateTime.UtcNow - stableSince >= TimeSpan.FromMilliseconds 100.
+
+    let column, line = location.Value
+    write (sprintf "\u001b[<%d;%d;%dM\u001b[<%d;%d;%dm" button column line button column line)
+
 [<Struct; StructLayout(LayoutKind.Sequential)>]
 type private WindowSize =
     val mutable rows: uint16
@@ -435,18 +463,6 @@ let private run () =
         let write (text: string) =
             writeBytes (Encoding.UTF8.GetBytes text)
 
-        let clickTextButton (label: string) =
-            let rows = screen.Rows
-
-            let row =
-                rows
-                |> Array.tryFindIndex (fun line -> line.Contains(label, StringComparison.Ordinal))
-                |> Option.defaultWith (fun () -> failtestf "Missing %s. Screen:\n%s" label (String.Join("\n", rows)))
-
-            let column = rows[row].IndexOf(label, StringComparison.Ordinal) + 1
-            let line = row + 1
-            write (sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" column line column line)
-
         let mutable cursorSearch = 0
         let mutable backgroundSearch = 0
 
@@ -496,6 +512,9 @@ let private run () =
                     failtestf "timeout: %s. Screen:\n%s" description (String.Join("\n", screen.Rows))
 
                 pump false
+
+        let clickTextButton label =
+            clickStableText screen (fun () -> pump false) write 0 label
 
         let nextRequest () =
             until (fun () -> not requests.IsEmpty || not readerErrors.IsEmpty) "request"
@@ -658,6 +677,7 @@ let private run () =
         clickTextButton "Details"
         until (fun () -> screen.Contains "Hide notice") "notice details"
         clickTextButton "Hide notice"
+        until (fun () -> not (screen.Rows[22].Contains "Demo echo")) "notice hidden"
         clickTextButton "Back"
         until (fun () -> screen.Rows[22].Contains "Interrupt") "active execution controls"
         Expect.stringContains screen.Rows[22] "Interrupt" "active execution has contextual controls"
@@ -1101,27 +1121,8 @@ let private runKeyboardWorkflow () =
 
                 pump false
 
-        let clickTextButton button (label: string) =
-            let mutable location = None
-
-            // A PTY read can expose part of a frame before an anchored menu reaches its final position.
-            untilStable
-                (fun () ->
-                    let rows = screen.Rows
-
-                    let next =
-                        rows
-                        |> Array.tryFindIndex (fun line -> line.Contains(label, StringComparison.Ordinal))
-                        |> Option.map (fun row -> rows[row].IndexOf(label, StringComparison.Ordinal) + 1, row + 1)
-
-                    let stable = next.IsSome && next = location
-                    location <- next
-                    stable)
-                (TimeSpan.FromMilliseconds 100.)
-                ("stable click target " + label)
-
-            let column, line = location.Value
-            write (sprintf "\u001b[<%d;%d;%dM\u001b[<%d;%d;%dm" button column line button column line)
+        let clickTextButton button label =
+            clickStableText screen (fun () -> pump false) write button label
 
         let settle () =
             let deadline = DateTime.UtcNow.AddMilliseconds 250.
