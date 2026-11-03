@@ -59,13 +59,14 @@ module internal ChildMessages =
             scalar
                 transaction
                 """
-                SELECT EXISTS(SELECT 1 FROM calls WHERE session_id = @session AND cancelled = 0 AND state IN ('admitted', 'running'))
+                SELECT EXISTS(SELECT 1 FROM calls WHERE session_id = @session AND cancelled = @active AND state IN ('admitted', 'running'))
                     OR EXISTS(SELECT 1 FROM goals WHERE session_id = @session AND state IN ('active', 'waiting'))
                     OR EXISTS(SELECT 1 FROM entries WHERE session_id = @session AND id <> @input
                               AND consumed_by IS NULL AND retired = 0 AND useful = 1)
                     OR EXISTS(SELECT 1 FROM sessions WHERE id = @session AND execution_call IS NOT NULL AND report_input IS NULL);
                 """
                 [ "@session", box (SessionId.toText input.session)
+                  "@active", box CallCancellation.Active
                   "@input", box (EntryId.toText input.id) ]
             |> unbox<int64>
             <> 0L

@@ -11,6 +11,17 @@ type internal ToolReadiness =
     | Blocked of string
     | Settled
 
+/// Persisted cancellation codes. Interruption fences an invocation but preserves its child task's authority.
+module internal CallCancellation =
+    [<Literal>]
+    let Active = 0L
+
+    [<Literal>]
+    let AuthorityRevoked = 1L
+
+    [<Literal>]
+    let Interrupted = 2L
+
 module internal Database =
     let command (connection: SqliteConnection) (transaction: SqliteTransaction | null) sql parameters =
         let command = connection.CreateCommand()
@@ -153,7 +164,7 @@ module internal StoreRecords =
                     transaction
                     "SELECT c.position, c.cancelled FROM calls c JOIN sessions s ON s.execution_call = c.id WHERE s.id = @id;"
                     [ "@id", box (SessionId.toText id) ]
-                    (fun reader -> reader.GetInt64 0, reader.GetInt64 1 = 1L)
+                    (fun reader -> reader.GetInt64 0, reader.GetInt64 1 = CallCancellation.AuthorityRevoked)
                 |> List.exactlyOne
 
             { own with
@@ -182,20 +193,22 @@ module internal StoreRecords =
         |> List.tryHead
         |> Option.defaultWith (fun () -> Dispatch.reject "Call not found.")
 
-    // 1 revokes authority. 2 fences an interrupted invocation without cancelling its saved child task.
-    let callAuthorityCancelled transaction (call: Call) =
+    let private outsideCancellationBoundary transaction (call: Call) =
         let controls = dispatchControlsIn transaction call.session
+        controls.ended || call.position < controls.cancelPosition
 
-        controls.ended
-        || call.position < controls.cancelPosition
-        || (scalar transaction "SELECT cancelled FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
-            |> unbox<int64> = 1L)
+    let private cancellationIn transaction (call: Call) =
+        scalar transaction "SELECT cancelled FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
+        |> unbox<int64>
 
-    let callCancelled transaction (call: Call) =
+    let callAuthorityCancelled transaction call =
+        outsideCancellationBoundary transaction call
+        || cancellationIn transaction call = CallCancellation.AuthorityRevoked
+
+    let callCancelled transaction call =
         transaction.stopping
-        || callAuthorityCancelled transaction call
-        || (scalar transaction "SELECT cancelled FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
-            |> unbox<int64> = 2L)
+        || outsideCancellationBoundary transaction call
+        || cancellationIn transaction call <> CallCancellation.Active
 
     let requireDelegationCall transaction id =
         let call, state = callIn transaction id
@@ -986,15 +999,17 @@ module internal StoreRecords =
     let settleCancelledCalls transaction contentLimits sessionId now =
         execute
             transaction
-            "UPDATE entries SET useful = 0, retired = CASE WHEN kind IN ('result', 'presentation') THEN retired ELSE 1 END WHERE session_id = @session AND consumed_by IS NULL AND json_extract(metadata, '$.parent') IN (SELECT id FROM calls WHERE cancelled = 1);"
-            [ "@session", box (SessionId.toText sessionId) ]
+            "UPDATE entries SET useful = 0, retired = CASE WHEN kind IN ('result', 'presentation') THEN retired ELSE 1 END WHERE session_id = @session AND consumed_by IS NULL AND json_extract(metadata, '$.parent') IN (SELECT id FROM calls WHERE cancelled = @revoked);"
+            [ "@session", box (SessionId.toText sessionId)
+              "@revoked", box CallCancellation.AuthorityRevoked ]
         |> ignore
 
         let unstarted =
             query
                 transaction
-                "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled <> 0 AND state IN ('admitted', 'blocked');"
-                [ "@session", box (SessionId.toText sessionId) ]
+                "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled <> @active AND state IN ('admitted', 'blocked');"
+                [ "@session", box (SessionId.toText sessionId)
+                  "@active", box CallCancellation.Active ]
                 (fun reader ->
                     Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
                     (CallState.parse (reader.GetString 1) |> Database.require))
@@ -1040,8 +1055,9 @@ module internal StoreRecords =
         let unpaired =
             query
                 transaction
-                "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled <> 0 AND kind = 'tool' AND initial_result = 0;"
-                [ "@session", box (SessionId.toText sessionId) ]
+                "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled <> @active AND kind = 'tool' AND initial_result = 0;"
+                [ "@session", box (SessionId.toText sessionId)
+                  "@active", box CallCancellation.Active ]
                 (fun reader ->
                     Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
                     (CallState.parse (reader.GetString 1) |> Database.require))
@@ -1075,8 +1091,9 @@ module internal StoreRecords =
     let cancelCalls transaction contentLimits sessionId now (revision: int64 option) =
         execute
             transaction
-            "UPDATE calls SET cancelled = 1 WHERE session_id = @session AND (@revision IS NULL OR goal_revision = @revision);"
+            "UPDATE calls SET cancelled = @revoked WHERE session_id = @session AND (@revision IS NULL OR goal_revision = @revision);"
             [ "@session", box (SessionId.toText sessionId)
+              "@revoked", box CallCancellation.AuthorityRevoked
               "@revision", revision |> Option.map box |> Option.defaultValue (box DBNull.Value) ]
         |> ignore
 
