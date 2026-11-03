@@ -451,8 +451,65 @@ type DirectoryAction =
     | Clear
     | SetRoot of string
 
+[<RequireQualifiedAccess>]
+type PanelField =
+    | QuestionAnswer of question: string
+    | Default of SettingField
+    | Session of SettingField
+    | Model
+    | ReasoningEffort
+    | GoalObjective
+    | CapabilityQuery
+    | SessionTitle
+    | TokenBudget
+    | ByteOffset of path: string
+    | Query
+    | SessionQuery
+    | DirectoryFilter
+    | Path
+    | ReferenceQuery
+    | Line
+
+/// Interaction values belong to a navigation page, including when another page covers it.
+type PanelViewState =
+    { fields: Map<PanelField, TextEditor>
+      listSelections: Map<PanelListKey, string>
+      expandedSessions: Set<string>
+      focusedSessionId: string option
+      attentionOnly: bool
+      stateFilter: SessionRunState option
+      fileSearch: string
+      fileSearchDirectory: string
+      showIgnored: bool
+      workspaceOptions: bool
+      staged: bool }
+
+    static member Empty =
+        { fields = Map.empty
+          listSelections = Map.empty
+          expandedSessions = Set.empty
+          focusedSessionId = None
+          attentionOnly = false
+          stateFilter = None
+          fileSearch = ""
+          fileSearchDirectory = "."
+          showIgnored = false
+          workspaceOptions = false
+          staged = false }
+
+    member this.editor field fallback =
+        this.fields.TryFind field |> Option.defaultWith (fun () -> TextEditor fallback)
+
+    member this.text field fallback = (this.editor field fallback).Text
+    member this.queryText = this.text PanelField.Query ""
+    member this.sessionQuery = this.text PanelField.SessionQuery ""
+    member this.directoryFilter = this.text PanelField.DirectoryFilter ""
+    member this.path = this.text PanelField.Path "."
+
 type ClientPanel =
-    { viewIdentity: int64
+    { saveOnClose: bool
+      view: PanelViewState
+      viewIdentity: int64
       owner: string
       name: PanelKind
       request: string option
@@ -488,7 +545,9 @@ type ClientPanel =
 
 module ClientPanel =
     let create owner name data =
-        { viewIdentity = 0L
+        { saveOnClose = true
+          view = PanelViewState.Empty
+          viewIdentity = 0L
           owner = owner
           name = name
           request = None
@@ -606,25 +665,6 @@ module internal SettingFields =
             |> Option.defaultValue ""
         | _ -> field name (settings |> Option.map _.saved)
 
-[<RequireQualifiedAccess>]
-type PanelField =
-    | QuestionAnswer of question: string
-    | Default of SettingField
-    | Session of SettingField
-    | Model
-    | ReasoningEffort
-    | GoalObjective
-    | CapabilityQuery
-    | SessionTitle
-    | TokenBudget
-    | ByteOffset of path: string
-    | Query
-    | SessionQuery
-    | DirectoryFilter
-    | Path
-    | ReferenceQuery
-    | Line
-
 /// Saved-default edits retain the version the user reviewed, independent of later replies.
 type ConfigurationDraft =
     { version: string
@@ -695,24 +735,13 @@ module ConfigurationDraft =
 type TerminalPanelModel =
     { defaultsDraft: ConfigurationDraft option
       fields: Map<PanelField, TextEditor>
-      listSelections: Map<PanelListKey, string>
       savedBrowsers: Map<PanelKind, ClientPanel>
-      expandedSessions: Set<string>
       workspaceOwner: (string * string) option
-      focusedSessionId: string option
       contextText: string
       contextId: string
       contextSelected: bool
       contextCode: string option
       selectedPartIndex: int option
-      attentionOnly: bool
-      attentionPrevious: (string * string * SessionRunState option * bool * string option * string option) option
-      stateFilter: SessionRunState option
-      fileSearch: string
-      fileSearchDirectory: string
-      showIgnored: bool
-      workspaceOptions: bool
-      staged: bool
       selectedSessionField: SettingField option
       selectedCall: string
       settingsScope: SettingsScope
@@ -732,10 +761,6 @@ type TerminalPanelModel =
             |> Map.ofSeq)
         |> Option.defaultValue Map.empty
 
-    member this.queryText = this.text PanelField.Query ""
-    member this.sessionQuery = this.text PanelField.SessionQuery ""
-    member this.directoryFilter = this.text PanelField.DirectoryFilter ""
-    member this.path = this.text PanelField.Path "."
     member this.referenceQuery = this.text PanelField.ReferenceQuery ""
     member this.lineValue = this.text PanelField.Line ""
 
@@ -764,28 +789,85 @@ type TerminalPanelAction =
     | ToggleExpandedSession of string
     | SetFileSearch of query: string * directory: string
 
+module TerminalPanelAction =
+    let pageField =
+        function
+        | PanelField.Query
+        | PanelField.SessionQuery
+        | PanelField.DirectoryFilter
+        | PanelField.Path -> true
+        | _ -> false
+
+    let isPage =
+        function
+        | TerminalPanelAction.SetField(field, _)
+        | TerminalPanelAction.SetFieldText(field, _) -> pageField field
+        | TerminalPanelAction.SelectList _
+        | TerminalPanelAction.SetAttentionOnly _
+        | TerminalPanelAction.SetStateFilter _
+        | TerminalPanelAction.SetStaged _
+        | TerminalPanelAction.SetWorkspaceOptions _
+        | TerminalPanelAction.SetShowIgnored _
+        | TerminalPanelAction.SetFocusedSession _
+        | TerminalPanelAction.ToggleExpandedSession _
+        | TerminalPanelAction.SetFileSearch _ -> true
+        | _ -> false
+
+module PanelViewState =
+    let setText field value (model: PanelViewState) =
+        let editor = model.editor field value
+
+        { model with
+            fields = model.fields.Add(field, if editor.Text = value then editor else editor.Replace value) }
+
+    let update action (model: PanelViewState) =
+        match action with
+        | TerminalPanelAction.SetFieldText(field, value) when TerminalPanelAction.pageField field ->
+            setText field value model
+        | TerminalPanelAction.SetField(field, editor) when TerminalPanelAction.pageField field ->
+            { model with
+                fields = model.fields.Add(field, editor) }
+        | TerminalPanelAction.SelectList(key, value) ->
+            { model with
+                listSelections = model.listSelections.Add(key, value) }
+        | TerminalPanelAction.SetAttentionOnly value -> { model with attentionOnly = value }
+        | TerminalPanelAction.SetStateFilter value -> { model with stateFilter = value }
+        | TerminalPanelAction.SetStaged value -> { model with staged = value }
+        | TerminalPanelAction.SetWorkspaceOptions value -> { model with workspaceOptions = value }
+        | TerminalPanelAction.SetShowIgnored value -> { model with showIgnored = value }
+        | TerminalPanelAction.SetFocusedSession id -> { model with focusedSessionId = id }
+        | TerminalPanelAction.ToggleExpandedSession id ->
+            { model with
+                expandedSessions =
+                    if model.expandedSessions.Contains id then
+                        model.expandedSessions.Remove id
+                    else
+                        model.expandedSessions.Add id }
+        | TerminalPanelAction.SetFileSearch(query, directory) ->
+            { model with
+                fileSearch = query
+                fileSearchDirectory = directory }
+
+        | _ -> invalidArg "action" "This interaction belongs to the conversation model."
+
+    let resetWorkspace (model: PanelViewState) =
+        { model with
+            listSelections = Map.empty
+            fields = model.fields.Remove PanelField.Path
+            fileSearch = ""
+            fileSearchDirectory = "." }
+
 module TerminalPanelModel =
     let empty =
         { defaultsDraft = None
           fields = Map.empty
-          listSelections = Map.empty
           savedBrowsers = Map.empty
-          expandedSessions = Set.empty
           workspaceOwner = None
-          focusedSessionId = None
           contextText = ""
           contextId = ""
           contextSelected = false
           contextCode = None
           selectedPartIndex = None
-          attentionOnly = false
-          attentionPrevious = None
-          stateFilter = None
-          fileSearch = ""
-          fileSearchDirectory = "."
-          showIgnored = false
-          workspaceOptions = false
-          staged = false
           selectedSessionField = None
           selectedCall = ""
           settingsScope = SettingsScope.Session
@@ -822,6 +904,9 @@ module TerminalPanelModel =
                     | _ -> true) }
 
     let update action (model: TerminalPanelModel) =
+        if TerminalPanelAction.isPage action then
+            invalidArg "action" "Page interaction requires a page identity."
+
         match action with
         | TerminalPanelAction.SetFieldText(key, value) -> setText key value model
         | TerminalPanelAction.SetField(key, editor) ->
@@ -848,9 +933,6 @@ module TerminalPanelModel =
                     model.defaultsDraft
                     |> Option.map (fun draft -> { draft with version = version }) }
         | TerminalPanelAction.DiscardDefaults -> discardDefaults model
-        | TerminalPanelAction.SelectList(key, value) ->
-            { model with
-                listSelections = model.listSelections.Add(key, value) }
         | TerminalPanelAction.SetContext(id, text, selected) ->
             { model with
                 contextId = id
@@ -864,8 +946,6 @@ module TerminalPanelModel =
                         None }
         | TerminalPanelAction.SetCodeBlock value -> { model with contextCode = value }
         | TerminalPanelAction.SetPart index -> { model with selectedPartIndex = index }
-        | TerminalPanelAction.SetAttentionOnly value -> { model with attentionOnly = value }
-        | TerminalPanelAction.SetStateFilter value -> { model with stateFilter = value }
         | TerminalPanelAction.SetCall value -> { model with selectedCall = value }
         | TerminalPanelAction.SetSettingsScope value -> { model with settingsScope = value }
         | TerminalPanelAction.SelectSessionField(name, value) ->
@@ -874,32 +954,12 @@ module TerminalPanelModel =
         | TerminalPanelAction.CancelGoalEdit ->
             { model with
                 goalEdit = GoalEdit.Viewing }
-        | TerminalPanelAction.SetStaged value -> { model with staged = value }
-        | TerminalPanelAction.SetWorkspaceOptions value -> { model with workspaceOptions = value }
-        | TerminalPanelAction.SetShowIgnored value -> { model with showIgnored = value }
-        | TerminalPanelAction.SetFocusedSession id -> { model with focusedSessionId = id }
-        | TerminalPanelAction.ToggleExpandedSession id ->
-            { model with
-                expandedSessions =
-                    if model.expandedSessions.Contains id then
-                        model.expandedSessions.Remove id
-                    else
-                        model.expandedSessions.Add id }
-        | TerminalPanelAction.SetFileSearch(query, directory) ->
-            { model with
-                fileSearch = query
-                fileSearchDirectory = directory }
+        | _ -> invalidArg "action" "Page interaction requires a page identity."
 
     let private resetWorkspace owner model =
         { model with
             workspaceOwner = Some owner
-            savedBrowsers = model.savedBrowsers.Remove(PanelKind.Files).Remove(PanelKind.Changes)
-            listSelections =
-                model.listSelections
-                |> Map.filter (fun key _ -> key.panel <> PanelKind.Files && key.panel <> PanelKind.Changes)
-            fields = model.fields.Remove PanelField.Path
-            fileSearch = ""
-            fileSearchDirectory = "." }
+            savedBrowsers = model.savedBrowsers.Remove(PanelKind.Files).Remove(PanelKind.Changes) }
 
     let ensureWorkspace owner model =
         if model.workspaceOwner = Some owner then
@@ -1144,6 +1204,7 @@ type ClientSnapshot =
 
 [<RequireQualifiedAccess>]
 type ClientAction =
+    | FromPage of page: int64 * actions: ClientAction list
     | AnswerQuestion of session: string * question: string * text: string
     | UpdateDirectory of page: int64 * action: DirectoryAction
     | NewSession of string
@@ -1167,6 +1228,7 @@ type ClientAction =
     | RevealSearchResult of HistoryTarget
     | ReturnToSearch
     | InsertComposerText of string
+    | UpdatePage of page: int64 * action: TerminalPanelAction
     | UpdatePanel of target: string * TerminalPanelAction
     | ClosePanel
     | RestorePanel of int64
@@ -1259,11 +1321,24 @@ type ClientEffect =
 module internal ClientPanels =
     let configurationNames = [ PanelKind.Settings; PanelKind.Model; PanelKind.Setup ]
 
+    let isActive id (state: ClientSnapshot) =
+        let active =
+            state.activePanel
+            |> Option.orElseWith (fun () ->
+                if state.workView = ClientWorkView.Settings then
+                    Some state.settingsView
+                else
+                    None)
+
+        active = Some id
+        && (state.panels.TryFind id
+            |> Option.exists (fun panel -> panel.owner = state.selected))
+
     let update id transform (state: ClientSnapshot) =
         { state with
             panels = state.panels |> Map.change id (Option.map transform) }
 
-    let openPanel name data (state: ClientSnapshot) =
+    let private openWith reuse name data (state: ClientSnapshot) =
         let id = state.viewSequence + 1L
 
         let model =
@@ -1271,10 +1346,11 @@ module internal ClientPanels =
             |> Option.defaultValue TerminalPanelModel.empty
 
         let panel =
-            model.savedBrowsers.TryFind name
+            (if reuse then model.savedBrowsers.TryFind name else None)
             |> Option.defaultWith (fun () ->
                 { ClientPanel.create state.selected name data with
-                    viewIdentity = id })
+                    viewIdentity = id
+                    saveOnClose = reuse })
 
         { state with
             viewSequence = id
@@ -1284,8 +1360,15 @@ module internal ClientPanels =
                 state.panelModels.Add(
                     state.selected,
                     { model with
-                        savedBrowsers = model.savedBrowsers.Remove name }
+                        savedBrowsers =
+                            if reuse then
+                                model.savedBrowsers.Remove name
+                            else
+                                model.savedBrowsers }
                 ) }
+
+    let openPanel name data state = openWith true name data state
+    let openFresh name data state = openWith false name data state
 
     let map transform (state: ClientSnapshot) =
         { state with
@@ -1341,7 +1424,8 @@ module internal ClientPanels =
             (state.panelModels, dismissed)
             ||> Map.fold (fun models _ panel ->
                 if
-                    TerminalLayout.isBrowser panel.name
+                    panel.saveOnClose
+                    && TerminalLayout.isBrowser panel.name
                     && not (owners.Contains(panel.owner, panel.name))
                 then
                     let model =

@@ -78,7 +78,9 @@ let private initial panelName =
         panels =
             created.panels.Add(
                 1L,
-                { viewIdentity = 0L
+                { saveOnClose = true
+                  view = PanelViewState.Empty
+                  viewIdentity = 0L
                   owner = created.selected
                   tree = DirectoryTree.empty
                   searchSource = None
@@ -875,18 +877,16 @@ let tests =
                                 state.panels.Add(
                                     state.activePanel.Value,
                                     { state.panel.Value with
+                                        view =
+                                            { state.panel.Value.view with
+                                                focusedSessionId = Some "root" }
                                         data =
                                             Some(
                                                 ClientPanelData.Sessions
                                                     { entries = [ QueryResponseFixtures.entry row ]
                                                       cursor = None }
                                             ) }
-                                )
-                            panelModels =
-                                Map.ofList
-                                    [ "draft",
-                                      { TerminalPanelModel.empty with
-                                          focusedSessionId = Some "root" } ] }
+                                ) }
 
                     inspect state (fun presentation token _ _ snapshot ->
                         shown presentation token "Open attention reason"

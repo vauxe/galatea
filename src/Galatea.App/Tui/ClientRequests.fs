@@ -173,6 +173,7 @@ module internal ClientRequests =
                             request = None
                             data = None
                             tree = DirectoryTree.empty
+                            view = PanelViewState.resetWorkspace panel.view
                             searchSource = None
                             notice = Some "Workspace changed. Refresh to browse." }
                     else

@@ -3,10 +3,18 @@ namespace Galatea.Tui
 /// The complete client transition, shared by hosts and interaction scenarios.
 /// Size is supplied by the host; this function owns no terminal or I/O resources.
 module ClientTransition =
-    let update columns lines event (state: ClientSnapshot) =
-        if not (ClientRequests.accepts event state) then
-            state, []
-        else
+    let rec update columns lines event (state: ClientSnapshot) =
+        match event with
+        | ClientEvent.Act(ClientAction.FromPage(id, actions)) ->
+            if ClientPanels.isActive id state then
+                ((state, []), actions)
+                ||> List.fold (fun (current, effects) action ->
+                    let next, added = update columns lines (ClientEvent.Act action) current
+                    next, effects @ added)
+            else
+                state, []
+        | _ when not (ClientRequests.accepts event state) -> state, []
+        | _ ->
             let event = ClientWorkspaceReads.prepare event state
 
             let gitTarget snapshot =

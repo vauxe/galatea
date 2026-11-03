@@ -106,7 +106,9 @@ let tests =
                                 Map.ofList
                                     [ 0L, ready.settings
                                       1L,
-                                      { viewIdentity = 0L
+                                      { saveOnClose = true
+                                        view = PanelViewState.Empty
+                                        viewIdentity = 0L
                                         owner = ready.selected
                                         tree = DirectoryTree.empty
                                         searchSource = None

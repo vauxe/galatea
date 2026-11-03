@@ -439,32 +439,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
         (current ()).interaction.editors.TryFind key
         |> Option.defaultWith (fun () -> TextEditor())
 
-    let setPanelEditor key editor =
-        dispatch (ClientAction.SetEditor(key, editor))
-
-    let configurePanelEditor editor onChange (bindings: Bindings) =
-        let dismiss () =
-            let state = current ()
-
-            if state.panel.IsSome then
-                dispatch ClientAction.ClosePanel
-            elif state.workView = ClientWorkView.Settings then
-                dispatch ClientAction.CloseSettings
-
-        TerminalKeys.configureEditing
-            (preferences ())
-            editor
-            onChange
-            dismiss
-            (fun () -> onChange (editor.DeleteForward()))
-            dismiss
-            bindings
-
     let savedReader key =
         (current ()).interaction.readers.TryFind key
-
-    let replaceReader key reader =
-        dispatch (ClientAction.SetReader(key, reader))
 
     let model () =
         (current ()).panelModels.TryFind actions.target
@@ -490,24 +466,18 @@ type TerminalPanels(actions: TerminalPanelActions) =
     member _.ClearReaderSelection(target) =
         match savedReader (ReaderKey.Panel(target, PanelKind.Reader, None)) with
         | Some reader when reader.Selection.IsSome ->
-            replaceReader (ReaderKey.Panel(target, PanelKind.Reader, None)) (reader.ClearSelection())
+            dispatch (ClientAction.SetReader(ReaderKey.Panel(target, PanelKind.Reader, None), reader.ClearSelection()))
             true
         | _ -> false
 
     member _.SetContext(id, text, selected) =
         change (TerminalPanelAction.SetContext(id, text, selected))
 
-    member _.ReferenceQuery
-        with get () = (model ()).referenceQuery
-        and set value = change (TerminalPanelAction.SetFieldText(PanelField.ReferenceQuery, value))
-
-    member _.SearchReference() =
-        dispatch (ClientAction.SearchReferences actions.target)
-
-    member this.Render
+    member _.Render
         (
             state: ClientSnapshot,
             ?panel: ClientPanel,
+            ?pageId: int64,
             ?width: int,
             ?height: int,
             ?unread: bool,
@@ -515,7 +485,67 @@ type TerminalPanels(actions: TerminalPanelActions) =
             ?persistPreferences: bool,
             ?prepareReader: ReaderKey -> TranscriptState -> unit
         ) : Element =
+        let pageId =
+            pageId
+            |> Option.orElseWith (fun () -> if panel.IsNone then state.activePanel else None)
+
         let panel = panel |> Option.defaultWith (fun () -> state.panel.Value)
+
+        if pageId.IsNone && panel.name <> PanelKind.Reader then
+            invalidArg "pageId" "An interactive page requires its navigation identity."
+
+        let dispatchMany commands =
+            match pageId with
+            | Some id -> dispatch (ClientAction.FromPage(id, commands))
+            | None -> commands |> List.iter dispatch
+
+        let dispatch action = dispatchMany [ action ]
+
+        let invoke callback value =
+            if pageId |> Option.forall (fun id -> ClientPanels.isActive id (current ())) then
+                callback value
+
+        let actions =
+            { actions with
+                openLink = invoke actions.openLink
+                reconnect = invoke actions.reconnect
+                revealResult = invoke actions.revealResult }
+
+        let setPanelEditor key editor =
+            dispatch (ClientAction.SetEditor(key, editor))
+
+        let configurePanelEditor editor onChange (bindings: Bindings) =
+            let dismiss () =
+                let state = current ()
+
+                if state.panel.IsSome then
+                    dispatch ClientAction.ClosePanel
+                elif state.workView = ClientWorkView.Settings then
+                    dispatch ClientAction.CloseSettings
+
+            TerminalKeys.configureEditing
+                (preferences ())
+                editor
+                onChange
+                dismiss
+                (fun () -> onChange (editor.DeleteForward()))
+                dismiss
+                bindings
+
+        let replaceReader key reader =
+            dispatch (ClientAction.SetReader(key, reader))
+
+        let pageModel () =
+            pageId
+            |> Option.bind (fun id -> (current ()).panels.TryFind id)
+            |> Option.map _.view
+            |> Option.defaultValue panel.view
+
+        let change action =
+            if TerminalPanelAction.isPage action then
+                pageId |> Option.iter (fun id -> dispatch (ClientAction.UpdatePage(id, action)))
+            elif (current ()).selected = actions.target then
+                dispatch (ClientAction.UpdatePanel(actions.target, action))
 
         if panel.name <> PanelKind.Diagnostics then
             toolDetailsCache <- None
@@ -554,12 +584,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let defaultValue name fallback =
             defaultValues.TryFind name |> Option.defaultValue fallback
 
-        let listSelections = panelState.listSelections
+        let listSelections = panel.view.listSelections
 
         let sessionRows =
             panel.sessionPage |> Option.map _.entries |> Option.defaultValue []
 
-        let expandedSessions = panelState.expandedSessions
+        let expandedSessions = panel.view.expandedSessions
         let directories = panel.tree.pages
 
         let gitStatusEntries =
@@ -575,18 +605,17 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let contextId = panelState.contextId
         let contextSelected = panelState.contextSelected
         let selectedPartIndex = panelState.selectedPartIndex
-        let queryText = panelState.queryText
-        let sessionQuery = panelState.sessionQuery
-        let directoryFilter = panelState.directoryFilter
-        let stateFilter = panelState.stateFilter
-        let path = panelState.path
-        let referenceQuery = panelState.referenceQuery
-        let fileSearch = panelState.fileSearch
-        let fileSearchDirectory = panelState.fileSearchDirectory
+        let queryText = panel.view.queryText
+        let sessionQuery = panel.view.sessionQuery
+        let directoryFilter = panel.view.directoryFilter
+        let stateFilter = panel.view.stateFilter
+        let path = panel.view.path
+        let fileSearch = panel.view.fileSearch
+        let fileSearchDirectory = panel.view.fileSearchDirectory
         let fileSearchResult = panel.searchSource
-        let showIgnored = panelState.showIgnored
-        let workspaceOptions = panelState.workspaceOptions
-        let staged = panelState.staged
+        let showIgnored = panel.view.showIgnored
+        let workspaceOptions = panel.view.workspaceOptions
+        let staged = panel.view.staged
 
         let selectedField =
             if panelState.settingsScope = SettingsScope.Defaults then
@@ -662,7 +691,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let text value = Ui.text (safeDisplay value)
 
         let button label action =
-            Ui.button (safeDisplay label) action
+            Ui.button (safeDisplay label) (invoke action)
             |> Ui.key (metricName "button" label)
             |> Ui.bind (TerminalKeys.configureControl (preferences ()))
 
@@ -690,7 +719,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         let entry (label: string) key (value: string) =
             let multiline = false
-            let editor = panelState.editor key value
+
+            let editor =
+                if TerminalPanelAction.pageField key then
+                    panel.view.editor key value
+                else
+                    panelState.editor key value
 
             let onChange (next: TextEditor) =
                 let action =
@@ -718,15 +752,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
                       configurePanelEditor editor onChange bindings
 
                       if not multiline then
-                          TerminalKeys.configureEditorAccept (preferences ()) (fun () -> enterAction ()) bindings
-
-                      if panel.name = PanelKind.Reference then
-                          bindings.Bind(KeyPress.Of Key.Down, bindings.Focus.FocusNext)) ]
+                          TerminalKeys.configureEditorAccept (preferences ()) (fun () -> enterAction ()) bindings) ]
             |> Ui.fixedHeight (if multiline then 4 else 1)
 
         let listNamed slot (values: (string * string * (unit -> unit)) list) =
             let rows =
-                if panel.name = PanelKind.Search || panel.name = PanelKind.Reference then
+                if panel.name = PanelKind.Search then
                     listHeight
                 else
                     max 1 (min listHeight values.Length)
@@ -758,7 +789,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             fun index ->
                                 if index >= 0 && index < values.Length then
                                     let _, _, activate = values[index]
-                                    activate () }
+                                    invoke activate () }
                     |> Ui.key key.terminalKey
                     |> Ui.bind (TerminalKeys.configureControl (preferences ()))
 
@@ -862,21 +893,19 @@ type TerminalPanels(actions: TerminalPanelActions) =
             |> Option.map (fun settings -> select settings)
             |> Option.defaultValue []
 
-        let close () =
-            dispatch (
-                if reading then
-                    ClientAction.CloseReader
-                elif panel.name = PanelKind.Settings then
-                    ClientAction.CloseSettings
-                else
-                    ClientAction.ClosePanel
-            )
+        let closeAction =
+            if reading then
+                ClientAction.CloseReader
+            elif panel.name = PanelKind.Settings then
+                ClientAction.CloseSettings
+            else
+                ClientAction.ClosePanel
+
+        let close () = dispatch closeAction
 
         let refresh () =
             match panel.name with
-            | PanelKind.Files
-            | PanelKind.Reference when searchPage.IsSome -> this.SearchReference()
-            | PanelKind.Reference
+            | PanelKind.Files when searchPage.IsSome -> dispatch (ClientAction.SearchReferences actions.target)
             | PanelKind.Files ->
                 let root = if directoryRoot = "" then path else directoryRoot
 
@@ -1009,7 +1038,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     )
                 )
             )
-        elif panel.name = PanelKind.Preferences then
+        elif panel.name = PanelKind.Preferences || panel.name = PanelKind.Reference then
             ()
         else
             let title =
@@ -1058,6 +1087,68 @@ type TerminalPanels(actions: TerminalPanelActions) =
             )
 
         match panel.name with
+        | PanelKind.Reference ->
+            let candidates = ClientComposer.referenceCandidates state
+            let selected = ClientComposer.referenceSelected state |> Option.map _.path
+
+            rows.Add(
+                text (
+                    if panel.request.IsSome then
+                        "Searching references…"
+                    else
+                        let action = if candidates.IsEmpty then " search" else " attach"
+
+                        let keys action =
+                            ClientPreferences.bindingsFor state.interaction.preferences action
+                            |> String.concat "/"
+
+                        "References · "
+                        + keys KeyActionId.ComposerSend
+                        + action
+                        + " · "
+                        + keys KeyActionId.PanelDismiss
+                        + " close"
+                )
+            )
+
+            if candidates.IsEmpty && panel.request.IsNone then
+                rows.Add(text "No matching references")
+
+            rows.Add(
+                Ui.listBox
+                    { Items = candidates |> List.map _.path
+                      ViewKey = Some(panel.listViewKey PanelListSlot.Completion)
+                      Selected =
+                        candidates
+                        |> List.tryFindIndex (fun item -> Some item.path = selected)
+                        |> Option.defaultValue 0
+                      OnFocus =
+                        fun index ->
+                            candidates
+                            |> List.tryItem index
+                            |> Option.iter (fun item ->
+                                change (
+                                    TerminalPanelAction.SelectList(
+                                        { panel = PanelKind.Reference
+                                          slot = PanelListSlot.Completion },
+                                        item.path
+                                    )
+                                ))
+                      OnActivate =
+                        fun index ->
+                            candidates
+                            |> List.tryItem index
+                            |> Option.iter (fun item ->
+                                dispatch (
+                                    ClientState.workspace
+                                        (WorkspaceAction.CaptureFile(item.path, 0L, None, None))
+                                        state
+                                )) }
+                |> Ui.key "reference:completion"
+                |> Ui.fixedHeight (max 1 (min 6 candidates.Length))
+            )
+
+            panel.notice |> Option.iter (Ui.wrapped >> rows.Add)
         | PanelKind.Question ->
             let pending = ClientState.pendingAnswers state
 
@@ -1503,21 +1594,18 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     ))
 
             let openDiagnostics () =
-                dispatch (ClientAction.OpenPanel PanelKind.Diagnostics)
+                let latest = current ()
 
-                retained
-                |> Option.bind _.call
-                |> Option.iter (fun callId ->
-                    let latest = current ()
-
-                    if not ((ClientState.conversation latest).toolDetails.ContainsKey callId) then
-                        dispatch (
-                            ClientState.queryHistory
-                                PendingPurpose.Detail
-                                { ConversationQuery.empty with
-                                    record = Some(RecordId.create callId) }
-                                latest
-                        ))
+                dispatchMany
+                    [ ClientAction.OpenPanel PanelKind.Diagnostics
+                      match retained |> Option.bind _.call with
+                      | Some callId when not ((ClientState.conversation latest).toolDetails.ContainsKey callId) ->
+                          ClientState.queryHistory
+                              PendingPurpose.Detail
+                              { ConversationQuery.empty with
+                                  record = Some(RecordId.create callId) }
+                              latest
+                      | _ -> () ]
 
             if diagnostics && toolDetails.IsNone then
                 let sourceTitle =
@@ -1621,9 +1709,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 ItemCaptureSource.fromContext contextId previewSource contextSelected retained
 
             if panel.name = PanelKind.Item then
-                let copy action () =
-                    close ()
-                    dispatch action
+                let copy action () = dispatchMany [ closeAction; action ]
 
                 let copyAction =
                     if contextSelected then
@@ -1685,9 +1771,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                           then
                               "toggle-details",
                               "Expand or collapse",
-                              (fun () ->
-                                  close ()
-                                  dispatch (ClientAction.ToggleDetails contextId))
+                              (fun () -> dispatchMany [ closeAction; ClientAction.ToggleDetails contextId ])
 
                           "details", "Details", openDiagnostics ]
 
@@ -1990,13 +2074,13 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             rows.Add(
                 button
-                    (if panelState.attentionOnly then
+                    (if panel.view.attentionOnly then
                          "Attention only: on"
                      else
                          "Attention only: off")
                     (fun () ->
-                        change (TerminalPanelAction.SetAttentionOnly(not (model ()).attentionOnly))
-                        let latest = model ()
+                        change (TerminalPanelAction.SetAttentionOnly(not (pageModel ()).attentionOnly))
+                        let latest = pageModel ()
                         dispatch (ClientAction.QuerySessions(ClientState.sessionQuery latest)))
             )
 
@@ -2015,12 +2099,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
                           Some SessionRunState.Idle
                           Some SessionRunState.Ended ]
 
-                    let index = choices |> List.findIndex ((=) (model ()).stateFilter)
+                    let index = choices |> List.findIndex ((=) (pageModel ()).stateFilter)
                     change (TerminalPanelAction.SetStateFilter choices[(index + 1) % choices.Length]))
             )
 
             let fetch (cursor: string option) =
-                let latest = model ()
+                let latest = pageModel ()
 
                 dispatch (
                     ClientAction.QuerySessions
@@ -2050,7 +2134,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
             let valueIds = values |> List.map _.id |> Set.ofList
 
             let focusedSessionId =
-                panelState.focusedSessionId
+                panel.view.focusedSessionId
                 |> Option.orElseWith (fun () ->
                     ClientState.selectedSession state
                     |> Option.map _.session
@@ -2175,7 +2259,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             let openSession id =
                 let latest = current ()
-                let model = ClientState.panelModel latest
+                let model = pageModel ()
                 let currentFocus = model.focusedSessionId |> Option.orElse focusedSessionId
 
                 if
@@ -2223,9 +2307,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         bindings.Bind(
                             KeyPress.Of Key.Right,
                             (fun () ->
-                                let focused =
-                                    (ClientState.panelModel (current ())).focusedSessionId
-                                    |> Option.orElse focusedSessionId
+                                let focused = (pageModel ()).focusedSessionId |> Option.orElse focusedSessionId
 
                                 focused |> Option.iter openSession),
                             "open-session"
@@ -2331,7 +2413,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     ClientState.queryHistory
                         PendingPurpose.Search
                         { ConversationQuery.empty with
-                            query = Some (model ()).queryText
+                            query = Some (pageModel ()).queryText
                             cursor = cursor }
                 )
 
@@ -2419,9 +2501,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     then
                         rows.Add(
                             button "Remove reference" (fun () ->
-                                dispatch (ClientAction.RemoveReference token)
-                                dispatch ClientAction.ClosePanel
-                                dispatch ClientAction.CloseReader)
+                                dispatchMany
+                                    [ ClientAction.RemoveReference token
+                                      ClientAction.ClosePanel
+                                      ClientAction.CloseReader ])
                         )
                 elif preview <> "" then
                     if capture.preview_truncated then
@@ -2437,16 +2520,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     rows.Add(text "This retained reference has no text preview.")
         | PanelKind.Files
         | PanelKind.Changes
-        | PanelKind.Reference
         | PanelKind.Reader
         | PanelKind.ReaderActions ->
-            if panel.name = PanelKind.Files || panel.name = PanelKind.Reference then
-                if panel.name = PanelKind.Reference then
-                    rows.Add(entry "Path or name" PanelField.ReferenceQuery referenceQuery)
-                else
-                    rows.Add(entry "Path or name" PanelField.Path path)
-
-            let candidateSlot = rows.Count
+            if panel.name = PanelKind.Files then
+                rows.Add(entry "Path or name" PanelField.Path path)
 
             let changeDirectory action =
                 state.activePanel
@@ -2460,7 +2537,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 directory name None
 
             if not reading && not readerActions then
-                enterAction <- (fun () -> this.SearchReference())
+                enterAction <- (fun () -> dispatch (ClientAction.SearchReferences actions.target))
 
                 if panel.name = PanelKind.Files && (searchPage.IsSome) then
                     let source =
@@ -2501,13 +2578,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                   button "Files" (fun () ->
                                       openDirectory (if directoryRoot = "" then "." else directoryRoot))
 
-                              if panel.name <> PanelKind.Reference then
-                                  button "Changes" (fun () ->
-                                      change (TerminalPanelAction.SetWorkspaceOptions false)
-                                      dispatch (ClientAction.OpenPanel PanelKind.Changes))
+                              button "Changes" (fun () ->
+                                  change (TerminalPanelAction.SetWorkspaceOptions false)
+                                  dispatch (ClientAction.OpenPanel PanelKind.Changes))
 
                               button (if workspaceOptions then "Hide options" else "Options") (fun () ->
-                                  change (TerminalPanelAction.SetWorkspaceOptions(not (model ()).workspaceOptions))) ]
+                                  change (TerminalPanelAction.SetWorkspaceOptions(not (pageModel ()).workspaceOptions))) ]
                 )
 
                 if workspaceOptions && panel.name <> PanelKind.Changes then
@@ -2515,19 +2591,14 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         buttons
                             [ button "Refresh" refresh
                               button (if showIgnored then "Hide ignored" else "Show ignored") (fun () ->
-                                  change (TerminalPanelAction.SetShowIgnored(not (model ()).showIgnored))
+                                  change (TerminalPanelAction.SetShowIgnored(not (pageModel ()).showIgnored))
                                   changeDirectory DirectoryAction.Clear
                                   openDirectory (if directoryRoot = "" then "." else directoryRoot))
 
                               button "Browse path" (fun () ->
                                   changeDirectory (DirectoryAction.SetRoot "")
 
-                                  openDirectory (
-                                      if panel.name = PanelKind.Reference then
-                                          referenceQuery
-                                      else
-                                          path
-                                  ))
+                                  openDirectory path)
                               if panel.name = PanelKind.Files then
                                   button "Create directory" (fun () -> workspace (WorkspaceAction.Mkdir(path)))
 
@@ -2737,8 +2808,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                             changeDirectory (DirectoryAction.Collapse file)
                                         else
                                             openDirectory file
-                                    elif panel.name = PanelKind.Reference then
-                                        workspace (WorkspaceAction.CaptureFile(file, 0L, None, None))
+
                                     else
                                         workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset 0L, 8192))
 
@@ -2784,10 +2854,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             fun () ->
                                 change (TerminalPanelAction.SetFieldText(PanelField.Path, file))
 
-                                if panel.name = PanelKind.Reference then
-                                    workspace (WorkspaceAction.CaptureFile(file, 0L, None, None))
-                                else
-                                    workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset 0L, 8192)))
+                                workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset 0L, 8192)))
                     elif directoryRoot = "" then
                         []
                     else
@@ -2800,13 +2867,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                  "Diff: HEAD → index"
                              else
                                  "Diff: index → working tree")
-                            (fun () -> change (TerminalPanelAction.SetStaged(not (model ()).staged)))
+                            (fun () -> change (TerminalPanelAction.SetStaged(not (pageModel ()).staged)))
                     )
 
                 if fileBrowser then
                     rows.Add(list values)
-                elif panel.name = PanelKind.Reference then
-                    rows.Insert(candidateSlot, list values)
+
                 elif not values.IsEmpty then
                     rows.Add(list values)
 

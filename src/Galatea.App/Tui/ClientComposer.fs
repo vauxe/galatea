@@ -88,6 +88,30 @@ module ClientComposer =
         |> Option.defaultValue []
         |> List.distinctBy _.path
 
+    let referenceSelected state =
+        let candidates = referenceCandidates state
+
+        let selected =
+            (ClientState.pageState state).listSelections.TryFind
+                { panel = PanelKind.Reference
+                  slot = PanelListSlot.Completion }
+
+        candidates
+        |> List.tryFind (fun item -> Some item.path = selected)
+        |> Option.orElse (List.tryHead candidates)
+
+    /// Resolve keyboard selection only within its originating page, then retain that page on the queued action.
+    let acceptReference page state =
+        if ClientPanels.isActive page state then
+            referenceSelected state
+            |> Option.map (fun item ->
+                ClientAction.FromPage(
+                    page,
+                    [ ClientState.workspace (WorkspaceAction.CaptureFile(item.path, 0L, None, None)) state ]
+                ))
+        else
+            None
+
 
     let layout columns rows state =
         let conversation = ClientState.conversation state

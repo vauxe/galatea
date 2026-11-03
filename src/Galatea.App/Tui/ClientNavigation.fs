@@ -74,11 +74,6 @@ module ClientNavigation =
 
     /// Apply navigation consequences within the same state commit as the triggering event.
     let internal afterPrepared (before: ClientSnapshot) event (next: ClientSnapshot) =
-        let openingAttention =
-            match event with
-            | ClientEvent.Act ClientAction.OpenAttention -> not (ClientState.panelModel before).attentionOnly
-            | _ -> false
-
         let event =
             match event with
             | ClientEvent.Act ClientAction.OpenAttention -> ClientEvent.Act(ClientAction.OpenPanel PanelKind.Sessions)
@@ -112,8 +107,8 @@ module ClientNavigation =
                         navigation =
                             NavigationFrame.Settings(before.selected, before.activePanel, origin before)
                             :: interaction.navigation }
-                | ClientEvent.Act(ClientAction.OpenPanel name) when
-                    before.panel.IsSome && (before.panel.Value.name <> name || openingAttention)
+                | ClientEvent.Act(ClientAction.OpenPanel _) when
+                    before.panel.IsSome && before.activePanel <> next.activePanel
                     ->
                     { interaction with
                         navigation =

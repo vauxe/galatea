@@ -12,6 +12,11 @@ open Galatea.App.TerminalInteractionTests
 open Galatea.Tui
 open Galatea.Terminal
 
+let rec private pageActions =
+    function
+    | ClientAction.FromPage(_, actions) -> actions |> List.collect pageActions
+    | action -> [ action ]
+
 let private item id parent selector activity priority lastActivity =
     JsonSerializer.SerializeToElement
         {| session = id
@@ -66,7 +71,9 @@ let private withSessionPanel entries check =
         let initial = ClientState.create (absolutePath "/project") "draft"
 
         let panel =
-            { viewIdentity = 0L
+            { saveOnClose = true
+              view = PanelViewState.Empty
+              viewIdentity = 0L
               owner = "draft"
               tree = DirectoryTree.empty
               searchSource = None
@@ -89,9 +96,10 @@ let private withSessionPanel entries check =
           current = (fun () -> state)
           dispatch =
             (fun action ->
-                match action with
-                | ClientAction.SelectSession id -> selected.Enqueue id
-                | _ -> ()
+                for action in pageActions action do
+                    match action with
+                    | ClientAction.SelectSession id -> selected.Enqueue id
+                    | _ -> ()
 
                 let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
                 state <- next
@@ -299,7 +307,9 @@ let tests =
                                     Map.ofList
                                         [ 0L, initial.settings
                                           1L,
-                                          { viewIdentity = 0L
+                                          { saveOnClose = true
+                                            view = PanelViewState.Empty
+                                            viewIdentity = 0L
                                             owner = initial.selected
                                             tree = DirectoryTree.empty
                                             searchSource = None
@@ -636,7 +646,7 @@ let tests =
                           current = (fun () -> state)
                           dispatch =
                             (fun action ->
-                                actionsSeen.Enqueue action
+                                pageActions action |> List.iter actionsSeen.Enqueue
                                 let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
                                 state <- next
                                 invalidate ())
@@ -715,7 +725,9 @@ let tests =
                                 Map.ofList
                                     [ 0L, initial.settings
                                       1L,
-                                      { viewIdentity = 0L
+                                      { saveOnClose = true
+                                        view = PanelViewState.Empty
+                                        viewIdentity = 0L
                                         owner = initial.selected
                                         tree = DirectoryTree.empty
                                         searchSource = None
@@ -732,7 +744,7 @@ let tests =
                           current = (fun () -> state)
                           dispatch =
                             (fun action ->
-                                actionsSeen.Enqueue action
+                                pageActions action |> List.iter actionsSeen.Enqueue
                                 let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
                                 state <- next
                                 invalidate ())
