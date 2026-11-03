@@ -4,6 +4,7 @@ open System
 open System.Collections.Concurrent
 open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
 open Expecto
 open Galatea.Protocol
 open Galatea.Terminal
@@ -166,12 +167,31 @@ let private click (presentation: TestPresentation) token key =
     let x, y = bounds.X + 1, bounds.Y + 1
     presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
 
+let private focusEditor (presentation: TestPresentation) token key =
+    click presentation token key
+    presentation.WaitForFocusedMetric(key, token).GetAwaiter().GetResult()
+
+// Synchronous terminal assertions must leave pool workers available for the UI continuations they await.
+let private panelCase name verify =
+    testCaseAsync
+        name
+        (async {
+            do!
+                Task.Factory.StartNew(
+                    Action verify,
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default
+                )
+                |> Async.AwaitTask
+        })
+
 let tests =
     testList
         "client control panels"
         [ testList
               "unit"
-              [ testCase "a stopped Session keeps Resume available"
+              [ panelCase "a stopped Session keeps Resume available"
                 <| fun _ ->
                     let state = initial PanelKind.Resume
 
@@ -187,7 +207,7 @@ let tests =
                     Expect.isNone
                         (CommandAvailability.reason state (ClientAction.OpenPanel PanelKind.Resume))
                         "stopping differs from idle"
-                testCase "Preferences key editor stages changes without altering the composer"
+                panelCase "Preferences key editor stages changes without altering the composer"
                 <| fun _ ->
                     let initialState = initial PanelKind.Preferences
                     let composer = TextEditor "unsent draft"
@@ -225,7 +245,7 @@ let tests =
                             ))
                             "first key action is selected"
 
-                        click presentation token "preferences:entry:keys"
+                        focusEditor presentation token "preferences:entry:keys"
                         presentation.Push "F9"
 
                         Expect.isTrue
@@ -251,9 +271,8 @@ let tests =
                             ))
                             "Apply keys stages the selected binding"
 
-                        let bounds = presentation.Bounds "preferences:list" |> Option.get
-                        let x, y = bounds.X + 1, bounds.Y + 2
-                        presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
+                        presentation.TabToMetric("preferences:list", token)
+                        presentation.Push "\u001b[H\u001b[B\r"
 
                         Expect.isTrue
                             (SpinWait.SpinUntil(
@@ -299,7 +318,7 @@ let tests =
                             history
                             "history is untouched")
 
-                testCase "waiting goal is presented as Session attention"
+                panelCase "waiting goal is presented as Session attention"
                 <| fun _ ->
                     let state = initial PanelKind.Sessions
 
@@ -321,7 +340,7 @@ let tests =
 
                     Expect.stringContains row.label "Goal waiting" "recorded waiting state outranks idle"
 
-                testCase "Goal shows recorded definition and preserves a prefilled edit"
+                panelCase "Goal shows recorded definition and preserves a prefilled edit"
                 <| fun _ ->
                     inspect (initial PanelKind.Goal) (fun presentation token act _ _ ->
                         shown presentation token "Ship the report"
@@ -331,7 +350,7 @@ let tests =
                         act ClientAction.BeginGoalEdit
                         shown presentation token "Objective")
 
-                testCase "Goal apply submits the complete definition and reviews a changed revision"
+                panelCase "Goal apply submits the complete definition and reviews a changed revision"
                 <| fun _ ->
                     let editing, _ =
                         (ClientTransition.update 120 40)
@@ -384,7 +403,7 @@ let tests =
 
                     Expect.isFalse (fst (payload.TryGetProperty "deadline")) "no Goal deadline"
 
-                testCase "child Budget names the shared owner and has no child mutation"
+                panelCase "child Budget names the shared owner and has no child mutation"
                 <| fun _ ->
                     let state = initial PanelKind.Budget
                     let child = session "child" (Some "root")
@@ -405,7 +424,7 @@ let tests =
                         shown presentation token "Open root budget"
                         absent presentation token "Apply new total")
 
-                testCase "Tools names host availability without claiming a model offer"
+                panelCase "Tools names host availability without claiming a model offer"
                 <| fun _ ->
                     let entry: CapabilityEntry =
                         { id = "tool:file.read"
@@ -440,7 +459,7 @@ let tests =
                         shown presentation token "file.read · selected · unavailable"
                         shown presentation token "request offer.")
 
-                testCase "a pending panel response does not move the controls below the title"
+                panelCase "a pending panel response does not move the controls below the title"
                 <| fun _ ->
                     let settled = initial PanelKind.Settings
 
@@ -465,7 +484,7 @@ let tests =
                         replace settled
                         absent presentation token "Loading"
                         Expect.equal (tabRow ()) loadingY "the response leaves each control in place")
-                testCase "setup and settings share field text, cursor and undo without staging cursor movement"
+                panelCase "setup and settings share field text, cursor and undo without staging cursor movement"
                 <| fun () ->
                     let state =
                         initial PanelKind.Setup
@@ -475,7 +494,7 @@ let tests =
 
                     inspectSized 110 50 state (fun presentation token act _ snapshot ->
                         shown presentation token "model:"
-                        click presentation token "setup:entry:model"
+                        focusEditor presentation token "setup:entry:model"
                         presentation.Push "\u001b[H"
 
                         let focused () =
@@ -537,7 +556,7 @@ let tests =
                             SettingsFixtures.defaults.version
                             "switching does not rebase edits")
 
-                testCase "model choices keep Session scope after editing defaults"
+                panelCase "model choices keep Session scope after editing defaults"
                 <| fun () ->
                     let state = initial PanelKind.Model
 
@@ -551,7 +570,7 @@ let tests =
 
                     inspect state (fun presentation token _ _ snapshot ->
                         shown presentation token "Model:"
-                        click presentation token "model:entry:Model"
+                        focusEditor presentation token "model:entry:Model"
                         presentation.Push "\u001b[Hnew-"
                         shown presentation token "new-"
                         click presentation token "model:button:Use in this Session"
@@ -573,7 +592,7 @@ let tests =
                             (submitted().Value.StartsWith("new-", StringComparison.Ordinal))
                             "the prior defaults scope cannot hide the candidate")
 
-                testCase "reader actions submit the byte offset belonging to the displayed file"
+                panelCase "reader actions submit the byte offset belonging to the displayed file"
                 <| fun () ->
                     for file, offset in [ "/report/a.txt", 2L; "/report/b.txt", 5L ] do
                         let state = initial PanelKind.ReaderActions
@@ -637,7 +656,7 @@ let tests =
                                 submitted
                                 "navigation uses the displayed file and its independent draft offset")
 
-                testCase "settings and connection setup submit the reviewed draft version"
+                panelCase "settings and connection setup submit the reviewed draft version"
                 <| fun _ ->
                     for panelName, buttonName in [ PanelKind.Settings, "Apply"; PanelKind.Setup, "Save defaults" ] do
                         let state = initial panelName
@@ -705,7 +724,7 @@ let tests =
                             Expect.isNone
                                 (presentation.Bounds(panelName.key + ":button:" + buttonName))
                                 "the form shows its pending save instead of another save button")
-                testCase "Tools Edit access opens current Session settings and Apply binds this Session"
+                panelCase "Tools Edit access opens current Session settings and Apply binds this Session"
                 <| fun _ ->
                     let state = initial PanelKind.Tools
 
@@ -773,7 +792,7 @@ let tests =
                             [ "/report"; "/shared" ]
                             "Apply submits the access scope")
 
-                testCase "Archived Session panels show unavailable details and request exact metadata"
+                panelCase "Archived Session panels show unavailable details and request exact metadata"
                 <| fun _ ->
                     for panelName, unavailableText, falseClaim in
                         [ PanelKind.Status, "Session details are unavailable", "Local conversation draft"
@@ -805,7 +824,7 @@ let tests =
 
                             Expect.isTrue requested (panelName.key + " refreshes exact archived metadata"))
 
-                testCase "Notice offers return to the retained newer editor after restore"
+                panelCase "Notice offers return to the retained newer editor after restore"
                 <| fun _ ->
                     let recovered =
                         { target = "draft"
@@ -841,7 +860,7 @@ let tests =
                             "newer message"
                             "return restores editor")
 
-                testCase "Confirmed admission keeps copy but hides duplicate restore"
+                panelCase "Confirmed admission keeps copy but hides duplicate restore"
                 <| fun _ ->
                     let recovered =
                         { target = "draft"
@@ -858,7 +877,7 @@ let tests =
                         shown presentation token "Copy recovered message"
                         absent presentation token "Restore recovered message")
 
-                testCase "Archived attention row opens a source view while Session details load"
+                panelCase "Archived attention row opens a source view while Session details load"
                 <| fun _ ->
                     let row =
                         JsonSerializer.SerializeToElement
@@ -909,7 +928,7 @@ let tests =
                             "the retained Session metadata is loaded")
 
 
-                testCase "unknown outcomes remain inspectable without result replacement controls"
+                panelCase "unknown outcomes remain inspectable without result replacement controls"
                 <| fun _ ->
                     let state = initial PanelKind.Call
 
@@ -932,7 +951,7 @@ let tests =
 
                         absent presentation token "Mark failed")
 
-                testCase "Call source remains actionable when only the Session blocker ID is cached"
+                panelCase "Call source remains actionable when only the Session blocker ID is cached"
                 <| fun _ ->
                     let state = initial PanelKind.Call
                     let selected = state.sessions["root"]

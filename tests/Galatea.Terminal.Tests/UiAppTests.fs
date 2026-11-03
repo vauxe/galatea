@@ -162,6 +162,17 @@ let private hold (entered: ManualResetEventSlim) (release: ManualResetEventSlim)
     entered.Set()
     Expect.isTrue (release.Wait(TimeSpan.FromSeconds 5.)) "lifecycle gate is released"
 
+// These fixtures deliberately block synchronous device startup; they must not wait for a shared pool worker.
+let private startBlocked (app: UiApp) token =
+    Task.Factory
+        .StartNew(
+            Func<Task>(fun () -> app.RunAsync token),
+            CancellationToken.None,
+            TaskCreationOptions.LongRunning,
+            TaskScheduler.Default
+        )
+        .Unwrap()
+
 type private BlockingFrameDevice
     (inner: TestTerminalDevice, writing: ManualResetEventSlim, release: ManualResetEventSlim, ?failFrame: bool) =
     let threads = Collections.Concurrent.ConcurrentDictionary<int, byte>()
@@ -244,7 +255,7 @@ let tests =
                     app.Stop()
                     app.Invalidate()
                     use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                    let running = Task.Run(Func<Task>(fun () -> app.RunAsync cancellation.Token))
+                    let running = startBlocked app cancellation.Token
 
                     try
                         Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 2.)) "startup entered"
@@ -269,7 +280,7 @@ let tests =
                     let device = LifecycleDevice(inner, hold entered release, ignore)
                     let app = UiApp(device, fun () -> Ui.text "READY")
                     use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                    let running = Task.Run(Func<Task>(fun () -> app.RunAsync cancellation.Token))
+                    let running = startBlocked app cancellation.Token
                     let mutable executed = false
 
                     try
@@ -390,7 +401,7 @@ let tests =
                     Expect.equal device.Starts 0 "cancelled admission never starts"
                     Expect.equal device.Stops 0 "cancelled admission never stops an unused device"
                     use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                    let running = Task.Run(Func<Task>(fun () -> app.RunAsync cancellation.Token))
+                    let running = startBlocked app cancellation.Token
 
                     try
                         Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 2.)) "startup entered"

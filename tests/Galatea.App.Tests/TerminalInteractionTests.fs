@@ -162,6 +162,17 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
         |> Option.map (fun node -> sprintf "%s %A" node.MetricName node.Bounds)
         |> Option.toList
 
+    member this.WaitForFocusedMetric(expected: string, cancellation: CancellationToken) =
+        task {
+            let deadline = DateTime.UtcNow.AddSeconds 5.
+
+            while (this.FocusedNode |> Option.map _.MetricName) <> Some expected do
+                if DateTime.UtcNow >= deadline then
+                    failtestf "Expected focused control %s, got %A. Screen:\n%s" expected this.FocusBounds this.Screen
+
+                do! Task.Delay(20, cancellation)
+        }
+
     member this.WaitForFocusedRegion(expected: string, cancellation: CancellationToken) =
         task {
             let deadline = DateTime.UtcNow.AddSeconds 5.
