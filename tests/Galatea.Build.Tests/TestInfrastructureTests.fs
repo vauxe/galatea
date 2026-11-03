@@ -229,7 +229,7 @@ let tests =
 
                         Expect.equal
                             names
-                            [ "[root.unit.nested.one]"; "[root.unit.nested.two]" ]
+                            [ "root.unit.nested.one"; "root.unit.nested.two" ]
                             "deep names remain complete, distinct, and restricted to the selected kind")
                 testCase "process output reaches the log before exit and preserves a failed exit code"
                 <| fun () ->
