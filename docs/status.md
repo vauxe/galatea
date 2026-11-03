@@ -78,6 +78,8 @@ The [client architecture](client-architecture.md) and [terminal scope](terminal-
 - Protocol errors contain text and request correlation, without stable machine-readable error codes.
 - History search matches serialized retained record text.
   Each request scans at most 128 records; a continuation cursor can accompany an empty result page.
+  Paging sorts record identities before reading payloads and batches dispatched-input associations.
+  Database selection cost still grows with retained history; no fixed history-read latency is qualified.
   Decoded-value search, external content bodies, and precise UI match locations remain unqualified.
 - Binary or undecoded attachments expose only the latest loaded byte slice; completeness feedback across readers remains unqualified.
 - Ordinary key events carry no reliable paste identity.

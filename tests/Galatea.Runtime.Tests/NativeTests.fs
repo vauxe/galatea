@@ -114,7 +114,110 @@ let tests =
         "native"
         [ testList
               "integration"
-              [ testCase "oversized model output settles without actions or consumed input"
+              [ testCase "history pages preserve mixed records and input ownership after payload retention"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+
+                        let earlier =
+                            store.AdmitMessage(limits, admission directory "earlier" "earlier input") |> ok
+
+                        let session, tool, observation = admittedTool store directory "sum"
+
+                        store.CompleteTool(
+                            limits,
+                            observation.id,
+                            CallOutcome.Returned(ToolOutput.Content(Some(body "result"))),
+                            Instant 4L
+                        )
+                        |> ok
+                        |> ignore
+
+                        store.ApplyControl(
+                            limits,
+                            session,
+                            "pause",
+                            InputSource.User,
+                            SessionControl.Pause,
+                            Instant 5L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let foreign =
+                            store.AdmitMessage(
+                                limits,
+                                { admission directory "foreign" "private" with
+                                    selector = "other" }
+                            )
+                            |> ok
+
+                        let read () =
+                            store.ConversationPage(session, None, None, None, None, 32) |> ok
+
+                        let page = read ()
+
+                        Expect.equal
+                            (page.entries |> List.map _.kind |> Set.ofList)
+                            (set [ "input"; "control"; "call"; "observation" ])
+                            "all record kinds survive"
+
+                        for record in page.entries do
+                            Expect.equal
+                                (store.ConversationRecord(session, record.kind + ":" + record.id) |> ok)
+                                (Some record)
+                                "page agrees with exact read"
+
+                        Expect.isFalse
+                            (page.entries |> List.exists (fun row -> row.id = EntryId.toText foreign.entry))
+                            "Session boundary holds"
+
+                        let parent = tool.parent |> Option.get
+
+                        let model =
+                            page.entries
+                            |> List.find (fun row -> row.kind = "call" && row.id = CallId.toText parent)
+
+                        Expect.equal model.includedInputs.Length 2 "model call owns both dispatched inputs"
+                        Expect.equal model.includedInputs.Head earlier.entry "input association retains arrival order"
+
+                        let child =
+                            page.entries
+                            |> List.find (fun row -> row.kind = "call" && row.id = CallId.toText tool.id)
+
+                        Expect.isEmpty child.includedInputs "tool does not inherit model inputs"
+
+                        let related =
+                            store.ConversationPage(session, None, None, Some(CallId.toText parent), None, 32)
+                            |> ok
+
+                        Expect.equal
+                            (related.entries |> List.map (fun row -> row.kind, row.id) |> Set.ofList)
+                            (set
+                                [ "call", CallId.toText parent
+                                  "observation", CallId.toText parent
+                                  "call", CallId.toText tool.id ])
+                            "parent filter retains call observation and child"
+
+                        store.Transact(fun tx ->
+                            StoreRecords.execute
+                                tx
+                                "UPDATE observations SET payload = NULL WHERE id = @id;"
+                                [ "@id", box (CallId.toText tool.id) ]
+                            |> ignore)
+                        |> ok
+
+                        let retained =
+                            (read ()).entries
+                            |> List.find (fun row -> row.kind = "observation" && row.id = CallId.toText tool.id)
+
+                        Expect.equal
+                            retained.payload
+                            ConversationPayload.Unavailable
+                            "missing outcome cannot fall back to call payload"
+
+                        Expect.equal retained.call (Some tool) "call identity remains available")
+                testCase "oversized model output settles without actions or consumed input"
                 <| fun () ->
                     for cancel in [ false; true ] do
                         temporary (fun directory ->
