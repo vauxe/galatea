@@ -20,6 +20,36 @@ module internal ToolContracts =
              |> Result.mapError _.Message
              |> Result.defaultWith invalidOp)
 
+    /// Capture the published field contract once. Each adapter still validates field values.
+    let objectArguments (declaration: ToolDeclaration) =
+        use schema = JsonDocument.Parse(ExactText.value declaration.inputSchema)
+
+        let allowed =
+            schema.RootElement.GetProperty("properties").EnumerateObject()
+            |> Seq.map _.Name
+            |> Set.ofSeq
+
+        let required =
+            match schema.RootElement.TryGetProperty "required" with
+            | true, fields ->
+                fields.EnumerateArray()
+                |> Seq.map (fun field -> field.GetString() |> nonNull)
+                |> Seq.toList
+            | _ -> []
+
+        fun arguments ->
+            MachineJson.parseObject (declaration.name + " arguments") (ExactText.value arguments)
+            |> Result.bind (fun root ->
+                match
+                    root.EnumerateObject()
+                    |> Seq.tryFind (fun field -> not (allowed.Contains field.Name))
+                with
+                | Some field -> Error("Unknown argument: " + field.Name)
+                | None ->
+                    match required |> List.tryFind (fun field -> not (fst (root.TryGetProperty field))) with
+                    | Some field -> Error("Missing argument: " + field)
+                    | None -> Ok root)
+
     // The same field sets describe the model contract and reject invalid operations before execution.
     let operationDeclaration name description (schema: string) (operations: Operation list) =
         let root = (JsonNode.Parse(schema) |> nonNull).AsObject()

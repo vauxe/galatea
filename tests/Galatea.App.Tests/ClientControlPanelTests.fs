@@ -78,7 +78,8 @@ let private initial panelName =
         panels =
             created.panels.Add(
                 1L,
-                { owner = created.selected
+                { viewIdentity = 0L
+                  owner = created.selected
                   tree = DirectoryTree.empty
                   searchSource = None
                   name = panelName

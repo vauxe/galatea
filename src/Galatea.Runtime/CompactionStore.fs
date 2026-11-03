@@ -221,7 +221,8 @@ module CompactionStore =
                     | CallOutcome.Failed problem -> CallOutcome.Failed problem
                     | CallOutcome.Indeterminate problem -> CallOutcome.Indeterminate problem
 
-                let _, completed = completeIn transaction observationId recorded "settled" now
+                let _, completed =
+                    completeIn transaction observationId recorded CallState.Settled now
 
                 let fail reason =
                     saveControls

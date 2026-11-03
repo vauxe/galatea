@@ -66,7 +66,8 @@ let private withSessionPanel entries check =
         let initial = ClientState.create (absolutePath "/project") "draft"
 
         let panel =
-            { owner = "draft"
+            { viewIdentity = 0L
+              owner = "draft"
               tree = DirectoryTree.empty
               searchSource = None
               name = PanelKind.Sessions
@@ -298,7 +299,8 @@ let tests =
                                     Map.ofList
                                         [ 0L, initial.settings
                                           1L,
-                                          { owner = initial.selected
+                                          { viewIdentity = 0L
+                                            owner = initial.selected
                                             tree = DirectoryTree.empty
                                             searchSource = None
                                             name = name
@@ -713,7 +715,8 @@ let tests =
                                 Map.ofList
                                     [ 0L, initial.settings
                                       1L,
-                                      { owner = initial.selected
+                                      { viewIdentity = 0L
+                                        owner = initial.selected
                                         tree = DirectoryTree.empty
                                         searchSource = None
                                         name = PanelKind.Model

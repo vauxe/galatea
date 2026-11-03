@@ -93,6 +93,63 @@ let tests =
                         Expect.throwsT<StoreFailure>
                             (fun () -> store.Session receipt.session |> ignore)
                             "persisted JSON corruption remains fatal")
+                testCase "sparse searches yield between bounded scans and retain their snapshot"
+                <| fun () ->
+                    temporary (fun store admit ->
+                        let first = admit "main" "first" (body "needle")
+
+                        for index in 1..256 do
+                            admit "main" (string index) (body "unrelated") |> ignore
+
+                        let search cursor =
+                            store.ConversationPage(first.session, Some "needle", None, None, cursor, 1)
+                            |> ok
+
+                        let page = search None
+                        Expect.isEmpty page.entries "one request does not scan all retained records"
+                        Expect.isSome page.continuation "an empty match page can continue scanning"
+                        admit "main" "later" (body "needle") |> ignore
+
+                        let second = search page.continuation
+                        Expect.isEmpty second.entries "the second bounded scan also yields"
+
+                        Expect.notEqual
+                            second.continuation
+                            page.continuation
+                            "the scan cursor advances without matches"
+
+                        let last = search second.continuation
+
+                        Expect.equal
+                            (last.entries |> List.map _.id)
+                            [ EntryId.toText first.entry ]
+                            "the original match survives"
+
+                        Expect.equal last.snapshot page.snapshot "later matches remain outside the captured snapshot"
+                        Expect.isNone last.continuation "the search ends after exhausting its snapshot")
+                testCase "search pagination and response trimming do not skip matching records"
+                <| fun () ->
+                    temporary (fun store admit ->
+                        let receipts =
+                            [ for index in 1..130 -> admit "main" (string index) (body "needle") ]
+
+                        let session = receipts.Head.session
+
+                        let rec collect cursor found =
+                            let page =
+                                store.ConversationPage(session, Some "needle", None, None, cursor, 32) |> ok
+
+                            let page = page.Take 7
+                            let found = found @ (page.entries |> List.map _.id)
+
+                            match page.continuation with
+                            | None -> found
+                            | Some _ -> collect page.continuation found
+
+                        Expect.equal
+                            (collect None [])
+                            (receipts |> List.rev |> List.map (fun receipt -> EntryId.toText receipt.entry))
+                            "all matching records occur exactly once, in order")
                 testCase "cursor preserves the snapshot and rejects changed filters"
                 <| fun () ->
                     temporary (fun store admit ->

@@ -747,6 +747,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 let widget =
                     Ui.listBox
                         { Items = values |> List.map (fun (_, label, _) -> safeDisplay label)
+                          ViewKey = Some(panel.listViewKey slot)
                           Selected = selected
                           OnFocus =
                             fun index ->
@@ -1261,6 +1262,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                   Ui.text "Key bindings (comma-separated keys)"
                   Ui.listBox
                       { Items = ClientPreferences.actions |> List.map _.label
+                        ViewKey = None
                         Selected =
                           ClientPreferences.actions
                           |> List.tryFindIndex (fun action -> action.id = state.interaction.preferenceAction)
@@ -2200,6 +2202,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 else
                     Ui.listBox
                         { Items = displayedValues |> List.map _.label
+                          ViewKey = Some(panel.listViewKey PanelListSlot.Main)
                           Selected = focusedIndex
                           OnFocus =
                             fun index ->
@@ -2341,6 +2344,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 |> Option.bind (function
                     | ClientPanelData.History page -> Some page
                     | _ -> None)
+
+            if page |> Option.exists (fun page -> page.entries.IsEmpty && page.cursor.IsSome) then
+                rows.Add(text "Search incomplete. Continue to search older history.")
 
             rows.Add(
                 list (

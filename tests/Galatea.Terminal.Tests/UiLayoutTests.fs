@@ -55,6 +55,7 @@ let tests =
                     let list =
                         Ui.listBox
                             { Items = [ "› … literal" ]
+                              ViewKey = None
                               Selected = 0
                               OnFocus = ignore
                               OnActivate = ignore }
@@ -62,6 +63,32 @@ let tests =
 
                     let selectedRow = render simple 16 1 "list" list |> List.head
                     Expect.equal (selectedRow.TrimEnd()) "> › … literal" "only marker changes"
+
+                testCase "pages sharing a list control retain independent selection and scroll"
+                <| fun () ->
+                    let spec page =
+                        { Items = [ for index in 0..19 -> string index ]
+                          ViewKey = Some page
+                          Selected = 0
+                          OnFocus = ignore
+                          OnActivate = ignore }
+
+                    let prepare state spec =
+                        let bounds = { X = 0; Y = 0; Width = 12; Height = 3 }
+                        let list = Ui.listBox spec |> Ui.key "list"
+                        UiLayout.arrange state "list" list bounds bounds |> UiPrepare.update state
+
+                    let first = spec "first"
+                    let second = spec "second"
+                    let state, _ = UiViewState.Empty.MoveList("list", first, 12)
+                    let state = prepare state first
+                    let state, _ = state.MoveList("list", second, 4)
+                    let state = prepare state second |> fun state -> prepare state first
+
+                    Expect.equal (state.ListIndex("list", first)) 12 "return restores first selection"
+                    Expect.equal (state.ListIndex("list", second)) 4 "second selection remains independent"
+                    Expect.equal state.Scrolls["first"] 10 "first page scroll survives"
+                    Expect.equal state.Scrolls["second"] 2 "second page scroll survives"
 
                 testCase "simple ellipsis reserves three cells without splitting wide graphemes"
                 <| fun () ->

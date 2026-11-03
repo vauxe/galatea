@@ -562,14 +562,8 @@ type Execution
 
             None
 
-    let state (call: Call) =
-        store.CallState call.id
-        |> require
-        |> function
-            | "settled" -> CallState.Settled
-            | "blocked" -> CallState.Blocked
-            | "running" -> CallState.Running
-            | _ -> CallState.Admitted
+    let state (call: Call) = store.CallState call.id |> require
+
 
     let presentOutcome outcome =
         let present body =
@@ -841,8 +835,8 @@ type Execution
             (store.ActiveCalls()
              |> require
              |> List.exists (fun (call, state) ->
-                 state = "running"
-                 || (state = "admitted"
+                 state = CallState.Running
+                 || (state = CallState.Admitted
                      && (store.ToolReadiness(call) |> require) = ToolReadiness.Ready)))
             || (store.SchedulingSessions()
                 |> require

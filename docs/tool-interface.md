@@ -238,6 +238,8 @@ It requires no external execution task or Attempt record.
 ## User questions
 
 `ask_user` records one question and up to six distinct choices.
+Runtime owns its declaration, argument decoder, retained question interpretation, and answer admission.
+The App tool calls this contract and presents the result.
 Users can always answer with free text.
 The terminal presents choices and a free-text field through its Question panel.
 Clients submit the selected answer with the typed `answer` operation.

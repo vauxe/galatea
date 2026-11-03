@@ -1273,6 +1273,7 @@ module TerminalClient =
                                       Ui.text "No matching references"
                                   Ui.listBox
                                       { Items = candidates |> List.map _.path
+                                        ViewKey = None
                                         Selected =
                                           candidates
                                           |> List.tryFindIndex (fun item -> Some(item.path) = selected)

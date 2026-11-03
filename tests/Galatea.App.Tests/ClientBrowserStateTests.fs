@@ -309,10 +309,27 @@ let tests =
                                 { original.interaction with
                                     terminal =
                                         { original.interaction.terminal with
-                                            View = original.interaction.terminal.View.WithScroll("sessions:list", 7) } } }
+                                            View =
+                                                original.interaction.terminal.View.WithScroll(
+                                                    original.panel.Value.listViewKey PanelListSlot.Main,
+                                                    7
+                                                ) } } }
 
                     let attention = original |> act ClientAction.OpenAttention |> fst
                     Expect.isTrue (ClientState.panelModel attention).attentionOnly "attention filter active"
+
+                    let attention =
+                        { attention with
+                            interaction =
+                                { attention.interaction with
+                                    terminal =
+                                        { attention.interaction.terminal with
+                                            View =
+                                                attention.interaction.terminal.View.WithScroll(
+                                                    attention.panel.Value.listViewKey PanelListSlot.Main,
+                                                    2
+                                                ) } } }
+
                     let restored = attention |> act ClientAction.ClosePanel |> fst
 
                     Expect.equal
@@ -344,7 +361,16 @@ let tests =
                         "session-a"
                         "selection identity returns"
 
-                    Expect.equal restored.interaction.terminal.View.Scrolls["sessions:list"] 7 "browser scroll returns"
+                    Expect.equal
+                        restored.interaction.terminal.View.Scrolls[restored.panel.Value.listViewKey PanelListSlot.Main]
+                        7
+                        "browser scroll returns"
+
+                    Expect.isFalse
+                        (restored.interaction.terminal.View.Scrolls.ContainsKey(
+                            attention.panel.Value.listViewKey PanelListSlot.Main
+                        ))
+                        "dismissed overlay does not retain scroll state"
                 testCase "nested source pages return one level at a time across Settings"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "draft"
@@ -463,7 +489,8 @@ let tests =
                                 Map.ofList
                                     [ 0L, state.settings
                                       1L,
-                                      { owner = state.selected
+                                      { viewIdentity = 0L
+                                        owner = state.selected
                                         tree = DirectoryTree.empty
                                         searchSource = None
                                         name = PanelKind.References
@@ -590,7 +617,11 @@ let tests =
                                 { selected.interaction with
                                     terminal =
                                         { selected.interaction.terminal with
-                                            View = selected.interaction.terminal.View.WithScroll("files:list", 4) } } }
+                                            View =
+                                                selected.interaction.terminal.View.WithScroll(
+                                                    selected.panel.Value.listViewKey PanelListSlot.Main,
+                                                    4
+                                                ) } } }
 
                     let preview =
                         WorkspaceResponseFixtures.query
@@ -620,7 +651,12 @@ let tests =
 
                     Expect.isTrue (reopened.panel.Value.tree.expanded.Contains "src") "directory stays expanded"
                     Expect.isTrue (reopened.panel.Value.tree.pages.ContainsKey "src") "child listing remains loaded"
-                    Expect.equal reopened.interaction.terminal.View.Scrolls["files:list"] 4 "scroll returns"
+
+                    Expect.equal
+                        reopened.interaction.terminal.View.Scrolls[reopened.panel.Value.listViewKey PanelListSlot.Main]
+                        4
+                        "scroll returns"
+
                     Expect.isNonEmpty reopened.panel.Value.tree.pages "cached list remains visible during refresh"
 
                     Expect.equal
@@ -666,7 +702,7 @@ let tests =
                         "first Session selection survives"
 
                     Expect.equal
-                        restored.interaction.terminal.View.Scrolls["files:list"]
+                        restored.interaction.terminal.View.Scrolls[restored.panel.Value.listViewKey PanelListSlot.Main]
                         4
                         "first Session scroll survives"
 
@@ -1183,7 +1219,11 @@ let tests =
                                 { selected.interaction with
                                     terminal =
                                         { selected.interaction.terminal with
-                                            View = selected.interaction.terminal.View.WithScroll("changes:list", 3) } } }
+                                            View =
+                                                selected.interaction.terminal.View.WithScroll(
+                                                    selected.panel.Value.listViewKey PanelListSlot.Main,
+                                                    3
+                                                ) } } }
 
                     let diff =
                         WorkspaceResponseFixtures.query
@@ -1204,7 +1244,10 @@ let tests =
                         "src/One.fs"
                         "change path remains selected"
 
-                    Expect.equal reopened.interaction.terminal.View.Scrolls["changes:list"] 3 "Changes scroll returns"
+                    Expect.equal
+                        reopened.interaction.terminal.View.Scrolls[reopened.panel.Value.listViewKey PanelListSlot.Main]
+                        3
+                        "Changes scroll returns"
 
                     Expect.isTrue
                         (reopened.panel.Value.gitStatusEntries.ContainsKey "src/One.fs")

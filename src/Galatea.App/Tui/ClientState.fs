@@ -1154,15 +1154,7 @@ module ClientState =
                         model.focusedSessionId,
                         model.listSelections.TryFind
                             { panel = PanelKind.Sessions
-                              slot = PanelListSlot.Main },
-                        (if state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Sessions) then
-                             state.interaction.terminal.View.Scrolls.TryFind(
-                                 { panel = PanelKind.Sessions
-                                   slot = PanelListSlot.Main }
-                                     .terminalKey
-                             )
-                         else
-                             model.browserScrolls.TryFind PanelKind.Sessions)
+                              slot = PanelListSlot.Main }
                     )
 
                 let model =
@@ -1521,7 +1513,7 @@ module ClientState =
 
                 let model =
                     match state.panel, model.attentionPrevious with
-                    | Some panel, Some(query, directory, stateFilter, attention, focused, selected, scroll) when
+                    | Some panel, Some(query, directory, stateFilter, attention, focused, selected) when
                         panel.name = PanelKind.Sessions
                         ->
                         { (model
@@ -1542,10 +1534,6 @@ module ClientState =
                                     model.listSelections.Remove
                                         { panel = PanelKind.Sessions
                                           slot = PanelListSlot.Main }
-                            browserScrolls =
-                                match scroll with
-                                | Some offset -> model.browserScrolls.Add(PanelKind.Sessions, offset)
-                                | None -> model.browserScrolls.Remove PanelKind.Sessions
                             attentionPrevious = None }
                     | _ -> model
 

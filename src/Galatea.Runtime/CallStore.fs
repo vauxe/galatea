@@ -78,7 +78,7 @@ module CallStore =
                 match boundedModelOutcomeIn transaction limits observationId (CallOutcome.Returned response) with
                 | CallOutcome.Failed problem ->
                     let call, completed =
-                        completeIn transaction observationId (CallOutcome.Failed problem) "settled" now
+                        completeIn transaction observationId (CallOutcome.Failed problem) CallState.Settled now
 
                     if not cancelled then
                         saveControls
@@ -94,7 +94,7 @@ module CallStore =
                             transaction
                             observationId
                             (CallOutcome.Returned(InvocationOutput.Model response))
-                            "settled"
+                            CallState.Settled
                             now
 
                     let controls = dispatchControlsIn transaction call.session
@@ -124,14 +124,7 @@ module CallStore =
                         |> ignore
 
                         let resultInputs =
-                            request.inputs
-                            |> List.choose (fun id ->
-                                query
-                                    transaction
-                                    "SELECT payload FROM entries WHERE id = @id;"
-                                    [ "@id", box (EntryId.toText id) ]
-                                    (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
-                                |> List.tryHead)
+                            SessionContext.readInputs transaction call.session request.inputs
                             |> List.filter (fun input ->
                                 match input.kind with
                                 | InputKind.ToolResult _ -> true
@@ -337,10 +330,11 @@ module CallStore =
                     | CallOutcome.Returned(ToolOutput.Content value) ->
                         CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content value)),
                         value |> Option.defaultWith (fun () -> content contentLimits "Completed."),
-                        "settled"
-                    | CallOutcome.Refused problem -> CallOutcome.Refused problem, problem.detail, "settled"
-                    | CallOutcome.Failed problem -> CallOutcome.Failed problem, problem.detail, "settled"
-                    | CallOutcome.Indeterminate problem -> CallOutcome.Indeterminate problem, problem.detail, "blocked"
+                        CallState.Settled
+                    | CallOutcome.Refused problem -> CallOutcome.Refused problem, problem.detail, CallState.Settled
+                    | CallOutcome.Failed problem -> CallOutcome.Failed problem, problem.detail, CallState.Settled
+                    | CallOutcome.Indeterminate problem ->
+                        CallOutcome.Indeterminate problem, problem.detail, CallState.Blocked
 
                 let call, completed = completeIn transaction observationId recorded state now
 
@@ -373,7 +367,9 @@ module CallStore =
                 let call, _ = callIn transaction observation.id
 
                 let cancelled = callCancelled transaction call
-                let _, completed = completeIn transaction observationId outcome "settled" now
+
+                let _, completed =
+                    completeIn transaction observationId outcome CallState.Settled now
 
                 if not cancelled then
                     match outcome with

@@ -581,7 +581,7 @@ let tests =
                         |> ok
                         |> ignore
 
-                        Expect.equal (store.CallState call.id |> ok) "settled" "summary failure is recorded"
+                        Expect.equal (store.CallState call.id |> ok) CallState.Settled "summary failure is recorded"
                         Expect.isTrue (store.Controls session |> ok).paused "compaction refuses growth"
                         Expect.equal (store.Conversation(session, limits) |> ok |> fst) history "history remains")
                 testCase "compaction commits a summary that reduces the model request"
@@ -605,7 +605,7 @@ let tests =
                         |> ok
                         |> ignore
 
-                        Expect.equal (store.CallState call.id |> ok) "settled" "smaller summary commits"
+                        Expect.equal (store.CallState call.id |> ok) CallState.Settled "smaller summary commits"
                         let rebuilt, _ = store.Conversation(session, limits) |> ok
                         Expect.equal rebuilt.Length 1 "the summary replaces covered history")
                 testCase "capture grants preserve bindings and evict only accepted replacements"

@@ -119,6 +119,7 @@ Context helpers use the same records.
 | [ChildMessages.fs](ChildMessages.fs) | Inserts sourced messages directly, checks inbox capacity, and reserves final-notification slots. |
 | [GoalRecords.fs](GoalRecords.fs) | Saves optional Goals, child waiting notices, and continuation instructions. |
 | [GoalTool.fs](GoalTool.fs) | Declares the native goal-decision tool and strictly decodes its arguments. |
+| [UserQuestions.fs](UserQuestions.fs) | Owns the question declaration and argument decoder shared by tool admission and retained question reads. |
 | [GoalStore.fs](GoalStore.fs) | Validates native Goal decisions, revisions, and observation references. Schedules authorized continuation. |
 | [DelegationStore.fs](DelegationStore.fs) | Creates and reuses child Sessions, applies Goal changes, waits for messages, and saves final notifications. |
 | [RetentionStore.fs](RetentionStore.fs) | Removes eligible history payloads and unreferenced content. Preserves active work and recovery data. |

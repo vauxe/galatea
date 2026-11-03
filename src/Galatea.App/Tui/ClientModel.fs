@@ -452,13 +452,17 @@ type DirectoryAction =
     | SetRoot of string
 
 type ClientPanel =
-    { owner: string
+    { viewIdentity: int64
+      owner: string
       name: PanelKind
       request: string option
       data: ClientPanelData option
       tree: DirectoryTree
       searchSource: (string * string) option
       notice: string option }
+
+    member this.viewPrefix = "page:" + string (this.viewIdentity: int64) + ":"
+    member this.listViewKey(slot: PanelListSlot) = this.viewPrefix + slot.key
 
     member this.sessionPage = this.data |> Option.bind ClientPanelData.sessions
 
@@ -484,7 +488,8 @@ type ClientPanel =
 
 module ClientPanel =
     let create owner name data =
-        { owner = owner
+        { viewIdentity = 0L
+          owner = owner
           name = name
           request = None
           data = data
@@ -692,7 +697,6 @@ type TerminalPanelModel =
       fields: Map<PanelField, TextEditor>
       listSelections: Map<PanelListKey, string>
       savedBrowsers: Map<PanelKind, ClientPanel>
-      browserScrolls: Map<PanelKind, int>
       expandedSessions: Set<string>
       workspaceOwner: (string * string) option
       focusedSessionId: string option
@@ -702,8 +706,7 @@ type TerminalPanelModel =
       contextCode: string option
       selectedPartIndex: int option
       attentionOnly: bool
-      attentionPrevious:
-          (string * string * SessionRunState option * bool * string option * string option * int option) option
+      attentionPrevious: (string * string * SessionRunState option * bool * string option * string option) option
       stateFilter: SessionRunState option
       fileSearch: string
       fileSearchDirectory: string
@@ -767,7 +770,6 @@ module TerminalPanelModel =
           fields = Map.empty
           listSelections = Map.empty
           savedBrowsers = Map.empty
-          browserScrolls = Map.empty
           expandedSessions = Set.empty
           workspaceOwner = None
           focusedSessionId = None
@@ -892,7 +894,6 @@ module TerminalPanelModel =
         { model with
             workspaceOwner = Some owner
             savedBrowsers = model.savedBrowsers.Remove(PanelKind.Files).Remove(PanelKind.Changes)
-            browserScrolls = Map.empty
             listSelections =
                 model.listSelections
                 |> Map.filter (fun key _ -> key.panel <> PanelKind.Files && key.panel <> PanelKind.Changes)
@@ -1271,7 +1272,9 @@ module internal ClientPanels =
 
         let panel =
             model.savedBrowsers.TryFind name
-            |> Option.defaultWith (fun () -> ClientPanel.create state.selected name data)
+            |> Option.defaultWith (fun () ->
+                { ClientPanel.create state.selected name data with
+                    viewIdentity = id })
 
         { state with
             viewSequence = id
@@ -1352,8 +1355,33 @@ module internal ClientPanels =
                 else
                     models)
 
+        let view = state.interaction.terminal.View
+
+        let prefixes =
+            seq {
+                yield! retained |> Map.values
+
+                for model in models |> Map.values do
+                    yield! model.savedBrowsers |> Map.values
+            }
+            |> Seq.map _.viewPrefix
+            |> Set.ofSeq
+
+        let keep (key: string) _ =
+            not (key.StartsWith("page:", StringComparison.Ordinal))
+            || prefixes
+               |> Set.exists (fun prefix -> key.StartsWith(prefix, StringComparison.Ordinal))
+
         { state with
             panelModels = models
+            interaction =
+                { state.interaction with
+                    terminal =
+                        { state.interaction.terminal with
+                            View =
+                                { view with
+                                    Lists = view.Lists |> Map.filter keep
+                                    Scrolls = view.Scrolls |> Map.filter keep } } }
             panels =
                 retained
                 |> Map.map (fun _ panel ->

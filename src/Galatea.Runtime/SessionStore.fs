@@ -315,7 +315,7 @@ module SessionStore =
 
                         match call.target, (observationIn transaction id).outcome with
                         | CallTarget.Tool(tool, _), Some(CallOutcome.Returned _) when
-                            tool.name = "ask_user" && state = "settled"
+                            tool.name = UserQuestions.toolName && state = CallState.Settled
                             ->
                             ()
                         | _ -> Dispatch.reject "The selected invocation is not a completed user question."
@@ -509,12 +509,7 @@ module SessionStore =
                                     else
                                         Some(Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 2))
 
-                                let state =
-                                    match reader.GetString 1 with
-                                    | "admitted" -> CallState.Admitted
-                                    | "running" -> CallState.Running
-                                    | "blocked" -> CallState.Blocked
-                                    | _ -> invalidOp "Invalid active Call state."
+                                let state = CallState.parse (reader.GetString 1) |> Database.require
 
                                 call, observation, state)
 

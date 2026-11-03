@@ -774,7 +774,7 @@ let tests =
                             "failure after a child insert rolls back"
 
                         Expect.equal (store.Observations() |> ok) [ observation ] "observation completion rolls back"
-                        Expect.equal (store.Calls() |> ok) [ call, "running" ] "no child call survives"
+                        Expect.equal (store.Calls() |> ok) [ call, CallState.Running ] "no child call survives"
 
                         Expect.equal
                             ((store.PendingInputs receipt.session |> ok).Length)
@@ -899,7 +899,7 @@ let tests =
                                     let recorded =
                                         store.Calls() |> ok |> List.find (fun (call, _) -> call.id = context.callId)
 
-                                    Expect.equal (snd recorded) "running" "intent is committed before IO"
+                                    Expect.equal (snd recorded) CallState.Running "intent is committed before IO"
 
                                     Expect.isTrue
                                         ((store.Observations() |> ok)
@@ -963,5 +963,5 @@ let tests =
                             "all consumed inputs remain recorded but not ready"
 
                         Expect.isTrue
-                            (store.Calls() |> ok |> List.forall (fun (_, state) -> state = "settled"))
+                            (store.Calls() |> ok |> List.forall (fun (_, state) -> state = CallState.Settled))
                             "all work settles") ] ]

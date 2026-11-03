@@ -53,6 +53,7 @@ let private view (sample: Sample) () =
               Ui.button "OK" (fun () -> sample.Activated.Add "ok") |> Ui.key "ok"
               Ui.listBox
                   { Items = [ "first"; "second"; "third" ]
+                    ViewKey = None
                     Selected = sample.Selected
                     OnFocus = fun index -> sample.Selected <- index
                     OnActivate = fun index -> sample.Activated.Add(sprintf "item %d" index) }
@@ -1874,6 +1875,7 @@ let tests =
                                   Ui.text "New row"
                               Ui.listBox
                                   { Items = [ "kind"; "model" ]
+                                    ViewKey = None
                                     Selected = 0
                                     OnFocus = ignore
                                     OnActivate = fun index -> selected.Enqueue([ "kind"; "model" ][index]) }
@@ -1903,6 +1905,7 @@ let tests =
                 <| fun () ->
                     let spec =
                         { Items = [ "A"; "B" ]
+                          ViewKey = None
                           Selected = 0
                           OnFocus = ignore
                           OnActivate = ignore }

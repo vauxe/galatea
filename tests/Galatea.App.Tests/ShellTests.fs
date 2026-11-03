@@ -236,7 +236,7 @@ let private settleOwnerTurn fixture =
     |> ok
     |> ignore
 
-    Expect.equal (fixture.store.CallState fixture.launch.id |> ok) "settled" "launch Call is already settled"
+    Expect.equal (fixture.store.CallState fixture.launch.id |> ok) CallState.Settled "launch Call is already settled"
 
 let private awaitWorkerStopped fixture session =
     let directory = Path.Combine(fixture.sessions, session)

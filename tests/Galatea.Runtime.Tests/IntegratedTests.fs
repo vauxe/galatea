@@ -284,7 +284,8 @@ let tests =
                                         || state = "running"
                                         || (store.ActiveCalls(session = child)
                                             |> ok
-                                            |> List.exists (fun (_, state) -> state = "admitted" || state = "running")))
+                                            |> List.exists (fun (_, state) ->
+                                                state = CallState.Admitted || state = CallState.Running)))
 
                                 if active then
                                     Task.Delay(5, timeout.Token).GetAwaiter().GetResult()

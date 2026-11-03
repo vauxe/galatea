@@ -2122,7 +2122,8 @@ let tests =
                         )
 
                     let panel =
-                        { owner = initial.selected
+                        { viewIdentity = 0L
+                          owner = initial.selected
                           tree = DirectoryTree.empty
                           searchSource = None
                           name = PanelKind.Files

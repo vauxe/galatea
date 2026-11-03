@@ -807,7 +807,7 @@ let tests =
 
                         Expect.equal
                             (store.CallState call.id |> ok)
-                            "running"
+                            CallState.Running
                             "the committed model step is already running"
 
                         Expect.isTrue
@@ -836,7 +836,7 @@ let tests =
                         let session, calls = prepare store directory [ toolCall "queued" ] None
 
                         let mutable current: Execution option = None
-                        let observed = ResizeArray<string * bool * bool>()
+                        let observed = ResizeArray<CallState * bool * bool>()
 
                         let configuration =
                             { settings
@@ -859,7 +859,7 @@ let tests =
 
                         Expect.equal
                             (Seq.toList observed)
-                            [ "running", true, true ]
+                            [ CallState.Running, true, true ]
                             "a committed claim keeps both host work queries active"
 
                         Expect.isFalse execution.IsBusy "completed work releases the host"
@@ -1906,7 +1906,8 @@ let tests =
 
                         try
                             pump execution oldSession (fun () ->
-                                oldCalls |> List.forall (fun call -> store.CallState call.id |> ok = "blocked"))
+                                oldCalls
+                                |> List.forall (fun call -> store.CallState call.id |> ok = CallState.Blocked))
                             |> fun task -> task.GetAwaiter().GetResult()
 
                             execution.Drain().GetAwaiter().GetResult()
@@ -1915,7 +1916,8 @@ let tests =
                             |> ignore
 
                             let dispatched =
-                                newCalls |> List.filter (fun call -> store.CallState call.id |> ok = "running")
+                                newCalls
+                                |> List.filter (fun call -> store.CallState call.id |> ok = CallState.Running)
 
                             Expect.equal
                                 dispatched.Length
@@ -1969,7 +1971,7 @@ let tests =
 
                             let execution = Execution(store, configuration)
 
-                            pump execution session (fun () -> store.CallState calls.Head.id |> ok = "blocked")
+                            pump execution session (fun () -> store.CallState calls.Head.id |> ok = CallState.Blocked)
                             |> fun task -> task.GetAwaiter().GetResult()
 
                             physical.SetException(
@@ -2044,7 +2046,7 @@ let tests =
                                 |> List.exists (fun (call, state) ->
                                     call.session = first.session
                                     && call.target = CallTarget.Model
-                                    && state = "settled"))
+                                    && state = CallState.Settled))
                             |> fun task -> task.GetAwaiter().GetResult()
 
                             execution.Drain().GetAwaiter().GetResult()
@@ -2486,7 +2488,7 @@ let tests =
 
                         Expect.equal
                             (store.CallState calls.Head.id |> ok)
-                            "blocked"
+                            CallState.Blocked
                             "unknown effect remains inspectable without a queued retry"
 
                         Expect.isEmpty (store.ReadyTools(session) |> ok) "cancelled read cannot dispatch again")
@@ -2645,7 +2647,7 @@ let tests =
 
                         Expect.equal
                             (store.Calls() |> ok)
-                            [ call, "settled" ]
+                            [ call, CallState.Settled ]
                             "cancelled model is settled rather than blocked"
 
                         Expect.equal (store.BudgetUsage receipt.session |> ok) 15L "known usage remains charged"
@@ -2826,7 +2828,7 @@ let tests =
 
                         Expect.equal
                             (store.CallState calls.Head.id |> ok)
-                            "blocked"
+                            CallState.Blocked
                             "original uncertainty stays inspectable")
                 testCase "restart refuses queued tools and retains unknown outcomes until explicit resume"
                 <| fun () ->
@@ -2859,8 +2861,13 @@ let tests =
                         let execution = Execution(store, settings [ adapter ] model)
                         execution.Recover()
                         Expect.isTrue (store.Controls session |> ok).paused "restart suspends the Session"
-                        Expect.equal (store.CallState calls.Head.id |> ok) "blocked" "started effect remains unknown"
-                        Expect.equal (store.CallState calls[1].id |> ok) "settled" "queued action is refused"
+
+                        Expect.equal
+                            (store.CallState calls.Head.id |> ok)
+                            CallState.Blocked
+                            "started effect remains unknown"
+
+                        Expect.equal (store.CallState calls[1].id |> ok) CallState.Settled "queued action is refused"
 
                         store.AdmitMessage(
                             contentLimits,

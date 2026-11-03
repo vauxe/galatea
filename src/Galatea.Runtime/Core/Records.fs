@@ -430,6 +430,22 @@ type CallState =
     | Settled
     | Blocked
 
+module CallState =
+    let name =
+        function
+        | CallState.Admitted -> "admitted"
+        | CallState.Running -> "running"
+        | CallState.Settled -> "settled"
+        | CallState.Blocked -> "blocked"
+
+    let parse =
+        function
+        | "admitted" -> Ok CallState.Admitted
+        | "running" -> Ok CallState.Running
+        | "settled" -> Ok CallState.Settled
+        | "blocked" -> Ok CallState.Blocked
+        | _ -> Error "Invalid stored Call state."
+
 type TextDelta =
     { session: SessionId
       turn: CallId

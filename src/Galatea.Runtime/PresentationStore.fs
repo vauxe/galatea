@@ -37,8 +37,9 @@ module private Presentation =
         let hadQuestions =
             scalar
                 transaction
-                "SELECT EXISTS(SELECT 1 FROM calls WHERE session_id = @session AND json_extract(metadata, '$.name') = 'ask_user');"
-                [ "@session", box (SessionId.toText session) ]
+                "SELECT EXISTS(SELECT 1 FROM calls WHERE session_id = @session AND json_extract(metadata, '$.name') = @questionTool);"
+                [ "@session", box (SessionId.toText session)
+                  "@questionTool", box UserQuestions.toolName ]
             |> unbox<int64>
             |> ((<>) 0L)
 

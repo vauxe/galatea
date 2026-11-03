@@ -253,10 +253,16 @@ type ButtonSpec =
 /// the list follows it whenever it changes, and reports keyboard or pointer
 /// movement through `OnFocus`.
 type ListSpec =
-    { Items: string list
-      Selected: int
-      OnFocus: int -> unit
-      OnActivate: int -> unit }
+    {
+        Items: string list
+        /// Optional owner identity for retained view state, independent of the focus key.
+        ViewKey: string option
+        Selected: int
+        OnFocus: int -> unit
+        OnActivate: int -> unit
+    }
+
+    member this.StateKey(key) = this.ViewKey |> Option.defaultValue key
 
 type EditSpec =
     {
