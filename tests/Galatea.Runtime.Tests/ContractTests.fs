@@ -429,10 +429,31 @@ let tests =
                         |> ignore
 
                         let queued = store.ReadyTools first.session |> ok
+
+                        Expect.equal
+                            (store.SessionState first.session |> ok)
+                            "runnable"
+                            "admitted tools await dispatch"
+
                         let _, observation = store.StartTool(queued[0].id, now ()) |> ok
                         let snapshot = store.SessionStatus first.session |> ok |> Option.get
                         Expect.equal snapshot.activeCalls.Length 2 "queued and running operations are present"
                         Expect.equal snapshot.runningCalls 1 "count and operation details agree"
+                        Expect.equal snapshot.state "running" "tool execution is running Session work"
+                        let listed = store.ListSessions(false, None, None, Some "running", None, 10) |> ok
+
+                        Expect.equal
+                            (listed.sessions |> List.map _.session.id)
+                            [ first.session ]
+                            "running filter includes tools"
+
+                        Expect.stringStarts listed.sessions.Head.activity "Running " "activity agrees with state"
+
+                        control store first.session "pause-running" SessionControl.Pause
+                        let paused = store.SessionStatus first.session |> ok |> Option.get
+                        Expect.equal paused.state "paused" "pause takes precedence over an already started tool"
+                        Expect.equal paused.runningCalls 1 "pause does not erase physical work"
+                        control store first.session "resume-running" SessionControl.Resume
 
                         let _, observed, state =
                             snapshot.activeCalls |> List.find (fun (call, _, _) -> call.id = queued[0].id)
@@ -458,6 +479,7 @@ let tests =
                         |> ignore
 
                         let finished = store.SessionStatus first.session |> ok |> Option.get
+                        Expect.equal finished.state "runnable" "remaining admitted work is not idle"
 
                         Expect.equal
                             (finished.activeCalls |> List.map (fun (call, _, _) -> call.id))
@@ -467,7 +489,32 @@ let tests =
                         Expect.isGreaterThan
                             finished.historyPosition
                             snapshot.historyPosition
-                            "completion advances retained history")
+                            "completion advances retained history"
+
+                        let _, uncertain = store.StartTool(queued[1].id, now ()) |> ok
+
+                        store.CompleteTool(
+                            limits,
+                            uncertain.id,
+                            CallOutcome.Indeterminate(Problem.create (body "Unknown external effect.")),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        let attention =
+                            store.ListSessions(false, None, None, Some "runnable", None, 10, attentionOnly = true)
+                            |> ok
+
+                        Expect.equal
+                            (attention.sessions |> List.map _.session.id)
+                            [ first.session ]
+                            "an observed unknown outcome preserves attention while allowing continuation"
+
+                        Expect.stringContains
+                            attention.sessions.Head.activity
+                            "unknown outcome: later"
+                            "the unknown tool remains discoverable")
                 testCase "host stop refuses queued tools and still records a running tool result"
                 <| fun () ->
                     temporary (fun root store ->

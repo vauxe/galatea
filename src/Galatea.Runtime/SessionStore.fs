@@ -119,74 +119,89 @@ module SessionStore =
 
         title
 
-    let private sessionStateIn transaction session =
+    // State, activity, and ordering are one projection of the same committed facts.
+    type private Activity =
+        | Ended
+        | Blocked of string
+        | Paused
+        | Stopped
+        | Running of string
+        | Runnable
+        | Waiting of string
+        | Idle
+
+        member this.describe =
+            match this with
+            | Ended -> "ended", 2, "Ended"
+            | Blocked target -> "blocked", 0, "Needs resolution: " + target
+            | Paused -> "paused", 0, "Paused"
+            | Stopped -> "stopped", 0, "Stopped; pending guidance is retained"
+            | Running target -> "running", 1, "Running " + target
+            | Runnable -> "runnable", 1, "Ready to respond"
+            | Waiting reason -> "waiting", 0, "Waiting: " + reason
+            | Idle -> "idle", 2, "Idle"
+
+    let private sessionActivityIn transaction session =
         let controls = dispatchControlsIn transaction session
 
-        let states =
-            query
-                transaction
-                "SELECT kind, state FROM calls WHERE session_id = @session AND state <> 'settled';"
-                [ "@session", box (SessionId.toText session) ]
-                (fun reader -> reader.GetString 0, reader.GetString 1)
+        let target payload =
+            match (Serialization.decode<Call> payload).target with
+            | CallTarget.Model -> "model request"
+            | CallTarget.Tool(tool, _) -> tool.name
 
-        if controls.ended then
-            "ended"
-        elif unobservedToolStates transaction session |> List.contains "blocked" then
-            "blocked"
-        elif controls.paused || controls.budgetPaused then
-            "paused"
-        elif controls.stopped then
-            "stopped"
-        elif List.contains ("model", "running") states then
-            "running"
-        else
-            let pending =
-                scalar
-                    transaction
-                    "SELECT COUNT(*) FROM entries WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1;"
-                    [ "@session", box (SessionId.toText session) ]
-                |> unbox<int64>
-
-            if pending > 0L || controls.compactRequested then
-                "runnable"
-            else
-                "idle"
-
-    let private sessionActivityIn transaction session state =
         let active =
             query
                 transaction
-                "SELECT payload, state FROM calls WHERE session_id = @session AND state IN ('running', 'blocked') ORDER BY CASE state WHEN 'blocked' THEN 0 ELSE 1 END, position DESC LIMIT 1;"
+                "SELECT payload, state FROM calls WHERE session_id = @session AND (state IN ('running', 'admitted') OR (state = 'blocked' AND initial_result = 0)) ORDER BY CASE state WHEN 'blocked' THEN 0 WHEN 'running' THEN 1 ELSE 2 END, position DESC LIMIT 1;"
                 [ "@session", box (SessionId.toText session) ]
                 (fun reader ->
-                    let call = Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)
+                    let target = target (reader.GetFieldValue<byte[]> 0)
 
-                    let target =
-                        match call.target with
-                        | CallTarget.Model -> "model request"
-                        | CallTarget.Tool(tool, _) -> tool.name
-
-                    target, reader.GetString 1)
+                    match reader.GetString 1 with
+                    | "blocked" -> Blocked target
+                    | "running" -> Running target
+                    | _ -> Runnable)
             |> List.tryHead
 
-        let waiting =
-            GoalRecords.read transaction session
-            |> Option.filter (fun goal -> goal.state = GoalState.Waiting)
+        let activity =
+            if controls.ended then
+                Ended
+            else
+                match active with
+                | Some(Blocked _ as activity) -> activity
+                | _ when controls.paused || controls.budgetPaused -> Paused
+                | _ when controls.stopped -> Stopped
+                | Some(Running _ as activity) -> activity
+                | _ ->
+                    let pending =
+                        scalar
+                            transaction
+                            "SELECT EXISTS(SELECT 1 FROM entries WHERE session_id = @session AND consumed_by IS NULL AND retired = 0 AND useful = 1);"
+                            [ "@session", box (SessionId.toText session) ]
+                        |> unbox<int64>
 
-        match active with
-        | Some(target, "blocked") -> 0, "Needs resolution: " + target
-        | _ when state = "ended" -> 2, "Ended"
-        | _ when state = "blocked" || state = "paused" -> 0, (if state = "paused" then "Paused" else "Needs resolution")
-        | _ when state = "stopped" -> 0, "Stopped; pending guidance is retained"
-        | _ when state = "waiting" -> 0, "Waiting for parent inbox capacity"
-        | _ when waiting.IsSome ->
-            0,
-            "Waiting: "
-            + (waiting.Value.reason |> ExactText.value |> ContentPreview.text 512L)
-        | Some(target, "running") -> 1, "Running " + target
-        | _ when state = "running" -> 1, "Running model request"
-        | _ when state = "runnable" -> 1, "Ready to respond"
-        | _ -> 2, "Idle"
+                    if pending <> 0L || controls.compactRequested || active.IsSome then
+                        Runnable
+                    else
+                        match GoalRecords.read transaction session with
+                        | Some goal when goal.state = GoalState.Waiting ->
+                            Waiting(ExactText.value goal.reason |> ContentPreview.text 512L)
+                        | _ -> Idle
+
+        // An observed unknown result needs attention without blocking further dispatch.
+        let unknown =
+            query
+                transaction
+                "SELECT payload FROM calls WHERE session_id = @session AND state = 'blocked' AND initial_result = 1 ORDER BY position DESC LIMIT 1;"
+                [ "@session", box (SessionId.toText session) ]
+                (fun reader -> target (reader.GetFieldValue<byte[]> 0))
+            |> List.tryHead
+
+        let state, priority, description = activity.describe
+
+        match unknown with
+        | Some target -> state, 0, description + "; unknown outcome: " + target
+        | None -> state, priority, description
 
     let private messageIdentity
         (admission: MessageAdmission)
@@ -519,7 +534,7 @@ module SessionStore =
                       historyPosition =
                         scalar transaction "SELECT next_position - 1 FROM metadata WHERE id = 1;" []
                         |> unbox<int64>
-                      state = sessionStateIn transaction id
+                      state = let state, _, _ = sessionActivityIn transaction id in state
                       goal = GoalRecords.read transaction id
                       question = pendingQuestionDataIn transaction id 1 |> List.tryHead
                       budgetOwner = rootSessionIn transaction id
@@ -719,8 +734,7 @@ module SessionStore =
                     |> List.choose (fun (row, id, lastActivity) ->
                         effectiveSessionIn transaction id
                         |> Option.bind (fun session ->
-                            let state = sessionStateIn transaction id
-                            let priority, activity = sessionActivityIn transaction id state
+                            let state, priority, activity = sessionActivityIn transaction id
 
                             if
                                 (attentionOnly && priority <> 0)
@@ -834,7 +848,7 @@ module SessionStore =
             this.Transact(fun transaction -> dispatchControlsIn transaction session)
 
         member this.SessionState(session) =
-            this.Transact(fun transaction -> sessionStateIn transaction session)
+            this.Transact(fun transaction -> let state, _, _ = sessionActivityIn transaction session in state)
 
         member this.PendingInputs(session) =
             this.Transact(fun transaction ->

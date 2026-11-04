@@ -323,6 +323,11 @@ Host metadata includes `protocol_version: 1`; clients reject missing or incompat
 One invocation ID associates its operation, saved result, and stream; no separate Attempt ID crosses this interface.
 
 Session-list replies carry complete snapshots and explicit activity and ordering fields.
+Session state, activity, and ordering derive from the same committed facts.
+Running tool calls count as running work. Admitted calls count as runnable work.
+When no work is runnable or running, a waiting Goal produces `waiting`.
+Closure, calls without initial results that block dispatch, pause, and stop take precedence, in that order.
+An observed unknown result retains attention priority and its reason without independently blocking further dispatch.
 Reject duplicate Session IDs, parent cycles within a page, and invalid ordering values before updating client state.
 Malformed Session-list, capability, settings, and rename replies preserve their request ID in a problem response.
 Rename receipts must identify the requested Session.

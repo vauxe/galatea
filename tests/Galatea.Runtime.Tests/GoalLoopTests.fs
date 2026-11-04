@@ -746,6 +746,20 @@ let tests =
                         run execution session
                         Expect.equal (store.Goal session |> ok |> Option.get).state GoalState.Waiting "goal waits"
 
+                        let snapshot = store.SessionStatus session |> ok |> Option.get
+                        let waiting = store.ListSessions(false, None, None, Some "waiting", None, 10) |> ok
+                        Expect.equal snapshot.state "waiting" "Session state includes Goal waiting"
+
+                        Expect.equal
+                            (waiting.sessions |> List.map _.session.id)
+                            [ session ]
+                            "waiting filter agrees with snapshot"
+
+                        Expect.stringStarts
+                            waiting.sessions.Head.activity
+                            "Waiting: "
+                            "activity describes the waiting reason"
+
                         Expect.isFalse
                             execution.HasPendingWork
                             "waiting requires guidance instead of time-based polling"
