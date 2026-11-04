@@ -67,6 +67,10 @@ module CallStore =
                     |> Option.defaultWith (fun () -> Dispatch.reject "CallObservation has no model request.")
 
                 let source, _ = callIn transaction observation.id
+
+                if source.target <> CallTarget.Model || record.purpose <> ModelPurpose.Respond then
+                    Dispatch.reject "A normal response requires a responding model invocation."
+
                 let cancelled = callCancelled transaction source
 
                 let request =
@@ -285,7 +289,7 @@ module CallStore =
         member internal this.HasUnobservedToolResults(session) =
             this.Transact(fun transaction -> hasUnobservedToolResults transaction session)
 
-        member this.CompleteTool(contentLimits, observationId, outcome: CallOutcome<ToolOutput>, now) =
+        member internal this.CompleteTool(contentLimits, observationId, outcome: CallOutcome<ToolOutput>, now) =
             this.Transact(fun transaction ->
                 let observation = observationIn transaction observationId
                 let call, _ = callIn transaction observation.id
@@ -293,7 +297,7 @@ module CallStore =
                 let isDecision =
                     match call.target with
                     | CallTarget.Tool(tool, _) -> tool.name = GoalTool.toolName
-                    | _ -> false
+                    | CallTarget.Model -> Dispatch.reject "A tool result requires a tool invocation."
 
                 let prepared =
                     match isDecision, outcome with
@@ -361,15 +365,31 @@ module CallStore =
 
                 completed, result)
 
-        member this.FailTurn(observationId, outcome: CallOutcome<InvocationOutput>, now) =
+        member internal this.FailTurn(observationId, outcome: CallOutcome<TurnResponse>, now) =
             this.Transact(fun transaction ->
                 let observation = observationIn transaction observationId
                 let call, _ = callIn transaction observation.id
 
+                if
+                    call.target <> CallTarget.Model
+                    || observation.request
+                       |> Option.forall (fun request -> request.purpose <> ModelPurpose.Respond)
+                then
+                    Dispatch.reject "A turn failure requires a responding model invocation."
+
+                match outcome with
+                | CallOutcome.Returned _ -> Dispatch.reject "A successful response must be committed as a turn."
+                | _ -> ()
+
                 let cancelled = callCancelled transaction call
 
                 let _, completed =
-                    completeIn transaction observationId outcome CallState.Settled now
+                    completeIn
+                        transaction
+                        observationId
+                        (CallOutcome.map InvocationOutput.Model outcome)
+                        CallState.Settled
+                        now
 
                 if not cancelled then
                     match outcome with

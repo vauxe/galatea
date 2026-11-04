@@ -857,6 +857,12 @@ module internal StoreRecords =
         if current <> CallState.Running then
             Dispatch.reject "Call is no longer running."
 
+        match call.target, outcome with
+        | CallTarget.Model, CallOutcome.Returned(InvocationOutput.Tool _)
+        | CallTarget.Tool _, CallOutcome.Returned(InvocationOutput.Model _) ->
+            Dispatch.reject "Invocation output does not match its target."
+        | _ -> ()
+
         let completed =
             { observation with
                 position = nextPosition transaction

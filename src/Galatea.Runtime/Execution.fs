@@ -619,14 +619,7 @@ type Execution
                   admitted = admitted
                   replies = replies }
             | _ ->
-                let recorded =
-                    match outcome with
-                    | CallOutcome.Refused detail -> CallOutcome.Refused detail
-                    | CallOutcome.Failed detail -> CallOutcome.Failed detail
-                    | CallOutcome.Indeterminate detail -> CallOutcome.Indeterminate detail
-                    | CallOutcome.Returned _ -> invalidOp "Unexpected model outcome."
-
-                { observation = store.FailTurn(observation.id, recorded, at) |> require
+                { observation = store.FailTurn(observation.id, outcome, at) |> require
                   admitted = []
                   replies = [] }
         | ToolResult(outcome, _) ->

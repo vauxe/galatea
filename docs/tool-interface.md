@@ -45,6 +45,8 @@ An invocation can have several history entries without acquiring another executi
 Before starting external I/O, record that execution has started.
 After interruption, a started invocation without a saved result remains unknown.
 An invocation that never started can be reported as not executed.
+Completion must match the invocation target and model purpose before changing stored state.
+Successful conversational model responses use turn commit; the failure path rejects successful responses.
 
 Transport retries belong to the provider or tool implementation, where their safety and costs can be evaluated.
 Keep retry diagnostics and reported usage associated with the invocation; do not schedule them as independent tasks.

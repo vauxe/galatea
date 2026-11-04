@@ -142,7 +142,67 @@ let tests =
         "execution contracts"
         [ testList
               "integration"
-              [ testCase "pending user input withdrawal preserves history and rejects dispatched input"
+              [ testCase "completion routes reject mismatched targets and preserve the invocation"
+                <| fun () ->
+                    temporary (fun root store ->
+                        let receipt = admit store root "completion" [ "work" ]
+                        let declaration = ToolDeclaration.create "work" "work" (exact "{}")
+                        let _, observation = claimOwnerTurn store receipt.session [ declaration ]
+                        let before = store.Observations() |> ok
+                        let usage = store.BudgetUsage receipt.session |> ok
+
+                        Expect.isError
+                            (store.CompleteTool(
+                                limits,
+                                observation.id,
+                                CallOutcome.Returned(ToolOutput.Content None),
+                                now ()
+                            ))
+                            "a model cannot receive a tool result"
+
+                        Expect.isError
+                            (store.FailTurn(observation.id, CallOutcome.Returned(response []), now ()))
+                            "success cannot bypass turn admission"
+
+                        Expect.equal (store.Observations() |> ok) before "refusals leave observations unchanged"
+                        Expect.equal (store.BudgetUsage receipt.session |> ok) usage "reservations remain unchanged"
+
+                        Expect.isFalse
+                            (store.Controls receipt.session |> ok).paused
+                            "invalid completion does not pause work"
+
+                        let _, calls, _ =
+                            store.CommitTurn(
+                                limits,
+                                observation.id,
+                                response [ native "work" ],
+                                (fun _ _ -> Ok(CallResources.execution None)),
+                                now ()
+                            )
+                            |> ok
+
+                        let call, running = store.StartTool(calls.Head.id, now ()) |> ok
+
+                        Expect.isError
+                            (store.FailTurn(running.id, CallOutcome.Failed(Problem.create (body "failure")), now ()))
+                            "a tool cannot enter model failure handling"
+
+                        Expect.isError
+                            (store.Transact(fun transaction ->
+                                StoreRecords.completeIn
+                                    transaction
+                                    running.id
+                                    (CallOutcome.Returned(InvocationOutput.Model(response [])))
+                                    CallState.Settled
+                                    (now ())))
+                            "the shared commit boundary also checks output kind"
+
+                        Expect.equal (store.CallState call.id |> ok) CallState.Running "tool remains completable"
+
+                        store.CompleteTool(limits, running.id, CallOutcome.Returned(ToolOutput.Content None), now ())
+                        |> ok
+                        |> ignore)
+                testCase "pending user input withdrawal preserves history and rejects dispatched input"
                 <| fun () ->
                     temporary (fun root store ->
                         let first = admit store root "first" []
