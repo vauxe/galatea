@@ -435,9 +435,11 @@ Resized images retain PNG, JPEG, or WebP format.
 Skia performs resizing and EXIF orientation in one draw, using Mitchell cubic sampling and premultiplied alpha.
 Exact pixel agreement with another image library is not part of this contract.
 JPEG encoding uses quality 85 and 4:4:4 chroma sampling; WebP encoding is lossless.
+
 Re-encoding applies EXIF orientation to pixels without converting their color space.
 PNG, JPEG, and WebP retain original RGB ICC data; non-RGB profiles are omitted because the decoded pixels use RGB channels.
-Malformed ICC containers fail re-encoding; metadata copying checks chunk lengths and JPEG segment ordering.
+If source ICC metadata cannot be read, re-encoding omits it.
+Metadata copying checks chunk lengths and JPEG segment ordering; pixel decoding and encoding failures still fail the image.
 When resizing changes dimensions, the model receives the source and prepared dimensions alongside the image.
 Provider adapters check image capability and source integrity before presenting native image input.
 

@@ -240,6 +240,7 @@ type ContentPart =
 
 `ExactText` validates UTF-8 and records its byte length.
 An exact content reference carries a SHA-256 digest, media type, byte length, and optional bounded preview.
+Its model-visible description includes a preview warning only when the preview contains text.
 Content limits bound part count, inline bytes, referenced bytes, and preview bytes.
 
 `ImageDetail` is `High` or `Original`; it is retained with each explicit image part.

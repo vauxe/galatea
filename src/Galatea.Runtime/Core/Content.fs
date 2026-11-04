@@ -122,10 +122,13 @@ module ExactContentRef =
     let describe reference =
         let digest = ContentDigest.toText reference.digestValue
 
-        let preview =
-            reference.previewValue |> Option.map ExactText.value |> Option.defaultValue ""
+        let header =
+            $"[content sha256:%s{digest}; %d{reference.byteLengthValue} bytes; %s{reference.mediaTypeText}]"
 
-        $"[content sha256:%s{digest}; %d{reference.byteLengthValue} bytes; %s{reference.mediaTypeText}]\nPreview may be incomplete.\n%s{preview}"
+        match reference.previewValue with
+        | Some preview when ExactText.utf8ByteLength preview > 0L ->
+            header + "\nPreview may be incomplete.\n" + ExactText.value preview
+        | _ -> header
 
 [<RequireQualifiedAccess>]
 type ImageDetail =

@@ -169,4 +169,26 @@ let tests =
                 testCase
                     "content validation bounds referenced bytes and previews"
                     ``content validation bounds referenced bytes and previews``
+                testCase "content descriptions warn only when they contain a preview"
+                <| fun () ->
+                    let reference = contentRef 10L None
+                    let header = ExactContentRef.describe reference
+
+                    Expect.stringContains
+                        header
+                        (ContentDigest.toText (ExactContentRef.digest reference))
+                        "digest remains usable"
+
+                    Expect.stringContains header "10 bytes; application/octet-stream" "source metadata is retained"
+                    Expect.isFalse (header.Contains "Preview") "absent previews need no warning"
+
+                    Expect.equal
+                        (contentRef 10L (Some "") |> ExactContentRef.describe)
+                        header
+                        "empty previews add no noise"
+
+                    Expect.equal
+                        (contentRef 10L (Some "excerpt") |> ExactContentRef.describe)
+                        (header + "\nPreview may be incomplete.\nexcerpt")
+                        "actual previews retain their qualification"
                 testCase "content validation rejects invalid limits" ``content validation rejects invalid limits`` ] ]

@@ -114,6 +114,10 @@ let tests =
                       (fun () -> ImagePreparation.validate bad |> ignore)
                       "header alone cannot pass as an image"
 
+                  Expect.throws
+                      (fun () -> ImagePreparation.prepare ImageDetail.High bad |> ignore)
+                      "metadata fallback cannot hide invalid image pixels"
+
           testCase "high resizes large images while original preserves an image within its budget"
           <| fun () ->
               let bytes = encoded SKEncodedImageFormat.Png 2304 864
@@ -330,6 +334,21 @@ let tests =
                       let prepared = ImagePreparation.prepare ImageDetail.High source
                       let unchanged = ImagePreparation.prepare ImageDetail.Original source
                       Expect.equal unchanged.bytes source "unresized profile and image remain byte exact"
+
+                      let malformed =
+                          match format with
+                          | SKEncodedImageFormat.Png ->
+                              Array.concat
+                                  [ source[..7]
+                                    [| 255uy; 255uy; 255uy; 255uy |]
+                                    "IDAT"B
+                                    Array.zeroCreate<byte> 4 ]
+                          | SKEncodedImageFormat.Jpeg -> [| 255uy; 216uy; 255uy; 224uy; 255uy; 255uy |]
+                          | _ -> Array.concat [ source[..11]; "VP8X"B; [| 255uy; 255uy; 255uy; 255uy |] ]
+
+                      Expect.throwsT<System.IO.InvalidDataException>
+                          (fun () -> ImageColorProfile.preserve prepared.mediaType source malformed |> ignore)
+                          "encoded container failures must not be hidden by optional source metadata"
                       // Compare the original ICC container bytes, not a regenerated equivalent profile.
                       let offset = source.AsSpan().IndexOf(marker)
                       Expect.isGreaterThanOrEqual offset 0 "fixture contains ICC metadata"
@@ -397,7 +416,7 @@ let tests =
                               3
                               "raw RGB values were not transformed to sRGB"
 
-          testCase "JPEG ICC split segments survive reencoding and invalid sequences fail"
+          testCase "JPEG ICC split segments survive reencoding and unreadable profiles are omitted"
           <| fun () ->
               use color =
                   SKColorSpace.CreateRgb(SKColorSpaceTransferFn.Srgb, SKColorSpaceXyz.DisplayP3)
@@ -458,16 +477,18 @@ let tests =
 
               let missing = Array.concat [ jpeg[..1]; segments[0]; segments[2]; jpeg[2..] ]
 
-              Expect.throws
-                  (fun () -> ImageColorProfile.preserve "image/jpeg" missing jpeg |> ignore)
-                  "missing profile segment is explicit failure"
-
               let duplicate =
                   Array.concat [ jpeg[..1]; segments[0]; segments[0]; segments[2]; jpeg[2..] ]
 
-              Expect.throws
-                  (fun () -> ImageColorProfile.preserve "image/jpeg" duplicate jpeg |> ignore)
-                  "duplicate profile segment is explicit failure"
+              for unreadable in [ missing; duplicate ] do
+                  Expect.equal
+                      (ImageColorProfile.preserve "image/jpeg" unreadable jpeg)
+                      jpeg
+                      "unreadable metadata leaves encoded pixels unchanged"
+
+                  let resized = ImagePreparation.prepare ImageDetail.High unreadable
+                  Expect.equal (imageSize resized.bytes) (2048, 768) "valid pixels still reach the model"
+                  Expect.equal (resized.bytes.AsSpan().IndexOf("ICC_PROFILE\000"B)) -1 "invalid ICC is omitted"
               // Change the RGB signature across the original split segments.
               let nonRgbSegments = segments |> List.map Array.copy
               nonRgbSegments[0][34] <- byte 'C'
@@ -509,7 +530,63 @@ let tests =
               use decoded = SKBitmap.Decode prepared.bytes
               Expect.equal (decoded.GetPixel(500, 300).Alpha) 128uy "transparent pixels survive the extended container"
 
-          testCase "ICC container readers reject truncated lengths"
+          testCase "PNG metadata decompression failures do not discard decoded pixels"
+          <| fun () ->
+              let chunk payload =
+                  let tagged = Array.append "iCCP"B payload
+                  let mutable crc = 0xffffffffu
+
+                  for value in tagged do
+                      crc <- crc ^^^ uint32 value
+
+                      for _ in 1..8 do
+                          crc <- (crc >>> 1) ^^^ (if crc &&& 1u = 1u then 0xedb88320u else 0u)
+
+                  let result = Array.zeroCreate<byte> (tagged.Length + 8)
+
+                  System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(
+                      result.AsSpan(0, 4),
+                      uint32 payload.Length
+                  )
+
+                  Array.Copy(tagged, 0, result, 4, tagged.Length)
+
+                  System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(
+                      result.AsSpan(result.Length - 4, 4),
+                      ~~~crc
+                  )
+
+                  result
+
+              use compressed = new System.IO.MemoryStream()
+
+              do
+                  use zlib =
+                      new System.IO.Compression.ZLibStream(
+                          compressed,
+                          System.IO.Compression.CompressionMode.Compress,
+                          true
+                      )
+
+                  zlib.Write(Array.zeroCreate<byte> 19)
+
+              let png = encoded SKEncodedImageFormat.Png 2304 864
+              let expected = ImagePreparation.prepare ImageDetail.High png
+
+              for profile in [ [| 0uy; 0uy |]; compressed.ToArray() ] do
+                  let icc = chunk (Array.append "ICC\000\000"B profile)
+                  let source = Array.concat [ png[..32]; icc; png[33..] ]
+                  let prepared = ImagePreparation.prepare ImageDetail.High source
+
+                  Expect.equal
+                      prepared.bytes
+                      expected.bytes
+                      "unreadable ICC does not change successfully decoded pixels"
+
+                  let original = ImagePreparation.prepare ImageDetail.Original source
+                  Expect.equal original.bytes source "the byte-preserving path keeps the source intact"
+
+          testCase "unreadable source ICC containers leave encoded images unchanged"
           <| fun () ->
               for media, source in
                   [ "image/png",
@@ -520,9 +597,12 @@ let tests =
                           Array.zeroCreate<byte> 4 ]
                     "image/jpeg", [| 255uy; 216uy; 255uy; 226uy; 255uy; 255uy |]
                     "image/webp", Array.concat [ Array.zeroCreate<byte> 12; "ICCP"B; [| 255uy; 255uy; 255uy; 255uy |] ] ] do
-                  Expect.throws
-                      (fun () -> ImageColorProfile.preserve media source [||] |> ignore)
-                      "invalid length cannot overrun the container"
+                  let target = encoded SKEncodedImageFormat.Png 2 2
+
+                  Expect.equal
+                      (ImageColorProfile.preserve media source target)
+                      target
+                      "invalid source lengths are bounded and do not discard encoded pixels"
 
           testCase "oversized image headers report request size failure before pixel allocation"
           <| fun () ->

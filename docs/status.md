@@ -70,7 +70,8 @@ See [provider contracts](providers.md) and the [tool interface](tool-interface.m
   Resizing, orientation, and encoding use SkiaSharp; sampled pixels and encoded bytes can differ from Codex.
   The application does not implement a separate resampler or require pixel equality with Codex.
   The decoder still reduces 16-bit PNG channels to 8 bits before resizing; Codex retains 16-bit precision through resizing.
-  Re-encoding retains original RGB ICC data without forcing sRGB conversion.
+  Re-encoding retains readable original RGB ICC data without forcing sRGB conversion.
+  Fixtures cover omission of unreadable source ICC metadata and propagation of encoded-container errors.
   EXIF orientation is applied to pixels; source EXIF metadata is not preserved.
   Image capabilities resolve automatically from a bundled catalog, with optional overrides and compatibility defaults.
   Fixtures cover model changes, unknown models, custom endpoints, and override precedence.
