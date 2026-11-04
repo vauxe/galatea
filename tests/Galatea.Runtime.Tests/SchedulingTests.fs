@@ -38,9 +38,7 @@ let private binding directory =
       dialect = "test"
       reasoningEffort = None
       workingDirectory = directory
-      tools = set [ "work" ]
-      readScope = []
-      writeScope = [] }
+      tools = set [ "work" ] }
 
 let private message directory id text =
     { requestId = id
@@ -66,6 +64,7 @@ let private request (store: Store) directory (receipt: EntryReceipt) =
       binding = binding directory
       prefix = body "instructions"
       purpose = ModelPurpose.Respond
+      imageDetailPolicy = ImageDetailPolicy.PerImage
       prefixDigest = "prefix"
       tools = [ declaration ]
       conversation =
@@ -121,11 +120,11 @@ let private settings tools model =
       limits = ExecutionLimits.defaults }
 
 let private emptyModel =
-    { turn = fun _ _ _ -> Task.FromResult(CallOutcome.Returned(response [])) }
+    { imageDetailPolicy = ImageDetailPolicy.PerImage
+      turn = fun _ _ _ -> Task.FromResult(CallOutcome.Returned(response [])) }
 
 let private tool key execute =
     { declaration = declaration
-      isAvailable = fun _ -> true
       resources = (key)
 
       execute = execute }
@@ -208,7 +207,8 @@ let tests =
                             store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
 
                         let model =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun context _ _ ->
                                     seen.Add context
                                     models <- models + 1
@@ -235,7 +235,7 @@ let tests =
                                     |> ok
                                     |> ignore
 
-                                Task.FromResult(CallOutcome.Returned(ToolOutput.Content(Some(body "result")))))
+                                Task.FromResult(CallOutcome.Returned(Some(body "result"))))
 
                         let execution = Execution(store, settings [ adapter ] model)
                         execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
@@ -255,7 +255,8 @@ let tests =
                             let mutable models = 0
 
                             let model =
-                                { turn =
+                                { imageDetailPolicy = ImageDetailPolicy.PerImage
+                                  turn =
                                     fun context _ _ ->
                                         seen.Add context
                                         models <- models + 1
@@ -271,7 +272,7 @@ let tests =
                                     task {
                                         started.SetResult()
                                         do! release.Task
-                                        return CallOutcome.Returned(ToolOutput.Content(Some(body "result")))
+                                        return CallOutcome.Returned(Some(body "result"))
                                     })
 
                             let receipt =
@@ -321,7 +322,8 @@ let tests =
                         let seen = ResizeArray<OperationContext>()
 
                         let model =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun context _ _ ->
                                     seen.Add context
 
@@ -372,7 +374,7 @@ let tests =
                                         StoreRecords.scalar transaction "SELECT * FROM missing_table;" [] |> ignore)
                                     |> ok
 
-                                    return CallOutcome.Returned(ToolOutput.Content None)
+                                    return CallOutcome.Returned None
                                 })
 
                         let execution = Execution(store, settings [ adapter ] emptyModel)
@@ -497,7 +499,7 @@ let tests =
                         let started, cancelled = gates (), gates ()
 
                         let physical =
-                            TaskCompletionSource<CallOutcome<ToolOutput>>(
+                            TaskCompletionSource<CallOutcome<AgentContent option>>(
                                 TaskCreationOptions.RunContinuationsAsynchronously
                             )
 
@@ -555,7 +557,7 @@ let tests =
                             | Some(CallOutcome.Indeterminate _) -> ()
                             | outcome -> failtestf "Expected an unknown external outcome, got %A" outcome
                         finally
-                            physical.TrySetResult(CallOutcome.Returned(ToolOutput.Content None)) |> ignore)
+                            physical.TrySetResult(CallOutcome.Returned None) |> ignore)
                 testCase "scheduler candidates omit idle history and retain new and cancelled running work"
                 <| fun () ->
                     temporary (fun directory ->
@@ -632,7 +634,8 @@ let tests =
                         let mutable turns = 0
 
                         let model =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun _ _ _ ->
                                     if Interlocked.Increment(&turns) = 2 then
                                         second.TrySetResult() |> ignore
@@ -736,7 +739,7 @@ let tests =
                                 store,
                                 settings
                                     [ tool (fun _ _ -> Ok(CallResources.execution None)) (fun _ _ _ ->
-                                          Task.FromResult(CallOutcome.Returned(ToolOutput.Content None))) ]
+                                          Task.FromResult(CallOutcome.Returned None)) ]
                                     emptyModel
                             )
 
@@ -841,7 +844,7 @@ let tests =
                         let configuration =
                             { settings
                                   [ tool (fun _ _ -> Ok(CallResources.execution None)) (fun _ _ _ ->
-                                        Task.FromResult(CallOutcome.Returned(ToolOutput.Content None))) ]
+                                        Task.FromResult(CallOutcome.Returned None)) ]
                                   emptyModel with
                                 notify =
                                     function
@@ -1575,7 +1578,7 @@ let tests =
                                 store.CompleteTool(
                                     contentLimits,
                                     observation.id,
-                                    CallOutcome.Returned(ToolOutput.Content(Some(body "pending child"))),
+                                    CallOutcome.Returned(Some(body "pending child")),
                                     now ()
                                 )
                                 |> ok
@@ -1698,7 +1701,8 @@ let tests =
                                 store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
 
                             let model =
-                                { turn =
+                                { imageDetailPolicy = ImageDetailPolicy.PerImage
+                                  turn =
                                     fun context _ _ ->
                                         context.stream
                                             { session = context.session
@@ -1775,7 +1779,7 @@ let tests =
                                         task {
                                             Interlocked.Increment(&entered) |> ignore
                                             do! release.Task.WaitAsync token
-                                            return CallOutcome.Returned(ToolOutput.Content None)
+                                            return CallOutcome.Returned None
                                         })
 
                             let configuration =
@@ -1828,7 +1832,7 @@ let tests =
                                     task {
                                         Interlocked.Increment(&entered) |> ignore
                                         do! release.Task.WaitAsync token
-                                        return CallOutcome.Returned(ToolOutput.Content(Some(body "done")))
+                                        return CallOutcome.Returned(Some(body "done"))
                                     })
 
                             let configuration =
@@ -1872,12 +1876,12 @@ let tests =
                                 None
 
                         let oldPhysical =
-                            TaskCompletionSource<CallOutcome<ToolOutput>>(
+                            TaskCompletionSource<CallOutcome<AgentContent option>>(
                                 TaskCreationOptions.RunContinuationsAsynchronously
                             )
 
                         let newPhysical =
-                            TaskCompletionSource<CallOutcome<ToolOutput>>(
+                            TaskCompletionSource<CallOutcome<AgentContent option>>(
                                 TaskCreationOptions.RunContinuationsAsynchronously
                             )
 
@@ -1929,18 +1933,16 @@ let tests =
                             pump execution newSession (fun () -> Volatile.Read(&newEntered) = 1)
                             |> fun task -> task.GetAwaiter().GetResult()
 
-                            oldPhysical.SetResult(CallOutcome.Returned(ToolOutput.Content None))
-                            newPhysical.SetResult(CallOutcome.Returned(ToolOutput.Content None))
+                            oldPhysical.SetResult(CallOutcome.Returned None)
+                            newPhysical.SetResult(CallOutcome.Returned None)
                             execution.RunUntilIdle(newSession, CancellationToken.None).GetAwaiter().GetResult()
                             Expect.equal newEntered 4 "physical completion releases slots for every queued Call"
                         finally
                             dispatch.Set()
 
-                            oldPhysical.TrySetResult(CallOutcome.Returned(ToolOutput.Content None))
-                            |> ignore
+                            oldPhysical.TrySetResult(CallOutcome.Returned None) |> ignore
 
-                            newPhysical.TrySetResult(CallOutcome.Returned(ToolOutput.Content None))
-                            |> ignore
+                            newPhysical.TrySetResult(CallOutcome.Returned None) |> ignore
 
                             execution.Drain().GetAwaiter().GetResult())
                 testCase "a late physical failure is reported and a late ledger failure stops scheduling"
@@ -1952,7 +1954,7 @@ let tests =
                             let session, calls = prepare store directory [ toolCall "a" ] None
 
                             let physical =
-                                TaskCompletionSource<CallOutcome<ToolOutput>>(
+                                TaskCompletionSource<CallOutcome<AgentContent option>>(
                                     TaskCreationOptions.RunContinuationsAsynchronously
                                 )
 
@@ -2019,7 +2021,8 @@ let tests =
                         let mutable entered = 0
 
                         let model =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun context _ _ ->
                                     Interlocked.Increment(&entered) |> ignore
 
@@ -2077,7 +2080,8 @@ let tests =
                                 store.AdmitMessage(contentLimits, message directory "first" "work") |> ok
 
                             let model =
-                                { turn =
+                                { imageDetailPolicy = ImageDetailPolicy.PerImage
+                                  turn =
                                     fun context _ _ ->
                                         context.observeUsage
                                             { ModelUsage.unknown with
@@ -2138,10 +2142,10 @@ let tests =
                                     match id with
                                     | "fast" ->
                                         do! fast.Task.WaitAsync token
-                                        return CallOutcome.Returned(ToolOutput.Content(Some(body "fast result")))
+                                        return CallOutcome.Returned(Some(body "fast result"))
                                     | "slow" ->
                                         do! slow.Task.WaitAsync token
-                                        return CallOutcome.Returned(ToolOutput.Content(Some(body "slow result")))
+                                        return CallOutcome.Returned(Some(body "slow result"))
                                     | _ -> return CallOutcome.Failed(Problem.create (body "observed failure"))
                                 })
 
@@ -2263,7 +2267,7 @@ let tests =
                                         let release = gates ()
                                         entries.Enqueue(context.session, release)
                                         do! release.Task.WaitAsync token
-                                        return CallOutcome.Returned(ToolOutput.Content None)
+                                        return CallOutcome.Returned None
                                     })
 
                             let configuration =
@@ -2512,7 +2516,7 @@ let tests =
                                 store.CompleteTool(
                                     contentLimits,
                                     work.Value.id,
-                                    CallOutcome.Returned(ToolOutput.Content(Some(body "observed result"))),
+                                    CallOutcome.Returned(Some(body "observed result")),
                                     now ()
                                 )
                                 |> ok
@@ -2524,6 +2528,7 @@ let tests =
                                 let request =
                                     { session = session
                                       purpose = ModelPurpose.Respond
+                                      imageDetailPolicy = ImageDetailPolicy.PerImage
                                       binding = binding directory
                                       prefix = body "instructions"
                                       prefixDigest = "prefix"
@@ -2551,7 +2556,7 @@ let tests =
                                 store.CompleteTool(
                                     contentLimits,
                                     work.Value.id,
-                                    CallOutcome.Returned(ToolOutput.Content(Some(body "late result"))),
+                                    CallOutcome.Returned(Some(body "late result")),
                                     now ()
                                 )
                                 |> ok
@@ -2576,7 +2581,8 @@ let tests =
                             let mutable turns = 0
 
                             let model =
-                                { turn =
+                                { imageDetailPolicy = ImageDetailPolicy.PerImage
+                                  turn =
                                     fun _ request _ ->
                                         turns <- turns + 1
 
@@ -2788,7 +2794,7 @@ let tests =
                                         )
                                     )
                                 else
-                                    Task.FromResult(CallOutcome.Returned(ToolOutput.Content None)))
+                                    Task.FromResult(CallOutcome.Returned None))
 
                         let mutable turns = 0
 
@@ -2849,7 +2855,7 @@ let tests =
                         let adapter =
                             tool (fun _ _ -> Ok(CallResources.execution None)) (fun _ _ _ ->
                                 executed <- executed + 1
-                                Task.FromResult(CallOutcome.Returned(ToolOutput.Content None)))
+                                Task.FromResult(CallOutcome.Returned None))
 
                         let model =
                             { emptyModel with

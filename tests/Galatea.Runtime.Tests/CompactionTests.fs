@@ -31,9 +31,7 @@ let private binding root =
       dialect = "test"
       reasoningEffort = None
       workingDirectory = root
-      tools = Set.empty
-      readScope = []
-      writeScope = [] }
+      tools = Set.empty }
 
 let private response text =
     { items = [ ModelItem.Text(body text) ]
@@ -72,6 +70,7 @@ let private request (store: Store) root session =
 
     { session = session
       purpose = ModelPurpose.Respond
+      imageDetailPolicy = ImageDetailPolicy.PerImage
       binding = binding root
       prefix = body "instructions"
       prefixDigest = "prefix"
@@ -161,7 +160,8 @@ let tests =
                         let mutable compacted = false
 
                         let model =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun _ request _ ->
                                     match request.purpose with
                                     | ModelPurpose.Compact _ ->
@@ -534,7 +534,7 @@ let tests =
                         store.CompleteTool(
                             limits,
                             running.id,
-                            CallOutcome.Returned(ToolOutput.Content(Some(body (String.replicate 4000 "result")))),
+                            CallOutcome.Returned(Some(body (String.replicate 4000 "result"))),
                             now ()
                         )
                         |> ok
@@ -658,7 +658,8 @@ let tests =
                         let mutable summaries = 0
 
                         let model =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun _ request _ ->
                                     match request.purpose with
                                     | ModelPurpose.Compact _ -> summaries <- summaries + 1
@@ -733,7 +734,8 @@ let tests =
                         let mutable turns = 0
 
                         let model =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun _ request _ ->
                                     match request.purpose with
                                     | ModelPurpose.Compact _ ->
@@ -762,7 +764,8 @@ let tests =
                         let mutable compacted = false
 
                         let model =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun _ request _ ->
                                     match request.purpose with
                                     | ModelPurpose.Compact _ ->
@@ -820,7 +823,8 @@ let tests =
                         let calls = ResizeArray<CallId>()
 
                         let model =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun context request _ ->
                                     Expect.equal
                                         context.binding
@@ -863,7 +867,8 @@ let tests =
                         let notices = ResizeArray<Input>()
 
                         let model =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun _ request _ ->
                                     requests.Add request
                                     Task.FromResult(CallOutcome.Returned(response "done")) }
@@ -906,7 +911,8 @@ let tests =
                         let handled = ResizeArray<EntryId>()
 
                         let model =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun _ request _ ->
                                     match request.purpose with
                                     | ModelPurpose.Compact _ ->
@@ -941,7 +947,8 @@ let tests =
                         let requests = ResizeArray<TurnRequest>()
 
                         let model =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun _ request _ ->
                                     requests.Add request
                                     Task.FromResult(CallOutcome.Returned(response "done")) }
@@ -967,7 +974,8 @@ let tests =
                         let notices = ResizeArray<Input>()
 
                         let model =
-                            { turn = fun _ _ _ -> Task.FromResult(CallOutcome.Returned(response "ok")) }
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn = fun _ _ _ -> Task.FromResult(CallOutcome.Returned(response "ok")) }
 
                         let configuration =
                             { settings model with
@@ -975,7 +983,7 @@ let tests =
                                     function
                                     | RuntimeEvent.Notice input ->
                                         let retained =
-                                            store.ConversationRecord(input.session, EntryId.toText input.id)
+                                            store.ConversationRecord(EntryId.toText input.id, session = input.session)
                                             |> ok
                                             |> Option.get
 

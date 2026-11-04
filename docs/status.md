@@ -7,11 +7,16 @@ Update this page when a gap or qualification boundary changes.
 
 ## Design transition
 
-The store uses format 3. The host protocol uses version 1.
+The store uses format 7. The host protocol uses version 2.
 Clients reject missing or incompatible host versions.
 Stores require the exact current schema and store format version.
-Format 3 validates domain values during decoding and stores completion time with its outcome.
-Store formats 1 and 2 are incompatible.
+Format 7 records image detail alongside retained references and the effective image policy with model requests.
+It also removes Session path grants, assignment binding copies, and the former `content_access` table.
+The protocol removes path-scope fields from bindings, snapshots, capability pages, and settings controls.
+`read_scope`, `write_scope`, and MCP mount `writes` are rejected in controls, delegation arguments, and configuration where applicable.
+Use explicit tool selections for restricted tasks; selecting shell grants commands under the configured sandbox policy.
+Domain values remain validated during decoding; completion time remains stored with its outcome.
+Store formats 1 through 6 are incompatible.
 No automatic migration or importer exists; incompatible stores are rejected without modification.
 
 Stores containing the removed `tool_selections` table are incompatible.
@@ -47,6 +52,33 @@ Use `openai-chatgpt` for subscription access. Chat Completions endpoints must ac
 
 See [provider contracts](providers.md) and the [tool interface](tool-interface.md) for supported behavior.
 
+- Retained content reads and Goal observation citations now span all Sessions in the same store.
+  `open` still requires a known digest or entry ID; it does not discover or search Sessions.
+  Sandbox activation does not provision a read-only history mount.
+  Direct live SQLite reads through Docker mounts remain unqualified, including WAL and shared-memory visibility.
+- Workspace `open(path)`, `search`, and `apply_patch` have been removed.
+  Use sandbox shell for text reads, searches, and edits, including `git apply` for unified diffs.
+  `view_image` executes through the configured sandbox.
+  Existing tool calls are not rewritten or replayed.
+  Remove `search` and `apply_patch` from old selections; select `view_image` only when a sandbox is activated.
+  Host application-data notes remain preserved; configure notes inside the sandbox workspace for model access.
+  Local fixtures cover image reads through simulated Docker and explicit test-only host execution.
+  They also cover bounded reads, cancellation, sandbox policy refusal, and image-capability refusal.
+  Sandbox activation fixtures reject linked workspace and application-data paths, including linked ancestors, before invoking the CLI.
+  Image fixtures cover decoding, GIF normalization, detail persistence, and Codex-compatible dimension budgets.
+  They check output formats, JPEG quantization and 4:4:4 sampling, lossless WebP transparency, all eight EXIF orientations, and RGB ICC preservation.
+  Resizing, orientation, and encoding use SkiaSharp; sampled pixels and encoded bytes can differ from Codex.
+  The application does not implement a separate resampler or require pixel equality with Codex.
+  The decoder still reduces 16-bit PNG channels to 8 bits before resizing; Codex retains 16-bit precision through resizing.
+  Re-encoding retains original RGB ICC data without forcing sRGB conversion.
+  EXIF orientation is applied to pixels; source EXIF metadata is not preserved.
+  Image capabilities resolve automatically from a bundled catalog, with optional overrides and compatibility defaults.
+  Fixtures cover model changes, unknown models, custom endpoints, and override precedence.
+  The image tool always advertises optional detail; tool execution, request estimates, and providers share its selection rule.
+  Remote catalog refresh is not implemented; bundled metadata changes with application updates.
+  Codex Code Mode and environment selection arguments are not implemented.
+  Real Docker workspace, network isolation, and image execution remain unqualified by those fixtures.
+
 - Live-provider acceptance remains unqualified, including SIWC browser login, account eligibility, and subscription inference.
   Protocol fixtures do not establish backend acceptance or complete API feature parity.
   Fixtures cover native error classification, partial-stream failures, and accounting after restart.
@@ -56,7 +88,7 @@ See [provider contracts](providers.md) and the [tool interface](tool-interface.m
 - Messages server-tool continuation through `pause_turn` is unsupported and fails explicitly.
   Optional server tools, Responses multiplexing, and `generate=false` prewarming remain unimplemented.
 - `shell`, `delegate`, and `skill` schemas express per-operation fields through shared contract definitions.
-  File tools derive permitted and required top-level fields from their declarations.
+  The retained content tool derives permitted top-level fields from its declaration.
   Adapters still validate field values and nested objects.
 - Request diagnostics retain dispatch estimates and expose a client protocol query.
   Exact historical provider requests and a dedicated terminal diagnostics view remain unavailable.
@@ -141,8 +173,8 @@ See [terminal interaction](terminal-client.md) and [avatar rendering](avatar.md)
 - Workspace configuration supplies only documented Session defaults and cannot activate providers or tools.
   Parent-directory discovery, project trust registries, and hooks are unavailable.
   Skills load from installed directories; plugin support is limited to the [tool contract](tool-interface.md).
-- Delegation shares workspace directories and inherits file scopes; the parent coordinates concurrent edits.
-- Docker Sandbox shell access requires full workspace authority, including `.git`; narrower child scopes can make it unavailable.
+- Delegation shares workspace directories and inherits tool selections; the parent coordinates concurrent edits.
+- Shell uses the configured Docker Sandbox permissions, including writable `.git` when that directory is writable in the sandbox.
   See the [deployment checklist](../SECURITY.md#deployment-checklist) for mitigation.
 - User `!` commands require the documented Linux [process-owner capabilities](sandbox.md#host-side-adapters).
   The Windows detached-process path compiles but lacks execution acceptance; macOS is unsupported for this path.

@@ -39,9 +39,7 @@ let private temporary action =
                       dialect = "test"
                       reasoningEffort = None
                       workingDirectory = root
-                      tools = Set.empty
-                      readScope = []
-                      writeScope = [] }
+                      tools = Set.empty }
                   content = content }
             )
             |> ok

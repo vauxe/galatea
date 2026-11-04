@@ -1,6 +1,6 @@
 # Galatea
 
-Galatea is a local model harness for conversations, tools, and continued tasks.
+Galatea is a single-user local model harness for conversations, tools, and continued tasks.
 It saves conversation and action history for inspection and recovery.
 [Implementation status](docs/status.md) lists implementation gaps, compatibility limits, and verification boundaries.
 
@@ -24,6 +24,7 @@ The default echo model needs no credentials.
 The model replies with the same text. This checks communication between the client and backend.
 The echo model does not use tools.
 [Use a real model provider](docs/operations.md#use-a-real-model-provider) explains how to configure a model for tasks.
+Workspace tasks also require a configured [Docker Sandbox](docs/layout-and-config.md#docker-sandbox-and-local-tools).
 
 Enter `/` to find actions. Use `/quit` to exit.
 Default launch owns the backend; exiting stops its execution.

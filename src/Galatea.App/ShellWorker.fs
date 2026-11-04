@@ -381,7 +381,7 @@ module internal ShellWorker =
     type Backend
         (
             root: string,
-            planCommand: string -> string -> Result<ShellCommandPlan, string>,
+            planCommand: string -> string -> Result<CommandPlan, string>,
             limits: ShellWorkerLimits,
             store: Store
         ) =
@@ -420,16 +420,16 @@ module internal ShellWorker =
 
         let requireSession (session: string) =
             if Volatile.Read(&closed) then
-                Error(ShellBackendFailure.Refused "shell backend is closed")
+                Error(CommandFailure.Refused "shell backend is closed")
             elif not (validSession session) then
-                Error(ShellBackendFailure.Refused "invalid shell session identity")
+                Error(CommandFailure.Refused "invalid shell session identity")
             else
                 let directory = sessionPath root session
 
                 if Directory.Exists directory && File.Exists(statePath directory) then
                     Ok directory
                 else
-                    Error(ShellBackendFailure.Refused "shell session does not exist")
+                    Error(CommandFailure.Refused "shell session does not exist")
 
         let snapshot
             (cancellation: CancellationToken)
@@ -487,24 +487,24 @@ module internal ShellWorker =
                 let mutable workerStarted = false
 
                 if int64 (Utf8.byteCount command) > ShellWorkerLimits.maximumCommandUtf8Bytes limits then
-                    return Error(ShellBackendFailure.Refused "shell command exceeds the configured bound")
+                    return Error(CommandFailure.Refused "shell command exceeds the configured bound")
                 elif waitMs < 0 || waitMs > ShellWorkerLimits.maximumWaitMilliseconds limits then
-                    return Error(ShellBackendFailure.Refused "shell wait exceeds the configured bound")
+                    return Error(CommandFailure.Refused "shell wait exceeds the configured bound")
                 else
                     let admitted =
                         lock startGate (fun () ->
                             if closed then
-                                Error(ShellBackendFailure.Refused "shell backend is closed")
+                                Error(CommandFailure.Refused "shell backend is closed")
                             elif Directory.Exists directory then
-                                Error(ShellBackendFailure.Indeterminate "the stable shell session already exists")
+                                Error(CommandFailure.Indeterminate "the stable shell session already exists")
                             elif
                                 activeSessionCount root (ShellWorkerLimits.maximumSessions limits)
                                 >= ShellWorkerLimits.maximumSessions limits
                             then
-                                Error(ShellBackendFailure.Refused "shell session limit reached")
+                                Error(CommandFailure.Refused "shell session limit reached")
                             else
                                 match planCommand workingDirectory command with
-                                | Error failure -> Error(ShellBackendFailure.Refused failure)
+                                | Error failure -> Error(CommandFailure.Refused failure)
                                 | Ok plan ->
                                     try
                                         Durable.ensureDirectory root
@@ -533,13 +533,13 @@ module internal ShellWorker =
                                     with failure ->
                                         if File.Exists(statePath directory) then
                                             Error(
-                                                ShellBackendFailure.Indeterminate(
+                                                CommandFailure.Indeterminate(
                                                     "shell launch initialization failed: " + failure.Message
                                                 )
                                             )
                                         else
                                             Error(
-                                                ShellBackendFailure.Refused(
+                                                CommandFailure.Refused(
                                                     "shell launch initialization failed: " + failure.Message
                                                 )
                                             ))
@@ -587,7 +587,7 @@ module internal ShellWorker =
                                 with _ ->
                                     ()
 
-                            return Error(ShellBackendFailure.Indeterminate("shell launch failed: " + failure.Message))
+                            return Error(CommandFailure.Indeterminate("shell launch failed: " + failure.Message))
             }
 
         member _.InteractAsync
@@ -604,13 +604,13 @@ module internal ShellWorker =
                 | Error failure -> return Error failure
                 | Ok directory ->
                     if waitMs < 0 || waitMs > ShellWorkerLimits.maximumWaitMilliseconds limits then
-                        return Error(ShellBackendFailure.Refused "shell wait exceeds the configured bound")
+                        return Error(CommandFailure.Refused "shell wait exceeds the configured bound")
                     elif
                         input
                         |> Option.exists (fun value ->
                             value.LongLength > ShellWorkerLimits.maximumInputUtf8Bytes limits)
                     then
-                        return Error(ShellBackendFailure.Refused "shell input exceeds the configured bound")
+                        return Error(CommandFailure.Refused "shell input exceeds the configured bound")
                     else
                         try
                             use! _sessionLock = acquireClientLock cancellation directory
@@ -627,7 +627,7 @@ module internal ShellWorker =
                                         && ((state.status <> "running" && state.status <> "starting")
                                             || state.inputClosed)
                                     then
-                                        return Error(ShellBackendFailure.Refused "shell session input is closed")
+                                        return Error(CommandFailure.Refused "shell session input is closed")
                                     else
                                         enqueue directory operationId "interact" input eof
 
@@ -643,15 +643,14 @@ module internal ShellWorker =
                                         return
                                             match operationState directory operationId with
                                             | ShellOperationState.Applied -> Ok()
-                                            | ShellOperationState.Refused reason ->
-                                                Error(ShellBackendFailure.Refused reason)
+                                            | ShellOperationState.Refused reason -> Error(CommandFailure.Refused reason)
                                             | ShellOperationState.Indeterminate reason ->
-                                                Error(ShellBackendFailure.Indeterminate reason)
+                                                Error(CommandFailure.Indeterminate reason)
                                             | ShellOperationState.Absent
                                             | ShellOperationState.SessionMissing
                                             | ShellOperationState.Queued ->
                                                 Error(
-                                                    ShellBackendFailure.Indeterminate
+                                                    CommandFailure.Indeterminate
                                                         "shell input acknowledgement is unavailable"
                                                 )
                                 }
@@ -668,7 +667,7 @@ module internal ShellWorker =
                                 return Ok(observationFor limits directory actionId observed)
                         with
                         | :? StoreFailure as failure -> return raise failure
-                        | failure -> return Error(ShellBackendFailure.Indeterminate failure.Message)
+                        | failure -> return Error(CommandFailure.Indeterminate failure.Message)
             }
 
         member _.TerminateAsync(actionId: CallId, session: string, waitMs: int, cancellation: CancellationToken) =
@@ -677,7 +676,7 @@ module internal ShellWorker =
                 | Error failure -> return Error failure
                 | Ok directory ->
                     if waitMs < 0 || waitMs > ShellWorkerLimits.maximumWaitMilliseconds limits then
-                        return Error(ShellBackendFailure.Refused "shell wait exceeds the configured bound")
+                        return Error(CommandFailure.Refused "shell wait exceeds the configured bound")
                     else
                         try
                             use! _sessionLock = acquireClientLock cancellation directory
@@ -703,15 +702,14 @@ module internal ShellWorker =
                                         return
                                             match operationState directory operationId with
                                             | ShellOperationState.Applied -> Ok()
-                                            | ShellOperationState.Refused reason ->
-                                                Error(ShellBackendFailure.Refused reason)
+                                            | ShellOperationState.Refused reason -> Error(CommandFailure.Refused reason)
                                             | ShellOperationState.Indeterminate reason ->
-                                                Error(ShellBackendFailure.Indeterminate reason)
+                                                Error(CommandFailure.Indeterminate reason)
                                             | ShellOperationState.Absent
                                             | ShellOperationState.SessionMissing
                                             | ShellOperationState.Queued ->
                                                 Error(
-                                                    ShellBackendFailure.Indeterminate
+                                                    CommandFailure.Indeterminate
                                                         "shell termination acknowledgement is unavailable"
                                                 )
                                 }
@@ -733,12 +731,12 @@ module internal ShellWorker =
                                 else
                                     return
                                         Error(
-                                            ShellBackendFailure.Indeterminate
+                                            CommandFailure.Indeterminate
                                                 "sandbox command termination could not be confirmed"
                                         )
                         with
                         | :? StoreFailure as failure -> return raise failure
-                        | failure -> return Error(ShellBackendFailure.Indeterminate failure.Message)
+                        | failure -> return Error(CommandFailure.Indeterminate failure.Message)
             }
 
         member _.SessionExists(session: string) =
@@ -769,5 +767,5 @@ module internal ShellWorker =
                         return Ok observed
                     with
                     | :? StoreFailure as failure -> return raise failure
-                    | failure -> return Error(ShellBackendFailure.Indeterminate failure.Message)
+                    | failure -> return Error(CommandFailure.Indeterminate failure.Message)
             }

@@ -229,16 +229,16 @@ module internal AgentHost =
                         store.AbandonRunning(limits, Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()))
                         |> Result.defaultWith invalidOp
 
-                        let resolveMedia session reference =
-                            match store.CanReadContent(session, ExactContentRef.digest reference) with
-                            | Ok true when ExactContentRef.byteLength reference <= limits.maxReferencedBytes ->
+                        let resolveMedia reference =
+                            if ExactContentRef.byteLength reference <= limits.maxReferencedBytes then
                                 store.ReadContent(
                                     reference,
                                     0L,
                                     int (max 1L (ExactContentRef.byteLength reference)),
                                     int limits.maxReferencedBytes
                                 )
-                            | _ -> Error "Media is unavailable or outside this Session's content access."
+                            else
+                                Error "Media exceeds the content size limit."
 
                         use providers = new ProviderFactory.Scope(config.limits.maxProviderTurns)
                         let model = providers.Family limits resolveMedia config.model
@@ -249,7 +249,7 @@ module internal AgentHost =
                             function
                             | RuntimeEvent.HistoryLimit report -> publish (historyLimit report)
                             | RuntimeEvent.SessionChanged session -> publishSession session
-                            | RuntimeEvent.Notice input -> publish (ClientPresentation.notice input)
+                            | RuntimeEvent.Notice input -> publish (ClientProjection.notice input)
                             | RuntimeEvent.Problem(session, detail) ->
                                 publish (
                                     Notification.Problem
@@ -267,10 +267,10 @@ module internal AgentHost =
                                     )
                                 )
                             | RuntimeEvent.CallChanged(call, observation, state) ->
-                                publish (Notification.Call(ClientPresentation.call limits call observation state))
+                                publish (Notification.Call(ClientProjection.call limits call observation state))
                                 publishSession call.session
                             | RuntimeEvent.Reply(call, observation, bodies) ->
-                                ClientPresentation.replies call.session observation bodies |> List.iter publish
+                                ClientProjection.replies call.session observation bodies |> List.iter publish
 
                         let excluded = directory :: config.localExcluded
                         let notes = AgentContext.activateNotes directory config.notesRoot
@@ -280,15 +280,29 @@ module internal AgentHost =
                                 match config.localEnabled, config.localRoot with
                                 | false, _ -> WorkspaceAccess.Disabled
                                 | true, Some root ->
-                                    LocalAuthority.tryCreate root excluded
+                                    HostFileAuthority.tryCreate root excluded
                                     |> Result.mapError _.Message
                                     |> Result.defaultWith invalidOp
                                     |> WorkspaceAccess.Root
-                                | true, None -> WorkspaceAccess.SessionScopes
+                                | true, None -> WorkspaceAccess.WorkingDirectory
                               excluded = excluded
                               notes = notes }
 
-                        let prefix = AgentContext.prefix limits directory fileAccess
+                        let sandbox =
+                            config.sandbox
+                            |> Option.map (fun configuration ->
+                                DockerSandbox.activate directory configuration
+                                |> Result.mapError _.Message
+                                |> Result.defaultWith invalidOp)
+
+                        let prefix (session: Session) =
+                            AgentContext.prefix
+                                limits
+                                directory
+                                fileAccess
+                                (sandbox |> Option.map DockerSandbox.workspace)
+                                (store.RootWorkingDirectory session.id |> Result.defaultWith invalidOp)
+                                session
 
                         let plugins =
                             AgentPlugins.activate (Path.Combine(directory, "plugins")) config.plugins
@@ -327,13 +341,7 @@ module internal AgentHost =
                         for options in config.mcp do
                             cancellation.ThrowIfCancellationRequested()
 
-                            let! result =
-                                McpTools.mount
-                                    limits
-                                    store
-                                    (FileTools.workspaceWritable fileAccess)
-                                    options
-                                    cancellation
+                            let! result = McpTools.mount limits store options cancellation
 
                             match result with
                             | Ok mount ->
@@ -346,28 +354,10 @@ module internal AgentHost =
                                 invalidOp ("Required MCP " + options.prefix + ": " + reason)
                             | Error reason -> unavailableMounts.Add(options, reason)
 
-                        let shell =
-                            config.sandbox
-                            |> Option.map (fun configuration ->
-                                let local =
-                                    match fileAccess.workspace with
-                                    | WorkspaceAccess.Root root -> root
-                                    | WorkspaceAccess.Disabled ->
-                                        invalidOp "The sandbox requires local file authority."
-                                    | WorkspaceAccess.SessionScopes ->
-                                        LocalAuthority.tryCreate configuration.workspace excluded
-                                        |> Result.mapError _.Message
-                                        |> Result.defaultWith invalidOp
-
-                                let binding =
-                                    DockerSandbox.activate directory configuration
-                                    |> Result.mapError _.Message
-                                    |> Result.defaultWith invalidOp
-
-                                let authority =
-                                    ShellAuthority.tryCreateDocker binding local
-                                    |> Result.mapError _.Message
-                                    |> Result.defaultWith invalidOp
+                        let workspaceTools =
+                            sandbox
+                            |> Option.map (fun binding ->
+                                let environment = ExecutionEnvironment.createDocker binding
 
                                 let bounds =
                                     ShellWorkerLimits.tryCreate
@@ -381,16 +371,18 @@ module internal AgentHost =
                                     |> Result.defaultWith invalidOp
 
                                 let mount =
-                                    Shell.create bounds FileTools.limits limits authority store
+                                    Shell.create bounds limits environment store
                                     |> Result.mapError _.Message
                                     |> Result.defaultWith invalidOp
 
                                 resources.Add("shell", mount.close)
-                                mount)
+
+                                [ mount.adapter; ViewImageTool.create limits store environment config.model ])
+                            |> Option.defaultValue []
 
                         let tools =
-                            FileTools.create limits store fileAccess
-                            @ (shell |> Option.map _.adapter |> Option.toList)
+                            [ ContentTool.create limits store ]
+                            @ workspaceTools
                             @ Option.toList skills.registration
                             @ (mounted |> Seq.collect _.registrations |> Seq.toList)
 
@@ -406,7 +398,7 @@ module internal AgentHost =
                                 (Seq.toList activatedMounts)
                                 (Seq.toList unavailableMounts)
 
-                        let validateBinding = BindingValidation.validate config.model fileAccess tools
+                        let validateBinding = BindingValidation.validate config.model tools
 
                         store.ConfigureContent config.contentBytes
 
@@ -441,7 +433,7 @@ module internal AgentHost =
                                 let status =
                                     store.SessionStatus session.id |> Result.defaultWith invalidOp |> Option.get
 
-                                let basic = ClientPresentation.session limits config.context.windowTokens status
+                                let basic = ClientProjection.session limits config.context.windowTokens status
                                 let estimate = execution.EstimateContext status.session.id
                                 snapshotRevision <- snapshotRevision + 1L
 

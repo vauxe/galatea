@@ -1,6 +1,6 @@
 # Architecture
 
-Galatea is a small harness for model requests, tools, conversation history, and optional persistent goals.
+Galatea is a single-user harness for model requests, tools, conversation history, and optional persistent goals.
 The model chooses its strategy and judges progress from available evidence.
 The harness supplies execution, context, access checks, and user control.
 [Implementation status](docs/status.md) records the differences between this design and the running code.
@@ -40,6 +40,34 @@ Direct in-process operations do not need connection credentials.
 Other users, agents, and processes can change workspace files independently.
 Galatea observes only information returned through its interfaces.
 [Application interfaces](docs/client.md) defines connection, submission, and synchronization.
+
+## Single-user ownership
+
+One application data directory holds one user's Sessions and retained evidence.
+A Session organizes conversation, context, settings, and execution; it is not a separate user or tenant.
+All Sessions share retained history and content without per-Session read grants.
+Reading another Session's evidence does not insert its conversation into active context or authorize control of its execution.
+Separate application data directories separate stores; operating-system permissions protect them from other users.
+
+Keep boundaries that control effects and preserve task correctness:
+
+| boundary | purpose |
+|---|---|
+| Host connection | Prevent unrelated processes and browser origins from submitting user controls. |
+| Execution environment | Limit filesystem, process, network, and external-service effects. |
+| Session execution settings | Select tools for a task or child within the activated catalog. |
+| Parent-child relation | Route messages, charge shared budgets, and cancel owned work. |
+| Invocation and Goal revision | Reject stale results and decisions after guidance, cancellation, or a new run. |
+| Retention and content validation | Bound storage and reads, verify exact bytes, and report missing evidence. |
+
+These boundaries require no user registry, tenant IDs, history ownership table, or content-grant transfer protocol.
+Session bindings contain no filesystem permissions.
+App selects the command environment and supplies it to shell and file tools.
+Tool adapters define arguments and results; the environment owns execution planning and resource policy checks.
+User file operations follow host access rules independently of the selected Session's tools.
+Child tool choices inherit the parent's current selection; environment and service policy enforce the effects of those tools.
+Single-user operation still permits concurrent Sessions, clients, editors, and external processes.
+Transactions, deduplication, bounded queues, and cancellation remain necessary for those concrete interactions.
 
 ## Application lifetime
 
@@ -91,7 +119,7 @@ More capable models should require fewer built-in strategies and special executi
 
 ## Records
 
-A **Session** identifies a conversation, its execution settings, and its accessible resources.
+A **Session** identifies a conversation, its execution settings, and its permitted external effects.
 It contains an optional **Goal** and a reference to retained history.
 A Goal records the objective and its current continuation status.
 
@@ -110,7 +138,7 @@ The relationship is:
 
 ```text
 Session
-  settings and resource access
+  context and execution settings
   Goal (optional)
   history reference
     history entries
@@ -193,7 +221,7 @@ A malformed response cannot authorize a tool from incomplete arguments.
 
 ## Sessions
 
-Session settings select a model, directory, tools, and resource access within host configuration.
+Session settings select a model, directory, and tools within host configuration.
 A working directory is not a permission boundary.
 The input source comes from the local interface or parent relation, never from message text.
 Tool output and child messages retain their actual sources.
@@ -239,7 +267,7 @@ A parent can give a child an optional Goal within inherited authority.
 The model can report waiting, completion, or failure through `goal_decide`.
 It cannot silently replace the authorized objective.
 
-The decision carries a reason and may cite retained observations.
+The decision carries a reason and may cite retained observations from any Session in the same store.
 The harness checks the Goal revision, run identity, and unread user or parent guidance before accepting it.
 The decision must be the response's only tool request.
 These checks reject stale or mixed decisions; they do not establish task correctness.
@@ -328,7 +356,7 @@ Backups exclude workspace files, remote service state, and running processes.
 Remote operations can remain active after backup or restore.
 [Implementation status](docs/status.md#runtime-and-storage) records backup and external-process limits.
 
-The model uses active context, summaries, ordinary file tools, and authorized content reads.
+The model uses active context, summaries, sandbox commands, and shared retained content reads.
 A dedicated history-search model tool is not part of the baseline.
 
 Model calls, tool I/O, content preparation, and binding validation run outside database transactions.
@@ -365,8 +393,8 @@ A file hash can identify bytes that were read; it cannot identify every interven
 An exit code describes one process observation, not the correctness of the user's task.
 Reading several files does not establish an atomic workspace snapshot.
 
-File tools observe current content when called and report detected edit conflicts.
-[Local file tools](docs/tool-interface.md#local-file-tools) defines the checks for each operation.
+Sandbox commands observe current files and implement any required edit preconditions.
+[Workspace access](docs/tool-interface.md#workspace-access-and-retained-content) defines the boundary and retained content reads.
 Only underlying atomic conditional writes or cooperating writers can provide stronger exclusion.
 A local patch lock does not constrain user editors, shell commands, or other backends.
 External changes can occur after any successful check.

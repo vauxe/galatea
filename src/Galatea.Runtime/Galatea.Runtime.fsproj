@@ -16,7 +16,7 @@
     <Compile Include="Serialization.fs" />
     <Compile Include="ContentPreview.fs" />
     <Compile Include="Context.fs" />
-    <Compile Include="Authority.fs" />
+    <Compile Include="ChildBinding.fs" />
     <Compile Include="UserQuestions.fs" />
     <Compile Include="StoreRecords.fs" />
     <Compile Include="SessionContext.fs" />

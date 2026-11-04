@@ -122,8 +122,6 @@ type SettingField =
     | LocalRoot
     | Workdir
     | Tools
-    | ReadScope
-    | WriteScope
 
     member this.key =
         match this with
@@ -139,8 +137,6 @@ type SettingField =
         | SettingField.LocalRoot -> "local.root"
         | SettingField.Workdir -> "workdir"
         | SettingField.Tools -> "tools"
-        | SettingField.ReadScope -> "read_scope"
-        | SettingField.WriteScope -> "write_scope"
 
 [<RequireQualifiedAccess>]
 type CapabilityStatus =

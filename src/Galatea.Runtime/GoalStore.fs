@@ -229,8 +229,8 @@ module internal GoalTransitions =
         for id in decision.observations do
             let observed, _ = callIn transaction id
 
-            if observed.session <> call.session || observed.position >= requestPosition then
-                Dispatch.reject "Goal observations must name retained invocations visible in the parent request."
+            if observed.position >= requestPosition then
+                Dispatch.reject "Goal observations must name retained invocations preceding the parent request."
 
         goal, decision
 

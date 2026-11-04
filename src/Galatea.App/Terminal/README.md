@@ -19,7 +19,7 @@ They use no Runtime types and define no client-protocol or conversation policy.
 | [UiApp.fs](UiApp.fs) | Dispatch events, prepare and render invalidated frames, query capabilities, and restore terminal modes. |
 | [TerminalDevice.fs](TerminalDevice.fs) | Provide Unix terminal and Windows console input and output devices. |
 | [CommandProcessContracts.fs](CommandProcessContracts.fs), [CommandProcess.fs](CommandProcess.fs) | Define owned noninteractive command I/O and select its platform implementation. |
-| [UnixCommandProcess.fs](UnixCommandProcess.fs), [WindowsCommandProcess.fs](WindowsCommandProcess.fs) | Start and stop commands with EOF input, separate output pipes, and no controlling terminal. |
+| [LinuxCommandProcess.fs](LinuxCommandProcess.fs), [WindowsCommandProcess.fs](WindowsCommandProcess.fs) | Start and stop commands with EOF input, separate output pipes, and no controlling terminal. |
 | [TerminalOutputCapture.fs](TerminalOutputCapture.fs) | Convert output into bounded readable text and report omitted or partial capture. |
 
 ```text

@@ -34,7 +34,8 @@ type DockerSandboxFailure =
     member this.Message =
         match this with
         | DockerSandboxFailure.InvalidCli -> "The sandbox CLI must be an existing absolute file path."
-        | DockerSandboxFailure.InvalidWorkspace -> "The sandbox workspace must be an existing absolute directory."
+        | DockerSandboxFailure.InvalidWorkspace ->
+            "The sandbox workspace and application data must be existing absolute directories without links in their paths."
         | DockerSandboxFailure.AgentDirectoryOverlap -> "The sandbox workspace must not overlap application data."
         | DockerSandboxFailure.CommandUnavailable command -> "The sandbox command is unavailable: " + command
         | DockerSandboxFailure.CommandFailed(command, exitCode) ->
@@ -76,15 +77,30 @@ module DockerSandbox =
             pathComparison
         )
 
-    let private normalizedDirectory path =
-        try
-            let full = Path.TrimEndingDirectorySeparator(Path.GetFullPath path)
+    let private normalizedDirectory (path: string) =
+        let rec direct (path: string) =
+            not (File.GetAttributes(path).HasFlag FileAttributes.ReparsePoint)
+            && match Path.GetDirectoryName path with
+               | null
+               | "" -> true
+               | parent -> direct parent
 
-            if Directory.Exists full then Some full else None
+        try
+            if not (Path.IsPathFullyQualified path) then
+                None
+            else
+                let full = Path.TrimEndingDirectorySeparator(Path.GetFullPath path)
+
+                // Check the supplied path before normalization can erase a link followed by "..".
+                if Directory.Exists full && direct path then
+                    Some full
+                else
+                    None
         with
         | :? ArgumentException
         | :? NotSupportedException
-        | :? PathTooLongException -> None
+        | :? IOException
+        | :? UnauthorizedAccessException -> None
 
     let private currentWslDistribution () =
         if OperatingSystem.IsLinux() then

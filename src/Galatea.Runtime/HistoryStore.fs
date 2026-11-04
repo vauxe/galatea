@@ -98,7 +98,7 @@ module HistoryStore =
             | _ -> Some(Serialization.decode<Call> (reader.GetFieldValue<byte[]> 6))
           payload = payload }
 
-    let private withInputs transaction session records =
+    let private withInputs transaction records =
         let calls =
             records |> List.filter (fun record -> record.kind = "call") |> List.map _.id
 
@@ -108,9 +108,8 @@ module HistoryStore =
             let inputs =
                 query
                     transaction
-                    "SELECT dispatched_by, id FROM entries WHERE session_id = @session AND dispatched_by IN (SELECT value FROM json_each(@calls)) ORDER BY position;"
-                    [ "@session", box (SessionId.toText session)
-                      "@calls", box (calls |> Serialization.encode |> Utf8.decode) ]
+                    "SELECT dispatched_by, id FROM entries WHERE dispatched_by IN (SELECT value FROM json_each(@calls)) ORDER BY position;"
+                    [ "@calls", box (calls |> Serialization.encode |> Utf8.decode) ]
                     (fun reader ->
                         reader.GetString 0,
                         (EntryId.tryParse (reader.GetString 1)
@@ -129,7 +128,7 @@ module HistoryStore =
                     record)
 
     type Store with
-        member this.ConversationRecord(session: SessionId, identity: string) =
+        member this.ConversationRecord(identity: string, ?session: SessionId) =
             this.Transact(fun transaction ->
                 if String.IsNullOrWhiteSpace identity || identity.Length > 256 then
                     Dispatch.reject "Conversation record identity is invalid."
@@ -143,25 +142,25 @@ module HistoryStore =
                     transaction
                     """
                     SELECT kind, id, position, recorded_at, payload, state, call_payload FROM (
-                        SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, i.recorded_at, i.payload, CASE WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END AS state, NULL AS call_payload FROM entries i WHERE i.session_id = @session
+                        SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, i.recorded_at, i.payload, CASE WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END AS state, NULL AS call_payload FROM entries i WHERE (@session IS NULL OR i.session_id = @session)
                         UNION ALL
-                        SELECT 'call', c.id, c.position, c.recorded_at, c.payload, c.state, c.payload FROM calls c WHERE c.session_id = @session
+                        SELECT 'call', c.id, c.position, c.recorded_at, c.payload, c.state, c.payload FROM calls c WHERE (@session IS NULL OR c.session_id = @session)
                         UNION ALL
-                        SELECT 'observation', a.id, a.position, a.recorded_at, a.payload, '', c.payload FROM observations a JOIN calls c ON c.id = a.id WHERE c.session_id = @session AND a.completed = 1
+                        SELECT 'observation', a.id, a.position, a.recorded_at, a.payload, '', c.payload FROM observations a JOIN calls c ON c.id = a.id WHERE (@session IS NULL OR c.session_id = @session) AND a.completed = 1
                     ) WHERE id = @id AND (@kind = '' OR kind = @kind) ORDER BY position DESC LIMIT 1;
                     """
-                    [ "@session", box (SessionId.toText session)
+                    [ "@session", session |> Option.map SessionId.toText |> Database.optionalText
                       "@id", box identity
                       "@kind", box kind ]
                     readRecord
-                |> withInputs transaction session
+                |> withInputs transaction
                 |> List.tryHead)
 
         /// Model-visible payload only; never returns provider envelopes or request configuration.
-        member this.RetainedEntryParts(session: SessionId, identity: string) =
-            this.ConversationRecord(session, identity)
+        member this.RetainedEntryParts(identity: string) =
+            this.ConversationRecord(identity)
             |> Result.bind (function
-                | None -> Error "Entry is unavailable in this Session."
+                | None -> Error "Entry is unavailable."
                 | Some record ->
                     let contents =
                         match record.payload with
@@ -180,8 +179,7 @@ module HistoryStore =
                                     | ModelItem.Text body -> Some body
                                     | _ -> None)
                                 |> Some
-                            | Some(CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content body))) ->
-                                Some(Option.toList body)
+                            | Some(CallOutcome.Returned(InvocationOutput.Tool body)) -> Some(Option.toList body)
                             | Some(CallOutcome.Failed problem)
                             | Some(CallOutcome.Refused problem)
                             | Some(CallOutcome.Indeterminate problem) -> Some [ problem.detail ]
@@ -337,7 +335,7 @@ module HistoryStore =
                             reader.GetInt64 2, if matches then Some(readRecord reader) else None)
 
                 let entries = scanned |> List.choose snd
-                let page = entries |> List.truncate pageSize |> withInputs transaction session
+                let page = entries |> List.truncate pageSize |> withInputs transaction
 
                 let continuation =
                     (if entries.Length > pageSize then

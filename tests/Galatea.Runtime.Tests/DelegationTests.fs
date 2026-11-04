@@ -52,6 +52,7 @@ let private request (store: Store) session =
 
     { session = session
       purpose = ModelPurpose.Respond
+      imageDetailPolicy = ImageDetailPolicy.PerImage
       binding = current.binding
       prefix = body "instructions"
       prefixDigest = "prefix"
@@ -70,9 +71,7 @@ let private prepareAt (store: Store) root count goal selector =
           dialect = "test"
           reasoningEffort = None
           workingDirectory = root
-          tools = set [ "delegate"; "patch"; "check" ]
-          readScope = [ root ]
-          writeScope = [ root ] }
+          tools = set [ "delegate"; "patch"; "check" ] }
 
     let receipt =
         store.AdmitMessage(
@@ -148,12 +147,7 @@ let private start (store: Store) (call: Call) =
 
     let child = store.StartChild(limits, call.id, brief) |> ok
 
-    store.CompleteTool(
-        limits,
-        observation.id,
-        CallOutcome.Returned(ToolOutput.Content(Some(body "pending child"))),
-        Instant 4L
-    )
+    store.CompleteTool(limits, observation.id, CallOutcome.Returned(Some(body "pending child")), Instant 4L)
     |> ok
     |> ignore
 
@@ -175,7 +169,10 @@ let private cleanupFixture (store: Store) root =
     let settings =
         { context = ContextPolicy.defaults
           contentLimits = limits
-          model = fun _ -> { turn = fun _ _ _ -> failtest "paused fixture cannot request a model" }
+          model =
+            fun _ ->
+                { imageDetailPolicy = ImageDetailPolicy.PerImage
+                  turn = fun _ _ _ -> failtest "paused fixture cannot request a model" }
           tools = []
           prefix = fun _ -> body "instructions"
           notify = ignore
@@ -202,7 +199,35 @@ let tests =
         "delegation"
         [ testList
               "integration"
-              [ testCase "child closure waits for cleanup and rechecks new guidance"
+              [ testCase "child working directories preserve the user-selected root directory"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let parent, calls = prepare store root 1
+                        let call = List.head calls
+                        store.StartTool(call.id, Instant 3L) |> ok |> ignore
+                        let outside = Path.Combine(Path.GetDirectoryName root |> nonNull, "outside")
+
+                        let brief =
+                            { definition = { objective = exact "Inspect the environment." }
+                              inputs = body "Context."
+                              binding =
+                                { call.binding with
+                                    workingDirectory = outside
+                                    tools = Set.empty }
+                              goal = false }
+
+                        let childId = store.StartChild(limits, call.id, brief) |> ok
+                        let child = store.Session childId |> ok |> Option.get
+
+                        Expect.equal
+                            child.binding.workingDirectory
+                            outside
+                            "directory choice is not a filesystem grant"
+
+                        Expect.equal (store.RootWorkingDirectory child.id |> ok) root "child resolves the trusted root"
+                        Expect.equal (store.RootWorkingDirectory parent |> ok) root "root resolves its own directory")
+                testCase "child closure waits for cleanup and rechecks new guidance"
                 <| fun () ->
                     for guidance in [ false; true ] do
                         temporary (fun root ->
@@ -341,12 +366,7 @@ let tests =
                              |> List.exists (fun item -> item.id = sent.entry))
                             "queued context survives"
 
-                        store.CompleteTool(
-                            limits,
-                            calls[2].id,
-                            CallOutcome.Returned(ToolOutput.Content None),
-                            Instant 11L
-                        )
+                        store.CompleteTool(limits, calls[2].id, CallOutcome.Returned None, Instant 11L)
                         |> ok
                         |> ignore
 
@@ -518,10 +538,6 @@ let tests =
                             |> ContentDigest.tryParse
                             |> ok
 
-                        Expect.isTrue
-                            (store.CanReadContent(parent, digest) |> ok)
-                            "parent receives exact output authority"
-
                         let reference = store.ContentReference digest |> ok |> Option.get
                         let bytes = store.ReadContent(reference, 0L, 4096, 4096) |> ok
 
@@ -640,12 +656,7 @@ let tests =
                                     |> ok
 
                                 if sourceReturned then
-                                    store.CompleteTool(
-                                        limits,
-                                        calls[0].id,
-                                        CallOutcome.Returned(ToolOutput.Content None),
-                                        Instant 4L
-                                    )
+                                    store.CompleteTool(limits, calls[0].id, CallOutcome.Returned None, Instant 4L)
                                     |> ok
                                     |> ignore
 
@@ -905,12 +916,7 @@ let tests =
                                 message ()
 
                             let outcome, _ =
-                                store.CompleteTool(
-                                    limits,
-                                    waiting.id,
-                                    CallOutcome.Returned(ToolOutput.Content None),
-                                    Instant 8L
-                                )
+                                store.CompleteTool(limits, waiting.id, CallOutcome.Returned None, Instant 8L)
                                 |> ok
 
                             if beforeDecision then
@@ -1390,10 +1396,6 @@ let tests =
                                 bounded.maxInlineUtf8Bytes
                                 "full report exceeds inline limit"
 
-                            Expect.isTrue
-                                (store.CanReadContent(parent, ExactContentRef.digest reference) |> ok)
-                                "parent can read exact report"
-
                             use document =
                                 System.Text.Json.JsonDocument.Parse(store.ReadContent(reference, 0L, 4096, 4096) |> ok)
 
@@ -1449,12 +1451,7 @@ let tests =
 
                         let child = store.StartChild(limits, call.id, brief) |> ok
 
-                        store.CompleteTool(
-                            limits,
-                            started.id,
-                            CallOutcome.Returned(ToolOutput.Content None),
-                            Instant 4L
-                        )
+                        store.CompleteTool(limits, started.id, CallOutcome.Returned None, Instant 4L)
                         |> ok
                         |> ignore
 
@@ -1496,12 +1493,7 @@ let tests =
 
                             let _, observation = store.StartTool((List.exactlyOne calls).id, Instant 8L) |> ok
 
-                            store.CompleteTool(
-                                limits,
-                                observation.id,
-                                CallOutcome.Returned(ToolOutput.Content None),
-                                Instant 8L
-                            )
+                            store.CompleteTool(limits, observation.id, CallOutcome.Returned None, Instant 8L)
                             |> ok
                             |> ignore
 
@@ -1722,7 +1714,7 @@ let tests =
                             store.CompleteTool(
                                 limits,
                                 observation.id,
-                                CallOutcome.Returned(ToolOutput.Content(Some(body "pending child"))),
+                                CallOutcome.Returned(Some(body "pending child")),
                                 Instant 4L
                             )
                             |> ok
@@ -1784,7 +1776,7 @@ let tests =
                             (Content.preview report.content)
                             "returned"
                             "ordinary return does not claim verified success")
-                testCase "parent pause and scope narrowing are inherited without overwriting child controls"
+                testCase "parent pause and tool narrowing are inherited without overwriting child controls"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
@@ -1809,11 +1801,9 @@ let tests =
                             parent
                             (SessionControl.Bind
                                 { BindingChange.empty with
-                                    writeScope = Some []
                                     tools = Some(set [ "delegate" ]) })
 
                         let effective = (store.Session child |> ok |> Option.get).binding
-                        Expect.isEmpty effective.writeScope "ancestor authority changes affect existing children"
 
                         Expect.equal
                             effective.tools
@@ -1886,7 +1876,9 @@ let tests =
                                 { context = ContextPolicy.defaults
                                   contentLimits = limits
                                   model =
-                                    fun _ -> { turn = fun _ _ _ -> failtest "Paused Sessions cannot invoke a model" }
+                                    fun _ ->
+                                        { imageDetailPolicy = ImageDetailPolicy.PerImage
+                                          turn = fun _ _ _ -> failtest "Paused Sessions cannot invoke a model" }
                                   tools = []
                                   prefix = fun _ -> body "instructions"
 
@@ -1988,7 +1980,7 @@ let tests =
                             "root resume lifts the inherited restore pause"
 
                         Expect.equal (restored.SessionState completed |> ok) "idle" "completed child stays idle")
-                testCase "a brief cannot expand its parent's tool paths or selected content"
+                testCase "a brief narrows execution authority while retained content is shared"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
@@ -2002,41 +1994,66 @@ let tests =
                               binding = binding
                               goal = false }
 
-                        for widened in
-                            [ { original with
-                                  tools = Set.add "unknown" original.tools }
-                              { original with
-                                  readScope = [ Path.GetPathRoot root |> Option.ofObj |> Option.get ] }
-                              { original with
-                                  writeScope = [ Path.GetPathRoot root |> Option.ofObj |> Option.get ] } ] do
-                            Expect.isError
-                                (store.StartChild(limits, calls.Head.id, brief widened))
-                                "brief cannot enlarge parent authority"
+                        Expect.isError
+                            (store.StartChild(
+                                limits,
+                                calls.Head.id,
+                                brief
+                                    { original with
+                                        tools = Set.add "unknown" original.tools }
+                            ))
+                            "brief cannot select ungranted tools"
 
                         let reference =
-                            store.RetainContent(1024L, "text/plain", None, Utf8.encode "not granted") |> ok
+                            store.RetainContent(1024L, "text/plain", None, Utf8.encode "shared evidence")
+                            |> ok
 
                         let content =
                             AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok
-
-                        Expect.isError
-                            (store.StartChild(limits, calls.Head.id, { brief original with inputs = content }))
-                            "knowing a digest does not grant its bytes"
 
                         let child =
                             store.StartChild(
                                 limits,
                                 calls.Head.id,
-                                brief
-                                    { original with
-                                        writeScope = []
-                                        tools = Set.empty }
+                                { brief { original with tools = Set.empty } with
+                                    inputs = content }
                             )
                             |> ok
 
                         Expect.isEmpty
-                            (store.Session child |> ok |> Option.get).binding.writeScope
-                            "narrowed brief is admitted")
+                            (store.Session child |> ok |> Option.get).binding.tools
+                            "narrowed brief is admitted"
+
+                        let references =
+                            (request store child).conversation
+                            |> List.collect (function
+                                | TranscriptItem.Input(_, content) -> AgentContent.references content
+                                | _ -> [])
+
+                        Expect.equal references [ reference ] "brief shares retained evidence without a grant"
+
+                        Expect.equal
+                            (store.ReadContent(reference, 0L, 1024, 1024) |> ok |> Utf8.decode)
+                            "shared evidence"
+                            "shared bytes remain readable"
+
+                        store.ApplyControl(
+                            limits,
+                            child,
+                            "user-selects-tools",
+                            owner,
+                            SessionControl.Bind
+                                { BindingChange.empty with
+                                    tools = Some original.tools },
+                            Instant 8L
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.equal
+                            (store.Session child |> ok |> Option.get).binding.tools
+                            original.tools
+                            "user can revise the child selection within the parent's tools")
                 testCase "cancelling a goal revision ends its child without cancelling the parent Session"
                 <| fun () ->
                     temporary (fun root ->
@@ -2109,7 +2126,7 @@ let tests =
                         store.CompleteTool(
                             limits,
                             observation.id,
-                            CallOutcome.Returned(ToolOutput.Content(Some(body "pending"))),
+                            CallOutcome.Returned(Some(body "pending")),
                             Instant 4L
                         )
                         |> ok

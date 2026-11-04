@@ -49,9 +49,7 @@ let private admit (store: Store) root =
               dialect = "responses"
               reasoningEffort = Some "medium"
               workingDirectory = root
-              tools = Set.empty
-              readScope = [ root ]
-              writeScope = [] }
+              tools = Set.empty }
           content = body "Task" }
     )
     |> ok
@@ -81,15 +79,8 @@ let tests =
                 <| fun () ->
                     temporary (fun root ->
                         let directory = Path.Combine(root, "data")
-                        let authority = LocalAuthority.tryCreate root [ directory ] |> ok
 
-                        let validate =
-                            BindingValidation.validate
-                                configuration.model
-                                { workspace = WorkspaceAccess.Root authority
-                                  excluded = []
-                                  notes = authority }
-                                []
+                        let validate = BindingValidation.validate configuration.model []
 
                         let session, first =
                             use store = Store.openDirectory directory |> ok
@@ -124,194 +115,98 @@ let tests =
                         Expect.isNone binding.reasoningEffort "explicit null clears provider reasoning override"
                         let duplicate = control store validate "one" "\"model\":\"other\"" |> ok
                         Expect.equal duplicate.position first.position "restart preserves original receipt")
-                testCase "unconfigured workspace authority follows each local binding"
+                testCase "host browsing uses configured roots independently of Session tools"
                 <| fun () ->
                     temporary (fun root ->
                         let first = Path.Combine(root, "first")
                         let second = Path.Combine(root, "second")
-                        let data = Path.Combine(root, "data")
-                        let notes = Path.Combine(data, "notes")
                         let hidden = Path.Combine(first, "hidden")
 
-                        for path in [ first; second; notes; hidden ] do
-                            Directory.CreateDirectory path |> ignore
+                        for directory in [ first; second; hidden ] do
+                            Directory.CreateDirectory directory |> ignore
 
-                        let notesAuthority = LocalAuthority.tryCreate notes [] |> ok
+                        let local = HostFileAuthority.tryCreate first [ hidden ] |> ok
 
                         let access =
-                            { workspace = WorkspaceAccess.SessionScopes
-                              excluded = [ data; hidden ]
-                              notes = notesAuthority }
+                            { workspace = WorkspaceAccess.WorkingDirectory
+                              excluded = [ hidden ]
+                              notes = local }
 
-                        let binding work =
-                            { model = "initial"
-                              dialect = "responses"
-                              reasoningEffort = None
-                              workingDirectory = work
-                              tools = Set.empty
-                              readScope = [ work; notes ]
-                              writeScope = [ work; notes ] }
+                        let dynamic = HostFileAccess.authorityFor access second |> ok |> Option.get
+                        Expect.equal (HostFileAuthority.root dynamic) second "user selects the directory"
 
-                        let validate = BindingValidation.validate configuration.model access []
-
-                        let firstBinding = validate (binding first) |> ok
-                        let secondBinding = validate (binding second) |> ok
-                        let file = Path.Combine(first, "one.txt")
-
-                        Expect.isSome
-                            (FileTools.authorityFor access true firstBinding file)
-                            "the first Session can use its own directory"
-
-                        Expect.isNone
-                            (FileTools.authorityFor access true secondBinding file)
-                            "the second Session cannot use the first Session's directory"
-
-                        Expect.isSome
-                            (FileTools.authorityFor access true secondBinding notes)
-                            "both Sessions can use configured notes"
-
-                        Expect.isTrue
-                            (FileTools.workspaceWritable access secondBinding)
-                            "a dynamic workspace publishes writing tools"
-
-                        let moved =
-                            validate
-                                { firstBinding with
-                                    workingDirectory = second }
+                        let fixedRoot =
+                            HostFileAccess.authorityFor
+                                { access with
+                                    workspace = WorkspaceAccess.Root local }
+                                second
                             |> ok
+                            |> Option.get
 
-                        Expect.isNone
-                            (FileTools.authorityFor access true moved (Path.Combine(second, "two.txt")))
-                            "moving the workdir does not grant file access"
-
-                        for scopes in [ [ notes ]; [] ] do
-                            let restricted =
-                                validate
-                                    { firstBinding with
-                                        readScope = scopes
-                                        writeScope = scopes }
-                                |> ok
-
-                            Expect.equal restricted.workingDirectory first "scope changes preserve the workdir"
-
-                            Expect.isNone
-                                (FileTools.authorityFor access true restricted file)
-                                "scope can remove workspace access"
-
-                            Expect.isFalse
-                                (FileTools.workspaceWritable access restricted)
-                                "notes-only or empty scopes cannot publish external writers"
+                        Expect.equal (HostFileAuthority.root fixedRoot) first "host root remains the ceiling"
 
                         Expect.isError
-                            (validate
-                                { firstBinding with
-                                    readScope = [ hidden; notes ] })
-                            "excluded directories remain outside authority")
-                testCase "scope changes preserve grants while publication follows workspace and notes authority"
+                            (HostFilePath.resolve HostFileLimits.defaults fixedRoot first second)
+                            "host root excludes unrelated files"
+
+                        Expect.isError
+                            (HostFilePath.resolve HostFileLimits.defaults fixedRoot first hidden)
+                            "host exclusions still apply"
+
+                        Expect.equal
+                            (HostFileAccess.authorityFor
+                                { access with
+                                    workspace = WorkspaceAccess.Disabled }
+                                first
+                             |> ok)
+                            None
+                            "host can disable instruction reads")
+                testCase "tool selection controls publication and obsolete path grants are refused"
                 <| fun () ->
                     temporary (fun root ->
-                        let work = Path.Combine(root, "work")
-                        let notes = Path.Combine(work, "private", "notes")
-                        let forbidden = Path.Combine(work, "private")
-
-                        for path in [ work; notes; forbidden ] do
-                            Directory.CreateDirectory path |> ignore
-
-                        let local = LocalAuthority.tryCreate work [ forbidden ] |> ok
-                        let notesAuthority = LocalAuthority.tryCreate notes [] |> ok
-
-                        let access =
-                            { workspace = WorkspaceAccess.Root local
-                              excluded = [ forbidden ]
-                              notes = notesAuthority }
-
                         use store = Store.openDirectory (Path.Combine(root, "data")) |> ok
-                        let session = admit store work
+                        let session = admit store root
 
-                        let writer: ToolAdapter =
+                        let writer =
                             { declaration = ToolContracts.declaration "mcp_write" "External writer" "{}"
-                              isAvailable = fun session -> FileTools.workspaceWritable access session.binding
-                              resources = (fun _ _ -> Ok(CallResources.execution None))
-                              execute = (fun _ _ _ -> failtest "No dispatch in scope fixture") }
+                              resources = fun _ _ -> Ok(CallResources.execution None)
+                              execute = fun _ _ _ -> failtest "No dispatch in selection fixture" }
 
-                        let snapshot binding =
-                            { (store.Session session |> ok |> Option.get) with
-                                binding = binding }
+                        let tools = [ writer; ContentTool.create limits store ]
+                        let validate = BindingValidation.validate configuration.model tools
 
-                        let tools = writer :: FileTools.create limits store access
-
-                        let validate = BindingValidation.validate configuration.model access tools
-
-                        let update =
-                            JsonSerializer.Serialize
-                                {| read_scope = [ work; notes ]
-                                   write_scope = [ notes ]
-                                   tools = [ "mcp_write"; "apply_patch"; "open" ] |}
-
-                        control store validate "scope" (update.Substring(1, update.Length - 2))
+                        control store validate "selected" "\"tools\":[\"mcp_write\",\"open\"]"
                         |> ok
                         |> ignore
 
-                        let binding = (store.Session session |> ok |> Option.get).binding
-
-                        Expect.isTrue (binding.tools.Contains "mcp_write") "scope changes preserve the tool grant"
-
-                        Expect.isFalse
-                            (ToolAdapter.available (snapshot binding) writer)
-                            "notes access does not grant external writes"
-
                         Expect.isTrue
-                            (ToolAdapter.offered false (snapshot binding) tools
-                             |> List.exists (fun tool -> tool.name = "apply_patch"))
-                            "authorized note editing remains available"
+                            (ToolAdapter.available (store.Session session |> ok |> Option.get) writer)
+                            "selected tools are available"
 
-                        control store validate "read-only" "\"write_scope\":[]" |> ok |> ignore
-                        let readOnly = (store.Session session |> ok |> Option.get).binding
-                        Expect.equal readOnly.tools binding.tools "omitted tools remain unchanged"
-                        Expect.isFalse (ToolAdapter.available (snapshot readOnly) writer) "external writes withheld"
+                        control store validate "restricted" "\"tools\":[\"open\"]" |> ok |> ignore
+                        let restricted = store.Session session |> ok |> Option.get
+                        Expect.isFalse (ToolAdapter.available restricted writer) "unselected writer is unavailable"
 
-                        Expect.isFalse
-                            (ToolAdapter.offered false (snapshot readOnly) tools
-                             |> List.exists (fun tool -> tool.name = "apply_patch"))
-                            "patch withheld"
+                        Expect.equal
+                            (ToolAdapter.offered false restricted tools |> List.map _.name)
+                            [ "open" ]
+                            "retained reads remain selected"
 
-                        let restore = JsonSerializer.Serialize {| write_scope = [ work; notes ] |}
+                        for obsolete in [ "\"read_scope\":[]"; "\"write_scope\":[]" ] do
+                            Expect.isError
+                                (control store validate "obsolete" obsolete)
+                                "obsolete grants cannot silently change authority"
 
-                        control store validate "write" (restore.Substring(1, restore.Length - 2))
-                        |> ok
-                        |> ignore
-
-                        let writable = (store.Session session |> ok |> Option.get).binding
-                        Expect.equal writable.tools binding.tools "scope restoration never invents grants"
-                        Expect.isTrue (ToolAdapter.available (snapshot writable) writer) "external writes restored"
-
-                        Expect.isTrue
-                            (ToolAdapter.offered false (snapshot writable) tools
-                             |> List.exists (fun tool -> tool.name = "apply_patch"))
-                            "patch restored"
-
-                        let forbiddenScope = JsonSerializer.Serialize {| read_scope = [ forbidden ] |}
-
-                        Expect.isError
-                            (control store validate "bad" (forbiddenScope.Substring(1, forbiddenScope.Length - 2)))
-                            "excluded paths stay inaccessible"
-
-                        Expect.isError
-                            (control store validate "relative" "\"workdir\":\"relative\"")
-                            "workdir remains absolute")
+                        Expect.equal
+                            (store.Session session |> ok |> Option.get)
+                            restricted
+                            "refused fields leave settings unchanged")
                 testCase "a binding change cannot alter an in-flight model request"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory (Path.Combine(root, "data")) |> ok
-                        let authority = LocalAuthority.tryCreate root [] |> ok
 
-                        let validate =
-                            BindingValidation.validate
-                                configuration.model
-                                { workspace = WorkspaceAccess.Root authority
-                                  excluded = []
-                                  notes = authority }
-                                []
+                        let validate = BindingValidation.validate configuration.model []
 
                         let session = admit store root
                         let inputs = store.PendingInputs session |> ok
@@ -319,6 +214,7 @@ let tests =
                         let request: TurnRequest =
                             { session = session
                               purpose = ModelPurpose.Respond
+                              imageDetailPolicy = ImageDetailPolicy.PerImage
                               binding = (store.Session session |> ok |> Option.get).binding
                               prefix = body "instructions"
                               prefixDigest = "prefix"

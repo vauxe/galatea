@@ -328,8 +328,6 @@ module ClientChrome =
               "Running Calls: " + string session.running_calls
               "Blocked Calls: " + values session.blocked_calls
               "Selected tools: " + values session.binding.tools
-              "Readable paths: " + values session.binding.read_scope
-              "Writable paths: " + values session.binding.write_scope
               "Selected tools do not establish which declarations a model request received."
           | None when conversation.session.IsSome ->
               "Model, context, budget, goal and access: unavailable until Session details load."

@@ -1,6 +1,6 @@
 # Security
 
-Galatea runs under your operating-system account. It uses the tools selected in
+Galatea serves one user under their operating-system account. It uses the tools selected in
 `config.json`. These tools can access files, processes, or remote services within
 their permissions. Request validation cannot remove permissions that a tool
 process or service already has.
@@ -46,6 +46,11 @@ Interrupted external operations are not replayed.
 After restart, unfinished Sessions wait for explicit resume.
 See [unknown outcomes](docs/operations.md#inspect-unknown-outcomes) for inspection and recovery.
 
+Sessions share retained history and content within the same application data directory.
+Session separation controls context and execution, not confidentiality between tasks.
+Execution grants, sandbox policy, transport access checks, and credential protection remain enforced.
+Use separate stores and operating-system boundaries when workloads need confidential separation.
+
 ## Credentials and provider data
 
 Configure credentials and endpoints through [model configuration](docs/layout-and-config.md#model-providers).
@@ -76,8 +81,8 @@ Use the [backup procedure](docs/layout-and-config.md#store-and-backup) to preser
 - Pass only the credentials that the selected provider needs.
 - Select local roots, exclusions, packages, MCP servers, and child tool lists
   for the intended task authority.
-- Set Docker Sandbox filesystem and network policy for commands that the model
-  selects.
+- Set Docker Sandbox filesystem and network policy for all model workspace operations.
+  Host file exclusions apply to client reads and instructions; they do not restrict sandbox commands.
 - The shell can write the whole workspace, including `.git`. Git hooks and
   configuration written there run on the host. Review them, or mount `.git`
   read-only in the sandbox if the model does not need to commit.

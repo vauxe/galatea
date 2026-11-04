@@ -7,20 +7,20 @@ open System.Text
 open System.Threading
 open Galatea.Core
 
-module internal LocalFileSearch =
+module internal HostFileSearch =
 
-    open LocalFilePath
+    open HostFilePath
 
     type private SearchEntry =
         { fullPath: string
           relativePath: string
-          kind: LocalSearchHitKind
+          kind: HostFileSearchHitKind
           isLink: bool
           length: int64
           lastWriteTicks: int64 }
 
     type private SearchSnapshot =
-        { hits: LocalSearchHit list
+        { hits: HostFileSearchHit list
           fingerprint: string
           skippedExcluded: int
           skippedLinks: int
@@ -39,8 +39,8 @@ module internal LocalFileSearch =
     let private signature path mode query =
         let modeText =
             match mode with
-            | LocalSearchMode.Paths -> "paths"
-            | LocalSearchMode.Text -> "text"
+            | HostFileSearchMode.Paths -> "paths"
+            | HostFileSearchMode.Text -> "text"
 
         [ path; modeText; query ]
         |> List.map (fun value -> (Utf8.byteCount value).ToString(CultureInfo.InvariantCulture) + ":" + value)
@@ -111,7 +111,7 @@ module internal LocalFileSearch =
 
             let children =
                 try
-                    let remaining = LocalFileLimits.maximumSearchEntries limits - observedCount
+                    let remaining = HostFileLimits.maximumSearchEntries limits - observedCount
 
                     use enumerator = (Directory.EnumerateFileSystemEntries directory).GetEnumerator()
 
@@ -123,7 +123,7 @@ module internal LocalFileSearch =
                         hasNext <- enumerator.MoveNext()
 
                     if hasNext then
-                        failure <- Some LocalFileFailure.LimitExceeded
+                        failure <- Some HostFileFailure.LimitExceeded
                         []
                     else
                         bounded
@@ -132,21 +132,21 @@ module internal LocalFileSearch =
                 with
                 | :? DirectoryNotFoundException
                 | :? FileNotFoundException ->
-                    failure <- Some LocalFileFailure.SnapshotChanged
+                    failure <- Some HostFileFailure.SnapshotChanged
                     []
                 | :? IOException as ioFailure ->
-                    failure <- Some(LocalFileFailure.IoFailure ioFailure.Message)
+                    failure <- Some(HostFileFailure.IoFailure ioFailure.Message)
                     []
                 | :? UnauthorizedAccessException as accessFailure ->
-                    failure <- Some(LocalFileFailure.IoFailure accessFailure.Message)
+                    failure <- Some(HostFileFailure.IoFailure accessFailure.Message)
                     []
 
             for path in children do
                 if Option.isNone failure then
-                    if observedCount >= LocalFileLimits.maximumSearchEntries limits then
-                        failure <- Some LocalFileFailure.LimitExceeded
-                    elif int64 (Utf8.byteCount path) > LocalFileLimits.maximumPathUtf8Bytes limits then
-                        failure <- Some LocalFileFailure.LimitExceeded
+                    if observedCount >= HostFileLimits.maximumSearchEntries limits then
+                        failure <- Some HostFileFailure.LimitExceeded
+                    elif int64 (Utf8.byteCount path) > HostFileLimits.maximumPathUtf8Bytes limits then
+                        failure <- Some HostFileFailure.LimitExceeded
                     elif excluded authority path then
                         observedCount <- observedCount + 1
                         excludedPaths.Add(relativePath root path)
@@ -161,9 +161,9 @@ module internal LocalFileSearch =
 
                             let kind =
                                 if directory then
-                                    LocalSearchHitKind.Directory
+                                    HostFileSearchHitKind.Directory
                                 else
-                                    LocalSearchHitKind.File
+                                    HostFileSearchHitKind.File
 
                             entries.Add
                                 { fullPath = path
@@ -177,10 +177,10 @@ module internal LocalFileSearch =
                                 pending.Push path
                         with
                         | :? FileNotFoundException
-                        | :? DirectoryNotFoundException -> failure <- Some LocalFileFailure.SnapshotChanged
-                        | :? IOException as ioFailure -> failure <- Some(LocalFileFailure.IoFailure ioFailure.Message)
+                        | :? DirectoryNotFoundException -> failure <- Some HostFileFailure.SnapshotChanged
+                        | :? IOException as ioFailure -> failure <- Some(HostFileFailure.IoFailure ioFailure.Message)
                         | :? UnauthorizedAccessException as accessFailure ->
-                            failure <- Some(LocalFileFailure.IoFailure accessFailure.Message)
+                            failure <- Some(HostFileFailure.IoFailure accessFailure.Message)
 
         match failure with
         | Some reason -> error (Some root) reason
@@ -197,9 +197,9 @@ module internal LocalFileSearch =
 
     let private kindText =
         function
-        | LocalSearchHitKind.File -> "file"
-        | LocalSearchHitKind.Directory -> "directory"
-        | LocalSearchHitKind.Text -> "text"
+        | HostFileSearchHitKind.File -> "file"
+        | HostFileSearchHitKind.Directory -> "directory"
+        | HostFileSearchHitKind.Text -> "text"
 
     let private pathSnapshot (query: string) enumeration =
         let hits =
@@ -236,7 +236,7 @@ module internal LocalFileSearch =
           skippedOversized = 0 }
 
     let private textSnapshot (cancellation: CancellationToken) limits (query: string) enumeration =
-        let hits = ResizeArray<LocalSearchHit>()
+        let hits = ResizeArray<HostFileSearchHit>()
         let fingerprint = ResizeArray<string>()
         let mutable skippedLinks = 0
         let mutable skippedBinary = 0
@@ -254,9 +254,9 @@ module internal LocalFileSearch =
                 if entry.isLink then
                     skippedLinks <- skippedLinks + 1
                     fingerprint.Add(entry.relativePath + "|link")
-                elif entry.kind = LocalSearchHitKind.Directory then
+                elif entry.kind = HostFileSearchHitKind.Directory then
                     fingerprint.Add(entry.relativePath + "|directory")
-                elif entry.length > int64 (LocalFileLimits.maximumOpenBytes limits) then
+                elif entry.length > int64 (HostFileLimits.maximumOpenBytes limits) then
                     skippedOversized <- skippedOversized + 1
 
                     fingerprint.Add(
@@ -266,18 +266,18 @@ module internal LocalFileSearch =
                         + "|"
                         + entry.lastWriteTicks.ToString(CultureInfo.InvariantCulture)
                     )
-                elif readBytes > LocalFileLimits.maximumSearchUtf8Bytes limits - entry.length then
-                    failure <- Some LocalFileFailure.LimitExceeded
+                elif readBytes > HostFileLimits.maximumSearchUtf8Bytes limits - entry.length then
+                    failure <- Some HostFileFailure.LimitExceeded
                 else
                     try
                         let bytes =
                             BoundedIO.readDirectFile
-                                (LocalFileLimits.maximumOpenBytes limits)
+                                (HostFileLimits.maximumOpenBytes limits)
                                 "local search value"
                                 entry.fullPath
 
-                        if bytes.LongLength > LocalFileLimits.maximumSearchUtf8Bytes limits - readBytes then
-                            failure <- Some LocalFileFailure.LimitExceeded
+                        if bytes.LongLength > HostFileLimits.maximumSearchUtf8Bytes limits - readBytes then
+                            failure <- Some HostFileFailure.LimitExceeded
                         else
                             readBytes <- readBytes + bytes.LongLength
                             let digest = digestBytes bytes
@@ -305,17 +305,17 @@ module internal LocalFileSearch =
 
                                     let found = line.IndexOf(query, StringComparison.Ordinal)
 
-                                    if found >= 0 && hits.Count = LocalFileLimits.maximumSearchHits limits then
-                                        failure <- Some LocalFileFailure.LimitExceeded
+                                    if found >= 0 && hits.Count = HostFileLimits.maximumSearchHits limits then
+                                        failure <- Some HostFileFailure.LimitExceeded
                                     elif found >= 0 then
                                         let value, truncated =
-                                            preview (LocalFileLimits.maximumPreviewUtf8Bytes limits) line
+                                            preview (HostFileLimits.maximumPreviewUtf8Bytes limits) line
 
                                         let prefix = if found = 0 then "" else line.Substring(0, found)
 
                                         hits.Add
                                             { pathValue = entry.relativePath
-                                              kindValue = LocalSearchHitKind.Text
+                                              kindValue = HostFileSearchHitKind.Text
                                               lineValue = Some lineNumber
                                               byteColumnValue = Some(int64 (Utf8.byteCount prefix) + 1L)
                                               previewValue = Some value
@@ -323,12 +323,12 @@ module internal LocalFileSearch =
                             with :? DecoderFallbackException ->
                                 skippedBinary <- skippedBinary + 1
                     with
-                    | :? InvalidDataException -> failure <- Some LocalFileFailure.SnapshotChanged
+                    | :? InvalidDataException -> failure <- Some HostFileFailure.SnapshotChanged
                     | :? FileNotFoundException
-                    | :? DirectoryNotFoundException -> failure <- Some LocalFileFailure.SnapshotChanged
-                    | :? IOException as ioFailure -> failure <- Some(LocalFileFailure.IoFailure ioFailure.Message)
+                    | :? DirectoryNotFoundException -> failure <- Some HostFileFailure.SnapshotChanged
+                    | :? IOException as ioFailure -> failure <- Some(HostFileFailure.IoFailure ioFailure.Message)
                     | :? UnauthorizedAccessException as accessFailure ->
-                        failure <- Some(LocalFileFailure.IoFailure accessFailure.Message)
+                        failure <- Some(HostFileFailure.IoFailure accessFailure.Message)
 
         match failure with
         | Some reason -> Error reason
@@ -341,31 +341,31 @@ module internal LocalFileSearch =
                   skippedBinary = skippedBinary
                   skippedOversized = skippedOversized }
 
-    let search limits authority workingDirectory (request: LocalSearchRequest) cancellation =
+    let search limits authority workingDirectory (request: HostFileSearchRequest) cancellation =
         if
             request.pageSize < 1
-            || request.pageSize > LocalFileLimits.maximumSearchPageSize limits
+            || request.pageSize > HostFileLimits.maximumSearchPageSize limits
             || String.IsNullOrWhiteSpace request.query
-            || int64 (Utf8.byteCount request.query) > LocalFileLimits.maximumPathUtf8Bytes limits
+            || int64 (Utf8.byteCount request.query) > HostFileLimits.maximumPathUtf8Bytes limits
         then
-            error None LocalFileFailure.InvalidRequest
+            error None HostFileFailure.InvalidRequest
         else
             match resolve limits authority workingDirectory request.path with
             | Error failure -> Error failure
-            | Ok root when not (Directory.Exists root) -> error (Some root) LocalFileFailure.Missing
+            | Ok root when not (Directory.Exists root) -> error (Some root) HostFileFailure.Missing
             | Ok root ->
                 match enumerate cancellation limits authority root with
                 | Error failure -> Error failure
                 | Ok enumeration ->
                     let snapshot =
                         match request.mode with
-                        | LocalSearchMode.Paths -> Ok(pathSnapshot request.query enumeration)
-                        | LocalSearchMode.Text -> textSnapshot cancellation limits request.query enumeration
+                        | HostFileSearchMode.Paths -> Ok(pathSnapshot request.query enumeration)
+                        | HostFileSearchMode.Text -> textSnapshot cancellation limits request.query enumeration
 
                     match snapshot with
                     | Error reason -> error (Some root) reason
-                    | Ok snapshot when snapshot.hits.Length > LocalFileLimits.maximumSearchHits limits ->
-                        error (Some root) LocalFileFailure.LimitExceeded
+                    | Ok snapshot when snapshot.hits.Length > HostFileLimits.maximumSearchHits limits ->
+                        error (Some root) HostFileFailure.LimitExceeded
                     | Ok snapshot ->
                         let filterSignature = signature root request.mode request.query
 
@@ -379,8 +379,8 @@ module internal LocalFileSearch =
                                     && after < snapshot.hits.Length
                                     ->
                                     Ok after
-                                | Some _ -> error (Some root) LocalFileFailure.SnapshotChanged
-                                | None -> error (Some root) LocalFileFailure.InvalidRequest
+                                | Some _ -> error (Some root) HostFileFailure.SnapshotChanged
+                                | None -> error (Some root) HostFileFailure.InvalidRequest
 
                         match after with
                         | Error failure -> Error failure

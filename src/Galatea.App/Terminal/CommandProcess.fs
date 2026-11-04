@@ -8,4 +8,4 @@ type CommandProcess =
         if OperatingSystem.IsWindows() then
             WindowsCommandProcess.Start(command, directory)
         else
-            UnixCommandProcess.Start(command, directory)
+            LinuxCommandProcess.Start(command, directory)

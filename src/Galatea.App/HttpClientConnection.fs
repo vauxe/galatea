@@ -11,7 +11,7 @@ open System.Threading.Tasks
 open Galatea.Protocol
 
 /// Shared local HTTP communication for terminal and script clients.
-type Connection
+type HttpClientConnection
     private
     (
         client: HttpClient,
@@ -129,7 +129,7 @@ type Connection
                             sending <- sending + 1)
 
                         try
-                            let! notification = Connection.Post(client, request, encoded, stop.Token)
+                            let! notification = HttpClientConnection.Post(client, request, encoded, stop.Token)
                             do! incoming.Writer.WriteAsync(notification, stop.Token)
                             return Ok()
                         finally
@@ -174,7 +174,7 @@ type Connection
                             page_size = Some 1 }
                     )
 
-                let! ready = Connection.Post(client, request, ClientProtocol.encode request, cancellation)
+                let! ready = HttpClientConnection.Post(client, request, ClientProtocol.encode request, cancellation)
 
                 match ready with
                 | Notification.Problem problem -> raise (InvalidOperationException problem.text)
@@ -194,7 +194,7 @@ type Connection
                         invalidOp "Backend event stream has an invalid content type."
 
                     let! stream = events.Content.ReadAsStreamAsync cancellation
-                    return new Connection(client, events, stream, reconnect) :> IClientConnection
+                    return new HttpClientConnection(client, events, stream, reconnect) :> IClientConnection
                 with error ->
                     events.Dispose()
                     return raise error
@@ -218,7 +218,12 @@ type Connection
                     )
             | Some endpoint ->
                 try
-                    return! Connection.Open(endpoint, (fun token -> Connection.Attach(directory, token)), timeout.Token)
+                    return!
+                        HttpClientConnection.Open(
+                            endpoint,
+                            (fun token -> HttpClientConnection.Attach(directory, token)),
+                            timeout.Token
+                        )
                 with
                 | :? HttpRequestException as failure ->
                     return

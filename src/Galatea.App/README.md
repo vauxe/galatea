@@ -10,8 +10,8 @@ These modules retain their logical namespaces and direct tests.
 
 `Program` routes command-line arguments and owns foreground shutdown signals.
 Default launch uses [InProcessTransport](InProcessTransport.fs) for direct client operations.
-The `open` command uses [Connection](Connection.fs) to attach to an existing shared host.
-Interactive streams select the TUI; redirected streams select `LocalClient` for plain text or JSONL.
+The `open` command uses [HttpClientConnection](HttpClientConnection.fs) to attach to an existing shared host.
+Interactive streams select the TUI; redirected streams select `ScriptClient` for plain text or JSONL.
 Standalone script EOF drains accepted work; attached script EOF waits only for request responses.
 The HTTP connection merges responses with NDJSON events.
 
@@ -34,16 +34,23 @@ Runtime receives confirmed completion or a reason containing unresolved handles.
 
 | files | responsibility |
 |---|---|
-| [Program.fs](Program.fs), [InProcessTransport.fs](InProcessTransport.fs), [LocalClient.fs](LocalClient.fs) | Own foreground execution, connect direct clients, and apply script EOF policies. |
-| [Connection.fs](Connection.fs), [BackendDiscovery.fs](BackendDiscovery.fs) | Discover the private endpoint and share bounded HTTP communication between clients. |
+| [Program.fs](Program.fs), [InProcessTransport.fs](InProcessTransport.fs), [ScriptClient.fs](ScriptClient.fs) | Own foreground execution, connect direct clients, and apply script EOF policies. |
+| [HttpClientConnection.fs](HttpClientConnection.fs), [BackendDiscovery.fs](BackendDiscovery.fs) | Discover the private endpoint and share bounded HTTP communication between clients. |
 | [AgentHost.fs](AgentHost.fs), [ResourceCleanup.fs](ResourceCleanup.fs) | Assemble backend services, manage host lifetime, and bound resource cleanup waits. |
 | [ResultWorkflow.fs](ResultWorkflow.fs) | Compose request and response validation with short-circuiting and resource cleanup. |
 | [BackendRequests.fs](BackendRequests.fs) | Handle each client request against the running backend and return expected failures as results, including capture-token refusals. |
 | [Config.fs](Config.fs), [AgentDirectory.fs](AgentDirectory.fs), [Maintenance.fs](Maintenance.fs) | Load configuration, initialize application data, and perform backup and restore. |
 | [Model/ProviderTypes.fs](Model/ProviderTypes.fs), [Model/ProviderFactory.fs](Model/ProviderFactory.fs), other `Model/` files | Classify and create providers. Handle codecs, streams, media, authentication, and transports. |
 | [Model/ProviderErrors.fs](Model/ProviderErrors.fs) | Classify native errors, retain diagnostics, and combine execution evidence with common outcomes. |
-| [FileTools.fs](FileTools.fs), `LocalFile*.fs` | Enforce file scopes and apply version-checked patches. |
-| [Shell.fs](Shell.fs), other `Shell*.fs` files, [DockerSandbox.fs](DockerSandbox.fs) | Run the shell adapter and durable worker. Check authority and connect to Docker Sandbox. |
+| [ContentTool.fs](ContentTool.fs) | Read shared retained evidence by digest or entry ID. |
+| [Model/ModelCapabilities.fs](Model/ModelCapabilities.fs), [Model/models.json](Model/models.json) | Resolve image capabilities for the selected model and endpoint, with explicit overrides. |
+| [ImageColorProfile.fs](ImageColorProfile.fs) | Preserve original RGB ICC data when re-encoding PNG, JPEG, and WebP images. |
+| [ImagePreparation.fs](ImagePreparation.fs) | Decode, normalize, and resize model images under explicit detail budgets. |
+| [ViewImageTool.fs](ViewImageTool.fs) | Validate sandbox images and return retained bytes with image detail. |
+| [ExecutionEnvironment.fs](ExecutionEnvironment.fs) | Read files in the selected environment, check its policy, and run bounded commands with owned processes. |
+| [HostFileAccess.fs](HostFileAccess.fs), `HostFile*.fs` | Bound host reads for clients and workspace instructions. |
+| [Shell.fs](Shell.fs), other `Shell*.fs` files | Run the shell adapter and durable worker. |
+| [DockerSandbox.fs](DockerSandbox.fs) | Activate a Docker Sandbox binding and verify its identity and policy. |
 | [LinuxChildProcesses.fs](LinuxChildProcesses.fs) | Check Linux helper ownership, signal stable process handles, and reap adopted child exits. |
 | [HelperProcess.fs](HelperProcess.fs) | Start the application helper from the current executable or assembly. |
 | [OwnedProcess.fs](OwnedProcess.fs) | Own Linux command lifetime and descendant cleanup through a separate control pipe. |
@@ -57,7 +64,7 @@ Runtime receives confirmed completion or a reason containing unresolved handles.
 | [BindingValidation.fs](BindingValidation.fs), [ClientControl.fs](ClientControl.fs), [ClientCapabilities.fs](ClientCapabilities.fs) | Validate Session bindings and client controls and expose authorized capabilities. |
 | [ClientWorkspace.fs](ClientWorkspace.fs), [ClientSettings.fs](ClientSettings.fs) | Authorize file and Git inspection. Capture references and update configuration. |
 | [ClientHistory.fs](ClientHistory.fs) | Read retained history and authorized content. Fit captured pages to the response limit. |
-| [ClientPresentation.fs](ClientPresentation.fs), [GoalPresentation.fs](GoalPresentation.fs), [AgentContext.fs](AgentContext.fs) | Project backend records for clients and assemble model instructions with optional note paths. |
+| [ClientProjection.fs](ClientProjection.fs), [GoalPresentation.fs](GoalPresentation.fs), [AgentContext.fs](AgentContext.fs) | Project backend records for clients and assemble model instructions with optional note paths. |
 | [Json.fs](Json.fs), [UnicodeText.fs](UnicodeText.fs), [BoundedIO.fs](BoundedIO.fs), [HttpBody.fs](HttpBody.fs), [ContentMedia.fs](ContentMedia.fs) | Parse data and process text and media. Bound I/O operations and HTTP body reads. |
 
 Start with `Program` and `AgentHost`.

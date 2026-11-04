@@ -106,7 +106,7 @@ module internal ClientSettings =
                             |> traverseOption (fun workdir ->
                                 result {
                                     let! model = Config.projectModel directory workdir effective.model
-                                    let! fullPath = LocalFilePath.fullPath workdir
+                                    let! fullPath = HostFilePath.fullPath workdir
                                     return fullPath, model
                                 })
 

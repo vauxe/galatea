@@ -43,9 +43,7 @@ let private binding root =
       dialect = "test"
       reasoningEffort = None
       workingDirectory = root
-      tools = set [ "ask_user" ]
-      readScope = []
-      writeScope = [] }
+      tools = set [ "ask_user" ] }
 
 let private admit (store: Store) root selector =
     store.AdmitMessage(
@@ -70,7 +68,8 @@ let private ask (store: Store) session =
               contentLimits = limits
               model =
                 fun _ ->
-                    { turn =
+                    { imageDetailPolicy = ImageDetailPolicy.PerImage
+                      turn =
                         fun context request _ ->
                             task {
                                 turns <- turns + 1
@@ -147,6 +146,7 @@ let private compact (store: Store) session =
     let request =
         { session = session
           purpose = ModelPurpose.Respond
+          imageDetailPolicy = ImageDetailPolicy.PerImage
           binding = current.binding
           prefix = body "instructions"
           prefixDigest = "summary-prefix"

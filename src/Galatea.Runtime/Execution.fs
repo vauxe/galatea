@@ -11,23 +11,18 @@ open System.Collections.Generic
 open Galatea.Core
 
 type ModelAdapter =
-    { turn: OperationContext -> TurnRequest -> CancellationToken -> Task<CallOutcome<TurnResponse>> }
+    { imageDetailPolicy: ImageDetailPolicy
+      turn: OperationContext -> TurnRequest -> CancellationToken -> Task<CallOutcome<TurnResponse>> }
 
 type ToolAdapter =
     { declaration: ToolDeclaration
-      isAvailable: Session -> bool
       resources: CallId -> ToolRequest -> Result<CallResources, string>
-      execute: OperationContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<ToolOutput>> }
+      execute: OperationContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<AgentContent option>> }
 
 module ToolAdapter =
-    let writable (binding: SessionBinding) = not binding.writeScope.IsEmpty
-
     let available (session: Session) (adapter: ToolAdapter) =
-        let binding = session.binding
-
-        (adapter.declaration.name = GoalTool.toolName
-         || Set.contains adapter.declaration.name binding.tools)
-        && adapter.isAvailable session
+        adapter.declaration.name = GoalTool.toolName
+        || Set.contains adapter.declaration.name session.binding.tools
 
     let offered hasGoal (session: Session) (adapters: ToolAdapter list) =
         let declarations =
@@ -99,6 +94,7 @@ module Content =
         AgentContent.parts content
         |> List.map (function
             | ContentPart.Text text -> ExactText.value text
+            | ContentPart.Image(reference, _)
             | ContentPart.Media reference
             | ContentPart.Reference reference -> ExactContentRef.describe reference)
         |> String.concat "\n"
@@ -134,7 +130,7 @@ type private PreparedEstimate = { key: PreparationKey; tokens: int64 }
 
 type private OperationResult =
     | ModelResult of CallOutcome<TurnResponse> * Task option
-    | ToolResult of CallOutcome<ToolOutput> * Task option
+    | ToolResult of CallOutcome<AgentContent option> * Task option
 
 /// The outcome of preparing a new model request for a Session.
 type private TurnStep =
@@ -239,17 +235,12 @@ type Execution
 
     let goalTool =
         { declaration = GoalTool.declaration
-          isAvailable = fun _ -> true
           resources = fun _ _ -> Ok(CallResources.execution None)
 
           execute =
             fun _ _ _ ->
                 Task.FromResult(
-                    CallOutcome.Returned(
-                        ToolOutput.Content(
-                            Some(Content.text settings.contentLimits "Goal decision received." |> require)
-                        )
-                    )
+                    CallOutcome.Returned(Some(Content.text settings.contentLimits "Goal decision received." |> require))
                 ) }
 
     let adapters = goalTool :: settings.tools
@@ -490,6 +481,7 @@ type Execution
 
         { session = session.id
           binding = session.binding
+          imageDetailPolicy = (settings.model session.binding).imageDetailPolicy
           prefix = prefix
           purpose = ModelPurpose.Respond
           prefixDigest = prefixDigest
@@ -575,8 +567,7 @@ type Execution
                 detail = present value.detail }
 
         match outcome with
-        | CallOutcome.Returned(ToolOutput.Content body) ->
-            CallOutcome.Returned(ToolOutput.Content(Option.map present body))
+        | CallOutcome.Returned body -> CallOutcome.Returned(Option.map present body)
         | CallOutcome.Refused value -> CallOutcome.Refused(presentProblem value)
         | CallOutcome.Failed value -> CallOutcome.Failed(presentProblem value)
         | CallOutcome.Indeterminate value -> CallOutcome.Indeterminate(presentProblem value)

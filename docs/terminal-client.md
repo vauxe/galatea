@@ -990,7 +990,7 @@ and current command.
 The TUI runs the user's shell locally under the user's OS account.
 If the selected Session's working directory exists on that machine, the TUI uses it. This is a
 client effect, separate from the agent's [Docker Sandbox tool](shell.md). It
-does not inherit the agent's file scopes or expand the agent's authority. The
+uses the user's host environment independently of the agent's selected tools. The
 directory must exist locally and must not belong to a sandbox or remote host.
 Otherwise, request a local directory.
 
@@ -1360,7 +1360,7 @@ references together. Adding a reference grants access to its bytes, not its
 directory. Browsing, Git queries, and directory creation are explicit client
 operations. They do not require model calls.
 
-File operations enforce the configured directory and Session scopes on the user's machine.
+File operations enforce the configured host directory boundary, exclusions, and operating-system permissions.
 Naming a path grants no additional access.
 Editing in the client and Git write operations are outside this iteration.
 
@@ -1400,12 +1400,12 @@ acceptance.
 
 Tools and access is a read-only work-area view reached through `/tools`, Status,
 or Settings. It names the Session and directory and first shows its effective
-read/write scope and selected tools. Explain the difference between working
-directory and access. Link to Edit access in current-Session settings. Choosing
+tool selection. Explain that the execution environment determines resource permissions.
+Link to Edit access in current-Session settings. Choosing
 a tool row only inspects it. Draft conversations show candidate values and
 backend defaults as such, without claiming Session-specific availability.
 
-Below the scope summary, a searchable list groups tools and activated package or
+Below the tool-selection summary, a searchable list groups tools and activated package or
 MCP sources. Each tool names its description, source when known, current
 availability, and a supplied unavailability reason. Keep three facts distinct:
 
@@ -1499,8 +1499,7 @@ and explain the restriction.
 
 Acceptance precedes success feedback. Defaults apply to new Sessions.
 Restart-required changes never silently restart other work. Permissions show
-actual read/write scope, tools, execution environment, and relevant
-external-service access.
+selected tools, the execution environment, and relevant external-service access.
 
 Only expose changes the backend enforces. Missing configuration means
 unavailable with retry, not a permissive default.

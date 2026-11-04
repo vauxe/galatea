@@ -22,7 +22,7 @@ let private providerError (problem: Problem) =
     | ProblemKind.Provider error -> error
     | other -> failtestf "Expected structured provider error, got %A" other
 
-let private noMedia (_: SessionId) (_: ExactContentRef) : Result<byte[], string> = Error "No media in this fixture."
+let private noMedia (_: ExactContentRef) : Result<byte[], string> = Error "No media in this fixture."
 
 let private limits =
     { maxParts = 32
@@ -59,6 +59,7 @@ let private configuration kind =
                        key_env = "GALATEA_PROVIDER_TEST_KEY" |} |}
 
     let config = Config.parse source |> ok |> _.model
+
     // HTTP fixtures select SSE explicitly; connection tests exercise WebSocket defaults.
     if config.kind = ProviderKind.Responses then
         { config with
@@ -85,11 +86,10 @@ let private request kind =
           dialect = kind
           reasoningEffort = None
           workingDirectory = "/tmp"
-          tools = set [ "sum" ]
-          readScope = []
-          writeScope = [] }
+          tools = set [ "sum" ] }
       prefix = body "instructions"
       purpose = ModelPurpose.Respond
+      imageDetailPolicy = ImageDetailPolicy.PerImage
       prefixDigest = "stable-prefix"
       tools = [ declaration ]
       conversation = [ TranscriptItem.Input(source, body "calculate") ]
@@ -495,7 +495,7 @@ let tests =
                                         [ for index in 1..count ->
                                               ToolContracts.declaration ("tool_" + string index) "Fixture" schema ] }
 
-                            let rendered = MessagesCodec.render config (noMedia session) input |> json
+                            let rendered = MessagesCodec.render config noMedia input |> json
                             let tools = rendered.GetProperty("tools").EnumerateArray() |> Seq.toList
                             let strict = tools |> List.filter (fun tool -> tool.TryGetProperty "strict" |> fst)
                             Expect.equal strict.Length maximum "strict count stays within the request budget"
@@ -508,7 +508,7 @@ let tests =
                                     "fallback preserves the declared schema"
 
                             Expect.equal
-                                (MessagesCodec.render config (noMedia session) input)
+                                (MessagesCodec.render config noMedia input)
                                 (rendered.GetRawText())
                                 "selection is deterministic"
                 testCase "Messages binds retained thinking to the rendered prefix after configuration changes"
@@ -527,7 +527,7 @@ let tests =
                     let following = next input response
 
                     let render config input =
-                        MessagesCodec.render config (noMedia session) input
+                        MessagesCodec.render config noMedia input
 
                     Expect.stringContains (render config following) "signed" "unchanged prefix keeps thinking"
 
@@ -809,11 +809,11 @@ let tests =
                                     else
                                         envelope) }
 
-                    let wire = MessagesCodec.render config (noMedia session) invalidated
+                    let wire = MessagesCodec.render config noMedia invalidated
                     Expect.isFalse (wire.Contains "first-signature") "changed prefix drops first signature"
                     Expect.isFalse (wire.Contains "second-signature") "dependent signature also drops"
                     let resumed = append invalidated "new-signature"
-                    let wire = MessagesCodec.render config (noMedia session) resumed
+                    let wire = MessagesCodec.render config noMedia resumed
                     Expect.stringContains wire "new-signature" "new thinking binds to the corrected history"
                     Expect.isFalse (wire.Contains "second-signature") "old thinking stays excluded on later turns"
                 testCase "Responses drops malformed continuity identities including already retained envelopes"
@@ -837,7 +837,7 @@ let tests =
                             "invalid IDs cannot establish continuation"
 
                         let following = next input result
-                        let wire = ResponsesCodec.render config (noMedia session) following
+                        let wire = ResponsesCodec.render config noMedia following
                         Expect.stringContains wire "usable" "neutral text is replayable"
                         Expect.isFalse (wire.Contains "\"id\":42") "numeric ID is never resent"
 
@@ -859,7 +859,7 @@ let tests =
                         let wire =
                             ResponsesCodec.render
                                 config
-                                (noMedia session)
+                                noMedia
                                 { following with
                                     envelopes = [ legacy ] }
 
@@ -1501,9 +1501,7 @@ let tests =
                     for kind in [ "openai-responses"; "openai-chatgpt" ] do
                         let cacheKey (input: TurnRequest) =
                             use payload =
-                                JsonDocument.Parse(
-                                    ResponsesCodec.render (configuration kind) (noMedia input.session) input
-                                )
+                                JsonDocument.Parse(ResponsesCodec.render (configuration kind) noMedia input)
 
                             payload.RootElement.GetProperty("prompt_cache_key").GetString()
                             |> Option.ofObj
@@ -1657,7 +1655,7 @@ let tests =
                         let first = request dialect
                         let decoded = decode limits config first (json raw)
                         let following = next first decoded
-                        let renderText cfg (req: TurnRequest) = render cfg (noMedia req.session) req
+                        let renderText cfg (req: TurnRequest) = render cfg noMedia req
                         let original = renderText config following
                         Expect.stringContains original marker (kind + " retains native continuity")
 
@@ -1782,7 +1780,7 @@ let tests =
                                 { request dialect with
                                     tools = [ strictTool ] }
 
-                            let rendered = render config (noMedia req.session) req |> json
+                            let rendered = render config noMedia req |> json
                             let published = rendered.GetProperty("tools").[0]
 
                             let definition =
@@ -1822,7 +1820,7 @@ let tests =
                     let defaultConfig = configuration "anthropic"
 
                     let render config =
-                        MessagesCodec.render config (noMedia session) (request "messages") |> json
+                        MessagesCodec.render config noMedia (request "messages") |> json
 
                     Expect.isFalse
                         ((render defaultConfig).TryGetProperty "thinking" |> fst)
@@ -1861,7 +1859,7 @@ let tests =
                                 capabilities =
                                     { defaultConfig.capabilities with
                                         parallelTools = false } }
-                            (noMedia session)
+                            noMedia
                             { request "messages" with tools = [] }
                         |> json
 
@@ -1882,8 +1880,7 @@ let tests =
                     let config = configuration "openai-chat"
 
                     let render tools =
-                        ChatCodec.render config (noMedia session) { request "chat" with tools = tools }
-                        |> json
+                        ChatCodec.render config noMedia { request "chat" with tools = tools } |> json
 
                     let wire = render [ declaration ]
 
@@ -1958,8 +1955,7 @@ let tests =
                     Expect.equal response.usage.cacheReadTokens (Some 10L) "cache use is explicit"
 
                     let rendered =
-                        ResponsesCodec.render configuration (noMedia request.session) (next request response)
-                        |> json
+                        ResponsesCodec.render configuration noMedia (next request response) |> json
 
                     let input = rendered.GetProperty("input").EnumerateArray() |> Seq.toArray
 
@@ -2004,7 +2000,7 @@ let tests =
                         let original = (json raw).GetProperty("output").EnumerateArray() |> Seq.toList
 
                         let replay cfg (req: TurnRequest) =
-                            let wire = ResponsesCodec.render cfg (noMedia req.session) req |> json
+                            let wire = ResponsesCodec.render cfg noMedia req |> json
 
                             wire.GetProperty("input").EnumerateArray()
                             |> Seq.filter (fun item ->
@@ -2080,7 +2076,7 @@ let tests =
                     let first = request "responses"
 
                     let render (req: TurnRequest) =
-                        ResponsesCodec.render config (noMedia req.session) req |> json
+                        ResponsesCodec.render config noMedia req |> json
 
                     let wire = render first
 
@@ -2501,7 +2497,7 @@ let tests =
                     let following = next first decoded
 
                     let render input =
-                        MessagesCodec.render config (noMedia session) input |> json
+                        MessagesCodec.render config noMedia input |> json
 
                     let wire = render following
 
@@ -2531,8 +2527,7 @@ let tests =
                     Expect.equal response.usage.inputTokens (Some 20L) "input includes cached and cache creation tokens"
                     let following = next request response
 
-                    let rendered =
-                        MessagesCodec.render configuration (noMedia request.session) following |> json
+                    let rendered = MessagesCodec.render configuration noMedia following |> json
 
                     let messages = rendered.GetProperty("messages").EnumerateArray() |> Seq.toArray
 
@@ -2553,7 +2548,7 @@ let tests =
                     let changed =
                         MessagesCodec.render
                             configuration
-                            (noMedia request.session)
+                            noMedia
                             { following with
                                 prefixDigest = "changed" }
                         |> json
@@ -2570,7 +2565,7 @@ let tests =
                     let compacted =
                         MessagesCodec.render
                             configuration
-                            (noMedia request.session)
+                            noMedia
                             { following with
                                 conversation =
                                     TranscriptItem.Input(source, body "Earlier work summarized.")
@@ -2650,8 +2645,7 @@ let tests =
                     Expect.equal deltas.Count 2 "text and reasoning have separate deltas"
 
                     let rendered =
-                        ChatCodec.render configuration (noMedia request.session) (next request response)
-                        |> json
+                        ChatCodec.render configuration noMedia (next request response) |> json
 
                     Expect.stringContains
                         (rendered.GetRawText())
@@ -2781,7 +2775,7 @@ let tests =
                                         { envelope with
                                             predecessorsRemoved = true }) }
 
-                        let wire = render config (noMedia session) following
+                        let wire = render config noMedia following
 
                         for marker in [ "first-secret"; "second-secret" ] do
                             Expect.equal
@@ -2791,7 +2785,7 @@ let tests =
 
                         if dialect = "responses" then
                             Expect.stringContains
-                                (render config (noMedia session) first)
+                                (render config noMedia first)
                                 "reasoning.encrypted_content"
                                 "tool calls request the state needed for continuation"
 
@@ -2802,7 +2796,7 @@ let tests =
                                     @ [ TranscriptItem.AssistantText(body "done")
                                         TranscriptItem.Input(source, body "new task") ] }
 
-                        let wire = render config (noMedia session) finished
+                        let wire = render config noMedia finished
 
                         Expect.isFalse
                             (wire.Contains("first-secret", StringComparison.Ordinal))
@@ -2812,7 +2806,7 @@ let tests =
                             (wire.Contains("second-secret", StringComparison.Ordinal))
                             "no tool state leaks into the next completed turn"
 
-                        let wire = render { config with model = "other" } (noMedia session) following
+                        let wire = render { config with model = "other" } noMedia following
 
                         Expect.isFalse
                             (wire.Contains("secret", StringComparison.Ordinal))
@@ -2837,7 +2831,7 @@ let tests =
                         { first with
                             envelopes = Option.toList decoded.envelope }
 
-                    let wire = MessagesCodec.render config (noMedia session) following |> json
+                    let wire = MessagesCodec.render config noMedia following |> json
 
                     Expect.isFalse
                         ((wire.TryGetProperty "system") |> fst)
@@ -2946,7 +2940,7 @@ let tests =
                         let wire =
                             ResponsesCodec.render
                                 (configuration "openai-responses")
-                                (noMedia session)
+                                noMedia
                                 { request "responses" with
                                     tools = [ declaration ] }
                             |> json
@@ -2976,7 +2970,7 @@ let tests =
                         let wire =
                             MessagesCodec.render
                                 (configuration "anthropic")
-                                (noMedia session)
+                                noMedia
                                 { request "messages" with
                                     tools = [ tool ] }
                             |> json
@@ -2988,7 +2982,7 @@ let tests =
                         let wire =
                             ResponsesCodec.render
                                 (configuration "openai-responses")
-                                (noMedia session)
+                                noMedia
                                 { request "responses" with
                                     tools = [ tool ] }
                             |> json

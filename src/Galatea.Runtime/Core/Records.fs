@@ -40,35 +40,27 @@ type SessionBinding =
       dialect: string
       reasoningEffort: string option
       workingDirectory: string
-      tools: Set<string>
-      readScope: string list
-      writeScope: string list }
+      tools: Set<string> }
 
 type BindingChange =
     { model: string option
       reasoningEffort: string option option
       workingDirectory: string option
-      tools: Set<string> option
-      readScope: string list option
-      writeScope: string list option }
+      tools: Set<string> option }
 
 module BindingChange =
     let empty =
         { model = None
           reasoningEffort = None
           workingDirectory = None
-          tools = None
-          readScope = None
-          writeScope = None }
+          tools = None }
 
     let apply (binding: SessionBinding) (change: BindingChange) =
         { binding with
             model = change.model |> Option.defaultValue binding.model
             reasoningEffort = change.reasoningEffort |> Option.defaultValue binding.reasoningEffort
             workingDirectory = change.workingDirectory |> Option.defaultValue binding.workingDirectory
-            tools = change.tools |> Option.defaultValue binding.tools
-            readScope = change.readScope |> Option.defaultValue binding.readScope
-            writeScope = change.writeScope |> Option.defaultValue binding.writeScope }
+            tools = change.tools |> Option.defaultValue binding.tools }
 
 type DelegationBrief =
     { definition: TaskDefinition
@@ -86,16 +78,11 @@ type ChildGoalChange =
     { expectedRevision: int64
       action: ChildGoalAction }
 
-/// The parent's assignment and authority bounds; execution policy belongs to Goal.
-type DelegationGrant =
-    { definition: TaskDefinition
-      inputs: AgentContent
-      binding: SessionBinding }
-
 type ChildAssignment =
     { call: CallId
       parent: SessionId
-      grant: DelegationGrant }
+      definition: TaskDefinition
+      inputs: AgentContent }
 
 type Session =
     { id: SessionId
@@ -192,6 +179,7 @@ type TurnRequest =
     { session: SessionId
       purpose: ModelPurpose
       binding: SessionBinding
+      imageDetailPolicy: ImageDetailPolicy
       prefix: AgentContent
       prefixDigest: string
       tools: ToolDeclaration list
@@ -204,6 +192,7 @@ type ModelRequestRecord =
     { session: SessionId
       purpose: ModelPurpose
       binding: SessionBinding
+      imageDetailPolicy: ImageDetailPolicy
       prefix: AgentContent
       prefixDigest: string
       tools: ToolDeclaration list
@@ -214,6 +203,7 @@ module ModelRequestRecord =
         { session = request.session
           purpose = request.purpose
           binding = request.binding
+          imageDetailPolicy = request.imageDetailPolicy
           prefix = request.prefix
           prefixDigest = request.prefixDigest
           tools = request.tools
@@ -223,6 +213,7 @@ module ModelRequestRecord =
         { session = record.session
           purpose = record.purpose
           binding = record.binding
+          imageDetailPolicy = record.imageDetailPolicy
           prefix = record.prefix
           prefixDigest = record.prefixDigest
           tools = record.tools
@@ -367,9 +358,6 @@ module CallOutcome =
         | CallOutcome.Indeterminate problem -> CallOutcome.Indeterminate problem
 
 [<RequireQualifiedAccess>]
-type ToolOutput = Content of AgentContent option
-
-[<RequireQualifiedAccess>]
 type CallTarget =
     | Model
     | Tool of ToolRequest * providerCallId: string option
@@ -405,7 +393,7 @@ type Call =
 [<RequireQualifiedAccess>]
 type InvocationOutput =
     | Model of TurnResponse
-    | Tool of ToolOutput
+    | Tool of AgentContent option
 
 type InvocationCompletion =
     { at: Instant

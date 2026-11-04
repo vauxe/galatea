@@ -1432,6 +1432,11 @@ let tests =
                             presentation.Push("\u001b")
                             presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
 
+                            // Focus changes before the terminal receives the next rendered frame.
+                            waitUntil (fun () ->
+                                presentation.Screen.Split('\n')
+                                |> Array.exists (fun row -> row.StartsWith("> ")))
+
                             let composerY =
                                 presentation.Screen.Split('\n')
                                 |> Array.findIndex (fun row -> row.StartsWith("> "))
@@ -1743,9 +1748,7 @@ let tests =
                                     { model = "echo"
                                       reasoning_effort = None
                                       workdir = Path.GetTempPath()
-                                      tools = []
-                                      read_scope = []
-                                      write_scope = [] }
+                                      tools = [] }
                                   question = None
                                   budget_owner = "session-id"
                                   budget_limit = None
@@ -2587,9 +2590,7 @@ let tests =
                                     { model = "review-model"
                                       reasoning_effort = None
                                       workdir = directory
-                                      tools = []
-                                      read_scope = []
-                                      write_scope = [] }
+                                      tools = [] }
                                   question = None
                                   budget_owner = "session-id"
                                   budget_limit = None

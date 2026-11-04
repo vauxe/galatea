@@ -74,9 +74,7 @@ let private session =
         { model = "echo"
           reasoning_effort = Some "high"
           workdir = "/tmp"
-          tools = []
-          read_scope = [ "/tmp" ]
-          write_scope = [] }
+          tools = [] }
       question = None
       budget_owner = "s"
       budget_limit = Some 100L
@@ -2188,10 +2186,12 @@ let tests =
                                 Thread.Sleep 10
 
                             let firstConnection =
-                                Task.Run<IClientConnection>(fun () -> Connection.Attach(directory, timeout.Token))
+                                Task.Run<IClientConnection>(fun () ->
+                                    HttpClientConnection.Attach(directory, timeout.Token))
 
                             let secondConnection =
-                                Task.Run<IClientConnection>(fun () -> Connection.Attach(directory, timeout.Token))
+                                Task.Run<IClientConnection>(fun () ->
+                                    HttpClientConnection.Attach(directory, timeout.Token))
 
                             let connections =
                                 Task.WhenAll(firstConnection, secondConnection).GetAwaiter().GetResult()
@@ -2332,14 +2332,10 @@ let tests =
 
                             Expect.isGreaterThan ((store.Sessions() |> ok).Length) 0 "store survives client exit"
                             File.Delete(Path.Combine(root, "attachment.txt"))
-                            let session = store.Sessions() |> ok |> List.exactlyOne
+                            store.Sessions() |> ok |> List.exactlyOne |> ignore
 
                             let digest =
                                 Galatea.Core.ContentDigest.compute (Galatea.Core.Utf8.encode "original attachment")
-
-                            Expect.isTrue
-                                (store.CanReadContent(session.id, digest) |> ok)
-                                "local client attachment is retained and granted"
 
                             let reference = store.ContentReference digest |> ok |> Option.get
 
@@ -2384,7 +2380,8 @@ let tests =
                         Thread.Sleep 10
 
                     try
-                        let client = Connection.Attach(directory, timeout.Token).GetAwaiter().GetResult()
+                        let client =
+                            HttpClientConnection.Attach(directory, timeout.Token).GetAwaiter().GetResult()
 
                         try
                             let request =

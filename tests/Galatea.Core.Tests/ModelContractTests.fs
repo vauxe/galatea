@@ -1,4 +1,4 @@
-module Galatea.Core.NativeTests
+module Galatea.Core.ModelContractTests
 
 open Expecto
 open Galatea.Core
@@ -39,7 +39,7 @@ let private response items =
 
 let tests =
     testList
-        "native"
+        "model contracts"
         [ testList
               "unit"
               [ testCase "response bounds apply to the total neutral output"
@@ -176,42 +176,4 @@ let tests =
                             [ declaration ]
                             (response [ ModelItem.ToolCall first; ModelItem.ToolCall first ])
 
-                    Expect.equal repeated [ ItemAdmission.Tool(0, first) ] "identical redelivery creates one action"
-                testCase "new tool results precede guidance without rewriting earlier conversation"
-                <| fun () ->
-                    let session = SessionId.derive [ "s" ] |> ok
-
-                    let source = InputSource.User
-
-                    let input id position kind text =
-                        { id = EntryId.derive [ id ] |> ok
-                          session = session
-                          position = position
-                          source = source
-                          kind = kind
-                          content = body text }
-
-                    let history = [ TranscriptItem.AssistantText(body "earlier") ]
-
-                    let actual =
-                        Transcript.appendInputs
-                            history
-                            [ input "message" 5L InputKind.Message "guidance"
-                              input "result" 9L (InputKind.ToolResult "call") "result" ]
-
-                    Expect.equal
-                        actual
-                        [ history.Head
-                          TranscriptItem.ToolResult("call", body "result")
-                          TranscriptItem.Input(source, body "guidance") ]
-                        "only the new input batch is ordered"
-                testCase "record identities cannot be parsed as another record kind"
-                <| fun () ->
-                    let session = SessionId.derive [ "a"; "bc" ] |> ok
-
-                    Expect.notEqual
-                        session
-                        (SessionId.derive [ "ab"; "c" ] |> ok)
-                        "framed identity material is unambiguous"
-
-                    Expect.isError (CallId.tryParse (SessionId.toText session)) "record kinds remain distinct" ] ]
+                    Expect.equal repeated [ ItemAdmission.Tool(0, first) ] "identical redelivery creates one action" ] ]

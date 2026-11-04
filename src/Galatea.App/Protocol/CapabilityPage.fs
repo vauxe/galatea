@@ -81,7 +81,7 @@ module CapabilityPage =
 
             fields [ "session_id"; "version"; "binding"; "entries"; "cursor" ] root
             let binding = root.GetProperty "binding"
-            fields [ "model"; "reasoning_effort"; "workdir"; "tools"; "read_scope"; "write_scope" ] binding
+            fields [ "model"; "reasoning_effort"; "workdir"; "tools" ] binding
 
             let strings name =
                 array name binding
@@ -103,9 +103,7 @@ module CapabilityPage =
                     { model = required "model" binding
                       reasoning_effort = WireJson.optionalText binding "reasoning_effort"
                       workdir = required "workdir" binding
-                      tools = strings "tools"
-                      read_scope = strings "read_scope"
-                      write_scope = strings "write_scope" }
+                      tools = strings "tools" }
                   entries = entries
                   cursor = cursor }
         with

@@ -57,6 +57,7 @@ let private claimOwnerTurn (store: Store) session tools =
     store.BeginModelStep(
         { session = session
           purpose = ModelPurpose.Respond
+          imageDetailPolicy = ImageDetailPolicy.PerImage
           binding = current.binding
           prefix = body "test"
           prefixDigest = "test"
@@ -95,9 +96,7 @@ let private withWorkerOptions maximumOutput terminationIsConclusive test =
               dialect = "test"
               reasoningEffort = None
               workingDirectory = root
-              tools = set [ "shell"; "delegate" ]
-              readScope = [ root ]
-              writeScope = [ root ] }
+              tools = set [ "shell"; "delegate" ] }
 
         let admitted =
             store.AdmitMessage(
@@ -203,12 +202,7 @@ let private childOwner fixture =
         )
         |> ok
 
-    fixture.store.CompleteTool(
-        limits,
-        observation.id,
-        CallOutcome.Returned(ToolOutput.Content(Some(body "pending child"))),
-        now ()
-    )
+    fixture.store.CompleteTool(limits, observation.id, CallOutcome.Returned(Some(body "pending child")), now ())
     |> ok
     |> ignore
 
@@ -266,7 +260,7 @@ let private fillInput (backend: ShellWorker.Backend) session =
         match
             backend.InteractAsync(action, session, bytes, false, 0, CancellationToken.None).GetAwaiter().GetResult()
         with
-        | Error(ShellBackendFailure.Indeterminate _) -> blocked <- Some action
+        | Error(CommandFailure.Indeterminate _) -> blocked <- Some action
         | result -> result |> ok |> ignore
 
         index <- index + 1
@@ -317,7 +311,7 @@ let tests =
                                 stopped |> ok |> ignore
                             else
                                 match stopped with
-                                | Error(ShellBackendFailure.Indeterminate _) -> ()
+                                | Error(CommandFailure.Indeterminate _) -> ()
                                 | result -> failtestf "unconfirmed sandbox termination must stay unknown: %A" result
 
                             let snapshot =
@@ -520,7 +514,7 @@ let tests =
                                 .GetResult()
 
                         match recovered with
-                        | Error(ShellBackendFailure.Indeterminate _) -> ()
+                        | Error(CommandFailure.Indeterminate _) -> ()
                         | result -> failtestf "worker loss does not prove that input was never sent: %A" result
 
                         Expect.equal
@@ -679,7 +673,10 @@ let tests =
                                     fixture.store,
                                     { context = ContextPolicy.defaults
                                       contentLimits = limits
-                                      model = fun _ -> { turn = fun _ _ _ -> failtest "fixture parent is paused" }
+                                      model =
+                                        fun _ ->
+                                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                                              turn = fun _ _ _ -> failtest "fixture parent is paused" }
                                       tools = []
                                       prefix = fun _ -> body "test"
                                       notify = ignore
@@ -830,7 +827,7 @@ let tests =
                                 .GetResult()
 
                         match rejected with
-                        | Error(ShellBackendFailure.Refused reason) ->
+                        | Error(CommandFailure.Refused reason) ->
                             Expect.stringContains reason "closed" "closed backend rejects another launch"
                         | other -> failtestf "unexpected launch after host close: %A" other
 
@@ -906,7 +903,7 @@ let tests =
                                             .GetResult()
                                         |> function
                                             | Ok _ -> ()
-                                            | Error(ShellBackendFailure.Indeterminate _) ->
+                                            | Error(CommandFailure.Indeterminate _) ->
                                                 Expect.equal
                                                     (fixture.backend.OperationState(
                                                         session,
@@ -1057,24 +1054,21 @@ let tests =
                     let work = Path.Combine(root, "work")
                     let data = Path.Combine(root, "store")
                     Directory.CreateDirectory work |> ignore
-                    let local = LocalAuthority.tryCreate work [] |> ok
-                    let authority = ShellAuthority.createHostForTests "/bin/sh" [ "-c" ] local
+                    let authority = ExecutionEnvironment.createHostForTests "/bin/sh" [ "-c" ]
 
                     let binding =
                         { model = "fixture"
                           dialect = "test"
                           reasoningEffort = None
                           workingDirectory = work
-                          tools = set [ "shell" ]
-                          readScope = [ work ]
-                          writeScope = [ work ] }
+                          tools = set [ "shell" ] }
 
                     let mutable handle = None
 
                     let run requestId arguments =
                         use store = Store.openDirectory data |> ok
 
-                        use mount = Shell.create workerLimits FileTools.limits limits authority store |> ok
+                        use mount = Shell.create workerLimits limits authority store |> ok
                         let adapter = mount.adapter
 
                         let receipt =
@@ -1091,7 +1085,8 @@ let tests =
                         let mutable turns = 0
 
                         let model =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun _ _ _ ->
                                     turns <- turns + 1
 
@@ -1137,8 +1132,7 @@ let tests =
                             |> ok
                             |> List.choose (fun observation ->
                                 match observation.outcome with
-                                | Some(CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content(Some content)))) ->
-                                    Some content
+                                | Some(CallOutcome.Returned(InvocationOutput.Tool(Some content))) -> Some content
                                 | _ -> None)
                             |> List.last
 

@@ -10,9 +10,7 @@ type DelegationPreset =
     { model: string option
       reasoningEffort: string option
       tools: string list option
-      workingDirectory: string option
-      readScope: string list option
-      writeScope: string list option }
+      workingDirectory: string option }
 
 type HostConfiguration =
     { context: ContextPolicy
@@ -161,7 +159,10 @@ module Config =
                 | None -> defaults
                 | Some value ->
                     fields
-                        [ "websockets"
+                        [ "image_input"
+                          "image_detail_original"
+                          "unified_image_budget"
+                          "websockets"
                           "adaptive_thinking"
                           "parallel_tool_calls"
                           "strict_schema"
@@ -200,13 +201,28 @@ module Config =
                     if (optional value "adaptive_thinking").IsSome && kind <> ProviderKind.Anthropic then
                         invalidOp "adaptive_thinking is only supported by Messages."
 
-                    { websockets = flag value "websockets" defaults.websockets
+                    { imageInput = optional value "image_input" |> Option.map _.GetBoolean()
+                      imageDetailOriginal = optional value "image_detail_original" |> Option.map _.GetBoolean()
+                      unifiedImageBudget = flag value "unified_image_budget" defaults.unifiedImageBudget
+                      websockets = flag value "websockets" defaults.websockets
                       adaptiveThinking = flag value "adaptive_thinking" defaults.adaptiveThinking
                       parallelTools = flag value "parallel_tool_calls" defaults.parallelTools
                       strictSchema = flag value "strict_schema" defaults.strictSchema
                       reasoningReplay = replay
                       reasoningField = field
                       reasoningSummary = summary }
+
+            if
+                capabilities.imageDetailOriginal = Some true
+                && capabilities.imageInput = Some false
+            then
+                invalidOp "image_detail_original requires image_input."
+
+            if
+                capabilities.imageDetailOriginal = Some true
+                && ProviderKind.dialect kind <> "responses"
+            then
+                invalidOp "image_detail_original is only supported by Responses providers."
 
             use emptyDocument = JsonDocument.Parse "{}"
             let limits = optional root "limits" |> Option.defaultValue emptyDocument.RootElement
@@ -335,7 +351,6 @@ module Config =
                     fields
                         [ "prefix"
                           "required"
-                          "writes"
                           "auth"
                           "command"
                           "args"
@@ -403,7 +418,6 @@ module Config =
 
                     { prefix = prefix
                       required = flag mount "required" false
-                      writes = flag mount "writes" true
                       auth = auth
                       transport = transport
                       discoveryTimeout = TimeSpan.FromMilliseconds(float (integer mount "discovery_timeout_ms" 30_000))
@@ -439,9 +453,7 @@ module Config =
                         if String.IsNullOrWhiteSpace entry.Name then
                             invalidOp "Preset names cannot be empty."
 
-                        fields
-                            [ "model"; "reasoning_effort"; "tools"; "workdir"; "read_scope"; "write_scope" ]
-                            entry.Value
+                        fields [ "model"; "reasoning_effort"; "tools"; "workdir" ] entry.Value
 
                         let model = text entry.Value "model"
 
@@ -454,16 +466,6 @@ module Config =
                             optional entry.Value name
                             |> Option.map (fun values -> JsonValue.items values |> List.map JsonValue.asString)
 
-                        let paths name =
-                            strings name
-                            |> Option.map (
-                                List.map (fun path ->
-                                    if not (Path.IsPathFullyQualified path) then
-                                        invalidOp "Preset paths must be absolute."
-
-                                    Path.GetFullPath path)
-                            )
-
                         let workdir = text entry.Value "workdir"
 
                         workdir
@@ -475,9 +477,7 @@ module Config =
                         { model = model
                           reasoningEffort = text entry.Value "reasoning_effort"
                           tools = strings "tools"
-                          workingDirectory = workdir
-                          readScope = paths "read_scope"
-                          writeScope = paths "write_scope" })
+                          workingDirectory = workdir })
                     |> Map.ofSeq)
                 |> Option.defaultValue Map.empty
 
@@ -554,12 +554,12 @@ module Config =
             let path = Path.Combine(projectDirectory, "config.json")
 
             if
-                LocalFilePath.samePath
+                HostFilePath.samePath
                     (Path.TrimEndingDirectorySeparator(Path.GetFullPath applicationDirectory))
                     (Path.TrimEndingDirectorySeparator projectDirectory)
             then
                 Ok fallback
-            elif LocalAuthority.containsLink path then
+            elif HostFileAuthority.containsLink path then
                 Error "Project configuration must not use links."
             else
                 let attributes =

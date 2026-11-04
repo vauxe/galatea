@@ -443,15 +443,14 @@ let private publicRoundTrips () =
                       dialect = "responses"
                       reasoningEffort = None
                       workingDirectory = "/tmp"
-                      tools = set [ "sum" ]
-                      readScope = []
-                      writeScope = [] }
+                      tools = set [ "sum" ] }
 
                 let first =
                     { session = session
                       binding = binding
                       prefix = content "instructions"
                       purpose = ModelPurpose.Respond
+                      imageDetailPolicy = ImageDetailPolicy.PerImage
                       prefixDigest = "prefix"
                       tools =
                         [ ToolContracts.declaration
@@ -470,7 +469,7 @@ let private publicRoundTrips () =
                       stream = ignore
                       observeUsage = ignore }
 
-                let family = scope.Family limits (fun _ _ -> Error "No media") config
+                let family = scope.Family limits (fun _ -> Error "No media") config
 
                 let output =
                     parse

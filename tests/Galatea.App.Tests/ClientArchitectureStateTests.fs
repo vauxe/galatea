@@ -35,9 +35,7 @@ let private session =
         { model = "echo"
           reasoning_effort = None
           workdir = (absolutePath "/project")
-          tools = []
-          read_scope = [ (absolutePath "/project") ]
-          write_scope = [] }
+          tools = [] }
       question = None
       budget_owner = "s"
       budget_limit = None
@@ -1385,7 +1383,7 @@ let tests =
 
                     use newPage =
                         JsonDocument.Parse
-                            "{\"session_id\":\"s\",\"version\":\"v2\",\"entries\":[{\"id\":\"new\",\"kind\":\"tool\",\"name\":\"new\",\"description\":\"\",\"shortened\":false}],\"cursor\":\"next\",\"binding\":{\"model\":\"test\",\"workdir\":\"/project\",\"tools\":[],\"read_scope\":[],\"write_scope\":[]}}"
+                            "{\"session_id\":\"s\",\"version\":\"v2\",\"entries\":[{\"id\":\"new\",\"kind\":\"tool\",\"name\":\"new\",\"description\":\"\",\"shortened\":false}],\"cursor\":\"next\",\"binding\":{\"model\":\"test\",\"workdir\":\"/project\",\"tools\":[]}}"
 
                     let loaded, _ =
                         (ClientTransition.update 120 40)
@@ -1407,7 +1405,7 @@ let tests =
 
                     use changed =
                         JsonDocument.Parse
-                            "{\"session_id\":\"s\",\"version\":\"v3\",\"entries\":[{\"id\":\"other\",\"kind\":\"tool\",\"name\":\"other\",\"description\":\"\",\"shortened\":false}],\"binding\":{\"model\":\"test\",\"workdir\":\"/project\",\"tools\":[],\"read_scope\":[],\"write_scope\":[]}}"
+                            "{\"session_id\":\"s\",\"version\":\"v3\",\"entries\":[{\"id\":\"other\",\"kind\":\"tool\",\"name\":\"other\",\"description\":\"\",\"shortened\":false}],\"binding\":{\"model\":\"test\",\"workdir\":\"/project\",\"tools\":[]}}"
 
                     let rejected, _ =
                         (ClientTransition.update 120 40)

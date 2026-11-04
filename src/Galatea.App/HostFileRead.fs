@@ -8,9 +8,9 @@ open System.Security.Cryptography
 open System.Text
 open Galatea.Core
 
-module internal LocalFileOpen =
+module internal HostFileRead =
 
-    open LocalFilePath
+    open HostFilePath
 
     let private textView bytes =
         try
@@ -54,26 +54,26 @@ module internal LocalFileOpen =
         | Some text -> offset + int64 start, range, Some text
         | None -> offset, bytes, None
 
-    let private readPath preview limits authority workingDirectory (request: LocalOpenRequest) =
+    let private readFile preview limits authority workingDirectory (request: HostFileReadRequest) =
         match resolve limits authority workingDirectory request.path with
         | Error failure -> Error failure
         | Ok path ->
             try
                 if not (File.Exists path) then
-                    error (Some path) LocalFileFailure.Missing
+                    error (Some path) HostFileFailure.Missing
                 else
                     let attributes = File.GetAttributes path
 
                     if attributes.HasFlag FileAttributes.ReparsePoint then
-                        error (Some path) LocalFileFailure.LinkNotAllowed
+                        error (Some path) HostFileFailure.LinkNotAllowed
                     elif
                         attributes.HasFlag FileAttributes.Directory
                         || attributes.HasFlag FileAttributes.Device
                     then
-                        error (Some path) LocalFileFailure.NotRegularFile
+                        error (Some path) HostFileFailure.NotRegularFile
                     else
                         try
-                            let maximum = LocalFileLimits.maximumOpenBytes limits
+                            let maximum = HostFileLimits.maximumOpenBytes limits
                             let requested = request.maximumBytes |> Option.defaultValue maximum
 
                             let fileLength, bytes =
@@ -94,17 +94,16 @@ module internal LocalFileOpen =
                                   bytesValue = bytes
                                   textValue = text }
                         with
-                        | :? ArgumentException -> error (Some path) LocalFileFailure.InvalidRequest
-                        | :? InvalidDataException -> error (Some path) LocalFileFailure.LimitExceeded
+                        | :? ArgumentException -> error (Some path) HostFileFailure.InvalidRequest
+                        | :? InvalidDataException -> error (Some path) HostFileFailure.LimitExceeded
             with
             | :? FileNotFoundException
-            | :? DirectoryNotFoundException -> error (Some path) LocalFileFailure.Missing
-            | :? UnauthorizedAccessException as failure ->
-                error (Some path) (LocalFileFailure.IoFailure failure.Message)
-            | :? IOException as failure -> error (Some path) (LocalFileFailure.IoFailure failure.Message)
+            | :? DirectoryNotFoundException -> error (Some path) HostFileFailure.Missing
+            | :? UnauthorizedAccessException as failure -> error (Some path) (HostFileFailure.IoFailure failure.Message)
+            | :? IOException as failure -> error (Some path) (HostFileFailure.IoFailure failure.Message)
 
-    let openPath limits authority workingDirectory request =
-        readPath false limits authority workingDirectory request
+    let readPath limits authority workingDirectory request =
+        readFile false limits authority workingDirectory request
 
     let previewPath limits authority workingDirectory request =
-        readPath true limits authority workingDirectory request
+        readFile true limits authority workingDirectory request

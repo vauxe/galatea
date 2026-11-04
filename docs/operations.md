@@ -129,25 +129,27 @@ No public callback port is needed.
 
 ## Give the agent local file access
 
-Launch the client from the workspace.
-New local Sessions receive file access to that directory by default.
-Set `tools.local.root` to limit the permitted working directories and file scopes.
-The configured root is an authority ceiling.
-A new Session uses its selected working directory as its initial workspace scope.
+Configure a pre-existing [Docker Sandbox](layout-and-config.md#docker-sandbox-and-local-tools).
+Launch the client from its workspace.
+New Sessions select activated tools and use the requested directory.
+The configured sandbox supplies the shell's filesystem and network permissions.
+Use a tool-using model; the echo stub does not request tools.
 
-If necessary, add absolute exclusions.
-To disable workspace file access, set `tools.local.enabled` to `false`.
+The model reads, searches, and edits through sandbox commands such as `cat`, `rg`, and scripts.
+It can also use `view_image` for pictures; install `head` in the sandbox.
+Image capabilities are automatic; use [optional overrides](providers.md#images) when your endpoint needs different settings.
+See its [arguments and limits](tool-interface.md#image-tool).
+For unified diffs, install Git and run `git apply --no-index` through shell.
+Configure filesystem and network restrictions in Docker Sandbox.
+`tools.local.root` limits host client reads and workspace instruction loading.
+Host exclusions do not restrict commands.
 
-The `open` file tool returns a byte range and its digest.
-Before you use that digest to update or delete the file, read the whole file.
-`apply_patch` refuses stale versions.
-If it refuses a stale version, read the file again.
-Then revise the patch.
-If one write fails, a multi-file change reports the writes that it confirmed.
+Use version checks or atomic storage operations when edits need protection against concurrent writers.
+Inspect command output and changed files after interrupted edits.
+An interrupted command can have partial effects.
 
-The echo stub does not request tools.
-Use a tool-using model for tasks that need tools.
-For command execution, configure a pre-existing [Docker Sandbox](layout-and-config.md#docker-sandbox-and-local-tools).
+`open` reads saved evidence by digest or entry ID, including earlier command output.
+It cannot read workspace paths.
 
 The terminal client's `!` commands run locally under your operating system account.
 These commands use the selected conversation directory.
@@ -240,7 +242,8 @@ Open a saved Session to load its conversation history.
 Use the conversation search and content reader to inspect retained records.
 Script clients use `history` with `session_id` and a `conversation`, `record_text`, or `content_bytes` view.
 A cursor continues the same snapshot; a new query includes later commits.
-The model can use `open` for content digests that its Session has received.
+The model can use `open` for retained digests or entry IDs from any Session in the same store.
+Reading history does not resume that Session or change its active context.
 
 Send a `compact` control to summarize older conversation while retaining complete recent turns.
 This records a model Call and consumes budget.
@@ -254,6 +257,32 @@ printf '%s\n' '{"kind":"control","id":"docs-compact-1","session":"docs","control
 The receipt confirms admission.
 Later Session state and history show whether compaction completed or needs attention.
 [Context settings](layout-and-config.md#context-and-compaction) govern automatic compaction.
+
+### Inspect commands across Sessions
+
+For a closed store, query tool requests and observations directly with SQLite:
+
+```sh
+sqlite3 -readonly -json /absolute/data/galatea/store/agent.sqlite <<'SQL'
+SELECT c.session_id, c.id, c.position,
+       CAST(c.payload AS TEXT) AS request,
+       CAST(o.payload AS TEXT) AS observation
+FROM calls c LEFT JOIN observations o ON o.id = c.id
+WHERE c.kind = 'tool'
+ORDER BY c.position DESC
+LIMIT 100;
+SQL
+```
+
+Use `c.position < LAST_POSITION` to continue into older calls.
+Null payloads mean retained details are unavailable.
+Inspect shell `run` arguments and subsequent `interact` input together.
+Distinguish sandbox paths from host paths when assessing system-file changes.
+Commands and exit codes describe execution evidence; they do not provide a complete file-write audit.
+
+For model inspection through shell, expose store data through an explicit read-only sandbox mount.
+Follow the [store access requirements](layout-and-config.md#store-and-backup).
+History queries need no export or dedicated model tool.
 
 ## Back up or restore a store
 

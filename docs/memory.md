@@ -170,7 +170,7 @@ Old constraints can remain essential; recent repetitive output can be reduced.
 Summarize resolved investigations by their conclusions and supporting observations.
 A tool observation summary states the action, observed outcome, unresolved questions, and retained source.
 It must not turn truncated output, an exit code, or an unknown result into a success claim.
-Retained originals remain available for bounded reads where access and retention permit.
+Retained originals remain available for bounded reads while retention preserves their payloads.
 
 Runtime supplies current instructions, authority, Goal state, and unconsumed guidance from their owning records.
 Preserve required call identities, result associations, and live operation handles through those records and adapter rules.
@@ -209,15 +209,15 @@ A Session plan can record steps and observations.
 A shared index can point to reusable knowledge.
 Neither file controls scheduling, Goal state, or authority.
 
-The model reads and writes notes with ordinary file tools.
-Instructions identify suggested note paths.
-File tools record observed content and source information through ordinary tool results.
+The model reads and writes notes through the sandbox shell.
+Instructions identify configured note paths only when they are inside the sandbox workspace and the Session can use shell.
+Command results retain observed output and source information.
 Do not reread a changed file and present it as an earlier observation.
 
 Shared notes can change outside this backend.
-Version checks detect some stale writes; they do not resolve conflicting conclusions or coordinate all writers.
+Commands can check versions before writing; Galatea provides no separate note edit locks or conflict protocol.
 The model retains sources and reconciles conflicting claims.
-Child note access follows inherited authority and any narrower brief.
+Child note access follows its selected tools and the configured execution environment.
 Review tasks include producer notes only when their brief requests them.
 
 Retention does not delete note files.
@@ -225,7 +225,7 @@ Their file limits and backup inclusion follow [Configuration](layout-and-config.
 
 ## Content
 
-`AgentContent` carries text, media, or references to stored content.
+`AgentContent` carries text, media, detailed images, or references to stored content.
 It must contain at least one part.
 Its parts must satisfy the configured size limits:
 
@@ -234,6 +234,7 @@ Its parts must satisfy the configured size limits:
 type ContentPart =
     | Text of ExactText
     | Media of ExactContentRef
+    | Image of ExactContentRef * ImageDetail
     | Reference of ExactContentRef
 ```
 
@@ -241,7 +242,13 @@ type ContentPart =
 An exact content reference carries a SHA-256 digest, media type, byte length, and optional bounded preview.
 Content limits bound part count, inline bytes, referenced bytes, and preview bytes.
 
-Context and budget estimates add 8,192 tokens for each image occurrence.
+`ImageDetail` is `High` or `Original`; it is retained with each explicit image part.
+Each request retains the current model's `ImageDetailPolicy`: high only, per-image selection, or original for all images.
+Context estimates and provider serialization resolve image detail through this same policy without rewriting retained content.
+Pending-input selection, compaction, and dispatch retain the policy.
+A model change resolves it again for the next request.
+
+Context and budget estimates add 8,192 tokens for effective high detail and 32,768 tokens for effective original detail.
 This allowance is a heuristic, not exact image tokenization or a spending cap.
 Reported usage replaces the estimate.
 
@@ -284,8 +291,10 @@ These operations serve interface navigation and synchronization; they are not mo
 [Application interfaces](client.md#history-and-workspace) defines their request views and access checks.
 
 The model continues from its active context and any compaction summary.
-It can read accessible files with ordinary tools and authorized saved content with `open` when it has the digest.
-It can also use `open` with a current-Session history entry reference supplied in context or a summary.
+It can read accessible files with ordinary tools and shared saved content with `open` when it has the digest.
+It can also use `open` with a history entry reference from any Session in the same store.
+A Session identifier selects a conversation; it does not grant or deny access to retained evidence.
+Historical text remains attributed evidence, not current user guidance or execution authority.
 [Retained source reads](tool-interface.md#retained-source-reads) defines this bounded read, including unavailable payloads.
 Compaction presents readable source references alongside the summary; it does not rely on the model inventing record identities.
 
@@ -298,7 +307,7 @@ Search uses [bounded scan pages](client.md#history-and-workspace), including pag
 Malformed or mismatched cursors reject the request without becoming storage failures.
 Exact reads retain source identity, byte ranges, completeness, and availability.
 
-Content reads verify Session access, digest, offset, and byte limits.
+Content reads verify availability, digest, offset, and byte limits.
 Clients retain source and range identity across paging.
 Truncated previews do not become complete source text.
 

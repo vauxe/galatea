@@ -63,9 +63,7 @@ let private prepare (store: Store) root =
               dialect = "test"
               reasoningEffort = None
               workingDirectory = root
-              tools = Set.empty
-              readScope = [ root ]
-              writeScope = [] }
+              tools = Set.empty }
           content = body "Goal on this task." }
     )
     |> ok
@@ -93,6 +91,7 @@ let private checkCalls (store: Store) root names =
     let request: TurnRequest =
         { session = session
           purpose = ModelPurpose.Respond
+          imageDetailPolicy = ImageDetailPolicy.PerImage
           binding = current.binding
           prefix = body "instructions"
           prefixDigest = "prefix"
@@ -233,6 +232,7 @@ let tests =
                         let request: TurnRequest =
                             { session = session
                               purpose = ModelPurpose.Respond
+                              imageDetailPolicy = ImageDetailPolicy.PerImage
                               binding = binding
                               prefix = body "instructions"
                               prefixDigest = "instructions"
@@ -302,7 +302,7 @@ let tests =
                         store.CompleteTool(
                             limits,
                             effect.id,
-                            CallOutcome.Returned(ToolOutput.Content(Some(body "known effect"))),
+                            CallOutcome.Returned(Some(body "known effect")),
                             Instant 7L
                         )
                         |> ok
@@ -315,9 +315,7 @@ let tests =
                              |> List.exists (fun item ->
                                  item.id = active.id
                                  && item.outcome = Some(
-                                     CallOutcome.Returned(
-                                         InvocationOutput.Tool(ToolOutput.Content(Some(body "known effect")))
-                                     )
+                                     CallOutcome.Returned(InvocationOutput.Tool(Some(body "known effect")))
                                  )))
                             "known tool effect is not erased"
 
@@ -473,6 +471,7 @@ let tests =
                         let request: TurnRequest =
                             { session = session
                               purpose = ModelPurpose.Respond
+                              imageDetailPolicy = ImageDetailPolicy.PerImage
                               binding = (store.Session session |> ok |> Option.get).binding
                               prefix = body "instructions"
                               prefixDigest = "prefix"
@@ -662,7 +661,7 @@ let tests =
                                 store.CompleteTool(
                                     limits,
                                     observation.id,
-                                    CallOutcome.Returned(ToolOutput.Content(Some observed)),
+                                    CallOutcome.Returned(Some observed),
                                     Instant 5L
                                 )
                                 |> ok

@@ -470,21 +470,12 @@ module Backup =
 
                     let remapBinding (binding: SessionBinding) =
                         { binding with
-                            workingDirectory = remap binding.workingDirectory
-                            readScope = List.map remap binding.readScope
-                            writeScope = List.map remap binding.writeScope }
+                            workingDirectory = remap binding.workingDirectory }
 
                     for session in sessions do
                         let updated =
                             { session with
-                                binding = remapBinding session.binding
-                                assignment =
-                                    session.assignment
-                                    |> Option.map (fun assignment ->
-                                        { assignment with
-                                            grant =
-                                                { assignment.grant with
-                                                    binding = remapBinding assignment.grant.binding } }) }
+                                binding = remapBinding session.binding }
 
                         execute
                             transaction

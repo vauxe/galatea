@@ -1,4 +1,4 @@
-module Galatea.App.ConnectionTests
+module Galatea.App.HttpClientConnectionTests
 
 open System
 open System.IO
@@ -124,7 +124,7 @@ type private Backend() =
         }
 
     member _.Connect cancellation =
-        Connection.Attach(directory, cancellation)
+        HttpClientConnection.Attach(directory, cancellation)
 
     member _.NextRequest cancellation =
         requests.Reader.ReadAsync(cancellation).AsTask()

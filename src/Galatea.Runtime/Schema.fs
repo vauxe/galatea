@@ -4,7 +4,7 @@ open Microsoft.Data.Sqlite
 
 module internal Schema =
     // Increment for incompatible SQL, stored-record, or converter changes.
-    let formatVersion = 3
+    let formatVersion = 7
 
     let statements =
         [ $"""
@@ -112,14 +112,6 @@ module internal Schema =
               position INTEGER NOT NULL UNIQUE CHECK (position > 0),
               recorded_at INTEGER NOT NULL DEFAULT (CAST(unixepoch('subsec') * 1000 AS INTEGER)),
               available INTEGER NOT NULL DEFAULT 1 CHECK (available IN (0, 1))
-          ) STRICT;
-          """
-          """
-          CREATE TABLE content_access (
-              session_id TEXT NOT NULL REFERENCES sessions(id),
-              digest TEXT NOT NULL,
-              position INTEGER NOT NULL,
-              PRIMARY KEY (session_id, digest)
           ) STRICT;
           """
           """

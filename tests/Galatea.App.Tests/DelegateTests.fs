@@ -42,10 +42,8 @@ let tests =
                                 [ "review",
                                   { model = Some "review-model"
                                     reasoningEffort = None
-                                    tools = None
-                                    workingDirectory = None
-                                    readScope = None
-                                    writeScope = Some [] } ]
+                                    tools = Some [ "delegate" ]
+                                    workingDirectory = None } ]
 
                         let delegateTool = DelegateTool.create limits store presets
 
@@ -60,9 +58,7 @@ let tests =
                                       dialect = "test"
                                       reasoningEffort = None
                                       workingDirectory = work
-                                      tools = set [ "delegate" ]
-                                      readScope = [ work ]
-                                      writeScope = [ work ] }
+                                      tools = set [ "delegate" ] }
                                   content = body "Use two independent children." }
                             )
                             |> ok
@@ -77,7 +73,8 @@ let tests =
                         let progress = Collections.Concurrent.ConcurrentBag<SessionId>()
 
                         let model =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun context request cancellation ->
                                     task {
                                         let session = store.Session context.session |> ok |> Option.get
@@ -99,7 +96,7 @@ let tests =
                                                     let artifact =
                                                         ModelItem.Text(
                                                             body (
-                                                                ExactText.value assignment.grant.definition.objective
+                                                                ExactText.value assignment.definition.objective
                                                                 + " result"
                                                             )
                                                         )
@@ -130,7 +127,7 @@ let tests =
                                                                               4096L
                                                                               ("{\"operation\":\"start\",\"objective\":\""
                                                                                + name
-                                                                               + "\",\"preset\":\"review\",\"inputs\":\"Selected evidence\",\"write_scope\":[],\"goal\":"
+                                                                               + "\",\"preset\":\"review\",\"inputs\":\"Selected evidence\",\"goal\":"
                                                                                + (if name = "A" then "true" else "false")
                                                                                + "}")
                                                                           |> ok }
@@ -249,12 +246,7 @@ let tests =
                                     "shared input"
                                     "child reads the shared file"
 
-                                Expect.equal
-                                    binding.readScope
-                                    [ binding.workingDirectory ]
-                                    "child retains the inherited read scope"
-
-                                Expect.isEmpty binding.writeScope "read-only presets retain their restriction"
+                                Expect.equal binding.tools (set [ "delegate" ]) "preset selects only its required tools"
 
                                 Expect.equal binding.model "review-model" "configured preset selected the child model"
 

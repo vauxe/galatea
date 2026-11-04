@@ -7,7 +7,7 @@ open System.Security.Cryptography
 open System.Text
 open Galatea.Core
 
-module internal LocalFilePath =
+module internal HostFilePath =
 
     let fullPath (path: string) =
         try
@@ -42,7 +42,7 @@ module internal LocalFilePath =
     let internal normalized limits baseDirectory requested =
         if
             String.IsNullOrWhiteSpace requested
-            || int64 (Utf8.byteCount requested) > LocalFileLimits.maximumPathUtf8Bytes limits
+            || int64 (Utf8.byteCount requested) > HostFileLimits.maximumPathUtf8Bytes limits
         then
             None
         else
@@ -55,22 +55,23 @@ module internal LocalFilePath =
 
     let internal excluded authority path =
         authority
-        |> LocalAuthority.excluded
+        |> HostFileAuthority.excluded
         |> List.exists (fun root -> within root path)
 
     let internal resolve limits authority workingDirectory requested =
-        match normalized limits (LocalAuthority.root authority) workingDirectory with
-        | None -> error None LocalFileFailure.InvalidPath
-        | Some working when not (within (LocalAuthority.root authority) working) ->
-            error (Some working) LocalFileFailure.OutsideAuthority
-        | Some working when excluded authority working -> error (Some working) LocalFileFailure.Excluded
-        | Some working when LocalAuthority.containsLink working -> error (Some working) LocalFileFailure.LinkNotAllowed
-        | Some working when not (Directory.Exists working) -> error (Some working) LocalFileFailure.Missing
+        match normalized limits (HostFileAuthority.root authority) workingDirectory with
+        | None -> error None HostFileFailure.InvalidPath
+        | Some working when not (within (HostFileAuthority.root authority) working) ->
+            error (Some working) HostFileFailure.OutsideAuthority
+        | Some working when excluded authority working -> error (Some working) HostFileFailure.Excluded
+        | Some working when HostFileAuthority.containsLink working ->
+            error (Some working) HostFileFailure.LinkNotAllowed
+        | Some working when not (Directory.Exists working) -> error (Some working) HostFileFailure.Missing
         | Some working ->
             match normalized limits working requested with
-            | None -> error None LocalFileFailure.InvalidPath
-            | Some path when not (within (LocalAuthority.root authority) path) ->
-                error (Some path) LocalFileFailure.OutsideAuthority
-            | Some path when excluded authority path -> error (Some path) LocalFileFailure.Excluded
-            | Some path when LocalAuthority.containsLink path -> error (Some path) LocalFileFailure.LinkNotAllowed
+            | None -> error None HostFileFailure.InvalidPath
+            | Some path when not (within (HostFileAuthority.root authority) path) ->
+                error (Some path) HostFileFailure.OutsideAuthority
+            | Some path when excluded authority path -> error (Some path) HostFileFailure.Excluded
+            | Some path when HostFileAuthority.containsLink path -> error (Some path) HostFileFailure.LinkNotAllowed
             | Some path -> Ok path

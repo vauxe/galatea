@@ -108,13 +108,13 @@ Context helpers use the same records.
 | [SessionStore.fs](SessionStore.fs) | Admits and deduplicates messages. Creates Sessions and applies their controls. |
 | [CallStore.fs](CallStore.fs) | Starts model steps and queued tools through separate operations. Commits model output, tool results, replies, and usage. |
 | [RecoveryStore.fs](RecoveryStore.fs) | Saves interrupted outcomes and suspends unfinished Sessions. Requires explicit resume without external replay. |
-| [Authority.fs](Authority.fs) | Intersects inherited tool and path scopes. Validates child bindings. |
+| [ChildBinding.fs](ChildBinding.fs) | Intersects inherited tool selections. Validates child bindings. |
 | [SessionContext.fs](SessionContext.fs) | Appends references to saved inputs and responses. Replaces the covered references during compaction and retains native span provenance. |
 | [HistoryStore.fs](HistoryStore.fs) | Reads the current conversation. Queries Calls, invocation observations, budgets, and resource state. |
 | [Context.fs](Context.fs) | Estimates request size and fits pending inputs. Checks tool/result pairing and supplies compaction instructions. |
 | [CompactionStore.fs](CompactionStore.fs) | Selects history to summarize. Starts and completes compaction, including shrink checks, fit checks, and failure suspension. |
 | [PresentationStore.fs](PresentationStore.fs) | Records Goal, brief, and unfinished-operation inputs for the model when needed. |
-| [ContentStore.fs](ContentStore.fs) | Saves and verifies content files. Enforces access and byte limits. Replaces large inline content with references. |
+| [ContentStore.fs](ContentStore.fs) | Saves and verifies content files. Enforces integrity and byte limits. Replaces large inline content with references. |
 | [ContentPreview.fs](ContentPreview.fs) | Creates bounded text previews without splitting UTF-8 characters. |
 | [ChildMessages.fs](ChildMessages.fs) | Inserts sourced messages directly, checks inbox capacity, and reserves final-notification slots. |
 | [GoalRecords.fs](GoalRecords.fs) | Saves optional Goals, child waiting notices, and continuation instructions. |

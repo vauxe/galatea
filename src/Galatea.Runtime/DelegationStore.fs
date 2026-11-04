@@ -17,9 +17,9 @@ module internal Delegation =
                 ("Assignment from Session "
                  + SessionId.toText assignment.parent
                  + ". Objective:\n"
-                 + ExactText.value assignment.grant.definition.objective)
+                 + ExactText.value assignment.definition.objective)
 
-        AgentContent.tryCreate limits (AgentContent.parts heading @ AgentContent.parts assignment.grant.inputs)
+        AgentContent.tryCreate limits (AgentContent.parts heading @ AgentContent.parts assignment.inputs)
         |> Result.mapError _.Message
         |> Database.require
 
@@ -28,19 +28,6 @@ module internal Delegation =
 
     let validateBrief (brief: DelegationBrief) =
         TaskDefinition.validate brief.definition |> Dispatch.require
-
-    let validateReferences transaction parent body =
-        for reference in AgentContent.references body do
-            let granted =
-                scalar
-                    transaction
-                    "SELECT COUNT(*) FROM content_access WHERE session_id = @session AND digest = @digest;"
-                    [ "@session", box (SessionId.toText parent)
-                      "@digest", box (ContentDigest.toText (ExactContentRef.digest reference)) ]
-                |> unbox<int64>
-
-            if granted = 0L then
-                Dispatch.reject "The parent cannot grant content it cannot read."
 
     let sessionTarget transaction source target allowParent =
         let caller = requireDelegationCall transaction source
@@ -395,11 +382,6 @@ module DelegationStore =
                                         exact
                                     )
 
-                                grantContent transaction assignment.parent (nextPosition transaction) body
-
-                                for source in finalSources do
-                                    grantContent transaction assignment.parent (nextPosition transaction) source
-
                                 Some body
 
                         let report =
@@ -510,8 +492,8 @@ module DelegationStore =
                     id
                 | None ->
                     let parent = effectiveSessionIn transaction source.session |> Option.get
-                    Authority.validateChild source.binding brief.binding
-                    Authority.validateChild parent.binding brief.binding
+                    ChildBinding.validateChild source.binding brief.binding
+                    ChildBinding.validateChild parent.binding brief.binding
 
                     Delegation.validateBrief brief
 
@@ -520,15 +502,11 @@ module DelegationStore =
                     if not (ChildMessages.capacity transaction parent.id) then
                         Dispatch.reject "Parent inbox cannot reserve a final notification."
 
-                    Delegation.validateReferences transaction parent.id brief.inputs
-
                     let assignment =
                         { call = sourceCall
                           parent = parent.id
-                          grant =
-                            { definition = brief.definition
-                              inputs = brief.inputs
-                              binding = brief.binding } }
+                          definition = brief.definition
+                          inputs = brief.inputs }
 
                     let presentation = Delegation.presentation limits assignment
 
@@ -596,8 +574,6 @@ module DelegationStore =
                 ContentPart.validateAll limits (AgentContent.parts body)
                 |> Result.mapError _.Message
                 |> Dispatch.require
-
-                Delegation.validateReferences transaction caller.session body
 
                 let id =
                     EntryId.derive [ CallId.toText sourceCall; "delegate-message" ]

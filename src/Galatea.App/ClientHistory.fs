@@ -9,18 +9,16 @@ open ResultWorkflow
 
 module internal ClientHistory =
 
-    let private contentReference (store: Store) session digest =
+    let private contentReference (store: Store) digest =
         result {
             let! digest = ContentDigest.tryParse digest |> Result.mapError _.Message
-            let! allowed = store.CanReadContent(session, digest)
-            do! check allowed "Content is unavailable to this Session."
             let! reference = store.ContentReference digest
-            return! reference |> ofOption "Content is unavailable to this Session."
+            return! reference |> ofOption "Content is unavailable."
         }
 
-    let private contentBytes (store: Store) session digest offset maximum =
+    let private contentBytes (store: Store) digest offset maximum =
         result {
-            let! reference = contentReference store session digest
+            let! reference = contentReference store digest
 
             do! check (offset >= 0L && maximum >= 1 && maximum <= 16_384) "Content read bounds are invalid."
 
@@ -64,17 +62,17 @@ module internal ClientHistory =
 
     let private recordText (store: Store) session (identity: RecordId) entry field offset maximum =
         result {
-            let! record = store.ConversationRecord(session, identity.value)
+            let! record = store.ConversationRecord(identity.value, session = session)
             let! record = record |> ofOption "Conversation record is unavailable."
 
             let! selected =
-                ClientPresentation.conversationEntry session entry record
+                ClientProjection.conversationEntry session entry record
                 |> ofOption "Conversation entry is unavailable."
 
             let readReference (part: Galatea.Protocol.HistoryPart) offset count =
                 result {
                     let! digest = part.digest |> ofOption "Content digest is missing."
-                    let! reference = contentReference store session digest
+                    let! reference = contentReference store digest
 
                     do!
                         check
@@ -84,7 +82,7 @@ module internal ClientHistory =
                     return! store.ReadContent(reference, offset, count, 16_384)
                 }
 
-            return! ClientPresentation.recordText readReference selected field offset maximum
+            return! ClientProjection.recordText readReference selected field offset maximum
         }
 
     let private conversation
@@ -101,7 +99,7 @@ module internal ClientHistory =
         let rec fit (page: ConversationPage) =
             let entries =
                 page.entries
-                |> List.collect (ClientPresentation.conversationEntries session (Option.isSome identity))
+                |> List.collect (ClientProjection.conversationEntries session (Option.isSome identity))
 
             let encode entries =
                 { snapshot = Some page.snapshot
@@ -120,7 +118,7 @@ module internal ClientHistory =
             elif page.entries.Length > 1 then
                 fit (page.Take(max 1 (page.entries.Length / 2)))
             else
-                let compact = entries |> List.map ClientPresentation.compactConversation |> encode
+                let compact = entries |> List.map ClientProjection.compactConversation |> encode
 
                 if fits compact then
                     Ok compact
@@ -148,7 +146,7 @@ module internal ClientHistory =
             match request.view with
             | HistoryReadView.ContentBytes(digest, range) ->
                 return!
-                    contentBytes store session digest range.offset range.maximumBytes
+                    contentBytes store digest range.offset range.maximumBytes
                     |> Result.map HistoryReply.ContentBytes
             | HistoryReadView.RecordText(record, entry, field, range) ->
                 return!

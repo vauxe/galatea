@@ -33,9 +33,7 @@ let private admitText (store: Store) directory selector requestId text contextOn
               dialect = "test"
               reasoningEffort = None
               workingDirectory = directory
-              tools = Set.empty
-              readScope = []
-              writeScope = [] }
+              tools = Set.empty }
           content = body text }
 
     match contextOnly with
@@ -305,6 +303,7 @@ let tests =
                         let request =
                             { session = running.session
                               purpose = ModelPurpose.Respond
+                              imageDetailPolicy = ImageDetailPolicy.PerImage
                               binding = session.binding
                               prefix = body "instructions"
                               prefixDigest = "prefix"

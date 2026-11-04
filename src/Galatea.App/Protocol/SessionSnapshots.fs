@@ -23,9 +23,7 @@ type BindingSnapshot =
     { model: string
       reasoning_effort: string option
       workdir: string
-      tools: string list
-      read_scope: string list
-      write_scope: string list }
+      tools: string list }
 
 type ContextSnapshot =
     { estimated_tokens: int64 option
@@ -165,8 +163,7 @@ module SessionSnapshot =
             let binding = root.GetProperty "binding"
             WireJson.text binding "model" |> ignore
 
-            for name in [ "tools"; "read_scope"; "write_scope" ] do
-                strings binding name
+            strings binding "tools"
 
             let context = root.GetProperty "context"
 

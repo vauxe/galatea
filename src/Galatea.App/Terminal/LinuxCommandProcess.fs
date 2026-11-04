@@ -6,10 +6,10 @@ open System.IO
 open Galatea.App
 
 /// A local command shares the process owner used by other host resources.
-module UnixCommandProcess =
+module LinuxCommandProcess =
     let Start (command: string, directory: string) : ICommandProcess =
         if not (OperatingSystem.IsLinux()) then
-            raise (PlatformNotSupportedException "The Unix command host currently supports Linux only.")
+            raise (PlatformNotSupportedException "The command host requires Linux.")
 
         if String.IsNullOrWhiteSpace command || command.Contains '\u0000' then
             invalidArg (nameof command) "Provide a non-empty command without NUL characters."

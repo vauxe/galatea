@@ -23,7 +23,7 @@
     <Compile Include="Protocol/Protocol.fs" />
     <Compile Include="Protocol/ClientProtocol.fs" />
     <Compile Include="Terminal/CommandProcessContracts.fs" />
-    <Compile Include="Terminal/UnixCommandProcess.fs" />
+    <Compile Include="Terminal/LinuxCommandProcess.fs" />
     <Compile Include="Terminal/WindowsCommandProcess.fs" />
     <Compile Include="Terminal/CommandProcess.fs" />
     <Compile Include="Terminal/TerminalOutputCapture.fs" />
@@ -102,15 +102,17 @@
     <Compile Include="UnicodeText.fs" />
     <Compile Include="Json.fs" />
     <Compile Include="BoundedIO.fs" />
-    <Compile Include="LocalFileContracts.fs" />
-    <Compile Include="LocalFilePath.fs" />
+    <Compile Include="HostFileContracts.fs" />
+    <Compile Include="HostFilePath.fs" />
     <Compile Include="ContentMedia.fs" />
-    <Compile Include="LocalFileOpen.fs" />
-    <Compile Include="LocalFileSearch.fs" />
-    <Compile Include="LocalFilePatch.fs" />
+    <Compile Include="ImageColorProfile.fs" />
+    <Compile Include="ImagePreparation.fs" />
+    <Compile Include="HostFileRead.fs" />
+    <Compile Include="HostFileSearch.fs" />
     <Compile Include="AgentDirectory.fs" />
     <Compile Include="HttpBody.fs" />
     <Compile Include="Model/ProviderTypes.fs" />
+    <Compile Include="Model/ModelCapabilities.fs" />
     <Compile Include="Model/ProviderErrors.fs" />
     <Compile Include="Model/ProviderHttp.fs" />
     <Compile Include="Model/ProviderMedia.fs" />
@@ -132,14 +134,16 @@
     <Compile Include="GoalPresentation.fs" />
     <Compile Include="ToolContracts.fs" />
     <Compile Include="DockerSandbox.fs" />
+    <Compile Include="ExecutionEnvironment.fs" />
     <Compile Include="ShellContracts.fs" />
     <Compile Include="ShellWorkerStore.fs" />
     <Compile Include="ShellWorkerProcess.fs" />
     <Compile Include="ShellWorker.fs" />
-    <Compile Include="ShellAuthority.fs" />
     <Compile Include="Shell.fs" />
+    <Compile Include="ViewImageTool.fs" />
     <Compile Include="Config.fs" />
-    <Compile Include="FileTools.fs" />
+    <Compile Include="HostFileAccess.fs" />
+    <Compile Include="ContentTool.fs" />
     <Compile Include="DelegateTool.fs" />
     <Compile Include="QuestionTool.fs" />
     <Compile Include="AgentPlugins.fs" />
@@ -147,7 +151,7 @@
     <Compile Include="McpTools.fs" />
     <Compile Include="BindingValidation.fs" />
     <Compile Include="ClientControl.fs" />
-    <Compile Include="ClientPresentation.fs" />
+    <Compile Include="ClientProjection.fs" />
     <Compile Include="ClientHistory.fs" />
     <Compile Include="AgentContext.fs" />
     <Compile Include="BackendDiscovery.fs" />
@@ -161,14 +165,15 @@
     <Compile Include="BackendRequests.fs" />
     <Compile Include="AgentHost.fs" />
     <Compile Include="Maintenance.fs" />
-    <Compile Include="Connection.fs" />
-    <Compile Include="LocalClient.fs" />
+    <Compile Include="HttpClientConnection.fs" />
+    <Compile Include="ScriptClient.fs" />
     <Compile Include="AuthCommands.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
   <ItemGroup>
     <EmbeddedResource Include="../../galatea.config.example.json" LogicalName="Galatea.default-config.json" />
+    <EmbeddedResource Include="Model/models.json" LogicalName="Galatea.models.json" />
     <EmbeddedResource Include="Instructions.md" LogicalName="Galatea.instructions.md" />
   </ItemGroup>
 
@@ -182,6 +187,8 @@
   <ItemGroup>
     <PackageReference Include="YamlDotNet" />
     <PackageReference Include="Markdig" />
+    <PackageReference Include="SkiaSharp" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" />
     <PackageReference Include="StbImageSharp" />
     <PackageReference Include="Wcwidth" />
   </ItemGroup>

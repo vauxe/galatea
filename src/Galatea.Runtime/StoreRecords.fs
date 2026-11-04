@@ -126,7 +126,7 @@ module internal StoreRecords =
                 let parent = effectiveSessionIn transaction assignment.parent |> Option.get
 
                 { session with
-                    binding = Authority.inheritScope parent.binding session.binding })
+                    binding = ChildBinding.inheritTools parent.binding session.binding })
 
     let saveControls transaction id controls =
         execute
@@ -348,16 +348,6 @@ module internal StoreRecords =
                   "@digest", box (ExactContentRef.digest reference |> ContentDigest.toText) ]
             |> ignore
 
-    let grantContent transaction session position content =
-        for reference in AgentContent.references content do
-            execute
-                transaction
-                "INSERT OR IGNORE INTO content_access(session_id, digest, position) VALUES (@session, @digest, @position);"
-                [ "@session", box (SessionId.toText session)
-                  "@position", box position
-                  "@digest", box (ContentDigest.toText (ExactContentRef.digest reference)) ]
-            |> ignore
-
     let recordObservationEvidence transaction (observation: CallObservation) =
         let request = observation.request |> Option.toList |> List.map _.prefix
 
@@ -368,7 +358,7 @@ module internal StoreRecords =
                 |> List.choose (function
                     | ModelItem.Text body -> Some body
                     | _ -> None)
-            | Some(CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content body))) -> Option.toList body
+            | Some(CallOutcome.Returned(InvocationOutput.Tool body)) -> Option.toList body
             | Some(CallOutcome.Refused problem)
             | Some(CallOutcome.Failed problem)
             | Some(CallOutcome.Indeterminate problem) -> [ problem.detail ]
@@ -376,17 +366,7 @@ module internal StoreRecords =
 
         rememberContent transaction "observation" (CallId.toText observation.id) (request @ outcome)
 
-        if observation.outcome.IsSome then
-            let call, _ = callIn transaction observation.id
-
-            match call.target with
-            | CallTarget.Tool(_, None) ->
-                for body in outcome do
-                    grantContent transaction call.session observation.position body
-            | _ -> ()
-
     let appendInput transaction (input: Input) meaning =
-        grantContent transaction input.session input.position input.content
         rememberContent transaction "input" (EntryId.toText input.id) [ input.content ]
 
         execute

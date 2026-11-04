@@ -7,7 +7,7 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Protocol
 
-module internal LocalClient =
+module internal ScriptClient =
     let private relayCore
         (finishInput: (CancellationToken -> Task<Result<unit, string>>) option)
         workdir

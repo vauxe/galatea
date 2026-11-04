@@ -234,46 +234,30 @@ module Shell =
                     AgentContent.tryCreate limits [ ContentPart.Text header; ContentPart.Reference reference ]
                     |> Result.mapError _.Message)
 
-    let private workingDirectory localLimits authority (context: OperationContext) requested =
-        LocalFilePath.resolve
-            localLimits
-            (ShellAuthority.local authority)
-            context.binding.workingDirectory
-            (Option.defaultValue "." requested)
-        |> Result.mapError (fun failure -> failure.reason.Message)
-        |> Result.bind (fun path ->
-            if Directory.Exists path then
-                Ok path
-            else
-                Error "Shell working directory does not exist.")
-
     let private handler
-        (localLimits: LocalFileLimits)
         (contentLimits: ContentLimits)
-        (authority: ShellAuthority)
+        (environment: ExecutionEnvironment)
         (store: Store)
         (backend: ShellWorker.Backend)
         =
         let complete result =
             match result with
-            | Error(ShellBackendFailure.Refused failure) ->
-                CallOutcome.Refused(diagnostic contentLimits "refused" failure)
-            | Error(ShellBackendFailure.Indeterminate failure) ->
+            | Error(CommandFailure.Refused failure) -> CallOutcome.Refused(diagnostic contentLimits "refused" failure)
+            | Error(CommandFailure.Indeterminate failure) ->
                 CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" failure)
             | Ok snapshot ->
                 match resultContent contentLimits store snapshot with
-                | Ok content -> CallOutcome.Returned(ToolOutput.Content(Some content))
+                | Ok content -> CallOutcome.Returned(Some content)
                 | Error failure -> CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" failure)
 
-        let invoke context action input cancellation =
+        let invoke (context: OperationContext) action input cancellation =
             task {
                 let! result =
                     match input with
                     | Run(command, requested, wait) ->
-                        match workingDirectory localLimits authority context requested with
+                        match ExecutionEnvironment.workingDirectory context.binding.workingDirectory requested with
                         | Ok directory -> backend.StartAsync(action, directory, command, wait, cancellation)
-                        | Error failure ->
-                            System.Threading.Tasks.Task.FromResult(Error(ShellBackendFailure.Refused failure))
+                        | Error failure -> System.Threading.Tasks.Task.FromResult(Error(CommandFailure.Refused failure))
                     | Interact(session, bytes, eof, wait) ->
                         backend.InteractAsync(action, session, bytes, eof, wait, cancellation)
                     | Terminate(session, wait) -> backend.TerminateAsync(action, session, wait, cancellation)
@@ -285,37 +269,23 @@ module Shell =
             ToolContracts.operationDeclaration
                 "shell"
                 ("Run, interact with, or terminate a durable command session through "
-                 + ShellAuthority.description authority
+                 + ExecutionEnvironment.description environment
                  + ". run requires command; interact and terminate require the returned session handle. Empty interact polls output. Commands use pipes, not a terminal. Commands remain addressable across turns while the host runs. After host exit, inspect retained state without replay.")
                 """{"type":"object","properties":{"operation":{"type":"string","enum":["run","interact","terminate"]},"command":{"type":"string"},"cwd":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000},"session":{"type":"string"},"input":{"type":"string"},"eof":{"type":"boolean"}},"required":["operation"],"additionalProperties":false}"""
                 operations
 
-        let fullScope (binding: SessionBinding) =
-            let root = LocalAuthority.root (ShellAuthority.local authority)
-
-            binding.readScope |> List.exists (fun scope -> LocalFilePath.within scope root)
-            && binding.writeScope |> List.exists (fun scope -> LocalFilePath.within scope root)
-
         let validate (context: OperationContext) input =
-            let current =
-                store.Session context.session
-                |> Result.defaultWith invalidOp
-                |> Option.defaultWith (fun () -> invalidOp "Session is unavailable.")
-
-            if not (fullScope context.binding && fullScope current.binding) then
-                Error
-                    "The shell requires its entire sandbox workspace scope; it cannot enforce a narrower Session scope."
-            else
-                match input with
-                | Run _ -> Ok()
-                | Interact(session, _, _, _)
-                | Terminate(session, _) ->
-                    match backend.LaunchCall session with
-                    | None -> Error "Shell session is unavailable."
-                    | Some launch ->
-                        match store.Call launch with
-                        | Ok call when call.session = context.session -> Ok()
-                        | _ -> Error "The shell session belongs to another Session."
+            // Runtime checks current and admitted tool authority through tool selection before dispatch.
+            match input with
+            | Run _ -> Ok()
+            | Interact(session, _, _, _)
+            | Terminate(session, _) ->
+                match backend.LaunchCall session with
+                | None -> Error "Shell session is unavailable."
+                | Some launch ->
+                    match store.Call launch with
+                    | Ok call when call.session = context.session -> Ok()
+                    | _ -> Error "The shell session belongs to another Session."
 
         let dispatch context call cancellation =
             task {
@@ -329,7 +299,6 @@ module Shell =
             }
 
         { declaration = declaration
-          isAvailable = fun session -> fullScope session.binding
           resources =
             (fun callId call ->
                 parse call.arguments
@@ -351,9 +320,8 @@ module Shell =
 
     let create
         (workerLimits: ShellWorkerLimits)
-        (localLimits: LocalFileLimits)
         (contentLimits: ContentLimits)
-        (authority: ShellAuthority)
+        (environment: ExecutionEnvironment)
         (store: Store)
         =
         if
@@ -371,11 +339,11 @@ module Shell =
             let backend =
                 ShellWorker.Backend(
                     root,
-                    (fun workingDirectory command -> ShellAuthority.plan workingDirectory command authority),
+                    (fun workingDirectory command -> ExecutionEnvironment.plan workingDirectory command environment),
                     workerLimits,
                     store
                 )
 
             Ok
-                { adapter = handler localLimits contentLimits authority store backend
+                { adapter = handler contentLimits environment store backend
                   close = backend.Close }

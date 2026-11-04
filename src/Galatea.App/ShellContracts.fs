@@ -1,11 +1,5 @@
 namespace Galatea.App
 
-type internal ShellCommandPlan =
-    { program: string
-      arguments: string list
-      hostWorkingDirectory: string
-      terminationIsConclusive: bool }
-
 open System
 open System.Diagnostics
 open System.Globalization
@@ -123,16 +117,6 @@ module ShellSnapshot =
     let output value = Array.copy value.outputValue
     let moreOutput value = value.moreOutputValue
     let ownershipComplete value = value.ownershipCompleteValue
-
-[<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
-type ShellBackendFailure =
-    | Refused of reason: string
-    | Indeterminate of reason: string
-
-    member this.Message =
-        match this with
-        | ShellBackendFailure.Refused reason -> "Refused: " + reason
-        | ShellBackendFailure.Indeterminate reason -> "Outcome unknown: " + reason
 
 [<RequireQualifiedAccess>]
 type ShellOperationState =

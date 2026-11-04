@@ -43,6 +43,14 @@ module Context =
         let referenceText reference =
             ExactContentRef.describe reference |> bytes
 
+        let image reference requested =
+            let allowance =
+                match ImageDetailPolicy.resolve request.imageDetailPolicy requested with
+                | ImageDetail.High -> 8192L
+                | ImageDetail.Original -> 32768L
+
+            framing + referenceText reference + allowance
+
         let content body =
             AgentContent.parts body
             |> List.sumBy (function
@@ -50,7 +58,8 @@ module Context =
                 | ContentPart.Reference reference -> framing + referenceText reference
                 // Image cost depends on the model and dimensions. Reported usage
                 // replaces this allowance, including any excess.
-                | ContentPart.Media reference -> framing + referenceText reference + 8192L)
+                | ContentPart.Media reference -> image reference ImageDetail.High
+                | ContentPart.Image(reference, detail) -> image reference detail)
 
         // Adapters present attribution as text, so it is model-visible.
         let source (value: InputSource) = bytes (InputSource.header value + "\n")

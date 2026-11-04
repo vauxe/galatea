@@ -8,7 +8,7 @@ open System.Text
 open Galatea.Core
 
 [<RequireQualifiedAccess>]
-type LocalFileLimit =
+type HostFileLimit =
     | PathBytes
     | OpenBytes
     | SearchEntries
@@ -16,19 +16,16 @@ type LocalFileLimit =
     | SearchHits
     | SearchPageSize
     | PreviewBytes
-    | PatchFiles
-    | PatchHunks
-    | PatchBytes
 
 [<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
-type LocalFileLimitsError =
-    | Invalid of LocalFileLimit
+type HostFileLimitsError =
+    | Invalid of HostFileLimit
 
     member this.Message =
         match this with
-        | LocalFileLimitsError.Invalid limit -> sprintf "The local file limit %A is invalid." limit
+        | HostFileLimitsError.Invalid limit -> sprintf "The local file limit %A is invalid." limit
 
-type LocalFileLimits =
+type HostFileLimits =
     private
         { maximumPathUtf8BytesValue: int64
           maximumOpenBytesValue: int
@@ -36,12 +33,9 @@ type LocalFileLimits =
           maximumSearchUtf8BytesValue: int64
           maximumSearchHitsValue: int
           maximumSearchPageSizeValue: int
-          maximumPreviewUtf8BytesValue: int64
-          maximumPatchFilesValue: int
-          maximumPatchHunksValue: int
-          maximumPatchUtf8BytesValue: int64 }
+          maximumPreviewUtf8BytesValue: int64 }
 
-module LocalFileLimits =
+module HostFileLimits =
 
     let tryCreate
         maximumPathUtf8Bytes
@@ -51,30 +45,21 @@ module LocalFileLimits =
         maximumSearchHits
         maximumSearchPageSize
         maximumPreviewUtf8Bytes
-        maximumPatchFiles
-        maximumPatchHunks
-        maximumPatchUtf8Bytes
         =
         if maximumPathUtf8Bytes < 1L then
-            Error(LocalFileLimitsError.Invalid LocalFileLimit.PathBytes)
+            Error(HostFileLimitsError.Invalid HostFileLimit.PathBytes)
         elif maximumOpenBytes < 1L || maximumOpenBytes > int64 Array.MaxLength then
-            Error(LocalFileLimitsError.Invalid LocalFileLimit.OpenBytes)
+            Error(HostFileLimitsError.Invalid HostFileLimit.OpenBytes)
         elif maximumSearchEntries < 1 then
-            Error(LocalFileLimitsError.Invalid LocalFileLimit.SearchEntries)
+            Error(HostFileLimitsError.Invalid HostFileLimit.SearchEntries)
         elif maximumSearchUtf8Bytes < 1L then
-            Error(LocalFileLimitsError.Invalid LocalFileLimit.SearchBytes)
+            Error(HostFileLimitsError.Invalid HostFileLimit.SearchBytes)
         elif maximumSearchHits < 1 then
-            Error(LocalFileLimitsError.Invalid LocalFileLimit.SearchHits)
+            Error(HostFileLimitsError.Invalid HostFileLimit.SearchHits)
         elif maximumSearchPageSize < 1 || maximumSearchPageSize > maximumSearchHits then
-            Error(LocalFileLimitsError.Invalid LocalFileLimit.SearchPageSize)
+            Error(HostFileLimitsError.Invalid HostFileLimit.SearchPageSize)
         elif maximumPreviewUtf8Bytes < 1L then
-            Error(LocalFileLimitsError.Invalid LocalFileLimit.PreviewBytes)
-        elif maximumPatchFiles < 1 then
-            Error(LocalFileLimitsError.Invalid LocalFileLimit.PatchFiles)
-        elif maximumPatchHunks < 1 then
-            Error(LocalFileLimitsError.Invalid LocalFileLimit.PatchHunks)
-        elif maximumPatchUtf8Bytes < 1L || maximumPatchUtf8Bytes > int64 Array.MaxLength then
-            Error(LocalFileLimitsError.Invalid LocalFileLimit.PatchBytes)
+            Error(HostFileLimitsError.Invalid HostFileLimit.PreviewBytes)
         else
             Ok
                 { maximumPathUtf8BytesValue = maximumPathUtf8Bytes
@@ -83,10 +68,7 @@ module LocalFileLimits =
                   maximumSearchUtf8BytesValue = maximumSearchUtf8Bytes
                   maximumSearchHitsValue = maximumSearchHits
                   maximumSearchPageSizeValue = maximumSearchPageSize
-                  maximumPreviewUtf8BytesValue = maximumPreviewUtf8Bytes
-                  maximumPatchFilesValue = maximumPatchFiles
-                  maximumPatchHunksValue = maximumPatchHunks
-                  maximumPatchUtf8BytesValue = maximumPatchUtf8Bytes }
+                  maximumPreviewUtf8BytesValue = maximumPreviewUtf8Bytes }
 
     let maximumPathUtf8Bytes limits = limits.maximumPathUtf8BytesValue
     let maximumOpenBytes limits = limits.maximumOpenBytesValue
@@ -95,28 +77,30 @@ module LocalFileLimits =
     let maximumSearchHits limits = limits.maximumSearchHitsValue
     let maximumSearchPageSize limits = limits.maximumSearchPageSizeValue
     let maximumPreviewUtf8Bytes limits = limits.maximumPreviewUtf8BytesValue
-    let maximumPatchFiles limits = limits.maximumPatchFilesValue
-    let maximumPatchHunks limits = limits.maximumPatchHunksValue
-    let maximumPatchUtf8Bytes limits = limits.maximumPatchUtf8BytesValue
+
+    let defaults =
+        tryCreate 4096L 262_144L 10_000 16_777_216L 2048 128 512L
+        |> Result.mapError _.Message
+        |> Result.defaultWith invalidOp
 
 [<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
-type LocalAuthorityFailure =
+type HostFileAuthorityFailure =
     | InvalidRoot
     | RootIsLink
     | InvalidExclusion
 
     member this.Message =
         match this with
-        | LocalAuthorityFailure.InvalidRoot -> "The file authority root must be an existing absolute directory."
-        | LocalAuthorityFailure.RootIsLink -> "The file authority root must not contain a link."
-        | LocalAuthorityFailure.InvalidExclusion -> "File authority exclusions must be absolute paths."
+        | HostFileAuthorityFailure.InvalidRoot -> "The file authority root must be an existing absolute directory."
+        | HostFileAuthorityFailure.RootIsLink -> "The file authority root must not contain a link."
+        | HostFileAuthorityFailure.InvalidExclusion -> "File authority exclusions must be absolute paths."
 
-type LocalAuthority =
+type HostFileAuthority =
     private
         { rootValue: string
           excludedValues: string list }
 
-module LocalAuthority =
+module HostFileAuthority =
 
     let private fullPath value =
         if String.IsNullOrWhiteSpace value then
@@ -145,14 +129,14 @@ module LocalAuthority =
 
     let tryCreate root excluded =
         match fullPath root with
-        | None -> Error LocalAuthorityFailure.InvalidRoot
-        | Some normalized when not (Directory.Exists normalized) -> Error LocalAuthorityFailure.InvalidRoot
-        | Some normalized when containsLink normalized -> Error LocalAuthorityFailure.RootIsLink
+        | None -> Error HostFileAuthorityFailure.InvalidRoot
+        | Some normalized when not (Directory.Exists normalized) -> Error HostFileAuthorityFailure.InvalidRoot
+        | Some normalized when containsLink normalized -> Error HostFileAuthorityFailure.RootIsLink
         | Some normalized ->
             let exclusions = excluded |> List.map fullPath
 
             if exclusions |> List.exists Option.isNone then
-                Error LocalAuthorityFailure.InvalidExclusion
+                Error HostFileAuthorityFailure.InvalidExclusion
             else
                 Ok
                     { rootValue = normalized
@@ -162,7 +146,7 @@ module LocalAuthority =
     let excluded authority = authority.excludedValues
 
 [<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
-type LocalFileFailure =
+type HostFileFailure =
     | InvalidPath
     | OutsideAuthority
     | Excluded
@@ -177,34 +161,34 @@ type LocalFileFailure =
 
     member this.Message =
         match this with
-        | LocalFileFailure.InvalidPath -> "The path is invalid."
-        | LocalFileFailure.OutsideAuthority -> "The path is outside file authority."
-        | LocalFileFailure.Excluded -> "The path is excluded from file authority."
-        | LocalFileFailure.LinkNotAllowed -> "The path contains a link."
-        | LocalFileFailure.Missing -> "The path does not exist."
-        | LocalFileFailure.NotRegularFile -> "The path is not a regular file."
-        | LocalFileFailure.InvalidUtf8 -> "The file is not valid UTF-8."
-        | LocalFileFailure.LimitExceeded -> "The request exceeds a file limit."
-        | LocalFileFailure.InvalidRequest -> "The file request is invalid."
-        | LocalFileFailure.SnapshotChanged -> "The files changed during the operation."
-        | LocalFileFailure.IoFailure message -> "File I/O failed: " + message
+        | HostFileFailure.InvalidPath -> "The path is invalid."
+        | HostFileFailure.OutsideAuthority -> "The path is outside file authority."
+        | HostFileFailure.Excluded -> "The path is excluded from file authority."
+        | HostFileFailure.LinkNotAllowed -> "The path contains a link."
+        | HostFileFailure.Missing -> "The path does not exist."
+        | HostFileFailure.NotRegularFile -> "The path is not a regular file."
+        | HostFileFailure.InvalidUtf8 -> "The file is not valid UTF-8."
+        | HostFileFailure.LimitExceeded -> "The request exceeds a file limit."
+        | HostFileFailure.InvalidRequest -> "The file request is invalid."
+        | HostFileFailure.SnapshotChanged -> "The files changed during the operation."
+        | HostFileFailure.IoFailure message -> "File I/O failed: " + message
 
 [<StructuredFormatDisplay("{Message}")>]
-type LocalFileError =
+type HostFileError =
     { path: string option
-      reason: LocalFileFailure }
+      reason: HostFileFailure }
 
     member this.Message =
         match this.path with
         | Some path -> path + ": " + this.reason.Message
         | None -> this.reason.Message
 
-type LocalOpenRequest =
+type HostFileReadRequest =
     { path: string
       offset: int64
       maximumBytes: int option }
 
-type LocalOpen =
+type HostFileReadResult =
     private
         { pathValue: string
           digestValue: ContentDigest
@@ -214,7 +198,7 @@ type LocalOpen =
           bytesValue: byte[]
           textValue: string option }
 
-module LocalOpen =
+module HostFileReadResult =
     let path value = value.pathValue
     let digest value = value.digestValue
     let mediaType value = value.mediaTypeValue
@@ -232,33 +216,33 @@ module LocalOpen =
     let text value = value.textValue
 
 [<RequireQualifiedAccess>]
-type LocalSearchMode =
+type HostFileSearchMode =
     | Paths
     | Text
 
-type LocalSearchRequest =
+type HostFileSearchRequest =
     { path: string
-      mode: LocalSearchMode
+      mode: HostFileSearchMode
       query: string
       continuation: string option
       pageSize: int }
 
 [<RequireQualifiedAccess>]
-type LocalSearchHitKind =
+type HostFileSearchHitKind =
     | File
     | Directory
     | Text
 
-type LocalSearchHit =
+type HostFileSearchHit =
     private
         { pathValue: string
-          kindValue: LocalSearchHitKind
+          kindValue: HostFileSearchHitKind
           lineValue: int option
           byteColumnValue: int64 option
           previewValue: string option
           previewTruncatedValue: bool }
 
-module LocalSearchHit =
+module HostFileSearchHit =
     let path value = value.pathValue
     let kind value = value.kindValue
     let line value = value.lineValue
@@ -266,9 +250,9 @@ module LocalSearchHit =
     let preview value = value.previewValue
     let previewTruncated value = value.previewTruncatedValue
 
-type LocalSearchPage =
+type HostFileSearchPage =
     private
-        { hitValues: LocalSearchHit list
+        { hitValues: HostFileSearchHit list
           continuationValue: string option
           completeValue: bool
           skippedExcludedValue: int
@@ -276,7 +260,7 @@ type LocalSearchPage =
           skippedBinaryValue: int
           skippedOversizedValue: int }
 
-module LocalSearchPage =
+module HostFileSearchPage =
     let hits value = value.hitValues
     let continuation value = value.continuationValue
     let complete value = value.completeValue
@@ -284,52 +268,3 @@ module LocalSearchPage =
     let skippedLinks value = value.skippedLinksValue
     let skippedBinary value = value.skippedBinaryValue
     let skippedOversized value = value.skippedOversizedValue
-
-type LocalPatchHunk =
-    { offset: int64
-      oldText: string
-      newText: string }
-
-[<RequireQualifiedAccess>]
-type LocalPatchChange =
-    | Create of path: string * content: string
-    | Update of path: string * expectedDigest: ContentDigest * hunks: LocalPatchHunk list
-    | Delete of path: string * expectedDigest: ContentDigest
-
-type LocalPatchRequest = { changes: LocalPatchChange list }
-
-type LocalPatchHooks = { beforeCommit: int -> unit }
-
-type LocalPatchReport =
-    private
-        { confirmedPathValues: string list
-          unresolvedPathValues: string list
-          intendedDigestValues: (string * ContentDigest option) list
-          failureValue: string option }
-
-module LocalPatchReport =
-    let confirmedPaths value = value.confirmedPathValues
-    let unresolvedPaths value = value.unresolvedPathValues
-    let intendedDigests value = value.intendedDigestValues
-    let failure value = value.failureValue
-
-[<RequireQualifiedAccess>]
-type LocalPatchOutcome =
-    | Applied of LocalPatchReport
-    | Refused of LocalFileError
-    | Indeterminate of LocalPatchReport
-
-[<RequireQualifiedAccess>]
-type LocalPatchObservedState =
-    | Original
-    | Intended
-    | Changed
-
-type LocalPatchInspection =
-    private
-        { itemValues: (string * LocalPatchObservedState) list
-          stateValue: string }
-
-module LocalPatchInspection =
-    let items value = value.itemValues
-    let state value = value.stateValue

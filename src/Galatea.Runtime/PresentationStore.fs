@@ -99,10 +99,10 @@ module PresentationStore =
                           | Some assignment when
                               goal
                               |> Option.exists (fun goal ->
-                                  Goal.isOpen goal && goal.definition = assignment.grant.definition)
+                                  Goal.isOpen goal && goal.definition = assignment.definition)
                               ->
                               // The goal presents the same definition with its authorization.
-                              yield "brief", assignment.grant.inputs
+                              yield "brief", assignment.inputs
                           | Some assignment -> yield "brief", Delegation.presentation limits assignment
                           | None -> ()
                           match goal with

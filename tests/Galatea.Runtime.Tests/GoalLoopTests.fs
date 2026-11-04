@@ -54,9 +54,7 @@ let private prepare (store: Store) root =
                   dialect = "test"
                   reasoningEffort = None
                   workingDirectory = root
-                  tools = Set.empty
-                  readScope = [ root ]
-                  writeScope = [] }
+                  tools = Set.empty }
               content = body "Please work on it." }
         )
         |> ok
@@ -99,7 +97,10 @@ let private bind _ (tool: ToolRequest) =
 let private settings model clock =
     { context = ContextPolicy.defaults
       contentLimits = limits
-      model = fun _ -> { turn = model }
+      model =
+        fun _ ->
+            { imageDetailPolicy = ImageDetailPolicy.PerImage
+              turn = model }
 
       tools = []
       prefix = fun _ -> body "instructions"
@@ -124,6 +125,7 @@ let private request (store: Store) session declarations =
 
     { session = session
       purpose = ModelPurpose.Respond
+      imageDetailPolicy = ImageDetailPolicy.PerImage
       binding = (store.Session session |> ok |> Option.get).binding
       prefix = body "instructions"
       prefixDigest = "prefix"
@@ -142,7 +144,7 @@ let private stage (store: Store) session declarations output =
 let private finish (store: Store) (call: Call) =
     let _, observation = store.StartTool(call.id, Instant 4L) |> ok
 
-    store.CompleteTool(limits, observation.id, CallOutcome.Returned(ToolOutput.Content None), Instant 5L)
+    store.CompleteTool(limits, observation.id, CallOutcome.Returned None, Instant 5L)
 
 let private recordDecision store session raw =
     let _, calls = stage store session [ GoalTool.declaration ] (decide raw)
@@ -173,12 +175,7 @@ let private internalCall (store: Store) session identity target =
 let private completeInternal (store: Store) (call: Call) =
     let _, observation = store.StartTool(call.id, Instant 6L) |> ok
 
-    store.CompleteTool(
-        limits,
-        observation.id,
-        CallOutcome.Returned(ToolOutput.Content(Some(body "Result obtained"))),
-        Instant 7L
-    )
+    store.CompleteTool(limits, observation.id, CallOutcome.Returned(Some(body "Result obtained")), Instant 7L)
     |> ok
     |> ignore
 
@@ -312,7 +309,7 @@ let tests =
                         store.CompleteTool(
                             limits,
                             work.id,
-                            CallOutcome.Returned(ToolOutput.Content(Some(body "Result obtained"))),
+                            CallOutcome.Returned(Some(body "Result obtained")),
                             Instant 7L
                         )
                         |> ok
@@ -405,7 +402,7 @@ let tests =
                             )
 
                         Expect.isFalse execution.IsBusy "waiting without new guidance does not spin the host")
-                testCase "completion retains visible observations and refuses missing invocation references"
+                testCase "completion cites shared history but refuses missing and later invocation references"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
@@ -421,18 +418,38 @@ let tests =
                         let _, calls = stage store session [ GoalTool.declaration ] (decide (raw missing))
                         refused (finish store calls.Head) "missing observation is a tool refusal"
 
+                        let other =
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = "other-session"
+                                  selector = "other"
+                                  requestedWorkdir = None
+                                  binding = (store.Session session |> ok |> Option.get).binding
+                                  content = body "Independent work" }
+                            )
+                            |> ok
+
+                        let future = CallId.derive [ "observed" ] |> ok
+                        let _, calls = stage store session [ GoalTool.declaration ] (decide (raw future))
+
                         let observed =
                             internalCall
                                 store
-                                session
+                                other.session
                                 "observed"
                                 (CallTarget.Tool({ name = "job"; arguments = text "{}" }, None))
 
                         completeInternal store observed
+                        refused (finish store calls.Head) "a later invocation cannot justify an earlier decision"
                         recordDecision store session (raw observed.id)
                         let goal = store.Goal session |> ok |> Option.get
                         Expect.equal goal.state GoalState.Completed "model judgment is recorded"
                         Expect.equal goal.observations [ observed.id ] "observation identity survives"
+
+                        Expect.equal
+                            (store.Goal other.session |> ok)
+                            None
+                            "citing history does not control the other Session"
 
                         Expect.isFalse
                             ((store.Calls() |> ok)
@@ -536,12 +553,9 @@ let tests =
                                   description = "Observe the next result."
                                   inputSchema = text "{}"
                                   contractKey = "job" }
-                              isAvailable = fun _ -> true
                               resources = (fun _ _ -> Ok(CallResources.execution None))
 
-                              execute =
-                                fun _ _ _ ->
-                                    Task.FromResult(CallOutcome.Returned(ToolOutput.Content(Some(body "Observed.")))) }
+                              execute = fun _ _ _ -> Task.FromResult(CallOutcome.Returned(Some(body "Observed."))) }
 
                         let config =
                             settings
@@ -856,12 +870,7 @@ let tests =
                         let _, observation = store.StartTool(call.id, Instant 4L) |> ok
 
                         refused
-                            (store.CompleteTool(
-                                limits,
-                                observation.id,
-                                CallOutcome.Returned(ToolOutput.Content None),
-                                Instant 5L
-                            ))
+                            (store.CompleteTool(limits, observation.id, CallOutcome.Returned None, Instant 5L))
                             "malformed arguments are rejected"
 
                         Expect.equal
@@ -989,12 +998,7 @@ let tests =
                                     "new guidance cannot bypass the initial tool-result barrier"
 
                             refused
-                                (store.CompleteTool(
-                                    limits,
-                                    observation.id,
-                                    CallOutcome.Returned(ToolOutput.Content None),
-                                    Instant 5L
-                                ))
+                                (store.CompleteTool(limits, observation.id, CallOutcome.Returned None, Instant 5L))
                                 "stale decision is refused"
 
                             let goal = store.Goal session |> ok |> Option.get

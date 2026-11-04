@@ -27,14 +27,13 @@ let private source = InputSource.User
 let private request directory =
     { session = SessionId.derive [ "context-estimate" ] |> ok
       purpose = ModelPurpose.Respond
+      imageDetailPolicy = ImageDetailPolicy.PerImage
       binding =
         { model = "scripted"
           dialect = "test"
           reasoningEffort = None
           workingDirectory = directory
-          tools = Set.empty
-          readScope = []
-          writeScope = [] }
+          tools = Set.empty }
       prefix = body "instructions"
       prefixDigest = "prefix"
       tools = []
@@ -461,6 +460,76 @@ let tests =
                         Expect.isNone
                             (store.ContentReference(ExactContentRef.digest reference) |> ok)
                             "unavailable content has no registered object")
+                testCase "image policy controls pending fit and durable budget reservations"
+                <| fun () ->
+                    temporary (fun path store ->
+                        let template = request path
+                        let reference = store.RetainContent(32L, "image/png", None, [| 1uy |]) |> ok
+                        let image = AgentContent.tryCreate limits [ ContentPart.Media reference ] |> ok
+
+                        let receipt =
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = "image-budget"
+                                  selector = "test"
+                                  requestedWorkdir = None
+                                  binding = template.binding
+                                  content = image }
+                            )
+                            |> ok
+
+                        let pending = store.PendingInputs receipt.session |> ok
+
+                        let turn =
+                            { template with
+                                session = receipt.session
+                                imageDetailPolicy = ImageDetailPolicy.Original
+                                inputs = [ receipt.entry ]
+                                conversation = Transcript.appendInputs [] pending }
+
+                        let output = ExecutionLimits.defaults.maxOutputTokens
+
+                        let highBudget =
+                            Context.estimate
+                                { turn with
+                                    imageDetailPolicy = ImageDetailPolicy.HighOnly }
+                            + output
+
+                        let originalBudget = Context.estimate turn + output
+
+                        Expect.isError
+                            (Context.fitPending highBudget output turn pending)
+                            "original images cannot use the high allowance"
+
+                        let fitted = Context.fitPending originalBudget output turn pending |> ok
+                        Expect.equal fitted turn "fitting pending input preserves the current policy and exact history"
+
+                        let budget id value =
+                            store.ApplyControl(
+                                limits,
+                                receipt.session,
+                                id,
+                                source,
+                                SessionControl.Budget value,
+                                Instant 1L
+                            )
+                            |> ok
+                            |> ignore
+
+                        budget "high-budget" highBudget
+
+                        Expect.isError
+                            (store.BeginModelStep(turn, Instant 2L))
+                            "dispatch also refuses the insufficient budget"
+
+                        Expect.equal (store.BudgetUsage receipt.session |> ok) 0L "refusal reserves no tokens"
+                        budget "original-budget" originalBudget
+                        store.BeginModelStep(turn, Instant 3L) |> ok |> ignore
+
+                        Expect.equal
+                            (store.BudgetUsage receipt.session |> ok)
+                            originalBudget
+                            "dispatch reserves the same effective tier")
                 testCase "budget admits visible text without charging escaped persistence records"
                 <| fun () ->
                     temporary (fun path store ->

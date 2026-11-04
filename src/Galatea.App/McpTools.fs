@@ -132,7 +132,6 @@ module McpTools =
 
     let internal mountIdentity (options: McpMountOptions) =
         [ yield "prefix=" + options.prefix
-          yield "writes=" + string (options.writes: bool)
           match options.auth with
           | Some(McpAuth.Environment name) -> yield "auth-env=" + name
           | Some(McpAuth.File path) -> yield "auth-file=" + path
@@ -237,19 +236,12 @@ module McpTools =
         (limits: ContentLimits)
         (store: Store)
         (connection: Connection)
-        (options: McpMountOptions)
-        (workspaceWritable: SessionBinding -> bool)
         (declaration: McpDiscovery.MountedDeclaration)
         =
         let definition =
             ToolContracts.declaration declaration.publicName declaration.description declaration.schema
 
-        let available (session: Session) =
-            session.assignment.IsNone
-            && (not options.writes || workspaceWritable session.binding)
-
         { declaration = definition
-          isAvailable = available
           resources = (fun _ _ -> Ok(CallResources.execution None))
 
           execute =
@@ -310,7 +302,7 @@ module McpTools =
 
                                 match AgentContent.tryCreate limits content with
                                 | Ok content when failed -> return CallOutcome.Failed(Problem.create content)
-                                | Ok content -> return CallOutcome.Returned(ToolOutput.Content(Some content))
+                                | Ok content -> return CallOutcome.Returned(Some content)
                                 | Error _ ->
                                     // Keep the returned payload identifiable even when its part structure exceeds presentation limits.
                                     let reference =
@@ -330,7 +322,7 @@ module McpTools =
                                     if failed then
                                         return CallOutcome.Failed(Problem.create content)
                                     else
-                                        return CallOutcome.Returned(ToolOutput.Content(Some content))
+                                        return CallOutcome.Returned(Some content)
                         with :? McpSessionExpiredException as failure ->
                             return CallOutcome.Refused(diagnostic limits failure.Message)
                 } }
@@ -338,7 +330,6 @@ module McpTools =
     let internal mountClient
         limits
         store
-        workspaceWritable
         (options: McpMountOptions)
         (connect: unit -> McpClient)
         (cancellation: CancellationToken)
@@ -350,9 +341,7 @@ module McpTools =
             let connection = Connection(options, connect, first)
 
             return
-                { registrations =
-                    declarations
-                    |> List.map (handler limits store connection options workspaceWritable)
+                { registrations = declarations |> List.map (handler limits store connection)
                   close = connection.Close }
         }
 
@@ -375,13 +364,12 @@ module McpTools =
     let mount
         limits
         store
-        workspaceWritable
         (options: McpMountOptions)
         (cancellation: CancellationToken)
         : Task<Result<MountedTools, string>> =
         task {
             try
-                let! mounted = mountClient limits store workspaceWritable options (connect options) cancellation
+                let! mounted = mountClient limits store options (connect options) cancellation
                 return Ok mounted
             with
             | :? OperationCanceledException as failure when

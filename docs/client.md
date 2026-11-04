@@ -319,7 +319,7 @@ Standalone Tui calls in-process operations; attached clients receive serialized 
 | query result | Requested history, content, workspace, settings, or Session data. |
 
 Send host metadata before initial Session snapshots, even when the store has no Sessions.
-Host metadata includes `protocol_version: 1`; clients reject missing or incompatible versions.
+Host metadata includes `protocol_version: 2`; clients reject missing or incompatible versions.
 One invocation ID associates its operation, saved result, and stream; no separate Attempt ID crosses this interface.
 
 Session-list replies carry complete snapshots and explicit activity and ordering fields.
@@ -391,7 +391,8 @@ A page can contain no matches and still provide a continuation cursor.
 Continue until the cursor is absent to exhaust the captured history range.
 A late read cannot replace a newer observation in the same display item.
 
-Content reads verify authorization, digest, byte range, and size limits.
+Content reads verify availability, digest, byte range, and size limits.
+Session identifiers select conversation views; retained content digests are shared across the store.
 A missing retained object is unavailable, not permission to substitute a current workspace file.
 Partial previews never count as complete source text.
 Combine bytes before decoding characters that cross page boundaries.
@@ -409,7 +410,9 @@ The operation must match the pending request before the reply can update a view.
 Malformed result fields produce a problem with the reply's request identity.
 Clients keep accepted content and drafts when a read fails.
 
-Workspace queries use current configured file scope and the selected Session or draft directory.
+Workspace queries use the configured host boundary and the selected Session or draft directory.
+The selected Session supplies a directory, not filesystem permissions.
+Changing its tools does not change the user's browsing or directory-creation access.
 Readers and pickers retain their own paths, query identities, ranges, and observed versions.
 Reject stale or malformed results without destroying accepted content or drafts.
 Reading multiple files or pages is not an atomic workspace snapshot.
@@ -452,6 +455,8 @@ Attached clients require connection authorization at the local transport boundar
 Browser requests also require origin checks.
 Model-provider and remote-tool credentials remain necessary for those external services.
 
+All connected clients act for the same user and can inspect all retained Sessions.
+Session identifiers route operations and select views; they are not user identities.
 Processes sharing an operating-system identity and readable files are not isolated merely by using separate Sessions.
 Different users or agents may still modify shared external resources independently.
 Galatea enforces its own tool boundary and records only what it observes.

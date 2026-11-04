@@ -289,7 +289,9 @@ module CallStore =
         member internal this.HasUnobservedToolResults(session) =
             this.Transact(fun transaction -> hasUnobservedToolResults transaction session)
 
-        member internal this.CompleteTool(contentLimits, observationId, outcome: CallOutcome<ToolOutput>, now) =
+        member internal this.CompleteTool
+            (contentLimits, observationId, outcome: CallOutcome<AgentContent option>, now)
+            =
             this.Transact(fun transaction ->
                 let observation = observationIn transaction observationId
                 let call, _ = callIn transaction observation.id
@@ -326,13 +328,13 @@ module CallStore =
                                    action = action
                                    reason = ExactText.value decision.reason |}
 
-                        CallOutcome.Returned(ToolOutput.Content(Some(content contentLimits receipt)))
+                        CallOutcome.Returned(Some(content contentLimits receipt))
                     | None -> outcome
 
                 let recorded, body, state =
                     match outcome with
-                    | CallOutcome.Returned(ToolOutput.Content value) ->
-                        CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content value)),
+                    | CallOutcome.Returned value ->
+                        CallOutcome.Returned(InvocationOutput.Tool value),
                         value |> Option.defaultWith (fun () -> content contentLimits "Completed."),
                         CallState.Settled
                     | CallOutcome.Refused problem -> CallOutcome.Refused problem, problem.detail, CallState.Settled

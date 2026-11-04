@@ -1,7 +1,7 @@
 # Delegation
 
 Delegation creates another Session running the same model loop.
-The parent supplies a task description, selected context, and an authority ceiling.
+The parent supplies a task description, selected context, and selected tools.
 Agents communicate through sourced messages; each retains its own context and execution state.
 [Architecture](../ARCHITECTURE.md#sessions) defines Session behavior.
 [Implementation status](status.md#runtime-and-storage) records the implementation gaps.
@@ -39,21 +39,27 @@ Explicit Session close rejects later tasks; ordinary task completion leaves the 
 | field | purpose |
 |---|---|
 | objective | State the result or information requested from the child. |
-| inputs | Supply selected context and authorized content references. |
+| inputs | Supply selected context and shared retained content references. |
 | model or preset | Select configured model settings within the parent's authority. |
 | workdir | Select an accessible directory; this grants no additional permissions. |
-| tools and scopes | Narrow inherited tool and file access. |
+| tools | Select a subset of the parent's current tools. |
 | goal | Optionally authorize continued iteration for the assigned objective. |
 
 An ordinary child needs no Goal or separate Work record.
 The initial request describes its task; follow-up requests enter the same conversation.
 Conversation inheritance is explicit; selected context is sufficient for an independent task.
+Selected context controls relevance and request cost, not access to the user's other history.
+Children can read shared retained evidence without receiving content grants from their parent.
 Tests and reviews use ordinary child Sessions with appropriate instructions, evidence, and access.
 
 ## Scope
 
 A child cannot gain authority, credentials, or resource allowance through its own text.
-The host checks inherited and current authority at dispatch.
+The host checks inherited and current tool selections at dispatch.
+An assignment stores its originating Call, parent, objective, and selected context.
+The child Session owns its execution settings; the assignment needs no second binding snapshot.
+User binding changes can select any tools currently available to the parent.
+Existing Calls retain their admitted settings and cannot gain tools through later changes.
 Every delegation operation requires a running, uncancelled tool Call.
 Its captured binding and current effective binding must grant both the original tool and `delegate`.
 Parent guidance retains its parent identity; child reports remain attributed evidence.
@@ -157,7 +163,7 @@ Ordinary sends cannot consume that reservation.
 If capacity is unavailable, reject creation or follow-up before starting new child execution.
 
 The notification references retained child output instead of copying an unbounded final response.
-Publish report text as parent-authorized saved content before committing its notification.
+Publish report text as shared saved content before committing its notification.
 
 Admission during an existing execution reuses its reservation.
 

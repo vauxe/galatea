@@ -42,9 +42,7 @@ let tests =
                                   dialect = "test"
                                   reasoningEffort = None
                                   workingDirectory = root
-                                  tools = Set.empty
-                                  readScope = []
-                                  writeScope = [] }
+                                  tools = Set.empty }
                               content = Content.text limits "read the attached file" |> ok }
 
                         let mutable captures = 0
@@ -81,10 +79,6 @@ let tests =
                             Expect.equal captures 1 "conflict does not read files"
                             let input = store.PendingInputs first.session |> ok |> List.exactlyOne
                             let reference = AgentContent.references input.content |> List.exactlyOne
-
-                            Expect.isTrue
-                                (store.CanReadContent(first.session, ExactContentRef.digest reference) |> ok)
-                                "input grants content access"
 
                             let bytes = store.ReadContent(reference, 0L, 100, 100) |> ok
                             Expect.equal (Utf8.decode bytes) "original bytes" "captured immutable snapshot"

@@ -35,9 +35,7 @@ let private fixture action =
               dialect = "fixture"
               reasoningEffort = None
               workingDirectory = directory
-              tools = Set.ofList [ "first"; "second"; "missing" ]
-              readScope = [ directory ]
-              writeScope = [] }
+              tools = Set.ofList [ "first"; "second"; "missing" ] }
 
         let receipt =
             store.AdmitMessage(
@@ -56,9 +54,8 @@ let private fixture action =
         if Directory.Exists directory then
             Directory.Delete(directory, true)
 
-let private tool name available =
+let private tool name =
     { declaration = ToolContracts.declaration name ("Description of " + name) "{\"type\":\"object\"}"
-      isAvailable = available
       resources = fun _ _ -> failtest "Inspection must not bind a Call."
 
       execute = fun _ _ _ -> failtest "Inspection must not execute a tool." }
@@ -89,7 +86,7 @@ let tests =
               [ testCase "capability pages share strict wire types with the backend"
                 <| fun () ->
                     fixture (fun _ store session ->
-                        let data = inspect store [ tool "first" (fun _ -> true) ] session "" None 30 |> ok
+                        let data = inspect store [ tool "first" ] session "" None 30 |> ok
                         let page = CapabilityPage.decode data |> ok
                         Expect.equal page.session_id (SessionId.toText session) "typed page retains its owner"
                         Expect.isNonEmpty page.entries "backend output satisfies the shared contract"
@@ -165,6 +162,18 @@ let tests =
 
                         Expect.isNonEmpty (entries result) "activated host tools are projected"
 
+                        let names =
+                            entries result
+                            |> List.map (fun item -> item.GetProperty("name").GetString() |> nonNull)
+
+                        Expect.contains names "open" "retained content remains readable"
+
+                        for removed in [ "search"; "apply_patch"; "view_image"; "shell" ] do
+                            Expect.isFalse
+                                (List.contains removed names)
+                                "no workspace file tools or unsandboxed shell are published by default"
+
+
                         let attentionResult =
                             notifications
                             |> Array.pick (function
@@ -179,13 +188,10 @@ let tests =
                     finally
                         if Directory.Exists directory then
                             Directory.Delete(directory, true)
-                testCase "inspection distinguishes selection, availability and missing contracts without executing"
+                testCase "inspection reports selected and missing contracts without executing"
                 <| fun () ->
                     fixture (fun _ store session ->
-                        let tools =
-                            [ tool "first" (fun _ -> false)
-                              tool "second" (fun _ -> true)
-                              tool "other" (fun _ -> true) ]
+                        let tools = [ tool "first"; tool "second"; tool "other" ]
 
                         let result = inspect store tools session "" None 100 |> ok
 
@@ -193,9 +199,9 @@ let tests =
                             entries result
                             |> List.find (fun row -> row.GetProperty("name").GetString() = name)
 
-                        Expect.isTrue ((row "first").GetProperty("selected").GetBoolean()) "selected but unavailable"
+                        Expect.isTrue ((row "first").GetProperty("selected").GetBoolean()) "selected and activated"
 
-                        Expect.isFalse
+                        Expect.isTrue
                             ((row "first").GetProperty("available").GetBoolean())
                             "availability uses the adapter"
 
@@ -225,7 +231,7 @@ let tests =
                         Expect.equal (store.ActiveCalls() |> ok) [] "inspection records no Calls"
 
                         let snapshot =
-                            ClientPresentation.session limits 4096L (store.SessionStatus session |> ok |> Option.get)
+                            ClientProjection.session limits 4096L (store.SessionStatus session |> ok |> Option.get)
 
                         Expect.equal
                             snapshot.budget_owner
@@ -239,7 +245,7 @@ let tests =
                         |> ignore
 
                         let snapshot =
-                            { ClientPresentation.session limits 4096L (store.SessionStatus session |> ok |> Option.get) with
+                            { ClientProjection.session limits 4096L (store.SessionStatus session |> ok |> Option.get) with
                                 instance = "fixture" }
 
                         Expect.equal snapshot.budget_limit (Some 100L) "configured total is explicit"
@@ -254,13 +260,9 @@ let tests =
                         | _ -> failtest "expected Session snapshot")
                 testCase "cursor binds availability, binding and search while paging all entries"
                 <| fun () ->
-                    fixture (fun directory store session ->
-                        let permission = Path.Combine(directory, "available")
-                        File.WriteAllText(permission, "")
+                    fixture (fun _ store session ->
 
-                        let tools =
-                            [ tool "first" (fun _ -> File.Exists permission)
-                              tool "second" (fun _ -> true) ]
+                        let tools = [ tool "first"; tool "second" ]
 
                         let first = inspect store tools session "" None 1 |> ok
                         let cursor = (first.GetProperty("cursor").GetString() |> Option.ofObj)
@@ -282,18 +284,18 @@ let tests =
                         Expect.isError (inspect store tools session "first" cursor 1) "search identity is bound"
 
 
-                        File.Delete permission
+                        let tools = List.tail tools
 
                         Expect.isError
                             (inspect store tools session "" cursor 1)
-                            "filesystem availability invalidates cursor"
+                            "catalog changes invalidate the cursor"
 
                         let fresh = inspect store tools session "" None 1 |> ok
 
                         Expect.notEqual
                             (fresh.GetProperty("version").GetString())
                             (first.GetProperty("version").GetString())
-                            "availability changes snapshot version"
+                            "catalog changes snapshot version"
 
                         let cursor = (fresh.GetProperty("cursor").GetString() |> Option.ofObj)
 
@@ -328,12 +330,11 @@ let tests =
                         let plugins: PluginActivation = { plugins = []; notices = [] }
 
                         let mounted =
-                            { registrations = [ tool "second" (fun _ -> true) ]
+                            { registrations = [ tool "second" ]
                               close = fun () -> failtest "Inspection must not manage connections." }
 
                         let options =
                             { prefix = "service"
-                              writes = false
                               auth = Some(McpAuth.Environment "PRIVATE_AUTH_ENV")
                               required = false
                               discoveryTimeout = TimeSpan.FromSeconds 1.
@@ -392,7 +393,7 @@ let tests =
                             "activation notices retained"
 
                         Expect.isLessThan (Utf8.byteCount raw) 524_289 "response bound")
-                testCase "inspection accepts retained Sessions, rejects absent targets, and propagates check failure"
+                testCase "inspection accepts retained Sessions, rejects absent targets, and bounds queries"
                 <| fun () ->
                     fixture (fun _ store session ->
                         Expect.isOk
@@ -401,25 +402,6 @@ let tests =
 
                         let absent = SessionId.derive [ "absent" ] |> ok
                         Expect.isError (inspect store [] absent "" None 30) "missing Session is not created"
-
-                        for failure in
-                            ([ InvalidOperationException "availability failed"
-                               ArgumentException "availability failed"
-                               JsonException "availability failed"
-                               IOException "availability failed" ]
-                            : exn list) do
-                            let observed =
-                                try
-                                    inspect store [ tool "first" (fun _ -> raise failure) ] session "" None 30
-                                    |> ignore
-
-                                    None
-                                with error ->
-                                    Some error
-
-                            Expect.isTrue
-                                (observed |> Option.exists (fun error -> obj.ReferenceEquals(error, failure)))
-                                "availability faults are not input errors"
 
                         Expect.isError (inspect store [] session "" None 101) "page bound"
 

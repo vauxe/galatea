@@ -345,14 +345,13 @@ let ``a closed MCP mount reconnects with a fresh handshake`` () =
     let options: McpMountOptions =
         { prefix = "remote"
           auth = None
-          writes = false
           required = false
           discoveryTimeout = TimeSpan.FromSeconds 2.0
           callTimeout = TimeSpan.FromSeconds 2.0
           transport = McpMountTransport.Http(4096, "https://example.test/mcp") }
 
     let mounted =
-        McpTools.mountClient limits store ToolAdapter.writable options connect CancellationToken.None
+        McpTools.mountClient limits store options connect CancellationToken.None
         |> _.GetAwaiter().GetResult()
 
     let handler = mounted.registrations |> List.exactlyOne
@@ -364,9 +363,7 @@ let ``a closed MCP mount reconnects with a fresh handshake`` () =
               dialect = "test"
               reasoningEffort = None
               workingDirectory = path
-              tools = set [ handler.declaration.name ]
-              readScope = []
-              writeScope = [] }
+              tools = set [ handler.declaration.name ] }
           callId = CallId.derive [ "mcp" ] |> requireOk "call"
 
 
@@ -383,7 +380,7 @@ let ``a closed MCP mount reconnects with a fresh handshake`` () =
         |> _.GetAwaiter().GetResult()
 
     match result with
-    | CallOutcome.Returned(ToolOutput.Content(Some content)) ->
+    | CallOutcome.Returned(Some content) ->
         match AgentContent.parts content with
         | [ ContentPart.Text text ] ->
             Expect.equal (ExactText.value text) "reconnected" "the call uses the new connection"
@@ -460,14 +457,13 @@ let ``mounted MCP tools use the common capability adapter`` () =
     let options: McpMountOptions =
         { prefix = "remote"
           auth = None
-          writes = false
           required = false
           discoveryTimeout = TimeSpan.FromSeconds 2.0
           callTimeout = TimeSpan.FromSeconds 2.0
           transport = McpMountTransport.Http(4096, "https://example.test/mcp") }
 
     let mounted =
-        McpTools.mountClient limits store ToolAdapter.writable options (fun () -> client) CancellationToken.None
+        McpTools.mountClient limits store options (fun () -> client) CancellationToken.None
         |> _.GetAwaiter().GetResult()
 
     try
@@ -478,9 +474,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
               dialect = "test"
               reasoningEffort = None
               workingDirectory = path
-              tools = set [ handler.declaration.name; "delegate" ]
-              readScope = [ path ]
-              writeScope = [ path ] }
+              tools = set [ handler.declaration.name; "delegate" ] }
 
         let owner = InputSource.User
 
@@ -520,7 +514,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
             |> _.GetAwaiter().GetResult()
 
         match result with
-        | CallOutcome.Returned(ToolOutput.Content(Some value)) ->
+        | CallOutcome.Returned(Some value) ->
             match AgentContent.parts value with
             | [ ContentPart.Media audio; ContentPart.Text text ] ->
                 Expect.equal (ExactText.value text) "mounted-ok" "text returns through AgentContent"
@@ -555,6 +549,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
                 store.BeginModelStep(
                     { session = parent
                       purpose = ModelPurpose.Respond
+                      imageDetailPolicy = ImageDetailPolicy.PerImage
                       binding = current.binding
                       prefix = body "instructions"
                       prefixDigest = "prefix"
@@ -600,57 +595,22 @@ let ``mounted MCP tools use the common capability adapter`` () =
         let child = createChild root.id binding
         let childSession = store.Session child |> requireOk "child session" |> Option.get
 
-        Expect.isFalse
-            (ToolAdapter.available childSession handler)
-            "even identical child scopes cannot inherit an independent service"
+        Expect.isTrue (ToolAdapter.available childSession handler) "a child can use a selected service"
 
-        Expect.isEmpty (ToolAdapter.offered false childSession [ handler ]) "child publication omits MCP"
+        Expect.equal
+            (ToolAdapter.offered false childSession [ handler ])
+            [ handler.declaration ]
+            "child publication includes selected MCP tools"
 
         let nestedBinding =
             { binding with
-                workingDirectory = Path.Combine(path, "copy")
-                readScope = [ Path.Combine(path, "copy") ]
-                writeScope = [] }
+                workingDirectory = Path.Combine(path, "copy") }
 
         let nested = createChild child nestedBinding
 
         for session in [ child; nested ] do
             let current = store.Session session |> requireOk "descendant" |> Option.get
-            Expect.isFalse (ToolAdapter.available current handler) "descendants cannot use MCP"
-
-        let writingMount =
-            McpTools.mountClient
-                limits
-                store
-                ToolAdapter.writable
-                { options with writes = true }
-                (fun () -> client)
-                CancellationToken.None
-            |> _.GetAwaiter().GetResult()
-
-        let writer = List.exactlyOne writingMount.registrations
-        Expect.isTrue (ToolAdapter.available root writer) "writable roots keep writing services"
-        Expect.isFalse (ToolAdapter.available childSession writer) "writing services also remain root-only"
-
-        store.ApplyControl(
-            limits,
-            root.id,
-            "remove-writes",
-            owner,
-            SessionControl.Bind
-                { BindingChange.empty with
-                    readScope = Some []
-                    writeScope = Some [] },
-            Instant 4L
-        )
-        |> requireOk "revoke writes"
-        |> ignore
-
-        let readOnly = store.Session root.id |> requireOk "read-only root" |> Option.get
-        Expect.isFalse (ToolAdapter.available readOnly writer) "read-only roots cannot use writing services"
-        Expect.isTrue (ToolAdapter.available readOnly handler) "root read services are independent of local file paths"
-
-        writingMount.close ()
+            Expect.isTrue (ToolAdapter.available current handler) "descendants inherit selected service tools"
 
         store.ApplyControl(
             limits,
@@ -674,7 +634,6 @@ let ``mounted MCP tools use the common capability adapter`` () =
 let private lifecycleOptions =
     { prefix = "remote"
       auth = None
-      writes = false
       required = false
       discoveryTimeout = TimeSpan.FromSeconds 30.
       callTimeout = TimeSpan.FromSeconds 30.
@@ -694,9 +653,7 @@ let private invocation root name =
           dialect = "test"
           reasoningEffort = None
           workingDirectory = root
-          tools = set [ name ]
-          readScope = []
-          writeScope = [] }
+          tools = set [ name ] }
       callId = CallId.derive [ "lifecycle" ] |> requireOk "call"
 
       deadline = Instant Int64.MaxValue
@@ -743,7 +700,7 @@ let ``closing a mount owns a replacement handshake and rejects later calls`` () 
                     waiting.TrySetException(ObjectDisposedException "replacement") |> ignore }
 
     let mounted =
-        McpTools.mountClient limits store ToolAdapter.writable lifecycleOptions connect CancellationToken.None
+        McpTools.mountClient limits store lifecycleOptions connect CancellationToken.None
         |> _.GetAwaiter().GetResult()
 
     let handler = List.exactlyOne mounted.registrations
@@ -803,7 +760,7 @@ let ``failed old cleanup prevents another MCP process from being started`` () =
                 invalidOp "old process cleanup failed" }
 
     let mounted =
-        McpTools.mountClient limits store ToolAdapter.writable lifecycleOptions connect CancellationToken.None
+        McpTools.mountClient limits store lifecycleOptions connect CancellationToken.None
         |> _.GetAwaiter().GetResult()
 
     dead <- true
@@ -845,7 +802,7 @@ let ``cancelled MCP setup closes its client and cannot send late initialization`
           dispose = fun () -> Interlocked.Increment(&disposals) |> ignore }
 
     let mounting =
-        McpTools.mountClient limits store ToolAdapter.writable lifecycleOptions (fun () -> client) stop.Token
+        McpTools.mountClient limits store lifecycleOptions (fun () -> client) stop.Token
 
     stop.Cancel()
 

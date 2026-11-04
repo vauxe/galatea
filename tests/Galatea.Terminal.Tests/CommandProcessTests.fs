@@ -48,7 +48,7 @@ let tests =
                             + "if IFS= read -r line; then printf 'EOF=no\n'; else printf 'EOF=yes\n'; fi; "
                             + "printf 'ONLY_STDERR\n' >&2"
 
-                        use child = UnixCommandProcess.Start(command, Path.GetTempPath())
+                        use child = LinuxCommandProcess.Start(command, Path.GetTempPath())
                         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                         let stdoutTask = readAll child.StandardOutput timeout.Token
                         let stderrTask = readAll child.StandardError timeout.Token
@@ -72,7 +72,7 @@ let tests =
                 <| fun () ->
                     if OperatingSystem.IsLinux() then
                         use child =
-                            UnixCommandProcess.Start(
+                            LinuxCommandProcess.Start(
                                 "printf 'FAST\n'; printf 'ERROR\n' >&2; exit 7",
                                 Path.GetTempPath()
                             )
@@ -95,7 +95,7 @@ let tests =
                 testCase "pending output reads cancel and Stop reaps the command"
                 <| fun () ->
                     if OperatingSystem.IsLinux() then
-                        use child = UnixCommandProcess.Start("sleep 30", Path.GetTempPath())
+                        use child = LinuxCommandProcess.Start("sleep 30", Path.GetTempPath())
                         use cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds 100.)
                         let buffer = Array.zeroCreate<byte> 32
                         let mutable canceled = false
@@ -120,7 +120,7 @@ let tests =
                 <| fun () ->
                     if OperatingSystem.IsLinux() then
                         use child =
-                            UnixCommandProcess.Start("sleep 30 & printf 'READY\n'; wait", Path.GetTempPath())
+                            LinuxCommandProcess.Start("sleep 30 & printf 'READY\n'; wait", Path.GetTempPath())
 
                         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                         let output = readUntil child.StandardOutput "READY" timeout.Token
@@ -150,7 +150,7 @@ let tests =
 
                             try
                                 use child =
-                                    UnixCommandProcess.Start(
+                                    LinuxCommandProcess.Start(
                                         "/usr/bin/setsid /bin/sh -c 'echo $$ > escaped.pid; exec sleep 30' & "
                                         + "while [ ! -f release ]; do sleep 0.01; done; exit 19",
                                         directory

@@ -40,7 +40,29 @@ let tests =
         "serialization"
         [ testList
               "unit"
-              [ testCase "domain values restore through their validated constructors"
+              [ testCase "image detail survives content serialization and counts against referenced limits"
+                <| fun () ->
+                    let reference =
+                        ExactContentRef.tryCreate (ContentDigest.compute [| 1uy |]) "image/png" 1L None
+                        |> ok
+
+                    for detail in [ ImageDetail.High; ImageDetail.Original ] do
+                        let content =
+                            AgentContent.tryCreate limits [ ContentPart.Image(reference, detail) ] |> ok
+
+                        Expect.equal (roundTrip content) content "detail is durable"
+
+                        Expect.equal
+                            (AgentContent.references content)
+                            [ reference ]
+                            "retention still tracks image bytes"
+
+                        Expect.isError
+                            (AgentContent.tryCreate
+                                { limits with maxReferencedBytes = 0L }
+                                [ ContentPart.Image(reference, detail) ])
+                            "image details cannot bypass content limits"
+                testCase "domain values restore through their validated constructors"
                 <| fun () ->
                     for text in [ ""; "hello"; "中文 😀"; "\000\n\"" ] do
                         let exact = ExactText.tryCreate 64L text |> ok
@@ -107,6 +129,23 @@ let tests =
                             (fun () -> decode<ExactContentRef> json |> ignore)
                             "reference metadata is checked"
 
+                testCase "tool results preserve the existing stored JSON without a content wrapper"
+                <| fun () ->
+                    let content =
+                        AgentContent.tryCreate limits [ ContentPart.Text(ExactText.tryCreate 64L "fixture" |> ok) ]
+                        |> ok
+
+                    for body, json in
+                        [ None, """{"Case":"Tool","Fields":[null]}"""
+                          Some content, """{"Case":"Tool","Fields":[[{"Case":"Text","Fields":["fixture"]}]]}""" ] do
+                        let value = InvocationOutput.Tool body
+                        Expect.equal (decode<InvocationOutput> json) value "existing history remains readable"
+
+                        Expect.equal
+                            (Serialization.encode value |> Utf8.decode)
+                            json
+                            "stored representation stays identical"
+
                 testCase "completion time and outcome share one persisted value"
                 <| fun () ->
                     let pending: CallObservation =
@@ -122,7 +161,7 @@ let tests =
                             completion =
                                 Some
                                     { at = Instant 1L
-                                      outcome = CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content None)) } }
+                                      outcome = CallOutcome.Returned(InvocationOutput.Tool None) } }
 
                     for observation in [ pending; completed ] do
                         Expect.equal (roundTrip observation) observation "observation round trip"
@@ -136,7 +175,50 @@ let tests =
                         "incomplete completion is rejected" ]
           testList
               "integration"
-              [ testCase "store format mismatch with unchanged SQL is rejected before any store mutation"
+              [ testCase "occupied and incompatible stores are not reset"
+                <| fun () ->
+                    temporary (fun directory ->
+                        do
+                            use store = Store.openDirectory directory |> ok
+                            Expect.isError (Store.openDirectory directory) "store ownership is exclusive"
+
+                        let database = Path.Combine(directory, "agent.sqlite")
+
+                        let updateDatabase sql =
+                            use connection =
+                                new SqliteConnection(
+                                    SqliteConnectionStringBuilder(DataSource = database, Pooling = false).ToString()
+                                )
+
+                            connection.Open()
+                            use command = connection.CreateCommand()
+                            command.CommandText <- sql
+                            command.ExecuteNonQuery() |> ignore
+
+                        updateDatabase "PRAGMA user_version = 11;"
+
+                        do
+                            use reopened = Store.openDirectory directory |> ok
+
+                            // SQLite reports the physical path, which differs from a linked temp directory on macOS.
+                            Expect.isTrue
+                                (File.Exists(Path.Combine(reopened.Directory, "agent.sqlite")))
+                                "matching structure opens regardless of unused version metadata"
+
+                        updateDatabase
+                            "ALTER TABLE metadata DROP COLUMN format_version; ALTER TABLE metadata ADD COLUMN format_version INTEGER NOT NULL DEFAULT 1 CHECK (format_version = 1); PRAGMA wal_checkpoint(TRUNCATE);"
+
+                        let before = File.ReadAllBytes database
+
+                        Expect.isError
+                            (Store.openDirectory directory)
+                            "format 1 is refused before incompatible error records are read"
+
+                        Expect.equal
+                            (File.ReadAllBytes database)
+                            before
+                            "opening never migrates or resets incompatible data")
+                testCase "store format mismatch with unchanged SQL is rejected before any store mutation"
                 <| fun () ->
                     temporary (fun directory ->
                         do
@@ -151,7 +233,7 @@ let tests =
                             use command = connection.CreateCommand()
 
                             command.CommandText <-
-                                "PRAGMA ignore_check_constraints = ON; UPDATE metadata SET format_version = 2; PRAGMA wal_checkpoint(TRUNCATE);"
+                                "PRAGMA ignore_check_constraints = ON; UPDATE metadata SET format_version = 6; PRAGMA wal_checkpoint(TRUNCATE);"
 
                             command.ExecuteNonQuery() |> ignore
 

@@ -35,9 +35,7 @@ let private temporary action =
               dialect = "test"
               reasoningEffort = None
               workingDirectory = root
-              tools = set [ "work" ]
-              readScope = []
-              writeScope = [] }
+              tools = set [ "work" ] }
 
         let admit id content =
             store.AdmitMessage(
@@ -61,6 +59,7 @@ let private request (store: Store) binding session tools =
 
     { session = session
       purpose = ModelPurpose.Respond
+      imageDetailPolicy = ImageDetailPolicy.PerImage
       binding = binding
       prefix = body "instructions"
       prefixDigest = "prefix"
@@ -546,7 +545,7 @@ let tests =
                         Expect.isSome search.continuation "search retains pagination"
 
                         let retained =
-                            reopened.ConversationRecord(session, CallId.toText expected.id)
+                            reopened.ConversationRecord(CallId.toText expected.id, session = session)
                             |> ok
                             |> Option.get
 
@@ -583,7 +582,7 @@ let tests =
                         Expect.isEmpty absent.entries "removed context cannot match a history search"
 
                         let metadata =
-                            reopened.ConversationRecord(session, CallId.toText expected.id)
+                            reopened.ConversationRecord(CallId.toText expected.id, session = session)
                             |> ok
                             |> Option.get
 

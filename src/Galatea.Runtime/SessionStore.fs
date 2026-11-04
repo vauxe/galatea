@@ -91,7 +91,7 @@ module SessionStore =
     let private sessionPreviewIn (session: Session) =
         match session.preview, session.assignment with
         | Some preview, _ -> Some preview
-        | None, Some assignment -> normalizedPreviewText (ExactText.value assignment.grant.definition.objective)
+        | None, Some assignment -> normalizedPreviewText (ExactText.value assignment.definition.objective)
         | None, None -> None
 
     let private validatedTitle (title: string) =
@@ -505,6 +505,13 @@ module SessionStore =
 
         member this.Session(id) =
             this.Transact(fun transaction -> effectiveSessionIn transaction id)
+
+        member this.RootWorkingDirectory(id) =
+            this.Transact(fun transaction ->
+                rootSessionIn transaction id
+                |> sessionIn transaction
+                |> Option.defaultWith (fun () -> Dispatch.reject "Root Session is unavailable.")
+                |> _.binding.workingDirectory)
 
         member this.SessionStatus(id) =
             this.Transact(fun transaction ->
@@ -1019,9 +1026,7 @@ module SessionStore =
 
                             match session.assignment with
                             | Some assignment ->
-                                Authority.validateChild assignment.grant.binding binding
-
-                                Authority.validateChild
+                                ChildBinding.validateChild
                                     (effectiveSessionIn transaction assignment.parent |> Option.get).binding
                                     binding
                             | None -> ()

@@ -93,7 +93,13 @@ module internal ResponsesCodec =
                         | TranscriptItem.Input(source, body) ->
                             node
                                 [ "role", text "user"
-                                  "content", ProviderMedia.value "responses" resolve (Some source) body ]
+                                  "content",
+                                  ProviderMedia.value
+                                      configuration
+                                      request.imageDetailPolicy
+                                      resolve
+                                      (Some source)
+                                      body ]
                         | TranscriptItem.AssistantText body ->
                             node [ "role", text "assistant"; "content", text (Content.preview body) ]
                         | TranscriptItem.ToolCall call ->
@@ -108,7 +114,8 @@ module internal ResponsesCodec =
                             node
                                 [ "type", text "function_call_output"
                                   "call_id", text id
-                                  "output", ProviderMedia.value "responses" resolve None body ]
+                                  "output",
+                                  ProviderMedia.value configuration request.imageDetailPolicy resolve None body ]
 
                     transcript.Add rendered)
 

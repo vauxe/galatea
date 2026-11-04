@@ -9,7 +9,6 @@ open Galatea.Runtime
 module internal QuestionTool =
     let create limits (store: Store) =
         { declaration = UserQuestions.declaration
-          isAvailable = fun _ -> true
           resources =
             fun id call ->
                 UserQuestions.decode id call.arguments
@@ -48,9 +47,7 @@ module internal QuestionTool =
                                        free_text = true |}
 
                             return
-                                CallOutcome.Returned(
-                                    ToolOutput.Content(Some(Content.text limits result |> Result.defaultWith invalidOp))
-                                )
+                                CallOutcome.Returned(Some(Content.text limits result |> Result.defaultWith invalidOp))
                 } }
 
     let answer limits (store: Store) session question (text: string) =

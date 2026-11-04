@@ -57,7 +57,8 @@ module internal ProviderFactory =
         authorize
         =
         if configuration.kind = ProviderKind.Stub then
-            { turn =
+            { imageDetailPolicy = ModelCapabilities.imageDetailPolicy configuration configuration.model
+              turn =
                 fun context request _ ->
                     let body =
                         match List.tryLast request.conversation with
@@ -88,14 +89,14 @@ module internal ProviderFactory =
             let responses = ProviderKind.dialect configuration.kind = "responses"
 
 
-            { turn =
+            { imageDetailPolicy = ModelCapabilities.imageDetailPolicy configuration configuration.model
+              turn =
                 fun context request cancellation ->
                     let mutable execution = ExecutionEvidence.NotStarted
 
                     ProviderErrors.captureOutcome limits cancellation (fun () -> execution) (fun () ->
                         task {
-                            let media =
-                                ProviderMedia.bounded limits.maxReferencedBytes (resolve request.session)
+                            let media = ProviderMedia.bounded limits.maxReferencedBytes resolve
 
                             let body, endpoint, receive, finish, isComplete, decode, continuation =
                                 match configuration.kind with

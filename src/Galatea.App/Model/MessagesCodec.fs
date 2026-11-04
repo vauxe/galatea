@@ -144,7 +144,13 @@ module internal MessagesCodec =
             match item with
             | TranscriptItem.Input(source, body) ->
                 if ProviderMedia.hasMedia body then
-                    for block in ProviderMedia.blocks "messages" resolve (Some(InputSource.header source)) body do
+                    for block in
+                        ProviderMedia.blocks
+                            configuration
+                            request.imageDetailPolicy
+                            resolve
+                            (Some(InputSource.header source))
+                            body do
                         add "user" block
                 else
                     add "user" (node [ "type", text "text"; "text", text (sourceText source body) ])
@@ -164,7 +170,7 @@ module internal MessagesCodec =
                     (node
                         [ "type", text "tool_result"
                           "tool_use_id", text id
-                          "content", ProviderMedia.value "messages" resolve None body ]))
+                          "content", ProviderMedia.value configuration request.imageDetailPolicy resolve None body ]))
 
         continuity request.conversation.Length
         let cache () = node [ "type", text "ephemeral" ]

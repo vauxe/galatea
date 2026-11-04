@@ -15,7 +15,10 @@ type ReasoningReplay =
     | Always
 
 type ProviderCapabilities =
-    { websockets: bool
+    { imageInput: bool option
+      imageDetailOriginal: bool option
+      unifiedImageBudget: bool
+      websockets: bool
       adaptiveThinking: bool
       parallelTools: bool
       strictSchema: bool
@@ -54,7 +57,10 @@ module internal ProviderKind =
         let chat = kind = ProviderKind.Chat
         let reasoning = not chat && kind <> ProviderKind.Stub
 
-        { websockets = kind = ProviderKind.Responses
+        { imageInput = None
+          imageDetailOriginal = None
+          unifiedImageBudget = true
+          websockets = kind = ProviderKind.Responses
           adaptiveThinking = false
           parallelTools = not chat
           strictSchema = not chat

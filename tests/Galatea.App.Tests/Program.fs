@@ -49,9 +49,9 @@ let private run argv =
               ClientGitTests.tests
               TuiTests.tests
               HostProcessTests.tests
-              LocalClientTests.tests
+              ScriptClientTests.tests
               BackendDiscoveryTests.tests
-              ConnectionTests.tests
+              HttpClientConnectionTests.tests
               TerminalPtyTests.tests
               ClientTransportTests.tests
               InProcessTransportTests.tests
@@ -60,14 +60,18 @@ let private run argv =
               DelegateTests.tests
               MaintenanceTests.tests
               AgentContextTests.tests
-              NativeTests.tests
+              HostLifecycleTests.tests
+              HostConfigurationTests.tests
+              HostInteractionTests.tests
               AgentDirectoryTests.tests
               ProjectConfigurationTests.tests
-              LocalFileToolTests.tests
+              HostFileTests.tests
               ProviderTests.tests
               ChatGptAuthTests.tests
               ResponsesConnectionTests.tests
-              FileAdapterTests.tests
+              ContentToolTests.tests
+              ViewImageToolTests.tests
+              ImagePreparationTests.tests
               OwnedProcessTests.tests
               McpTests.tests
               DockerSandboxTests.tests

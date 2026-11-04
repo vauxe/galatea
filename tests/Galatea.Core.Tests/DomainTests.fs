@@ -143,7 +143,17 @@ let tests =
         "Galatea.Core.DomainTests"
         [ testList
               "unit"
-              [ testCase "errors format as readable text" ``errors format as readable text``
+              [ testCase "record identities cannot be parsed as another record kind"
+                <| fun () ->
+                    let session = SessionId.derive [ "a"; "bc" ] |> requireOk
+
+                    Expect.notEqual
+                        session
+                        (SessionId.derive [ "ab"; "c" ] |> requireOk)
+                        "framed identity material is unambiguous"
+
+                    Expect.isError (CallId.tryParse (SessionId.toText session)) "record kinds remain distinct"
+                testCase "errors format as readable text" ``errors format as readable text``
                 testCase
                     "UTC instants accept exact timestamps and reject ambiguous dates"
                     ``UTC instants accept exact timestamps and reject ambiguous dates``

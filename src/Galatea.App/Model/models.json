@@ -1,0 +1,101 @@
+{
+  "source": "https://github.com/openai/codex/blob/010520de766c4f23f45a540b4c4d5c6c67fbf7ff/codex-rs/models-manager/models.json",
+  "models": [
+    {
+      "slug": "gpt-6-astra",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true
+    },
+    {
+      "slug": "gpt-6.1-sol",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true
+    },
+    {
+      "slug": "gpt-6.1-terra",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true
+    },
+    {
+      "slug": "gpt-6-sol",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true
+    },
+    {
+      "slug": "gpt-6-luna",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true
+    },
+    {
+      "slug": "gpt-5.6-sol",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true
+    },
+    {
+      "slug": "gpt-5.6-terra",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true
+    },
+    {
+      "slug": "gpt-5.6-luna",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true
+    },
+    {
+      "slug": "gpt-daybreak-blue-latest",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true
+    },
+    {
+      "slug": "gpt-daybreak-red-latest",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true
+    },
+    {
+      "slug": "gpt-5.5",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true
+    },
+    {
+      "slug": "codex-auto-review",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "supports_image_detail_original": true
+    }
+  ]
+}

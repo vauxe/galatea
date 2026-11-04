@@ -56,7 +56,7 @@ The client bounds response and cleanup waits; an independent child reader detect
 
 ## Docker Sandbox shell
 
-The production shell uses a pre-created Docker Sandbox.
+All built-in model workspace reads, searches, edits, and commands use a pre-created Docker Sandbox.
 The binding, workspace, and policy checks are specified in [configuration](layout-and-config.md#docker-sandbox-and-local-tools).
 
 Docker supplies filesystem, process, and network isolation.
@@ -66,27 +66,29 @@ Killing that client does not prove that its sandbox command stopped.
 Such termination remains indeterminate.
 See [Durable shell](shell.md).
 
-The shell requires the full configured workspace scope.
-If a Session has narrower file scopes that the command adapter cannot enforce, the adapter refuses shell execution.
+The Session must select each requested sandbox tool from the activated catalog.
+Runtime withholds a call when its admitted or current tool selection excludes that tool.
+`view_image` uses the same binding and policy checks as shell.
+Its bounded commands use the existing host process owner.
 Local file exclusions do not themselves establish a process sandbox policy.
 
 ## Host-side adapters
 
 | adapter | effective boundary |
 |---|---|
-| local file tools | each local Session's working directory by default, any configured root ceiling, exclusions, Session scopes, link checks, and OS permissions |
+| client browsing, attachments, and workspace instructions | configured host root ceiling, exclusions, link checks, and OS permissions |
+| retained content tool | shared saved evidence in this store; no filesystem path argument |
 | model provider | selected endpoint, credential principal, TLS, and host egress policy |
 | stdio MCP | configured command running under the host process account |
 | HTTP MCP | configured endpoint, TLS, and host egress policy |
 | Skills and plugins | selected package files; activation executes no package content |
 
-Local patches coordinate version checks and writes between Galatea calls.
-This coordination prevents overlapping Galatea updates from silently overwriting each other.
-It does not isolate the paths from changes by unrelated operating system processes.
-A multi-file patch can report a partial outcome.
+Host reads support explicit client operations and instruction preparation; they are not model workspace tools.
+Sandbox commands can observe or modify shared files concurrently with external writers.
+Version checks and writer coordination belong to the selected command or storage system.
 
 Selecting a stdio MCP command authorizes that process and its inherited environment.
-MCP mounts are root-only capabilities; their services enforce resource access independently of local file scopes.
+Selected MCP tools are available to root and child Sessions; their services enforce resource access independently of local directory settings.
 Plugin manifests do not activate MCP servers or grant credentials.
 Interrupted MCP effects remain unknown.
 A new authorized query can collect evidence without replacing the original outcome.

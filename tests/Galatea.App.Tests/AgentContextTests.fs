@@ -31,14 +31,14 @@ let private temporary action =
     try
         Directory.CreateDirectory work |> ignore
         AgentDirectory.initialize data
-        let workspace = LocalAuthority.tryCreate work [] |> ok
+        let workspace = HostFileAuthority.tryCreate work [] |> ok
         let notes = AgentContext.activateNotes data None
         action data work workspace notes
     finally
         if Directory.Exists root then
             Directory.Delete(root, true)
 
-let private admit (store: Store) work notes =
+let private admit (store: Store) work =
     store.AdmitMessage(
         limits,
         { requestId = "first"
@@ -49,9 +49,7 @@ let private admit (store: Store) work notes =
               dialect = "test"
               reasoningEffort = None
               workingDirectory = work
-              tools = set [ "open"; "search"; "apply_patch" ]
-              readScope = [ work; LocalAuthority.root notes ]
-              writeScope = [ work; LocalAuthority.root notes ] }
+              tools = set [ "open"; "shell" ] }
           content = body (String.replicate 4000 "task ") }
     )
     |> ok
@@ -65,7 +63,7 @@ let tests =
                 <| fun () ->
                     temporary (fun data work workspace notes ->
                         use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
-                        let receipt = admit store work notes
+                        let receipt = admit store work
                         let session = store.Session receipt.session |> ok |> Option.get
                         let path = Path.Combine(work, "AGENTS.md")
                         File.WriteAllText(path, "Follow the project checks.")
@@ -77,6 +75,8 @@ let tests =
                                 { workspace = WorkspaceAccess.Root workspace
                                   excluded = []
                                   notes = notes }
+                                (Some work)
+                                work
                                 session
 
                         let first = prefix ()
@@ -117,11 +117,56 @@ let tests =
 
                         File.WriteAllText(path, "Use the revised checks.")
                         Expect.notEqual (prefix ()) first "source changes take effect on the next request")
+                testCase "child directories cannot expand the default workspace instruction boundary"
+                <| fun () ->
+                    temporary (fun data work _ notes ->
+                        use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
+                        let parent = store.Session (admit store work).session |> ok |> Option.get
+                        let nested = Path.Combine(work, "nested")
+                        let outside = Path.Combine(data, "outside")
+                        Directory.CreateDirectory nested |> ignore
+                        Directory.CreateDirectory outside |> ignore
+                        File.WriteAllText(Path.Combine(work, "AGENTS.md"), "ROOT_MARKER")
+                        File.WriteAllText(Path.Combine(nested, "AGENTS.md"), "NESTED_MARKER")
+                        File.WriteAllText(Path.Combine(outside, "AGENTS.md"), "HOST_ONLY_MARKER")
+
+                        let prefix directory =
+                            let child =
+                                { parent with
+                                    binding =
+                                        { parent.binding with
+                                            workingDirectory = directory
+                                            tools = Set.empty } }
+
+                            AgentContext.prefix
+                                limits
+                                data
+                                { workspace = WorkspaceAccess.WorkingDirectory
+                                  excluded = []
+                                  notes = notes }
+                                None
+                                (store.RootWorkingDirectory parent.id |> ok)
+                                child
+                            |> Content.preview
+
+                        let inside = prefix nested
+                        Expect.stringContains inside "ROOT_MARKER" "the trusted root instructions are inherited"
+                        Expect.stringContains inside "NESTED_MARKER" "nested instructions remain available"
+                        let escaped = prefix outside
+
+                        Expect.isFalse
+                            (escaped.Contains "HOST_ONLY_MARKER")
+                            "a model-selected directory grants no host read"
+
+                        Expect.stringContains
+                            (prefix work)
+                            "ROOT_MARKER"
+                            "root Sessions retain default instruction loading")
                 testCase "existing invalid user instructions fail instead of being skipped"
                 <| fun () ->
                     temporary (fun data work workspace notes ->
                         use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
-                        let session = store.Session (admit store work notes).session |> ok |> Option.get
+                        let session = store.Session (admit store work).session |> ok |> Option.get
                         let path = Path.Combine(data, "AGENTS.md")
 
                         let prefix () =
@@ -131,6 +176,8 @@ let tests =
                                 { workspace = WorkspaceAccess.Root workspace
                                   excluded = []
                                   notes = notes }
+                                (Some work)
+                                work
                                 session
                             |> ignore
 
@@ -148,93 +195,14 @@ let tests =
                             File.WriteAllText(source, "Linked instructions.")
                             File.CreateSymbolicLink(path, source) |> ignore
                             Expect.throws prefix "linked user instructions are refused")
-                testCase "dynamic file tools keep local workspaces separate and share notes"
-                <| fun () ->
-                    temporary (fun data work _ notes ->
-                        let other =
-                            Path.Combine(Path.GetDirectoryName work |> Option.ofObj |> Option.get, "other")
-
-                        Directory.CreateDirectory other |> ignore
-                        let firstFile = Path.Combine(work, "first.txt")
-                        let secondFile = Path.Combine(other, "second.txt")
-                        let note = Path.Combine(LocalAuthority.root notes, "index.md")
-                        File.WriteAllText(firstFile, "first")
-                        File.WriteAllText(secondFile, "second")
-                        File.WriteAllText(note, "shared")
-
-                        use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
-                        let first = admit store work notes
-
-                        let second =
-                            store.AdmitMessage(
-                                limits,
-                                { requestId = "second"
-                                  selector = "other"
-                                  requestedWorkdir = Some other
-                                  binding =
-                                    { model = "test"
-                                      dialect = "test"
-                                      reasoningEffort = None
-                                      workingDirectory = other
-                                      tools = set [ "open" ]
-                                      readScope = [ other; LocalAuthority.root notes ]
-                                      writeScope = [ other; LocalAuthority.root notes ] }
-                                  content = body "Task" }
-                            )
-                            |> ok
-
-                        let binding = (store.Session second.session |> ok |> Option.get).binding
-
-                        let tools =
-                            FileTools.create
-                                limits
-                                store
-                                { workspace = WorkspaceAccess.SessionScopes
-                                  excluded = [ data ]
-                                  notes = notes }
-
-                        let openTool = tools |> List.find (fun tool -> tool.declaration.name = "open")
-
-                        let context =
-                            { session = second.session
-                              binding = binding
-                              callId = CallId.derive [ "dynamic-open" ] |> ok
-
-
-                              deadline = Instant Int64.MaxValue
-                              stream = ignore
-                              observeUsage = ignore }
-
-                        let openPath context path =
-                            let args = JsonSerializer.Serialize {| path = path |}
-
-                            openTool.execute
-                                context
-                                { name = "open"
-                                  arguments = ExactText.tryCreate 65536L args |> ok }
-                                CancellationToken.None
-                            |> fun task -> task.GetAwaiter().GetResult()
-
-                        match openPath context secondFile with
-                        | CallOutcome.Returned _ -> ()
-                        | outcome -> failtestf "own workspace read was refused: %A" outcome
-
-                        match openPath context firstFile with
-                        | CallOutcome.Refused _ -> ()
-                        | outcome -> failtestf "another workspace was readable: %A" outcome
-
-                        match openPath context note with
-                        | CallOutcome.Returned _ -> ()
-                        | outcome -> failtestf "shared notes read was refused: %A" outcome
-
-                        Expect.notEqual first.session second.session "the roots are independent")
-                testCase "prefix advertises ordinary note paths without reading or creating note files"
+                testCase "prefix advertises only sandbox notes without reading or creating note files"
                 <| fun () ->
                     temporary (fun data work workspace notes ->
                         use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
-                        let receipt = admit store work notes
+                        let receipt = admit store work
                         let session = store.Session receipt.session |> ok |> Option.get
-                        let root = LocalAuthority.root notes
+                        let root = Path.Combine(work, "notes")
+                        let sandboxNotes = AgentContext.activateNotes data (Some root)
                         let plan = Path.Combine(root, "plan-" + SessionId.toText session.id + ".md")
                         let index = Path.Combine(root, "index.md")
                         File.WriteAllText(index, "private note body")
@@ -245,10 +213,42 @@ let tests =
                                 data
                                 { workspace = WorkspaceAccess.Root workspace
                                   excluded = []
-                                  notes = notes }
+                                  notes = sandboxNotes }
+                                (Some work)
+                                work
                                 session
 
                         let first = prefix ()
+
+                        let unavailable =
+                            AgentContext.prefix
+                                limits
+                                data
+                                { workspace = WorkspaceAccess.Root workspace
+                                  excluded = []
+                                  notes = notes }
+                                (Some work)
+                                work
+                                session
+
+                        Expect.isFalse
+                            ((Content.preview unavailable).Contains "Notes directory:")
+                            "host notes are not advertised"
+
+                        let noShell =
+                            AgentContext.prefix
+                                limits
+                                data
+                                { workspace = WorkspaceAccess.Root workspace
+                                  excluded = []
+                                  notes = sandboxNotes }
+                                None
+                                work
+                                session
+
+                        Expect.isFalse
+                            ((Content.preview noShell).Contains "Notes directory:")
+                            "notes need an active sandbox"
 
                         Expect.stringContains
                             (Content.preview first)
@@ -262,74 +262,4 @@ let tests =
                         File.WriteAllText(index, String.replicate 300000 "x")
                         Expect.equal (prefix ()) first "note contents and size do not change request preparation"
                         Expect.isFalse (File.Exists plan) "the model owns plan creation"
-                        Expect.isEmpty (Directory.GetDirectories root) "preparation creates no session directories")
-                testCase "patches across workspace and notes validate every target before writing"
-                <| fun () ->
-                    temporary (fun data work workspace notes ->
-                        use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
-                        let receipt = admit store work notes
-                        let session = store.Session receipt.session |> ok |> Option.get
-                        let note = Path.Combine(LocalAuthority.root notes, "index.md")
-                        File.WriteAllText(note, "old note")
-
-                        let tools =
-                            FileTools.create
-                                limits
-                                store
-                                { workspace = WorkspaceAccess.Root workspace
-                                  excluded = []
-                                  notes = notes }
-
-                        let patch = tools |> List.find (fun tool -> tool.declaration.name = "apply_patch")
-
-                        let badDigest =
-                            Utf8.encode "different" |> ContentDigest.compute |> ContentDigest.toText
-
-                        let target = Path.Combine(work, "created.txt")
-
-                        let arguments =
-                            JsonSerializer.Serialize
-                                {| changes =
-                                    [ box
-                                          {| kind = "create"
-                                             path = target
-                                             content = "new" |}
-                                      box
-                                          {| kind = "update"
-                                             path = note
-                                             expected_digest = badDigest
-                                             old_text = "old"
-                                             new_text = "new" |} ] |}
-
-                        let context =
-                            { session = session.id
-                              binding = session.binding
-                              callId = CallId.derive [ "test" ] |> ok
-
-
-                              deadline = Instant Int64.MaxValue
-                              stream = ignore
-                              observeUsage = ignore }
-
-                        let invoke text =
-                            patch.execute
-                                context
-                                { name = "apply_patch"
-                                  arguments = ExactText.tryCreate 65536L text |> ok }
-                                CancellationToken.None
-                            |> fun task -> task.GetAwaiter().GetResult()
-
-                        match invoke arguments with
-                        | CallOutcome.Refused _ -> ()
-                        | outcome -> failtestf "Expected stale-version refusal, got %A" outcome
-
-                        Expect.isFalse (File.Exists target) "a later bad precondition prevents the earlier create"
-
-                        let digest = File.ReadAllBytes note |> ContentDigest.compute |> ContentDigest.toText
-
-                        match invoke (arguments.Replace(badDigest, digest)) with
-                        | CallOutcome.Returned _ -> ()
-                        | outcome -> failtestf "%A" outcome
-
-                        Expect.equal (File.ReadAllText target) "new" "workspace creation succeeds"
-                        Expect.equal (File.ReadAllText note) "new note" "notes update succeeds in the same patch") ] ]
+                        Expect.isEmpty (Directory.GetDirectories root) "preparation creates no session directories") ] ]

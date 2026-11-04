@@ -7,7 +7,7 @@ open Galatea.Runtime
 open Galatea.Protocol
 open ResultWorkflow
 
-module ClientPresentation =
+module ClientProjection =
     let notice (input: Input) =
         Notification.Control(
             SessionId.toText input.session,
@@ -40,10 +40,12 @@ module ClientPresentation =
                   byte_length = None
                   preview = None }
             | ContentPart.Reference value
-            | ContentPart.Media value as part ->
+            | ContentPart.Media value
+            | ContentPart.Image(value, _) as part ->
                 let kind =
                     match part with
-                    | ContentPart.Media _ -> ContentPartKind.Media
+                    | ContentPart.Media _
+                    | ContentPart.Image _ -> ContentPartKind.Media
                     | _ -> ContentPartKind.Reference
 
                 { kind = kind
@@ -162,7 +164,7 @@ module ClientPresentation =
         | ConversationPayload.CallObservation observation ->
             let kind, body, state =
                 match observation.outcome with
-                | Some(CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content body))) ->
+                | Some(CallOutcome.Returned(InvocationOutput.Tool body)) ->
                     ItemKind.Observation, body, ItemState.Returned
                 | Some(CallOutcome.Returned(InvocationOutput.Model response)) when
                     (observation.request
@@ -412,8 +414,7 @@ module ClientPresentation =
 
         let result, problem =
             match observation |> Option.bind _.outcome with
-            | Some(CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content body))) ->
-                body |> Option.map preview, None
+            | Some(CallOutcome.Returned(InvocationOutput.Tool body)) -> body |> Option.map preview, None
             | Some(CallOutcome.Refused detail)
             | Some(CallOutcome.Failed detail)
             | Some(CallOutcome.Indeterminate detail) -> None, Some(preview (detail.detail))
@@ -460,9 +461,7 @@ module ClientPresentation =
             { model = session.binding.model
               reasoning_effort = session.binding.reasoningEffort
               workdir = session.binding.workingDirectory
-              tools = Set.toList session.binding.tools
-              read_scope = session.binding.readScope
-              write_scope = session.binding.writeScope }
+              tools = Set.toList session.binding.tools }
           budget_owner = SessionId.toText status.budgetOwner
           budget_limit = status.budgetLimit
           balance =

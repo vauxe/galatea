@@ -58,7 +58,7 @@ let ``activation verifies one exact shell sandbox and its policy`` () =
                 agent
                 { cli = cli
                   name = "galatea-work"
-                  workspace = workspace }
+                  workspace = Path.Combine(workspace, ".") + string Path.DirectorySeparatorChar }
             |> requireOk "sandbox activation"
 
         Expect.sequenceEqual
@@ -187,6 +187,46 @@ let ``activation fails closed on overlap or a changed binding`` () =
     finally
         Directory.Delete(root, true)
 
+let ``activation rejects directory aliases before invoking the sandbox CLI`` () =
+    if OperatingSystem.IsWindows() then
+        skiptest "directory symlink fixtures require Unix"
+
+    let root, agent, workspace, cli = environment ()
+    let alias = Path.Combine(root, "alias")
+
+    try
+        for target in [ agent; root; workspace ] do
+            Directory.CreateSymbolicLink(alias, target) |> ignore
+
+            try
+                let directories =
+                    if target = root then
+                        [ agent, Path.Combine(alias, "agent")
+                          Path.Combine(alias, "agent"), workspace
+                          agent, Path.Combine(alias, "workspace") ]
+                    else
+                        [ agent, alias
+                          alias, workspace
+                          agent, Path.Combine(alias, "..", "workspace") ]
+
+                for data, mounted in directories do
+                    let result =
+                        DockerSandbox.activateWith
+                            (fun _ _ -> failtest "invalid paths must be rejected before running the CLI")
+                            data
+                            { cli = cli
+                              name = "galatea-work"
+                              workspace = mounted }
+
+                    Expect.equal
+                        (result |> Result.map ignore)
+                        (Error DockerSandboxFailure.InvalidWorkspace)
+                        "links in either directory or its ancestors cannot hide application data overlap"
+            finally
+                Directory.Delete alias
+    finally
+        Directory.Delete(root, true)
+
 let ``policy object order does not change sandbox identity`` () =
     let root, agent, workspace, cli = environment ()
 
@@ -269,13 +309,9 @@ let ``policy drift invalidates an activated sandbox`` () =
 
         DockerSandbox.validatePolicy binding |> requireOk "unchanged policy"
 
-        let authority =
-            LocalAuthority.tryCreate workspace []
-            |> requireOk "local authority"
-            |> ShellAuthority.tryCreateDocker binding
-            |> requireOk "shell authority"
+        let authority = ExecutionEnvironment.createDocker binding
 
-        ShellAuthority.plan workspace "printf ok" authority
+        ExecutionEnvironment.plan workspace "printf ok" authority
         |> requireOk "unchanged shell plan"
         |> ignore
 
@@ -287,7 +323,7 @@ let ``policy drift invalidates an activated sandbox`` () =
             "a later command cannot use a different policy under the activated policy"
 
         Expect.isError
-            (ShellAuthority.plan workspace "printf denied" authority)
+            (ExecutionEnvironment.plan workspace "printf denied" authority)
             "the shell rejects drift before creating a command plan"
     finally
         Directory.Delete(root, true)
@@ -360,12 +396,45 @@ let ``activation rejects malformed sandbox list output`` () =
     finally
         Directory.Delete(root, true)
 
+let ``sandbox working directories do not depend on host path checks`` () =
+    let root, _, workspace, _ = environment ()
+
+    try
+        let binding =
+            { model = "test"
+              dialect = "test"
+              reasoningEffort = None
+              workingDirectory = workspace
+              tools = set [ "shell" ] }
+
+        let sandboxOnly = Path.Combine(root, "sandbox-only")
+        Expect.isFalse (Directory.Exists sandboxOnly) "path is absent on the host"
+
+        Expect.equal
+            (ExecutionEnvironment.workingDirectory binding.workingDirectory (Some sandboxOnly))
+            (Ok sandboxOnly)
+            "the sandbox resolves existence and access"
+
+        Expect.equal
+            (ExecutionEnvironment.workingDirectory binding.workingDirectory (Some "child"))
+            (Ok(Path.Combine(workspace, "child")))
+            "relative cwd uses the Session working directory"
+
+        Expect.isError
+            (ExecutionEnvironment.workingDirectory binding.workingDirectory (Some "bad\000path"))
+            "invalid arguments are refused"
+    finally
+        Directory.Delete(root, true)
+
 let tests =
     testList
         "Galatea.App.DockerSandboxTests"
         [ testList
               "unit"
               [ testCase
+                    "sandbox working directories do not depend on host path checks"
+                    ``sandbox working directories do not depend on host path checks``
+                testCase
                     "activation verifies one exact shell sandbox and its policy"
                     ``activation verifies one exact shell sandbox and its policy``
                 // WSL_DISTRO_NAME is process-wide and is read by other sandbox and clipboard tests.
@@ -377,6 +446,9 @@ let tests =
                 testCase
                     "activation fails closed on overlap or a changed binding"
                     ``activation fails closed on overlap or a changed binding``
+                testCase
+                    "activation rejects directory aliases before invoking the sandbox CLI"
+                    ``activation rejects directory aliases before invoking the sandbox CLI``
                 testCase
                     "policy object order does not change sandbox identity"
                     ``policy object order does not change sandbox identity``

@@ -10,8 +10,8 @@ It does not restart the command.
 Production requires Linux or Android on x64 or arm64, Linux 5.4 or later, and `/usr/bin/setsid`.
 A pidfd is a kernel handle for a process.
 The kernel must allow pidfd operations and expose procfs for the helper's PID namespace.
-The verified Docker Sandbox binding must use the local file root as its workspace.
-Exact configuration, exclusions, and activation checks are defined in [Layout and configuration](layout-and-config.md#docker-sandbox-and-local-tools).
+The verified Docker Sandbox binding identifies its mounted workspace.
+Exact configuration and activation checks are defined in [Layout and configuration](layout-and-config.md#docker-sandbox-and-local-tools).
 
 For a selected working directory and command, the worker starts:
 
@@ -24,7 +24,10 @@ The worker passes the selected `cwd` explicitly to Docker Sandbox.
 That `cwd` determines where the command runs.
 The helper's own working directory does not select the command directory.
 Docker Sandbox owns the command's VM, filesystem, process, and network boundary.
-The selected `cwd` must remain inside the local root and outside every exclusion.
+The host resolves relative `cwd` values against the Session working directory without inspecting host filesystem paths.
+Docker Sandbox checks the directory and its accessibility.
+A directory can exist only inside the sandbox.
+Host file exclusions do not restrict commands.
 
 ## Tool operations
 

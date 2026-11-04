@@ -16,10 +16,6 @@ module internal AgentContext =
         use reader = new StreamReader(stream)
         reader.ReadToEnd()
 
-    let private readable (session: Session) path =
-        session.binding.readScope
-        |> List.exists (fun root -> LocalFilePath.within root path)
-
     let private planPath notes session =
         Path.Combine(notes, "plan-" + SessionId.toText session + ".md")
 
@@ -32,32 +28,37 @@ module internal AgentContext =
         let defaultRoot = Path.Combine(directory, "notes")
 
         if
-            LocalFilePath.within path directory
-            || (LocalFilePath.within directory path
-                && not (LocalFilePath.within defaultRoot path))
+            HostFilePath.within path directory
+            || (HostFilePath.within directory path && not (HostFilePath.within defaultRoot path))
         then
             invalidOp "The notes directory must not expose other application data."
 
         Directory.CreateDirectory path |> ignore
 
-        LocalAuthority.tryCreate path []
+        HostFileAuthority.tryCreate path []
         |> Result.mapError _.Message
         |> Result.defaultWith invalidOp
 
-    let prefix limits directory (access: FileAuthority) (session: Session) =
-        let notes = LocalAuthority.root access.notes
+    let prefix limits directory (access: HostFileAccess) sandboxWorkspace workspaceDirectory (session: Session) =
+        let notes = HostFileAuthority.root access.notes
         let fragments = ResizeArray<string>()
         fragments.Add operatingInstruction
         fragments.Add("Working directory: " + session.binding.workingDirectory)
 
-        fragments.Add(
-            "Notes directory: "
-            + notes
-            + "\nOptional plan: "
-            + planPath notes session.id
-            + "\nShared notes index: "
-            + Path.Combine(notes, "index.md")
-        )
+        let notesAccessible =
+            session.binding.tools.Contains "shell"
+            && (sandboxWorkspace
+                |> Option.exists (fun workspace -> HostFilePath.within workspace notes))
+
+        if notesAccessible then
+            fragments.Add(
+                "Notes directory: "
+                + notes
+                + "\nOptional plan: "
+                + planPath notes session.id
+                + "\nShared notes index: "
+                + Path.Combine(notes, "index.md")
+            )
 
         let includeFile label path =
             let bytes = BoundedIO.readDirectFile (int limits.maxInlineUtf8Bytes) label path
@@ -86,17 +87,18 @@ module internal AgentContext =
 
             includeFile "User instructions" userInstructions
 
-        FileTools.authorityFor access false session.binding session.binding.workingDirectory
+        HostFileAccess.authorityFor access workspaceDirectory
+        |> Result.defaultWith invalidOp
         |> Option.iter (fun authority ->
-            let root = LocalAuthority.root authority
+            let root = HostFileAuthority.root authority
             let working = session.binding.workingDirectory
 
-            if LocalFilePath.within root working then
+            if HostFilePath.within root working then
                 let rec ancestors path remaining =
                     if remaining = 0 then
                         invalidOp "Workspace instruction path is too deep."
 
-                    if LocalFilePath.samePath path root then
+                    if HostFilePath.samePath path root then
                         [ root ]
                     else
                         let parent =
@@ -109,9 +111,9 @@ module internal AgentContext =
                 for folder in ancestors working 128 do
                     let path = Path.Combine(folder, "AGENTS.md")
 
-                    if File.Exists path && readable session path then
+                    if File.Exists path then
                         let path =
-                            LocalFilePath.resolve FileTools.limits authority root path
+                            HostFilePath.resolve HostFileLimits.defaults authority root path
                             |> Result.mapError _.Message
                             |> Result.defaultWith invalidOp
 

@@ -434,18 +434,14 @@ type BindingRequest =
     { model: string option
       reasoning_effort: string option option
       workdir: string option
-      tools: string list option
-      read_scope: string list option
-      write_scope: string list option }
+      tools: string list option }
 
 module BindingRequest =
     let empty =
         { model = None
           reasoning_effort = None
           workdir = None
-          tools = None
-          read_scope = None
-          write_scope = None }
+          tools = None }
 
 [<RequireQualifiedAccess>]
 type ControlRequest =
@@ -478,14 +474,7 @@ module ControlRequest =
                 match operation with
                 | "budget" -> [ "session"; "tokens" ]
                 | "withdraw_input" -> [ "session"; "input_id" ]
-                | "bind" ->
-                    [ "session"
-                      "model"
-                      "reasoning_effort"
-                      "workdir"
-                      "tools"
-                      "read_scope"
-                      "write_scope" ]
+                | "bind" -> [ "session"; "model"; "reasoning_effort"; "workdir"; "tools" ]
                 | _ -> [ "session" ]
 
             fields ([ "kind"; "id"; "control" ] @ allowed) root
@@ -529,9 +518,7 @@ module ControlRequest =
                         | false, _ -> None
                         | _ -> Some(optional root "reasoning_effort")
                       workdir = optional root "workdir"
-                      tools = strings "tools"
-                      read_scope = strings "read_scope"
-                      write_scope = strings "write_scope" }
+                      tools = strings "tools" }
                 )
             | _ -> invalidOp "Unknown control operation."
 
@@ -576,11 +563,5 @@ module ControlRequest =
 
             change.tools
             |> Option.iter (fun value -> root.Add("tools", JsonSerializer.SerializeToNode value))
-
-            change.read_scope
-            |> Option.iter (fun value -> root.Add("read_scope", JsonSerializer.SerializeToNode value))
-
-            change.write_scope
-            |> Option.iter (fun value -> root.Add("write_scope", JsonSerializer.SerializeToNode value))
 
         root

@@ -87,7 +87,12 @@ module internal ChatCodec =
 
                 if ProviderMedia.hasMedia body then
                     let imageBlocks =
-                        ProviderMedia.blocks "chat" resolve (Some("Images from tool call " + id + ":")) body
+                        ProviderMedia.blocks
+                            configuration
+                            request.imageDetailPolicy
+                            resolve
+                            (Some("Images from tool call " + id + ":"))
+                            body
                         |> List.map (fun value -> value :> JsonNode)
                         |> array
 
@@ -98,7 +103,8 @@ module internal ChatCodec =
                 messages.Add(
                     node
                         [ "role", text "user"
-                          "content", ProviderMedia.value "chat" resolve (Some source) body ]
+                          "content",
+                          ProviderMedia.value configuration request.imageDetailPolicy resolve (Some source) body ]
                 ))
 
         flushImages ()

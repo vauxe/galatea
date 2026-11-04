@@ -128,9 +128,28 @@ module ExactContentRef =
         $"[content sha256:%s{digest}; %d{reference.byteLengthValue} bytes; %s{reference.mediaTypeText}]\nPreview may be incomplete.\n%s{preview}"
 
 [<RequireQualifiedAccess>]
+type ImageDetail =
+    | High
+    | Original
+
+[<RequireQualifiedAccess>]
+type ImageDetailPolicy =
+    | HighOnly
+    | PerImage
+    | Original
+
+module ImageDetailPolicy =
+    let resolve policy requested =
+        match policy with
+        | ImageDetailPolicy.HighOnly -> ImageDetail.High
+        | ImageDetailPolicy.PerImage -> requested
+        | ImageDetailPolicy.Original -> ImageDetail.Original
+
+[<RequireQualifiedAccess>]
 type ContentPart =
     | Text of ExactText
     | Media of ExactContentRef
+    | Image of ExactContentRef * ImageDetail
     | Reference of ExactContentRef
 
 type ContentLimits =
@@ -151,6 +170,7 @@ module ContentPart =
         | ContentPart.Text text ->
             addWithin ContentLimit.InlineUtf8Bytes limits.maxInlineUtf8Bytes inlineBytes (ExactText.utf8ByteLength text)
             |> Result.map (fun nextInline -> nextInline, referencedBytes, previewBytes)
+        | ContentPart.Image(reference, _)
         | ContentPart.Media reference
         | ContentPart.Reference reference ->
             match
@@ -213,6 +233,7 @@ module AgentContent =
     let references (AgentContent value) =
         value
         |> List.choose (function
+            | ContentPart.Image(reference, _)
             | ContentPart.Media reference
             | ContentPart.Reference reference -> Some reference
             | ContentPart.Text _ -> None)

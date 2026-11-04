@@ -10,7 +10,7 @@ module internal DelegateTool =
     let private operations: ToolContracts.Operation list =
         [ { name = "start"
             required = [ "objective" ]
-            optional = [ "inputs"; "tools"; "workdir"; "read_scope"; "write_scope"; "goal"; "preset" ] }
+            optional = [ "inputs"; "tools"; "workdir"; "goal"; "preset" ] }
           { name = "send"
             required = [ "target"; "message" ]
             optional = [] }
@@ -125,9 +125,7 @@ module internal DelegateTool =
                               binding =
                                 { BindingChange.empty with
                                     workingDirectory = optional "workdir"
-                                    tools = strings "tools" |> Option.map Set.ofList
-                                    readScope = strings "read_scope"
-                                    writeScope = strings "write_scope" }
+                                    tools = strings "tools" |> Option.map Set.ofList }
                               preset = optional "preset"
                               goal =
                                 JsonValue.field root "goal"
@@ -167,18 +165,16 @@ module internal DelegateTool =
                 "delegate"
                 ("Start or reuse a child Session, send a sourced message, inspect state, wait, or cancel current work. Targets are Session IDs. send does not start idle recipients; followup authorizes a new task. Children share workspace files and the root budget. Assign separate write ownership. Presets: "
                  + (presets |> Map.toList |> List.map fst |> String.concat ", "))
-                """{"type":"object","properties":{"operation":{"type":"string","enum":["start","send","followup","status","wait","cancel"]},"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"read_scope":{"type":"array","items":{"type":"string"}},"write_scope":{"type":"array","items":{"type":"string"}},"preset":{"type":"string"},"goal":{"type":"boolean"},"message":{"type":"string"},"target":{"type":"string","description":"Direct child Session ID; send also accepts the parent Session ID."},"timeout_ms":{"type":"integer","minimum":1,"maximum":60000},"goal_change":{"type":"object","properties":{"action":{"type":"string","enum":["set","clear","reactivate"]},"expected_revision":{"type":"integer","minimum":0},"objective":{"type":"string"}},"required":["action","expected_revision"],"additionalProperties":false}},"required":["operation"],"additionalProperties":false}"""
+                """{"type":"object","properties":{"operation":{"type":"string","enum":["start","send","followup","status","wait","cancel"]},"objective":{"type":"string"},"inputs":{"oneOf":[{"type":"string"},{"type":"object","properties":{"text":{"type":"string"},"references":{"type":"array","items":{"type":"string","description":"SHA-256 content digest"}}},"additionalProperties":false}]},"tools":{"type":"array","items":{"type":"string"}},"workdir":{"type":"string"},"preset":{"type":"string"},"goal":{"type":"boolean"},"message":{"type":"string"},"target":{"type":"string","description":"Direct child Session ID; send also accepts the parent Session ID."},"timeout_ms":{"type":"integer","minimum":1,"maximum":60000},"goal_change":{"type":"object","properties":{"action":{"type":"string","enum":["set","clear","reactivate"]},"expected_revision":{"type":"integer","minimum":0},"objective":{"type":"string"}},"required":["action","expected_revision"],"additionalProperties":false}},"required":["operation"],"additionalProperties":false}"""
                 operations
 
 
-        let inputs session input =
+        let inputs input =
             result {
                 let! references =
                     input.references
                     |> traverse (fun digest ->
                         result {
-                            let! allowed = store.CanReadContent(session, digest)
-                            do! check allowed "The parent cannot read this content reference."
                             let! reference = store.ContentReference digest
 
                             return!
@@ -217,11 +213,9 @@ module internal DelegateTool =
                                 |> Option.bind _.reasoningEffort
                                 |> Option.orElse parent.binding.reasoningEffort
                             workingDirectory = defaults _.workingDirectory parent.binding.workingDirectory
-                            tools = defaults _.tools (Set.toList parent.binding.tools) |> Set.ofList
-                            readScope = defaults _.readScope parent.binding.readScope
-                            writeScope = defaults _.writeScope parent.binding.writeScope }
+                            tools = defaults _.tools (Set.toList parent.binding.tools) |> Set.ofList }
 
-                    let! content = inputs parent.id request.inputs
+                    let! content = inputs request.inputs
 
                     return!
                         store.StartChild(
@@ -287,7 +281,6 @@ module internal DelegateTool =
             }
 
         { declaration = declaration
-          isAvailable = fun _ -> true
           resources =
             fun _ call ->
                 decode limits call.arguments
@@ -308,6 +301,6 @@ module internal DelegateTool =
 
                     return
                         match result with
-                        | Ok result -> CallOutcome.Returned(ToolOutput.Content(Some(Content.resultText result)))
+                        | Ok result -> CallOutcome.Returned(Some(Content.resultText result))
                         | Error reason -> CallOutcome.Refused(ToolContracts.refusal limits "delegate" "refused" reason)
                 } }

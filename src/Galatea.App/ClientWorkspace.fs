@@ -15,7 +15,7 @@ open Galatea.Runtime
 open ResultWorkflow
 
 /// Operator workspace operations. The host supplies the authority and the
-/// effective Session (or unsent draft) scopes; request text never grants scope.
+/// configured host boundary; Session tool selections do not constrain user operations.
 module internal ClientWorkspace =
     type private GitChange =
         { path: string
@@ -25,19 +25,9 @@ module internal ClientWorkspace =
           conflicted: bool
           renamed_from: string option }
 
-    let private resolve authority workdir scopes path =
-        result {
-            let! full =
-                LocalFilePath.resolve FileTools.limits authority workdir path
-                |> Result.mapError _.Message
-
-            do!
-                check
-                    (scopes |> List.exists (fun scope -> LocalFilePath.within scope full))
-                    "Path is outside the current workspace scope."
-
-            return full
-        }
+    let private resolve authority workdir path =
+        HostFilePath.resolve HostFileLimits.defaults authority workdir path
+        |> Result.mapError _.Message
 
     let private runGit (cancellation: CancellationToken) environment accepted workdir arguments input =
         result {
@@ -289,7 +279,7 @@ module internal ClientWorkspace =
 
             do!
                 check
-                    (LocalFilePath.within (LocalAuthority.root authority) full)
+                    (HostFilePath.within (HostFileAuthority.root authority) full)
                     "The Git repository is outside workspace authority."
 
             return full
@@ -301,7 +291,7 @@ module internal ClientWorkspace =
         | Error detail when detail.Contains("not a git repository", StringComparison.Ordinal) -> Ok None
         | Error detail -> Error detail
 
-    let private statusEntries cancellation authority root directory readScope =
+    let private statusEntries cancellation authority root directory =
         result {
             let relative = Path.GetRelativePath(root, directory)
 
@@ -341,9 +331,8 @@ module internal ClientWorkspace =
                 let full = Path.GetFullPath(named, root)
 
                 let visible candidate =
-                    LocalFilePath.within (LocalAuthority.root authority) candidate
-                    && not (LocalFilePath.excluded authority candidate)
-                    && (readScope |> List.exists (fun scope -> LocalFilePath.within scope candidate))
+                    HostFilePath.within (HostFileAuthority.root authority) candidate
+                    && not (HostFilePath.excluded authority candidate)
 
                 if visible full then
                     entries.Add
@@ -494,7 +483,7 @@ module internal ClientWorkspace =
         with :? DecoderFallbackException ->
             None, false
 
-    let private captured limits (store: Store) authority workdir reads issueCapture request =
+    let private captured limits (store: Store) authority workdir issueCapture request =
         use captureScope = store.BeginContentCapture()
 
         let retain media bytes origin =
@@ -529,7 +518,7 @@ module internal ClientWorkspace =
 
                 return! retain "text/plain; charset=utf-8" bytes (CaptureOrigin.Text source)
             | WorkspaceAction.CaptureFile(path, offset, maximum, expected) ->
-                let! path = resolve authority workdir reads path
+                let! path = resolve authority workdir path
 
                 let maximum =
                     maximum |> Option.defaultValue (int (min limits.maxReferencedBytes 262_144L))
@@ -540,8 +529,8 @@ module internal ClientWorkspace =
                         "Capture exceeds the content byte limit."
 
                 let! opened =
-                    LocalFileOpen.openPath
-                        FileTools.limits
+                    HostFileRead.readPath
+                        HostFileLimits.defaults
                         authority
                         workdir
                         { path = path
@@ -551,11 +540,12 @@ module internal ClientWorkspace =
 
                 do!
                     check
-                        (LocalOpen.byteLength opened = int64 maximum || LocalOpen.complete opened)
+                        (HostFileReadResult.byteLength opened = int64 maximum
+                         || HostFileReadResult.complete opened)
                         "Capture range is incomplete."
 
-                let bytes = LocalOpen.bytes opened
-                let version = ContentDigest.toText (LocalOpen.digest opened)
+                let bytes = HostFileReadResult.bytes opened
+                let version = ContentDigest.toText (HostFileReadResult.digest opened)
 
                 do!
                     check
@@ -564,9 +554,13 @@ module internal ClientWorkspace =
 
                 return!
                     retain
-                        (LocalOpen.mediaType opened)
+                        (HostFileReadResult.mediaType opened)
                         bytes
-                        (CaptureOrigin.File(path, LocalOpen.rangeStart opened, LocalOpen.rangeEnd opened))
+                        (CaptureOrigin.File(
+                            path,
+                            HostFileReadResult.rangeStart opened,
+                            HostFileReadResult.rangeEnd opened
+                        ))
 
             | _ -> return invalidOp "Expected a capture operation."
         }
@@ -645,8 +639,6 @@ module internal ClientWorkspace =
         (store: Store)
         authority
         workdir
-        readScope
-        writeScope
         issueCapture
         (request: WorkspaceAction)
         (cancellation: CancellationToken)
@@ -657,7 +649,7 @@ module internal ClientWorkspace =
                 | WorkspaceAction.List(path, cursor, pageSize, showIgnored) ->
                     do! check (pageSize >= 1 && pageSize <= 128) "Directory page size must be 1 to 128."
 
-                    let! directory = resolve authority workdir readScope path
+                    let! directory = resolve authority workdir path
 
                     do! check (Directory.Exists directory) "Directory does not exist."
 
@@ -670,16 +662,14 @@ module internal ClientWorkspace =
 
                     let scoped =
                         discovered
-                        |> Array.filter (fun entry ->
-                            not (LocalFilePath.excluded authority entry)
-                            && (readScope |> List.exists (fun scope -> LocalFilePath.within scope entry)))
+                        |> Array.filter (fun entry -> not (HostFilePath.excluded authority entry))
                         |> Array.sortWith (fun left right -> StringComparer.Ordinal.Compare(left, right))
 
                     let! repository = tryGitRoot cancellation authority directory
 
                     let! changed =
                         repository
-                        |> traverseOption (fun root -> statusEntries cancellation authority root directory readScope)
+                        |> traverseOption (fun root -> statusEntries cancellation authority root directory)
                         |> Result.map (Option.defaultValue [||])
 
                     let! ignored =
@@ -741,8 +731,8 @@ module internal ClientWorkspace =
                             let related =
                                 changed
                                 |> Array.filter (fun change ->
-                                    LocalFilePath.samePath entry change.path
-                                    || (isDirectory && LocalFilePath.within entry change.path))
+                                    HostFilePath.samePath entry change.path
+                                    || (isDirectory && HostFilePath.within entry change.path))
 
                             let status =
                                 if related.Length = 0 then
@@ -772,16 +762,16 @@ module internal ClientWorkspace =
                               cursor = cursor
                               repository = repository }
                 | WorkspaceAction.Search(path, query, mode, continuation, pageSize) ->
-                    let! directory = resolve authority workdir readScope path
+                    let! directory = resolve authority workdir path
 
                     let mode =
                         match mode with
-                        | WorkspaceSearchMode.Text -> LocalSearchMode.Text
-                        | WorkspaceSearchMode.Paths -> LocalSearchMode.Paths
+                        | WorkspaceSearchMode.Text -> HostFileSearchMode.Text
+                        | WorkspaceSearchMode.Paths -> HostFileSearchMode.Paths
 
                     let! page =
-                        LocalFileSearch.search
-                            FileTools.limits
+                        HostFileSearch.search
+                            HostFileLimits.defaults
                             authority
                             workdir
                             { path = directory
@@ -793,29 +783,29 @@ module internal ClientWorkspace =
                         |> Result.mapError _.Message
 
                     let hits =
-                        LocalSearchPage.hits page
+                        HostFileSearchPage.hits page
                         |> List.map (fun hit ->
-                            { path = LocalSearchHit.path hit
+                            { path = HostFileSearchHit.path hit
                               kind =
-                                match LocalSearchHit.kind hit with
-                                | LocalSearchHitKind.File -> SearchHitKind.File
-                                | LocalSearchHitKind.Directory -> SearchHitKind.Directory
-                                | LocalSearchHitKind.Text -> SearchHitKind.Text
-                              line = LocalSearchHit.line hit |> Option.map int64
-                              column = LocalSearchHit.byteColumn hit
-                              preview = LocalSearchHit.preview hit
-                              preview_truncated = LocalSearchHit.previewTruncated hit })
+                                match HostFileSearchHit.kind hit with
+                                | HostFileSearchHitKind.File -> SearchHitKind.File
+                                | HostFileSearchHitKind.Directory -> SearchHitKind.Directory
+                                | HostFileSearchHitKind.Text -> SearchHitKind.Text
+                              line = HostFileSearchHit.line hit |> Option.map int64
+                              column = HostFileSearchHit.byteColumn hit
+                              preview = HostFileSearchHit.preview hit
+                              preview_truncated = HostFileSearchHit.previewTruncated hit })
 
                     return
                         WorkspaceReply.Search
                             { hits = hits
-                              continuation = LocalSearchPage.continuation page
-                              skipped_excluded = int64 (LocalSearchPage.skippedExcluded page)
-                              skipped_links = int64 (LocalSearchPage.skippedLinks page)
-                              skipped_binary = int64 (LocalSearchPage.skippedBinary page)
-                              skipped_oversized = int64 (LocalSearchPage.skippedOversized page) }
+                              continuation = HostFileSearchPage.continuation page
+                              skipped_excluded = int64 (HostFileSearchPage.skippedExcluded page)
+                              skipped_links = int64 (HostFileSearchPage.skippedLinks page)
+                              skipped_binary = int64 (HostFileSearchPage.skippedBinary page)
+                              skipped_oversized = int64 (HostFileSearchPage.skippedOversized page) }
                 | WorkspaceAction.Preview(path, position, maximum) ->
-                    let! full = resolve authority workdir readScope path
+                    let! full = resolve authority workdir path
 
                     let requestedLine =
                         match position with
@@ -830,8 +820,8 @@ module internal ClientWorkspace =
                         | PreviewPosition.Offset offset -> Ok(offset, None)
 
                     let! opened =
-                        LocalFileOpen.previewPath
-                            FileTools.limits
+                        HostFileRead.previewPath
+                            HostFileLimits.defaults
                             authority
                             workdir
                             { path = full
@@ -841,31 +831,31 @@ module internal ClientWorkspace =
 
                     do!
                         check
-                            ((scannedLength |> Option.forall ((=) (LocalOpen.fileByteLength opened)))
+                            ((scannedLength |> Option.forall ((=) (HostFileReadResult.fileByteLength opened)))
                              && (before |> Option.forall ((=) (File.GetLastWriteTimeUtc full))))
                             "File changed while locating the requested line; refresh preview."
 
                     return
                         WorkspaceReply.Preview
                             { path = full
-                              version = ContentDigest.toText (LocalOpen.digest opened)
-                              totalBytes = LocalOpen.fileByteLength opened
-                              rangeStart = LocalOpen.rangeStart opened
-                              rangeEnd = LocalOpen.rangeEnd opened
+                              version = ContentDigest.toText (HostFileReadResult.digest opened)
+                              totalBytes = HostFileReadResult.fileByteLength opened
+                              rangeStart = HostFileReadResult.rangeStart opened
+                              rangeEnd = HostFileReadResult.rangeEnd opened
                               lineStart = requestedLine |> Option.map int64
-                              text = LocalOpen.text opened
-                              mediaType = Some(LocalOpen.mediaType opened)
+                              text = HostFileReadResult.text opened
+                              mediaType = Some(HostFileReadResult.mediaType opened)
                               comparison = None }
                 | WorkspaceAction.GitStatus(path, cursor, pageSize) ->
                     do! check (pageSize >= 1 && pageSize <= 128) "Git status page size must be 1 to 128."
 
-                    let! directory = resolve authority workdir readScope path
+                    let! directory = resolve authority workdir path
 
                     do! check (Directory.Exists directory) "Directory does not exist."
 
                     let! root = gitRoot cancellation authority directory
 
-                    let! changes = statusEntries cancellation authority root directory readScope
+                    let! changes = statusEntries cancellation authority root directory
 
                     let entries: GitStatusEntry array =
                         changes
@@ -928,7 +918,7 @@ module internal ClientWorkspace =
                             (offset <= 0L || (expected |> Option.exists (String.IsNullOrEmpty >> not)))
                             "Diff continuation requires expected_version."
 
-                    let! full = resolve authority workdir readScope path
+                    let! full = resolve authority workdir path
 
                     do! check (not (Directory.Exists full)) "Select a file to read its diff."
 
@@ -995,13 +985,13 @@ module internal ClientWorkspace =
                               lineStart = None }
                         )
                 | WorkspaceAction.Mkdir path ->
-                    let! full = resolve authority workdir writeScope path
+                    let! full = resolve authority workdir path
 
                     let mutable parent = Path.GetDirectoryName full |> Option.ofObj
 
                     while parent |> Option.exists (Directory.Exists >> not) do
                         let missing = parent.Value
-                        do! resolve authority workdir writeScope missing |> Result.map ignore
+                        do! resolve authority workdir missing |> Result.map ignore
                         parent <- Path.GetDirectoryName missing |> Option.ofObj
 
                     do! check (not (File.Exists full)) "A file already exists at that path."
@@ -1010,8 +1000,7 @@ module internal ClientWorkspace =
                     Directory.CreateDirectory full |> ignore
                     return WorkspaceReply.Mkdir(full, not existed)
                 | WorkspaceAction.CaptureFile _
-                | WorkspaceAction.CaptureText _ ->
-                    return! captured limits store authority workdir readScope issueCapture request
+                | WorkspaceAction.CaptureText _ -> return! captured limits store authority workdir issueCapture request
 
             }
         with

@@ -52,7 +52,7 @@ module Skills =
         Error(SkillsFailure.InvalidSkill(sprintf "%s: %s" source reason))
 
     let private containsLink path =
-        Path.GetFullPath path |> LocalAuthority.containsLink
+        Path.GetFullPath path |> HostFileAuthority.containsLink
 
     let private validName (value: string) =
         value.Length > 0
@@ -382,7 +382,7 @@ module Skills =
                     let root = Path.GetFullPath skill.directory
                     let path = Path.Combine(Array.append [| root |] segments) |> Path.GetFullPath
 
-                    if not (LocalFilePath.within root path) then
+                    if not (HostFilePath.within root path) then
                         Error "skill resource path must stay within the skill directory"
                     elif containsLink path then
                         Error "skill resource path must not contain links"
@@ -517,7 +517,6 @@ module Skills =
 
                         Some
                             { declaration = declaration
-                              isAvailable = fun _ -> true
                               resources =
                                 (fun _ call ->
                                     ToolContracts.parseOperation "skill" operations call.arguments
@@ -530,7 +529,7 @@ module Skills =
                                         cancellation.ThrowIfCancellationRequested()
 
                                         match invoke maximumBytes limits store skills call.arguments with
-                                        | Ok content -> return CallOutcome.Returned(ToolOutput.Content(Some content))
+                                        | Ok content -> return CallOutcome.Returned(Some content)
                                         | Error reason ->
                                             return
                                                 CallOutcome.Refused(

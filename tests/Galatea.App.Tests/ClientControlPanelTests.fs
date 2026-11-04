@@ -31,9 +31,7 @@ let private session id parent =
         { model = "fixture"
           reasoning_effort = None
           workdir = "/report"
-          tools = [ "file.read" ]
-          read_scope = [ "/report" ]
-          write_scope = [] }
+          tools = [ "file.read" ] }
       question = None
       budget_owner = "root"
       budget_limit = Some 1000L
@@ -751,11 +749,11 @@ let tests =
                         act (
                             ClientAction.UpdatePanel(
                                 "draft",
-                                TerminalPanelAction.SelectSessionField(SettingField.ReadScope, "/report\n/shared")
+                                TerminalPanelAction.SelectSessionField(SettingField.Tools, "shell\nopen")
                             )
                         )
 
-                        shown presentation token "read_scope:"
+                        shown presentation token "tools:"
                         click presentation token "settings:button:Apply"
 
                         let submitted =
@@ -788,8 +786,8 @@ let tests =
                         Expect.equal (ClientJson.text "session" binding) "root" "Apply targets the selected Session"
 
                         Expect.equal
-                            (ClientJson.array "read_scope" binding |> List.map _.GetString())
-                            [ "/report"; "/shared" ]
+                            (ClientJson.array "tools" binding |> List.map _.GetString())
+                            [ "shell"; "open" ]
                             "Apply submits the access scope")
 
                 panelCase "Archived Session panels show unavailable details and request exact metadata"

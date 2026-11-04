@@ -3059,12 +3059,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                         | SettingField.Tools ->
                                             { BindingRequest.empty with
                                                 tools = values }
-                                        | SettingField.ReadScope ->
-                                            { BindingRequest.empty with
-                                                read_scope = values }
-                                        | SettingField.WriteScope ->
-                                            { BindingRequest.empty with
-                                                write_scope = values }
                                         | _ -> invalidOp "Unknown binding field."
 
                                     control (fun session -> ControlRequest.Bind(session, change))
@@ -3115,14 +3109,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
                       SettingField.Tools,
                       current
                       |> Option.map (fun s -> String.concat "\n" s.binding.tools)
-                      |> Option.defaultValue ""
-                      SettingField.ReadScope,
-                      current
-                      |> Option.map (fun s -> String.concat "\n" s.binding.read_scope)
-                      |> Option.defaultValue ""
-                      SettingField.WriteScope,
-                      current
-                      |> Option.map (fun s -> String.concat "\n" s.binding.write_scope)
                       |> Option.defaultValue "" ]
 
             rows.Add(
@@ -3434,16 +3420,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
                              "\n"
                              [ "Session: " + snapshot.Value.session
                                "Working directory: " + current.workdir
-                               "Read scope: "
-                               + (if current.read_scope.IsEmpty then
-                                      "None"
-                                  else
-                                      String.concat ", " current.read_scope)
-                               "Write scope: "
-                               + (if current.write_scope.IsEmpty then
-                                      "None"
-                                  else
-                                      String.concat ", " current.write_scope)
                                "Selected tools: "
                                + (if current.tools.IsEmpty then
                                       "None"

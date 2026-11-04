@@ -116,7 +116,7 @@ let private connect path =
     let directory = Path.GetDirectoryName(path: string) |> Option.ofObj |> Option.get
 
     let connection =
-        Connection.Attach(directory, CancellationToken.None).GetAwaiter().GetResult()
+        HttpClientConnection.Attach(directory, CancellationToken.None).GetAwaiter().GetResult()
 
     new ClientStream(connection)
 
@@ -195,7 +195,42 @@ let tests =
         "client transports"
         [ testList
               "unit"
-              [ testCase "legacy history identities normalize only at the wire boundary"
+              [ testCase "protocol validates identity and fields"
+                <| fun () ->
+                    Expect.isError
+                        (Protocol.decode 1024 "{\"kind\":\"message\",\"id\":\"a\",\"id\":\"b\"}")
+                        "duplicate properties are rejected"
+
+                    let missing = Protocol.decode 1024 "{\"kind\":\"message\",\"id\":\"a\"}"
+
+                    match missing with
+                    | Error problem -> Expect.equal problem.id (Some "a") "valid request id correlates the error"
+                    | _ -> failtest "Missing fields were accepted"
+
+                    Expect.isError
+                        (Protocol.decode 1024 "{\"kind\":\"sessions\",\"id\":\"a\",\"extra\":0}")
+                        "unknown fields are rejected"
+                testCase "bad frames drain to the next line without corrupting it"
+                <| fun () ->
+                    use input =
+                        new MemoryStream(
+                            [| yield! Encoding.UTF8.GetBytes "123456\nok\n"
+                               yield 255uy
+                               yield 10uy
+                               yield! Encoding.UTF8.GetBytes "last" |]
+                        )
+
+                    let reader = LineReader(input, 4)
+
+                    let read () =
+                        reader.Read(CancellationToken.None).GetAwaiter().GetResult()
+
+                    Expect.isError (read () |> Option.get) "oversized frame is rejected"
+                    Expect.equal (read ()) (Some(Ok "ok")) "next frame remains intact"
+                    Expect.isError (read () |> Option.get) "invalid UTF-8 is rejected"
+                    Expect.equal (read ()) (Some(Ok "last")) "EOF completes a final frame"
+                    Expect.isNone (read ()) "EOF is stable"
+                testCase "legacy history identities normalize only at the wire boundary"
                 <| fun () ->
                     let packet view record =
                         JsonSerializer.Serialize
@@ -548,9 +583,7 @@ let tests =
                                   { model = Some "model"
                                     reasoning_effort = effort
                                     workdir = None
-                                    tools = Some []
-                                    read_scope = None
-                                    write_scope = None }
+                                    tools = Some [] }
                               ) ]
 
                     for control in controls do
@@ -628,9 +661,7 @@ let tests =
                               dialect = "test"
                               reasoningEffort = None
                               workingDirectory = root
-                              tools = Set.empty
-                              readScope = [ root ]
-                              writeScope = [] }
+                              tools = Set.empty }
 
                         let admit id =
                             store.AdmitMessage(
@@ -655,6 +686,7 @@ let tests =
                             store.BeginModelStep(
                                 { session = first.session
                                   purpose = ModelPurpose.Respond
+                                  imageDetailPolicy = ImageDetailPolicy.PerImage
                                   binding = binding
                                   prefix = body "instructions"
                                   prefixDigest = "prefix"
@@ -673,7 +705,7 @@ let tests =
                         let item =
                             page.entries
                             |> List.find (fun record -> record.kind = "call" && record.id = CallId.toText model.id)
-                            |> ClientPresentation.conversation first.session
+                            |> ClientProjection.conversation first.session
 
                         let included =
                             item.metadata.Value.GetProperty("included_inputs").EnumerateArray()
@@ -702,7 +734,7 @@ let tests =
                           operation = SessionControl.Pause }
 
                     let item =
-                        ClientPresentation.conversation
+                        ClientProjection.conversation
                             session
                             { kind = "control"
                               id = EntryId.toText identity
@@ -731,7 +763,7 @@ let tests =
                           content =
                             Content.resultText "Input large was refused because it cannot fit the context window." }
 
-                    let notification = ClientPresentation.notice notice
+                    let notification = ClientProjection.notice notice
 
                     let wire =
                         Protocol.encode notification
@@ -791,7 +823,7 @@ let tests =
                         "unrelated errors do not replace the notice"
 
                     let retained =
-                        ClientPresentation.conversation
+                        ClientProjection.conversation
                             session
                             { kind = "input"
                               id = EntryId.toText notice.id
@@ -861,7 +893,7 @@ let tests =
                           completion =
                             Some
                                 { at = Instant 1L
-                                  outcome = CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content None)) }
+                                  outcome = CallOutcome.Returned(InvocationOutput.Tool None) }
                           usage = ModelUsage.unknown }
 
                     let texts = [ for index in 0..11 -> string index + String.replicate 60000 "\"" ]
@@ -869,7 +901,7 @@ let tests =
                     let notifications =
                         texts
                         |> List.map Content.resultText
-                        |> Galatea.App.ClientPresentation.replies session observation
+                        |> Galatea.App.ClientProjection.replies session observation
 
                     for notification in notifications do
                         Expect.isLessThan
@@ -914,9 +946,7 @@ let tests =
                               dialect = "test"
                               reasoningEffort = None
                               workingDirectory = "/project"
-                              tools = set [ "read" ]
-                              readScope = []
-                              writeScope = [] }
+                              tools = set [ "read" ] }
                           resources = CallResources.execution None }
 
                     let limits =
@@ -936,8 +966,7 @@ let tests =
                           completion =
                             Some
                                 { at = Instant 1L
-                                  outcome =
-                                    CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content(Some content))) }
+                                  outcome = CallOutcome.Returned(InvocationOutput.Tool(Some content)) }
                           usage = ModelUsage.unknown }
 
                     let record =
@@ -958,7 +987,7 @@ let tests =
                           Some detailedId, detailedId
                           Some conversationId, conversationId ] do
                         let item =
-                            Galatea.App.ClientPresentation.conversationEntry session identity record
+                            Galatea.App.ClientProjection.conversationEntry session identity record
                             |> Option.get
 
                         Expect.equal item.id expected "requested identity is retained"
@@ -967,7 +996,7 @@ let tests =
                         Expect.equal item.parts.Head.text item.text "part text matches source"
 
                     Expect.isNone
-                        (Galatea.App.ClientPresentation.conversationEntry session (Some "missing") record)
+                        (Galatea.App.ClientProjection.conversationEntry session (Some "missing") record)
                         "unknown identity cannot select another record"
 
                 testCase "history requests use typed views and reject the removed recall operation"
@@ -1303,11 +1332,11 @@ let tests =
                         Expect.isNone (Response.key decoded) "host metadata cannot acknowledge a request"
 
                     for raw in
-                        [ """{"kind":"host","instance":"a","mode":"shared","protocol_version":2}"""
+                        [ """{"kind":"host","instance":"a","mode":"shared","protocol_version":1}"""
                           """{"kind":"host","instance":"a","mode":"shared","protocol_version":99}"""
                           """{"kind":"host","instance":"a"}"""
-                          """{"kind":"host","instance":"a","mode":"other","protocol_version":1}"""
-                          """{"kind":"host","instance":" ","mode":"shared","protocol_version":1}"""
+                          """{"kind":"host","instance":"a","mode":"other","protocol_version":2}"""
+                          """{"kind":"host","instance":" ","mode":"shared","protocol_version":2}"""
                           """{"kind":"host","instance":"a","mode":"shared","mode":"standalone","protocol_version":1}"""
                           """{"kind":"host","instance":"a","mode":"shared","extra":true,"protocol_version":1}""" ] do
                         Expect.isError (ClientProtocol.decode 4096 raw) "invalid mode metadata is not guessed"
@@ -2291,25 +2320,28 @@ let tests =
 
                             sendRequest
                                 [ "kind", JsonFixture.value "history"
-                                  "id", JsonFixture.value "denied"
+                                  "id", JsonFixture.value "shared-content"
                                   "view", JsonFixture.value "content_bytes"
                                   "session_id", JsonFixture.value other
                                   "digest", JsonFixture.value digest ]
 
-                            let denied =
+                            let shared =
                                 receive reader (fun items ->
-                                    items
-                                    |> List.exists (fun item ->
-                                        kind item = "problem" && requestId item = Some "denied"))
-                                |> List.find (fun item -> kind item = "problem" && requestId item = Some "denied")
+                                    items |> List.exists (fun item -> requestId item = Some "shared-content"))
+                                |> List.find (fun item -> requestId item = Some "shared-content")
 
-                            let denial =
-                                denied.GetProperty("text").GetString() |> Option.ofObj |> Option.defaultValue ""
+                            Expect.equal (kind shared) "history" "another Session can read the user's retained content"
+                            let sharedBytes = shared.GetProperty "items"
 
-                            Expect.stringContains
-                                denial
-                                "unavailable to this Session"
-                                "another Session cannot read the digest"
+                            Expect.equal
+                                (sharedBytes.GetProperty("digest").GetString())
+                                digest
+                                "shared read preserves source identity"
+
+                            Expect.isGreaterThan
+                                (sharedBytes.GetProperty("range_end").GetInt64())
+                                0L
+                                "shared read returns retained bytes"
                         finally
                             stop.Cancel()
                             server.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ok)

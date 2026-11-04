@@ -285,7 +285,7 @@ let tests =
                         use writer = client endpoint endpoint.accessKey
 
                         let mutable connection =
-                            Connection.Attach(directory, deadline.Token).GetAwaiter().GetResult()
+                            HttpClientConnection.Attach(directory, deadline.Token).GetAwaiter().GetResult()
 
                         let mutable state = ClientState.create root "main"
                         let queries = ResizeArray<ConversationQuery>()
@@ -364,7 +364,10 @@ let tests =
                                 lastPosition <- submit ("gap-" + string index) ("gap message " + string index)
 
                             queries.Clear()
-                            connection <- Connection.Attach(directory, deadline.Token).GetAwaiter().GetResult()
+
+                            connection <-
+                                HttpClientConnection.Attach(directory, deadline.Token).GetAwaiter().GetResult()
+
                             apply ClientEvent.Reconnected
 
                             readUntil (fun () ->

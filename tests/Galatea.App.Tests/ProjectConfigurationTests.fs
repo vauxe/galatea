@@ -127,51 +127,6 @@ let tests =
                       File.WriteAllText(Path.Combine(external, "config.json"), "{}")
                       Directory.CreateSymbolicLink(Path.Combine(root, ".galatea"), external) |> ignore
                       Expect.isError (Config.projectModel (Path.Combine(root, "home")) root fallback) "directory link")
-          testCase "file tools can read project configuration but cannot patch it"
-          <| fun () ->
-              temporary (fun root ->
-                  let path = writeProject root "{}"
-                  let authority = LocalAuthority.tryCreate root [] |> ok
-
-                  LocalFileOpen.openPath
-                      FileTools.limits
-                      authority
-                      root
-                      { path = path
-                        offset = 0L
-                        maximumBytes = None }
-                  |> ok
-                  |> ignore
-
-                  let patch =
-                      { changes = [ LocalPatchChange.Delete(path, ContentDigest.compute (Utf8.encode "{}")) ] }
-
-                  match LocalFilePatch.applyPatch FileTools.limits authority root patch with
-                  | LocalPatchOutcome.Refused error ->
-                      Expect.equal error.reason LocalFileFailure.Excluded "protected directory"
-                  | result -> failtestf "Project configuration patch was not refused: %A" result
-
-                  Expect.equal (File.ReadAllText path) "{}" "configuration unchanged")
-          testCase "separately granted user notes beneath .galatea remain writable"
-          <| fun () ->
-              temporary (fun root ->
-                  let notes = Path.Combine(root, ".galatea", "notes")
-                  Directory.CreateDirectory notes |> ignore
-                  let authority = LocalAuthority.tryCreate notes [] |> ok
-
-                  match
-                      LocalFilePatch.applyPatch
-                          FileTools.limits
-                          authority
-                          notes
-                          { changes = [ LocalPatchChange.Create("plan.md", "plan") ] }
-                  with
-                  | LocalPatchOutcome.Applied _ ->
-                      Expect.equal
-                          (File.ReadAllText(Path.Combine(notes, "plan.md")))
-                          "plan"
-                          "notes are an explicit resource"
-                  | result -> failtestf "Notes patch failed: %A" result)
           testCase "Settings exposes project defaults without replacing user settings"
           <| fun () ->
               temporary (fun root ->

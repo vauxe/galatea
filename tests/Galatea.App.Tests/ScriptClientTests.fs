@@ -1,4 +1,4 @@
-module Galatea.App.LocalClientTests
+module Galatea.App.ScriptClientTests
 
 open System
 open System.Text.Json
@@ -20,7 +20,7 @@ let private waitUnit (work: Task) =
 
 let tests =
     testList
-        "local client/integration"
+        "script client/integration"
         [ testCase "relay creates one plain input Session and preserves structured message payloads"
           <| fun () ->
               use peer = new ClientConnectionFixture()
@@ -31,7 +31,9 @@ let tests =
 
               use output = new StringWriter()
               use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-              let running = LocalClient.relay "/selected" peer.Connection source output stop.Token
+
+              let running =
+                  ScriptClient.relay "/selected" peer.Connection source output stop.Token
 
               let plainRequests =
                   [ for _ in 1..2 do
@@ -92,7 +94,10 @@ let tests =
               use source = input "first\nsecond\n"
               use output = new StringWriter()
               use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-              let running = LocalClient.relay "/selected" peer.Connection source output stop.Token
+
+              let running =
+                  ScriptClient.relay "/selected" peer.Connection source output stop.Token
+
               let first = peer.ReadRequest stop.Token |> wait
 
               peer.Notify(
@@ -139,7 +144,10 @@ let tests =
                   use source = input "{\"kind\":\"sessions\",\"id\":\"query\"}\n"
                   use output = new StringWriter()
                   use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                  let running = LocalClient.relay "/selected" peer.Connection source output stop.Token
+
+                  let running =
+                      ScriptClient.relay "/selected" peer.Connection source output stop.Token
+
                   peer.ReadRequest stop.Token |> wait |> ignore
                   peer.Notify(notification, stop.Token) |> waitUnit
                   peer.Disconnect()
@@ -192,7 +200,7 @@ let tests =
                           member _.Close() = peer.Connection.Close() }
 
                   try
-                      let running = LocalClient.relay "/selected" connection source output stop.Token
+                      let running = ScriptClient.relay "/selected" connection source output stop.Token
                       peer.ReadRequest stop.Token |> wait |> ignore
 
                       peer.Notify(
@@ -245,7 +253,7 @@ let tests =
                   }
 
               let running =
-                  LocalClient.relayAndDrain finish "/selected" peer.Connection source output stop.Token
+                  ScriptClient.relayAndDrain finish "/selected" peer.Connection source output stop.Token
 
               entered.Task |> waitUnit
 
@@ -273,7 +281,10 @@ let tests =
               use source = input "work\n"
               use output = new StringWriter()
               use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-              let running = LocalClient.relay "/selected" peer.Connection source output stop.Token
+
+              let running =
+                  ScriptClient.relay "/selected" peer.Connection source output stop.Token
+
               peer.ReadRequest stop.Token |> wait |> ignore
               peer.Disconnect()
 

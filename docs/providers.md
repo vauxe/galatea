@@ -116,8 +116,31 @@ An absent provider summary differs from summary detail removed by retention.
 
 ## Images
 
-The adapter reads retained PNG, JPEG, GIF, and WebP bytes through the Session's content grants.
-Before sending native image blocks, the adapter verifies the digest.
+The adapter reads retained PNG, JPEG, GIF, and WebP bytes from the shared content store.
+Request preparation obtains the current model's image detail policy from the adapter.
+Estimation and serialization share this policy, including attachments and MCP image results.
+Before sending native image blocks, the adapter checks image support and verifies the source digest.
+The image tool and provider adapters share capability resolution and detail selection.
+The tool resolves its current Session model; adapters resolve the model selected for the request.
+
+[The bundled catalog](../src/Galatea.App/Model/models.json) contains image capability fields extracted from Codex's public model catalog.
+Its `source` records the upstream revision; catalog updates retain only model names, input modalities, and original-detail support.
+
+Exact model names select metadata on OpenAI's public endpoint, including ChatGPT plan access.
+Custom endpoints do not inherit OpenAI capabilities from matching names.
+Unknown models and custom endpoints permit image input with `high` detail; the provider can reject unsupported input.
+The stub has no image capability by default.
+Capability resolution performs no network request.
+
+Optional `image_input` and `image_detail_original` values override automatic defaults for every model selected on that provider.
+Disabling image input also disables original detail.
+Explicitly enabling original detail while disabling image input is invalid.
+Original detail requires a Responses provider; other dialects use high detail.
+`unified_image_budget` defaults to true and applies the original budget whenever original-detail support is available.
+Disable it to select high or original detail per image.
+
+The shared image preparation path applies the recorded detail and current model capabilities.
+[Image preparation](tool-interface.md#image-tool) defines decoding, resizing, and metadata handling.
 Responses and Messages carry images within user input or tool results.
 
 Chat Completions carries tool-result images in a sourced user message.

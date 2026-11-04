@@ -41,11 +41,11 @@ Default agent instructions are bundled in the application.
 For each model request, App first combines the bundled instructions and working paths.
 App then adds the selected application directory's optional `AGENTS.md`.
 Finally, App adds readable workspace `AGENTS.md` files in directory order.
-This order starts at the Session's authorized workspace root and ends at its working directory.
+This order starts at the configured host read root and ends at the Session's working directory.
 
 By default, the user file is `~/.galatea/AGENTS.md`.
 If `GALATEA_HOME` selects another directory, the user file is `$GALATEA_HOME/AGENTS.md`.
-Workspace instructions remain subject to the Session's read scope, file exclusions, and link checks.
+Workspace instructions remain subject to host read roots, file exclusions, and link checks.
 
 The user file is optional.
 Galatea does not create it automatically.
@@ -138,7 +138,7 @@ JSON messages with the same `session` selector resume its stored working directo
 Clients set the working directory on each new-Session message before saving or sending it.
 When it creates a Session, a message can supply a different absolute `workdir`.
 An existing Session keeps its binding.
-When local workspace access is enabled with `tools.local.root`, the selected directory must fit that root.
+`tools.local.root` limits host file operations and instruction loading; it does not restrict Session working directories.
 See the [new interface contract](client.md#inbound-objects) for the intended admission boundary.
 
 ## Top-level configuration
@@ -199,17 +199,15 @@ Changes affect subsequent new Sessions without restarting the backend.
 
 Project defaults use the already activated user provider.
 They cannot select providers or redirect credentials.
-They cannot add tools or packages, change access scopes, or override backend limits.
+They cannot add tools or packages, change host access rules, or override backend limits.
 A local operator selects the workspace.
 This limited configuration does not run project code or establish new authority.
 
 The file may be committed with the project.
-Galatea's file tools can read project configuration.
-File patches apply the [protected directory rules](tool-interface.md#local-file-tools).
-Git hooks and configuration run on the host when the user runs Git, so model tools cannot write them.
-
-Shell and external tools require their own filesystem policy.
-File-tool restrictions do not create a process sandbox.
+Client browsing and sandbox commands can read project configuration.
+Sandbox policy controls writes, including `.git` and `.galatea`.
+Git hooks and configuration can execute on the host when the user runs Git.
+Mount `.git` read-only in the sandbox when model tasks do not require Git metadata writes.
 
 Workspace `.galatea` contains project configuration, not generated artifacts.
 Workspace runtime copies use `artifacts/galatea`.
@@ -269,6 +267,9 @@ Observed usage above the reservation still counts against the root budget.
 
 | field | meaning |
 |---|---|
+| `image_input` | Optional override of [automatic image capabilities](providers.md#images). Unknown models permit image input; the stub does not. |
+| `image_detail_original` | Optional override of model metadata. Unknown models use `high`; original detail requires image input and Responses. |
+| `unified_image_budget` | Defaults to `true`. Models with original-detail support use its larger budget for all images; otherwise, high detail applies. |
 | `websockets` | API-key Responses defaults to `true`; ChatGPT plan requests default to `false`. Other dialects reject this field. |
 | `adaptive_thinking` | Messages defaults to `false`, which omits `thinking`. Set `true` only for models supporting adaptive thinking. Other dialects reject this field. |
 | `parallel_tool_calls` | Enable parallel tool generation where supported. |
@@ -330,18 +331,33 @@ See [Context and memory](memory.md#compaction) for the lifecycle.
 
 ## Docker Sandbox and local tools
 
-By default, file tools access each new local Session's requested working directory.
-`tools.local.root` sets an absolute ceiling for local workspace access.
-A new Session's default scope does not include every directory beneath that root.
-`enabled: false` disables workspace file access.
-Notes and retained content references remain available.
+Model workspace operations require a configured sandbox.
+Without `sandbox`, the built-in catalog provides no workspace file reads, searches, or edits.
+Retained content remains readable through `open`.
+An activated sandbox provides `shell` and `view_image`.
+Install `head` for the Docker filesystem reader.
+Image support follows [model metadata and optional overrides](providers.md#images).
+SkiaSharp and its native CPU libraries are restored with the application for decoding and resizing.
+The [tool interface](tool-interface.md#image-tool) defines image arguments, limits, and failure behavior.
+Use shell commands for edits, including `git apply --no-index` when Git is installed.
 
-`excluded` is a list of absolute paths.
-Workspace access also excludes the application data directory.
-File tools refuse path traversal and links.
+New Sessions select activated tools and use the requested working directory.
+`tools.local.root` sets an absolute ceiling for host client reads and workspace instructions.
+Without a configured root, client file operations use the selected directory as their boundary.
+Workspace instructions instead use the root Session working directory selected by the user.
+A child working directory cannot expand that instruction boundary.
 
-A `bind` control can change a local Session's scope within configured authority.
-Child Sessions can only narrow that scope.
+`tools.local.enabled: false` disables client workspace file operations and workspace instruction loading.
+These host settings do not control shell availability or sandbox permissions.
+
+`excluded` lists absolute paths for host reads, including client browsing and workspace instructions.
+Host workspace reads also exclude the application data directory and refuse links.
+These settings do not restrict commands inside the sandbox.
+Configure command filesystem and network permissions in Docker Sandbox.
+
+A `bind` control can change a Session's selected tools within the activated catalog.
+Child tool selections remain limited by the parent's current selection.
+Read-only command execution requires a read-only execution environment.
 
 ```json
 {
@@ -356,13 +372,13 @@ Child Sessions can only narrow that scope.
 ```
 
 `sandbox` enables the durable shell.
-Its configured `workspace` supplies the shell's fixed filesystem root.
-If `tools.local.root` is set, the two paths must match.
+Its configured `workspace` identifies the mounted workspace.
+Host file roots do not determine shell availability.
 The sandbox workspace must not overlap application data.
+Activation rejects links in either directory path, including ancestor directories, before invoking the sandbox CLI.
 Activation verifies the existing `shell` sandbox and policy through the configured CLI.
-Galatea does not create a sandbox.
 
-If `tools.local.enabled` is `false`, sandbox activation fails.
+Galatea does not create a sandbox.
 
 Activation runs `sbx version`, `sbx ls --json`, and `sbx policy ls <name> --json`.
 The selected name must match exactly one sandbox row.
@@ -377,7 +393,7 @@ Production requires Linux or Android with `/usr/bin/setsid`.
 From WSL, configuration can select a Windows `sbx.exe`.
 Workspace paths remain Linux paths.
 
-The shell needs the Session's full sandbox workspace scope because it cannot enforce a narrower host-file scope.
+Runtime checks shell selection against both admitted and current Session settings.
 See [Durable shell](shell.md).
 
 Remove `tools.result_window_ms` from configuration.
@@ -392,7 +408,7 @@ App saves larger text results by reference.
 
 ## Session execution settings
 
-Use a `bind` control to change a Session's model, reasoning effort, working directory, tools, or file scopes between model requests.
+Use a `bind` control to change a Session's model, reasoning effort, working directory, or tools between model requests.
 For example:
 
 ```json
@@ -403,19 +419,19 @@ The selected model uses the configured provider.
 The Session saves these settings, including an explicit cleared reasoning override, across restart.
 Configuration defaults apply to new Sessions.
 
-Paths must remain within configured file authority.
-A binding cannot make unavailable tools available.
-Removing workspace write access removes write-capable external tools.
-Separately authorized notes remain editable through file tools.
+Working directories must be absolute existing directories on the host.
+A binding cannot select tools absent from the activated catalog.
+To restrict a task, select only its required tools.
+Filesystem and service permissions remain properties of the execution environment.
+Notes use the same sandbox boundary as other workspace files.
 See the [client protocol](client.md#inbound-objects) for partial updates and redelivery.
 
 ## Delegation
 
 `delegate` accepts `start`, `send`, `followup`, `status`, `wait`, and `cancel`.
 Start requires `objective`.
-Optional `inputs` is text or an object with `text` and `references` (content SHA-256 digests already readable by the parent).
-`tools`, `workdir`, `read_scope`, and `write_scope` can narrow the parent's assignment.
-Empty `write_scope` also disables tools marked as writing.
+Optional `inputs` is text or an object with `text` and `references` (shared retained content SHA-256 digests).
+`tools` selects a subset of the parent's tools; `workdir` selects a directory without granting additional execution rights.
 
 Unless a preset selects another model, children inherit the parent's model.
 Children share the root's token budget.
@@ -425,10 +441,10 @@ Root Session capacity does not count children.
 An optional `presets` object supplies named defaults for `delegate.start`:
 
 ```json
-{"presets":{"review":{"model":"review-model-id","write_scope":[]}}}
+{"presets":{"review":{"model":"review-model-id","tools":["open"]}}}
 ```
 
-Each preset accepts `model`, `reasoning_effort`, `tools`, `workdir`, `read_scope`, and `write_scope`.
+Each preset accepts `model`, `reasoning_effort`, `tools`, and `workdir`.
 Unknown fields are rejected, including the removed `isolated` option.
 Models use the configured provider endpoint, credentials, `max_tokens`, and context window.
 Choose a window that every selected model supports.
@@ -483,14 +499,16 @@ Messages do not clear independent pause, restart suspension, or resource limits.
 Notes default to `notes/` in application data.
 `tools.local.notes` can select another absolute directory.
 It cannot expose other application data.
-File tools expose this directory alongside the workspace.
-Galatea creates the configured notes directory at startup.
-When useful, the agent creates note files with ordinary file tools.
+Galatea creates the configured notes directory at startup and includes it in backups.
+For model access, configure `tools.local.notes` inside the sandbox workspace.
+The default application-data notes remain preserved but are inaccessible to sandbox commands.
+Galatea does not mount application data into the sandbox.
+The model creates and edits accessible notes through shell.
 
 The suggested plan is `plan-<session-id>.md`.
 `index.md` points to shared notes.
-Request instructions include these paths.
-The model uses `open` to read needed content within the ordinary file limits.
+Request instructions include these paths only when notes are inside the sandbox workspace and the Session can use shell.
+Sandbox policy can further restrict access.
 Each read records its observed content; later file changes do not rewrite that observation.
 
 ## Agent Plugins and Skills
@@ -555,10 +573,8 @@ Other optional mount failures leave local operations available.
 At most 32 mounts activate.
 After startup, a mount whose connection closes reconnects on its next call.
 
-`writes` defaults to `true`.
-For a read-only service, set `writes` to `false`.
-Mounts are available only to root Sessions.
-Writing mounts also require workspace write authority.
+Root and child Sessions can select activated MCP tools.
+Tool selection does not change the service's credentials or resource permissions.
 The [MCP contract](tool-interface.md#mcp-discovery) defines their service boundary.
 
 HTTP mounts accept `auth: {"env":"TOKEN_ENV"}` or `auth: {"file":"/absolute/token-file"}`.
@@ -656,7 +672,7 @@ At store open, Runtime checks SQL structure and the store format version before 
 Runtime validates serialized records when reading them. Malformed records cause a store failure.
 Validated identities and content values pass through their constructors during decoding. Text lengths are recomputed from the saved text.
 
-Store format 3 covers SQL structure, stored records, and their codecs.
+Store format 7 covers SQL structure, stored records, and their codecs.
 Increment `Schema.formatVersion` for incompatible changes to any of these, even when SQL structure remains unchanged.
 Runtime does not migrate records or supply missing field defaults.
 
@@ -669,8 +685,13 @@ Preserve the original store.
 To inspect a closed store, run this SQLite command:
 
 ```sh
-sqlite3 /absolute/data/galatea/store/agent.sqlite '.schema'
+sqlite3 -readonly /absolute/data/galatea/store/agent.sqlite '.schema'
 ```
+
+The same schema supports cross-Session inspection with SQLite queries; no history export or second canonical history is required.
+A sandbox command needs an explicit read-only mount before it can inspect host history.
+Mount only the required store data; keep authentication files and host control credentials outside that mount.
+The read-only setting belongs to the execution environment, not merely a command-line flag.
 
 The live database uses WAL.
 A copy of `agent.sqlite` alone does not give a consistent backup.

@@ -37,9 +37,7 @@ module internal ClientControl =
                     { model = binding.model
                       reasoningEffort = binding.reasoning_effort
                       workingDirectory = binding.workdir
-                      tools = binding.tools |> Option.map Set.ofList
-                      readScope = binding.read_scope
-                      writeScope = binding.write_scope }
+                      tools = binding.tools |> Option.map Set.ofList }
 
                 if change = BindingChange.empty then
                     Error "bind requires an execution setting to change."

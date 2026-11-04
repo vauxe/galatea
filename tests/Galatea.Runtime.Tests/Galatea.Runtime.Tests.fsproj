@@ -7,7 +7,10 @@
 
   <ItemGroup>
     <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
-    <Compile Include="NativeTests.fs" />
+    <Compile Include="MessageAdmissionTests.fs" />
+    <Compile Include="TurnCommitTests.fs" />
+    <Compile Include="CommittedHistoryTests.fs" />
+    <Compile Include="ToolLoopTests.fs" />
     <Compile Include="SchedulingTests.fs" />
     <Compile Include="ContentTests.fs" />
     <Compile Include="HistoryTests.fs" />
@@ -17,7 +20,7 @@
     <Compile Include="DelegationTests.fs" />
     <Compile Include="GoalTests.fs" />
     <Compile Include="GoalLoopTests.fs" />
-    <Compile Include="IntegratedTests.fs" />
+    <Compile Include="TaskRecoveryTests.fs" />
     <Compile Include="ContractTests.fs" />
     <Compile Include="SessionListTests.fs" />
     <Compile Include="SerializationTests.fs" />

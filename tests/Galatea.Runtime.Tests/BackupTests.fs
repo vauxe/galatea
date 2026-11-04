@@ -40,9 +40,7 @@ let private temporary action =
               dialect = "test"
               reasoningEffort = None
               workingDirectory = root
-              tools = Set.empty
-              readScope = [ root; notes ]
-              writeScope = [ notes ] }
+              tools = Set.empty }
 
         let receipt =
             store.AdmitMessage(
@@ -71,7 +69,8 @@ let private settings notifications =
 
       model =
         fun _ ->
-            { turn =
+            { imageDetailPolicy = ImageDetailPolicy.PerImage
+              turn =
                 fun _ _ _ ->
                     notifications ()
 
@@ -128,12 +127,7 @@ let tests =
                             "references still resolve to verified bytes"
 
                         Expect.isTrue (restored.Controls receipt.session |> ok).paused "restored state is paused"
-                        let session = restored.Session receipt.session |> ok |> Option.get
 
-                        Expect.equal
-                            session.binding.writeScope
-                            [ Path.Combine(destination, "notes") ]
-                            "notes authority follows the copied notes"
 
                         let restoredEpoch = restored.PresentationEpoch receipt.session |> ok |> Option.get
 
@@ -195,6 +189,7 @@ let tests =
                         let request =
                             { session = session.id
                               purpose = ModelPurpose.Respond
+                              imageDetailPolicy = ImageDetailPolicy.PerImage
                               binding =
                                 { session.binding with
                                     tools = set [ "work" ] }
@@ -239,7 +234,6 @@ let tests =
 
                         let adapter =
                             { declaration = declaration
-                              isAvailable = fun _ -> true
                               resources = (fun _ _ -> Ok(CallResources.execution None))
                               execute =
                                 fun _ _ _ ->

@@ -1,4 +1,4 @@
-module Galatea.Runtime.IntegratedTests
+module Galatea.Runtime.TaskRecoveryTests
 
 open System
 open System.IO
@@ -68,6 +68,7 @@ let private request (store: Store) session =
 
     { session = session
       purpose = ModelPurpose.Respond
+      imageDetailPolicy = ImageDetailPolicy.PerImage
       binding = (store.Session session |> ok |> Option.get).binding
       prefix = body "instructions"
       prefixDigest = "instructions"
@@ -104,7 +105,7 @@ let private settings model tools =
 
 let tests =
     testList
-        "integrated task"
+        "task recovery"
         [ testList
               "e2e"
               [ testCase
@@ -128,9 +129,7 @@ let tests =
                                           dialect = "test"
                                           reasoningEffort = None
                                           workingDirectory = root
-                                          tools = set [ "scan"; "delegate"; "write"; "merge"; "check" ]
-                                          readScope = [ root ]
-                                          writeScope = [ root ] }
+                                          tools = set [ "scan"; "delegate"; "write"; "merge"; "check" ] }
                                       content =
                                         body
                                             "Combine independent artifacts with the retained input and verify the total." }
@@ -168,9 +167,7 @@ let tests =
                                 limits,
                                 observation.id,
                                 CallOutcome.Returned(
-                                    ToolOutput.Content(
-                                        Some(AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok)
-                                    )
+                                    Some(AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok)
                                 ),
                                 now ()
                             )
@@ -201,7 +198,7 @@ let tests =
                                     store.CompleteTool(
                                         limits,
                                         observation.id,
-                                        CallOutcome.Returned(ToolOutput.Content(Some(body "Child is pending."))),
+                                        CallOutcome.Returned(Some(body "Child is pending.")),
                                         now ()
                                     )
                                     |> ok
@@ -217,7 +214,6 @@ let tests =
 
                             let writer =
                                 { declaration = declaration "write"
-                                  isAvailable = fun session -> ToolAdapter.writable session.binding
                                   resources = (fun _ _ -> Ok(CallResources.execution None))
 
                                   execute =
@@ -232,20 +228,19 @@ let tests =
                                             do! barrier.Task.WaitAsync(cancellation)
                                             let child = store.Session context.session |> ok |> Option.get
 
-                                            let value =
-                                                child.assignment.Value.grant.definition.objective |> ExactText.value
+                                            let value = child.assignment.Value.definition.objective |> ExactText.value
 
                                             File.WriteAllText(
                                                 Path.Combine(root, SessionId.toText child.id + ".txt"),
                                                 value
                                             )
 
-                                            return
-                                                CallOutcome.Returned(ToolOutput.Content(Some(body "Artifact written.")))
+                                            return CallOutcome.Returned(Some(body "Artifact written."))
                                         } }
 
                             let childModel =
-                                { turn =
+                                { imageDetailPolicy = ImageDetailPolicy.PerImage
+                                  turn =
                                     fun context req _ ->
                                         Expect.equal
                                             req.purpose
@@ -316,16 +311,11 @@ let tests =
 
                         let merge =
                             { declaration = declaration "merge"
-                              isAvailable = fun session -> ToolAdapter.writable session.binding
                               resources = (fun _ _ -> Ok(CallResources.execution None))
 
                               execute =
                                 fun context _ _ ->
                                     Expect.equal context.session parent "only the parent integrates"
-
-                                    Expect.isTrue
-                                        (store.CanReadContent(parent, ExactContentRef.digest reference) |> ok)
-                                        "retained source is still authorized"
 
                                     let source = store.ReadContent(reference, 0L, 50000, 65536) |> ok |> Utf8.decode
 
@@ -340,15 +330,10 @@ let tests =
 
                                     File.WriteAllText(totalPath, string (original + parts))
 
-                                    Task.FromResult(
-                                        CallOutcome.Returned(
-                                            ToolOutput.Content(Some(body "Combined artifact written."))
-                                        )
-                                    ) }
+                                    Task.FromResult(CallOutcome.Returned(Some(body "Combined artifact written."))) }
 
                         let check =
                             { declaration = declaration "check"
-                              isAvailable = fun _ -> true
                               resources = (fun _ _ -> Ok(CallResources.execution None))
 
                               execute =
@@ -356,15 +341,14 @@ let tests =
                                     let verdict = if File.ReadAllText totalPath = "42" then "pass" else "fail"
 
                                     Task.FromResult(
-                                        CallOutcome.Returned(
-                                            ToolOutput.Content(Some(body ("{\"verdict\":\"" + verdict + "\"}")))
-                                        )
+                                        CallOutcome.Returned(Some(body ("{\"verdict\":\"" + verdict + "\"}")))
                                     ) }
 
                         let mutable summaries = 0
 
                         let model =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun _ req _ ->
                                     let items =
                                         match req.purpose with

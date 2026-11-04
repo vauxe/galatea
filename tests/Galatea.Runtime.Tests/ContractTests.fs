@@ -37,7 +37,8 @@ let private response items =
             outputTokens = Some 1L } }
 
 let private model action =
-    { turn = fun _ request _ -> Task.FromResult(CallOutcome.Returned(action request)) }
+    { imageDetailPolicy = ImageDetailPolicy.PerImage
+      turn = fun _ request _ -> Task.FromResult(CallOutcome.Returned(action request)) }
 
 let private native name =
     ModelItem.ToolCall
@@ -66,7 +67,6 @@ let private tool name execute =
           description = name
           inputSchema = exact "{}"
           contractKey = name }
-      isAvailable = fun _ -> true
       resources = (fun _ _ -> Ok(CallResources.execution None))
 
       execute = execute }
@@ -82,9 +82,7 @@ let private admit (store: Store) root id names =
               dialect = "test"
               reasoningEffort = None
               workingDirectory = root
-              tools = Set.ofList names
-              readScope = []
-              writeScope = [] }
+              tools = Set.ofList names }
           content = body "Continue the task." }
     )
     |> ok
@@ -126,6 +124,7 @@ let private claimOwnerTurn (store: Store) session tools =
     store.BeginModelStep(
         { session = session
           purpose = ModelPurpose.Respond
+          imageDetailPolicy = ImageDetailPolicy.PerImage
           binding = current.binding
           prefix = body "instructions"
           prefixDigest = "prefix"
@@ -142,7 +141,60 @@ let tests =
         "execution contracts"
         [ testList
               "integration"
-              [ testCase "completion routes reject mismatched targets and preserve the invocation"
+              [ testCase "dispatch requires both admitted and current tool authority"
+                <| fun () ->
+                    for admitted, current in [ false, true; true, false; true, true ] do
+                        temporary (fun root store ->
+                            let receipt = admit store root "authority" [ "write" ]
+
+                            let selected allowed =
+                                if allowed then set [ "write" ] else Set.empty
+
+                            let bind id allowed =
+                                control
+                                    store
+                                    receipt.session
+                                    id
+                                    (SessionControl.Bind
+                                        { BindingChange.empty with
+                                            tools = Some(selected allowed) })
+
+                            bind "initial" admitted
+                            let mutable executions = 0
+
+                            let writer =
+                                tool "write" (fun _ _ _ ->
+                                    executions <- executions + 1
+                                    Task.FromResult(CallOutcome.Returned None))
+
+                            let _, turn = claimOwnerTurn store receipt.session [ writer.declaration ]
+
+                            let _, calls, _ =
+                                store.CommitTurn(
+                                    limits,
+                                    turn.id,
+                                    response [ native "write" ],
+                                    (fun _ _ -> Ok(CallResources.execution None)),
+                                    now ()
+                                )
+                                |> ok
+
+                            bind "current" current
+                            run store (settings (model (fun _ -> response [])) [ writer ]) receipt.session
+
+                            Expect.equal
+                                executions
+                                (if admitted && current then 1 else 0)
+                                "the common Runtime gate refuses revocation and retrospective widening"
+
+                            let observation =
+                                store.Observations() |> ok |> List.find (fun item -> item.id = calls.Head.id)
+
+                            match admitted && current, observation.outcome with
+                            | true, Some(CallOutcome.Returned _) -> ()
+                            | false, Some(CallOutcome.Refused _) -> ()
+                            | _, outcome -> failtestf "Unexpected authority outcome: %A" outcome)
+                testCase "completion routes reject mismatched targets and preserve the invocation"
                 <| fun () ->
                     temporary (fun root store ->
                         let receipt = admit store root "completion" [ "work" ]
@@ -152,12 +204,7 @@ let tests =
                         let usage = store.BudgetUsage receipt.session |> ok
 
                         Expect.isError
-                            (store.CompleteTool(
-                                limits,
-                                observation.id,
-                                CallOutcome.Returned(ToolOutput.Content None),
-                                now ()
-                            ))
+                            (store.CompleteTool(limits, observation.id, CallOutcome.Returned None, now ()))
                             "a model cannot receive a tool result"
 
                         Expect.isError
@@ -199,7 +246,7 @@ let tests =
 
                         Expect.equal (store.CallState call.id |> ok) CallState.Running "tool remains completable"
 
-                        store.CompleteTool(limits, running.id, CallOutcome.Returned(ToolOutput.Content None), now ())
+                        store.CompleteTool(limits, running.id, CallOutcome.Returned None, now ())
                         |> ok
                         |> ignore)
                 testCase "pending user input withdrawal preserves history and rejects dispatched input"
@@ -215,7 +262,7 @@ let tests =
                             "withdrawn input leaves the pending context"
 
                         let retained =
-                            store.ConversationRecord(first.session, EntryId.toText first.entry)
+                            store.ConversationRecord(EntryId.toText first.entry, session = first.session)
                             |> ok
                             |> Option.get
 
@@ -261,9 +308,7 @@ let tests =
                             (SessionControl.Goal(0L, Some { objective = exact "Finish the work." }))
 
                         let declaration =
-                            (tool "record" (fun _ _ _ ->
-                                Task.FromResult(CallOutcome.Returned(ToolOutput.Content None))))
-                                .declaration
+                            (tool "record" (fun _ _ _ -> Task.FromResult(CallOutcome.Returned None))).declaration
 
                         let _, observation = claimOwnerTurn store receipt.session [ declaration ]
 
@@ -412,9 +457,7 @@ let tests =
                         let declarations =
                             [ "record"; "later" ]
                             |> List.map (fun name ->
-                                (tool name (fun _ _ _ ->
-                                    Task.FromResult(CallOutcome.Returned(ToolOutput.Content None))))
-                                    .declaration)
+                                (tool name (fun _ _ _ -> Task.FromResult(CallOutcome.Returned None))).declaration)
 
                         let _, model = claimOwnerTurn store first.session declarations
 
@@ -469,12 +512,7 @@ let tests =
                             (snapshot.historyPosition >= observation.position)
                             "history boundary follows the captured start"
 
-                        store.CompleteTool(
-                            limits,
-                            observation.id,
-                            CallOutcome.Returned(ToolOutput.Content None),
-                            now ()
-                        )
+                        store.CompleteTool(limits, observation.id, CallOutcome.Returned None, now ())
                         |> ok
                         |> ignore
 
@@ -523,9 +561,7 @@ let tests =
                         let declarations =
                             [ "record"; "later" ]
                             |> List.map (fun name ->
-                                (tool name (fun _ _ _ ->
-                                    Task.FromResult(CallOutcome.Returned(ToolOutput.Content None))))
-                                    .declaration)
+                                (tool name (fun _ _ _ -> Task.FromResult(CallOutcome.Returned None))).declaration)
 
                         let _, observation = claimOwnerTurn store first.session declarations
 
@@ -544,7 +580,7 @@ let tests =
                         store.StopAdmission()
                         Expect.isError (store.StartTool(queued[1].id, now ())) "queued execution cannot start"
 
-                        store.CompleteTool(limits, running.id, CallOutcome.Returned(ToolOutput.Content None), now ())
+                        store.CompleteTool(limits, running.id, CallOutcome.Returned None, now ())
                         |> ok
                         |> ignore
 
@@ -597,7 +633,7 @@ let tests =
                             "control identity cannot become a message"
 
                         let history =
-                            store.ConversationRecord(original.session, EntryId.toText first.entry)
+                            store.ConversationRecord(EntryId.toText first.entry, session = original.session)
                             |> ok
                             |> Option.get
 
@@ -744,9 +780,7 @@ let tests =
                             let admitted = admit store root "owner" [ "delegate" ]
 
                             let declaration =
-                                (tool "delegate" (fun _ _ _ ->
-                                    Task.FromResult(CallOutcome.Returned(ToolOutput.Content None))))
-                                    .declaration
+                                (tool "delegate" (fun _ _ _ -> Task.FromResult(CallOutcome.Returned None))).declaration
 
                             let _, parentObservation = claimOwnerTurn store admitted.session [ declaration ]
 
@@ -774,12 +808,7 @@ let tests =
                                 )
                                 |> ok
 
-                            store.CompleteTool(
-                                limits,
-                                sourceObservation.id,
-                                CallOutcome.Returned(ToolOutput.Content None),
-                                now ()
-                            )
+                            store.CompleteTool(limits, sourceObservation.id, CallOutcome.Returned None, now ())
                             |> ok
                             |> ignore
 
@@ -873,6 +902,7 @@ let tests =
                               binding = session.binding
                               prefix = body "Prepared before cancellation."
                               purpose = ModelPurpose.Respond
+                              imageDetailPolicy = ImageDetailPolicy.PerImage
                               prefixDigest = "old-prefix"
                               tools = []
                               conversation = Transcript.appendInputs [] inputs
@@ -1015,7 +1045,7 @@ let tests =
                         let record =
                             tool "record" (fun _ _ _ ->
                                 executed <- executed + 1
-                                Task.FromResult(CallOutcome.Returned(ToolOutput.Content None)))
+                                Task.FromResult(CallOutcome.Returned None))
 
                         let configuration = settings adapter [ record ]
                         run store configuration receipt.session
@@ -1064,7 +1094,8 @@ let tests =
                             let mutable events = 0
 
                             let adapter =
-                                { turn =
+                                { imageDetailPolicy = ImageDetailPolicy.PerImage
+                                  turn =
                                     fun context _ token ->
                                         lateContext <- Some context
 
@@ -1296,7 +1327,8 @@ let tests =
                             )
 
                         let adapter =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun _ _ cancellation ->
                                     cancellation.Register(fun () ->
                                         cancellationEntered.Set()
@@ -1385,8 +1417,7 @@ let tests =
                                 Interlocked.Increment(&providerCalls) |> ignore
                                 response [ native "record" ])
 
-                        let record =
-                            tool "record" (fun _ _ _ -> Task.FromResult(CallOutcome.Returned(ToolOutput.Content None)))
+                        let record = tool "record" (fun _ _ _ -> Task.FromResult(CallOutcome.Returned None))
 
                         let execution = Execution(store, settings adapter [ record ])
                         use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
@@ -1494,7 +1525,7 @@ let tests =
                                     tool name (fun _ _ _ ->
                                         executed <- executed + 1
 
-                                        Task.FromResult(CallOutcome.Returned(ToolOutput.Content(Some(body returned)))))
+                                        Task.FromResult(CallOutcome.Returned(Some(body returned))))
 
                                 run store (settings adapter [ action ]) receipt.session
                                 Expect.equal executed 1 "retention failure never repeats the action"
@@ -1526,7 +1557,7 @@ let tests =
                                     |> ok
                                     |> List.find (fun observation ->
                                         match observation.outcome with
-                                        | Some(CallOutcome.Returned(InvocationOutput.Tool(ToolOutput.Content(Some value)))) ->
+                                        | Some(CallOutcome.Returned(InvocationOutput.Tool(Some value))) ->
                                             not (AgentContent.references value).IsEmpty
                                         | _ -> false)
 
@@ -1666,7 +1697,8 @@ let tests =
                         let dispatched = ResizeArray<string>()
 
                         let family (binding: SessionBinding) =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun context request _ ->
                                     Expect.equal
                                         request.binding
@@ -1740,7 +1772,7 @@ let tests =
 
                                 tool name (fun _ _ _ ->
                                     invoked.Add name
-                                    Task.FromResult(CallOutcome.Returned(ToolOutput.Content(Some(body "done"))))))
+                                    Task.FromResult(CallOutcome.Returned(Some(body "done")))))
 
                         let names = actions |> List.map _.declaration.name
                         let receipt = admit store root "first" names
@@ -1808,7 +1840,8 @@ let tests =
                         let mutable usefulInputs = Set.empty
 
                         let family (binding: SessionBinding) =
-                            { turn =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
                                 fun context request _ ->
                                     Expect.equal
                                         request.binding

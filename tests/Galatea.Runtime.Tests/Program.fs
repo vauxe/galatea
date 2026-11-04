@@ -11,7 +11,10 @@ let main argv =
             "Galatea.Runtime"
             [ SerializationTests.tests
               SessionListTests.tests
-              NativeTests.tests
+              MessageAdmissionTests.tests
+              TurnCommitTests.tests
+              CommittedHistoryTests.tests
+              ToolLoopTests.tests
               SchedulingTests.tests
               ContentTests.tests
               HistoryTests.tests
@@ -21,5 +24,5 @@ let main argv =
               DelegationTests.tests
               GoalTests.tests
               GoalLoopTests.tests
-              IntegratedTests.tests
+              TaskRecoveryTests.tests
               ContractTests.tests ])

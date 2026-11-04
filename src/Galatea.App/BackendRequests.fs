@@ -22,7 +22,7 @@ module internal BackendRequests =
           execution: Execution
           tools: ToolAdapter list
           capabilities: ClientCapabilities.Catalog
-          fileAccess: FileAuthority
+          fileAccess: HostFileAccess
           validateBinding: SessionBinding -> Result<SessionBinding, string>
           snapshot: Session -> SessionSnapshot
           publishSession: SessionId -> unit
@@ -62,21 +62,14 @@ module internal BackendRequests =
                 | None ->
                     result {
                         let! defaults = Config.projectModel backend.directory workingDirectory backend.config.model
-                        let! working = LocalFilePath.fullPath workingDirectory
-
-                        let scope =
-                            [ if backend.config.localEnabled then
-                                  working
-                              LocalAuthority.root backend.fileAccess.notes ]
+                        let! working = HostFilePath.fullPath workingDirectory
 
                         return
                             { model = requestedModel |> Option.defaultValue defaults.model
                               dialect = ProviderJson.dialect backend.config.model
                               reasoningEffort = requestedEffort |> Option.orElse defaults.reasoningEffort
                               workingDirectory = working
-                              tools = backend.tools |> List.map (fun tool -> tool.declaration.name) |> Set.ofList
-                              readScope = scope
-                              writeScope = scope }
+                              tools = backend.tools |> List.map (fun tool -> tool.declaration.name) |> Set.ofList }
                     }
 
             let! selector =
@@ -202,7 +195,7 @@ module internal BackendRequests =
                 | None, WorkspaceTarget.Directory directory ->
                     result {
                         do! check (Path.IsPathFullyQualified directory) "Workspace workdir must be absolute."
-                        return! LocalFilePath.fullPath directory
+                        return! HostFilePath.fullPath directory
                     }
                 | _ -> Error "Session is unavailable."
 
@@ -212,14 +205,8 @@ module internal BackendRequests =
                 match backend.fileAccess.workspace with
                 | WorkspaceAccess.Root root -> Ok root
                 | _ ->
-                    LocalAuthority.tryCreate workdir backend.fileAccess.excluded
+                    HostFileAuthority.tryCreate workdir backend.fileAccess.excluded
                     |> Result.mapError _.Message
-
-            let reads =
-                selected |> Option.map _.binding.readScope |> Option.defaultValue [ workdir ]
-
-            let writes =
-                selected |> Option.map _.binding.writeScope |> Option.defaultValue [ workdir ]
 
             let! output =
                 ClientWorkspace.handle
@@ -227,8 +214,6 @@ module internal BackendRequests =
                     backend.store
                     authority
                     workdir
-                    reads
-                    writes
                     (fun digest byteLength ->
                         backend.store.IssueCapture(selected |> Option.map _.id, workdir, digest, byteLength))
                     request.action

@@ -164,9 +164,7 @@ module ClientCapabilities =
                 { model = session.binding.model
                   reasoning_effort = session.binding.reasoningEffort
                   workdir = session.binding.workingDirectory
-                  tools = Set.toList session.binding.tools
-                  read_scope = session.binding.readScope
-                  write_scope = session.binding.writeScope }
+                  tools = Set.toList session.binding.tools }
 
             let entries =
                 [ for tool in tools do
@@ -189,8 +187,6 @@ module ClientCapabilities =
                             reason =
                               if not selected then
                                   Some "Not selected by this Session binding."
-                              elif not available then
-                                  Some "Host availability check did not pass; a detailed reason is unavailable."
                               else
                                   None
                             shortened = false }

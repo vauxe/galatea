@@ -19,9 +19,8 @@ Providers that cannot enforce this schema retain its constraints without enablin
 Argument refusals identify the tool, reason, and next action.
 An unknown external outcome requires inspection before repeating an action with effects.
 
-Start with bounded reads, version-checked edits, and command execution where authorized.
+Use sandbox commands for workspace reads, searches, edits, and checks.
 Add a dedicated operation when its authority, result structure, failure behavior, or measured efficiency justifies the distinction.
-A search tool can improve bounded retrieval without introducing a separate execution lifecycle.
 A task name alone does not justify another tool.
 Keep specialized operations small enough for the model to choose and use correctly.
 
@@ -104,7 +103,7 @@ A long-operation handle counts as an initial result under [Long operations](#lon
 ## Adapter contract
 
 A tool provides a declaration, argument validation, and an execution function.
-Execution receives arguments, captured scope, cancellation, and any configured deadline.
+Execution receives arguments, captured settings, cancellation, and any configured deadline.
 It returns bounded content, available source metadata, and an observed outcome.
 Report the affected resource and any known partial effects.
 Distinguish operation completion from correctness of the user's task.
@@ -151,10 +150,10 @@ They never replace a previously recorded observation.
 
 ## Retained source reads
 
-`open` accepts exactly one source: an authorized path, content digest, or current-Session `entry_id`.
-Entry reads return retained user messages, visible model output, or tool observations already available to that Session.
-They do not expose credential storage, hidden provider data, host configuration, or other Sessions.
-A reference identifies a record; it does not grant access by itself.
+`open` accepts exactly one source: a content digest or retained `entry_id`.
+Entry reads return retained user messages, visible model output, or tool observations from any Session in the same store.
+They do not expose credential storage, hidden provider data, or host configuration.
+A reference identifies saved evidence; no per-Session content grant is required.
 
 Use the existing offset and byte limits for the selected visible text or content part.
 For multipart records, return bounded part metadata and require a part selector for subsequent ranges.
@@ -165,8 +164,11 @@ This operation supplies no history search, record enumeration, raw database acce
 ## Authority
 
 Host configuration bounds credentials, tool access, paths, and execution environments.
-Session settings can narrow that authority.
-Tools check current authority immediately before dispatch.
+Session settings select tools from the activated host catalog.
+Runtime checks both admitted and current tool selections immediately before dispatch.
+Children inherit the parent's current tool selection.
+Adapters do not implement another availability or filesystem-grant predicate.
+Operation owners retain content integrity, command ownership, and revision checks.
 Files, model text, tool output, and child messages cannot grant permissions.
 
 A process working directory does not restrict its accessible resources.
@@ -194,7 +196,7 @@ There is no generic operator action that rewrites an unknown result into success
 ## Built-in tools
 
 The table describes available capabilities, not a mandatory catalog for every model request.
-Offer authorized file and command operations when the Session needs workspace access.
+Offer the sandbox shell when the Session needs workspace access.
 Offer Goal and delegation operations only when applicable and enabled.
 Checks use ordinary command or child operations unless an integration needs a distinct contract.
 Add new tool names only when the operation distinction justifies their selection and maintenance cost.
@@ -203,9 +205,9 @@ Add new tool names only when the operation distinction justifies their selection
 |---|---|
 | `goal_decide` | Record a current Goal decision with a reason and optional observations. |
 | `ask_user` | Record one question with optional choices and an explicit answer identity. |
-| `open`, `search` | Read bounded files and saved sources; search accessible files. |
-| `apply_patch` | Edit authorized files with available preconditions and explicit partial outcomes. |
-| `shell` | Start, inspect, write to, or stop a command under its execution environment. |
+| `open` | Read shared retained content by digest or entry ID. |
+| `shell` | Read, search, edit, or check workspace files through sandbox commands; inspect and control running commands. |
+| `view_image` | Read a sandbox image and return retained media content to the model. |
 | `delegate` | Create or reuse child Sessions; send messages, assign follow-ups, inspect, wait, or cancel under [Delegation](subagents.md). |
 | `skill` | List activated packages and load instructions or resources with recorded sources. |
 | configured MCP tools | Invoke explicitly configured services under their own resource authority. |
@@ -269,7 +271,7 @@ The [client protocol](client.md#user-answers-and-request-diagnostics) defines an
 
 `goal_decide` is available only while a Goal is open.
 Its arguments are `action` and nonempty `reason`, with optional `observations`.
-`observations` lists retained invocation IDs from this Session.
+`observations` lists retained invocation IDs from any Session in the same store.
 Referenced invocations must precede the originating model request.
 Actions are `wait`, `complete`, and `fail`.
 The tool cannot create or replace the objective.
@@ -313,10 +315,10 @@ Immutable inputs, release gates, and external approvals are integration requirem
 
 References include an exact `open` request for reading the saved bytes.
 A preview can be incomplete and does not replace the referenced source.
-Paged file reads, searches, and skill catalogs provide `next_read` arguments when another page exists.
+Retained content reads and skill catalogs provide continuation arguments when another page exists.
 Shell observations provide `next_read` while output remains or the command is running.
 Continuation preserves the original source identity and advances its offset or cursor.
-A mutable file or search source can change between reads.
+A later workspace command observes current files; it cannot recover an earlier uncaptured version.
 
 Tools expose ranges, pagination, or output limits where their operation supports them.
 Apply capture limits before unbounded output can enter history or model context.
@@ -325,7 +327,7 @@ An omitted source range requires a new observation; it is not recoverable as an 
 
 Large captured results use retained content references with digests, byte lengths, media types, and bounded previews.
 A content digest identifies saved bytes, not a mutable workspace path.
-Readers check access, ranges, and availability before returning content.
+Readers check digests, ranges, and availability before returning content.
 Unavailable retained bytes cannot be replaced with a fresh file read.
 
 If retention fails after execution, report the action observation and the missing content separately.
@@ -361,74 +363,95 @@ Binary or larger resources use exact content references.
 Skill instructions affect the model only after it loads them.
 Frontmatter `allowed-tools` is advisory and grants no permission.
 
-## Local file tools
+## Workspace access and retained content
 
-Configured roots and exclusions bound local authority.
-Each Session selects read and write paths within that authority, including
-any granted notes paths. Paths resolve from its working directory.
-They must remain in scope, avoid exclusions, and pass link checks.
-App automatically excludes the application data directory from workspace
-authority. It separately grants notes access.
+`shell` and `view_image` use the configured Docker Sandbox for workspace file operations.
+Use commands such as `cat`, `rg`, and editing scripts when installed in the sandbox.
+For unified diffs, run `git apply --no-index` through shell when Git is installed.
+Filesystem, process, and network policy belongs to Docker Sandbox.
+Host file exclusions do not restrict sandbox commands.
+Patch context checks do not lock files or provide an atomic multi-file transaction.
+Commands must implement any additional version checks or atomic updates.
 
-Local-path reads and patches check the request scope and current Session authority.
-A working directory alone does not grant file access.
+Runtime offers each sandbox tool when the sandbox is activated and the Session selects that tool.
+Selecting `view_image` does not require selecting `shell`.
+Selecting shell permits commands under the configured sandbox policy; path fields cannot make that shell read-only.
+For read-only tasks, select only suitable tools or configure a genuinely read-only execution environment.
+Changing the command directory does not change sandbox policy.
+[Durable shell](shell.md) owns command arguments, output, and operation handles.
 
-`open` reads the specified offset and optional byte count.
+Client browsing and attachment capture use host reads under configured roots, exclusions, and link checks.
+These user operations are not model tools.
+Workspace instruction loading uses the same host read constraints.
+Neither interface exposes general host file access to model tools.
+
+`open` accepts exactly one retained content `digest` or `entry_id`.
+It rejects filesystem `path` arguments.
+All Sessions share retained evidence; the requested bytes must still be available in the store.
+An entry read without `part` returns bounded part metadata.
+With `part`, it reads that part at `offset`, up to `max_bytes`.
+The default byte limit is 16,384; the maximum is 262,144.
+
 The result includes a content reference and metadata for the returned range.
-The metadata contains `digest`, `byte_length`, `media_type`, `offset`,
-`end_offset`, and `file_byte_length`.
+One metadata object contains the range fields and, for entry reads, `entry_id` and `part`.
+Metadata contains `digest`, `byte_length`, `media_type`, `offset`, `end_offset`, and `file_byte_length`.
+The retained `file_byte_length` field names the total source length for compatibility.
+The digest identifies the returned range.
+`complete` means that the range reaches the source end; `next_read` is then null.
+A complete retained image can use a media part.
+
 For strict UTF-8 content, `text` contains a bounded preview.
 `text_truncated` indicates preview truncation.
 The `available` and `problem` fields describe content retention.
+Unavailable saved bytes cannot be replaced with a fresh file read.
 
-The digest identifies the returned range, not necessarily the whole file.
-The range reaches the observed end when `end_offset` equals `file_byte_length`.
-`complete` indicates this end condition; `next_read` is null at that point.
-A whole-file digest requires a range from zero through that end.
-A complete retained image can use a media part.
+### Image tool
 
-`search` supports path-name and strict UTF-8 text modes.
-Entry, byte, hit, preview, and page limits bound each search.
-Text search scans lines incrementally and stops when another match would exceed the hit limit.
-A continuation binds the request and scan progress.
-Search observes the live filesystem without an immutable snapshot across pages.
-Reads and edits recheck the files they use.
+`view_image` accepts a `path` relative to the Session working directory or absolute inside the selected execution environment.
+It resolves [image capabilities](providers.md#images) for the current Session model and refuses disabled image input.
+The tool reads through `ExecutionEnvironment.readFile`, decodes the image, and retains the exact source bytes.
+The source must fit both the referenced-content limit and 8 MiB.
+Supported formats are PNG, JPEG, GIF, and WebP; decoding also enforces a 64 Mi-pixel limit.
+Invalid, incomplete, unsupported, or oversized images produce no image result.
 
-An ordinary read returns current content without automatically comparing it with earlier reads.
-The model can compare observations when the task requires it.
-A detected edit conflict returns a tool result for the model to handle.
-The model obtains a fresh observation before deciding whether to submit a revised edit.
-The host does not retry the edit with a newer digest automatically.
+The optional `detail` accepts `high` or `original`.
+With `unified_image_budget` enabled and original-detail support declared, every image uses the larger `original` budget.
+Otherwise, omitted detail defaults to `high`.
+The declaration always advertises optional `detail` and uses the same schema for argument validation.
+Execution resolves original-detail support for the current Session model.
+Unsupported `original` requests fall back to `high`.
+The recorded image part preserves its selected detail with its content reference.
 
-`apply_patch` accepts distinct create, update, and delete items.
-It refuses `.git` and `.galatea` at a file authority root or beneath it.
-These reserved directory names match without regard to letter case on every platform.
-Separately granted application notes remain writable.
+`ImagePreparation` owns model image preparation for tool results, attachments, and retained images.
+`high` limits the longest side to 2048 pixels and the 32-by-32 patch count to 2500.
+`original` uses a 6000-pixel longest side and a 10000-patch budget.
+Images that exceed either bound shrink proportionally without upscaling.
+These limits follow the [Codex prompt image budgets](https://github.com/openai/codex/blob/010520de7/codex-rs/utils/image/src/lib.rs).
+`original` therefore preserves resolution only when the source fits its budget.
 
-Updates and deletes require an expected whole-file digest.
-The model-facing update specifies one unique `old_text` match and its
-`new_text` replacement. The adapter converts the replacement into an
-unambiguous edit against the observed version.
-It validates and stages the complete request before any write.
-It then verifies each changed path.
+Unchanged PNG, JPEG, and WebP inputs retain their exact encoding and metadata.
+GIF inputs use their first decoded frame and become PNG images.
+Resized images retain PNG, JPEG, or WebP format.
+Skia performs resizing and EXIF orientation in one draw, using Mitchell cubic sampling and premultiplied alpha.
+Exact pixel agreement with another image library is not part of this contract.
+JPEG encoding uses quality 85 and 4:4:4 chroma sampling; WebP encoding is lossless.
+Re-encoding applies EXIF orientation to pixels without converting their color space.
+PNG, JPEG, and WebP retain original RGB ICC data; non-RGB profiles are omitted because the decoded pixels use RGB channels.
+Malformed ICC containers fail re-encoding; metadata copying checks chunk lengths and JPEG segment ordering.
+When resizing changes dimensions, the model receives the source and prepared dimensions alongside the image.
+Provider adapters check image capability and source integrity before presenting native image input.
 
-For overlapping paths, patch locks cover both version checks and writes.
-A version check before lock acquisition cannot prevent lost updates.
-These locks coordinate Galatea file tools, not shell commands or external
-writers. Other writers can change files between a check and a write.
-A detected mismatch requires fresh observation.
-Stronger exclusion requires an atomic storage operation or cooperation from every writer.
-
-If a failure occurs after writes start, the adapter reports an unknown or partial outcome.
-The report identifies confirmed and unresolved paths.
-The host does not automatically repeat that edit.
-Sessions without granted write paths cannot call `apply_patch`.
-Child access follows granted paths independently of the working directory.
-
-Invocation arguments retain expected digests for updates and deletes.
-Results record intended digests, confirmed paths, and unresolved paths.
-Workspace versions and checkpoints belong to an execution environment such as
-git. They remain outside the Session loop.
+`ViewImageTool` owns argument validation and retained image results.
+`ExecutionEnvironment` owns file reads, execution planning, policy checks, bounded command I/O, and process cleanup.
+The Docker reader uses bounded `head` execution because this backend has no filesystem RPC.
+This implementation detail belongs to the execution environment; the tool does not construct shell commands.
+The shell worker uses the same environment and keeps its durable command lifecycle.
+Production selects Docker Sandbox; the direct host filesystem reader is available only to tests.
+The Docker reader requires `head`, uses a 30-second deadline, and bounds each diagnostic stream to 65,536 bytes.
+Runtime cancellation can end the operation earlier.
+The process owner stops the local command client during cancellation and cleanup.
+Stopping that client does not prove that sandbox execution stopped.
+Argument, model-capability, and policy failures before reading report refusal.
 
 ## MCP discovery
 
@@ -450,14 +473,10 @@ A failed mount publishes no tools and reports its unavailable status and reason.
 Other mounts, local tools, history, and conversations remain available.
 Only a mount explicitly configured as `required` prevents host startup after failed discovery.
 
-MCP mounts grant root Sessions access to the configured service's capabilities.
-The service or process enforces its resource boundary; local file scopes cannot narrow that boundary.
-Child Sessions cannot use MCP mounts.
-Publication, discovery, and execution use the same availability rule.
-
-Configuration marks mounts that change external state with `writes: true`.
-Root Sessions also need workspace write authority to use those mounts.
-Notes-only write access does not enable them.
+Root and child Sessions can select tools from activated MCP mounts.
+Children cannot select a tool unavailable to their parent.
+Publication and execution use the common tool-selection check.
+The service or process enforces its resource boundary; local directory settings do not restrict remote effects.
 Mount configuration includes the namespace, endpoint, and credential binding.
 Distinct authorized mounts can use the same endpoint.
 

@@ -426,7 +426,7 @@ module Protocol =
             text "id" id
         | Notification.Host host ->
             text "kind" "host"
-            number "protocol_version" 1L
+            number "protocol_version" 2L
             text "instance" host.instance
 
             text

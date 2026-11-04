@@ -15,8 +15,8 @@ let private runClient directory connection finishInput cancellation =
             use input = Console.OpenStandardInput()
 
             match finishInput with
-            | Some finish -> do! LocalClient.relayAndDrain finish workdir connection input Console.Out cancellation
-            | None -> do! LocalClient.relay workdir connection input Console.Out cancellation
+            | Some finish -> do! ScriptClient.relayAndDrain finish workdir connection input Console.Out cancellation
+            | None -> do! ScriptClient.relay workdir connection input Console.Out cancellation
         else
             do!
                 TerminalClient.run
@@ -30,7 +30,7 @@ let private runClient directory connection finishInput cancellation =
 let private attach () =
     task {
         let directory = AgentDirectory.defaultPath ()
-        let! connection = Connection.Attach(directory, CancellationToken.None)
+        let! connection = HttpClientConnection.Attach(directory, CancellationToken.None)
         let mutable failure = None
 
         try

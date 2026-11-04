@@ -7,4 +7,10 @@ open Galatea.TestSupport
 let main argv =
     runTests
         argv
-        (testList "Galatea.Core" [ DomainTests.tests; NativeTests.tests; GoalTests.tests; PropertyTests.tests ])
+        (testList
+            "Galatea.Core"
+            [ DomainTests.tests
+              ModelContractTests.tests
+              TranscriptTests.tests
+              GoalTests.tests
+              PropertyTests.tests ])
