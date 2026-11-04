@@ -11,6 +11,7 @@ The model chooses strategy and judges progress; each tool performs a defined ope
 A declaration identifies the target, arguments, execution conditions, observable result, and possible failure effects.
 Use explicit defaults and reject invalid arguments before execution.
 Tool arguments cannot grant authority or override host limits.
+Delegation decodes each operation before resource admission and keeps operation refusals separate from unexpected failures.
 
 `shell`, `delegate`, and `skill` share their operation field lists between schema generation and validation.
 Each schema uses `oneOf` to express required and permitted fields for each operation.

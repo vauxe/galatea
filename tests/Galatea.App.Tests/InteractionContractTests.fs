@@ -274,6 +274,73 @@ let tests =
                     Expect.stringContains text "own answer" "free text remains possible"
                     Expect.stringContains text "Open Answer question" "answer controls are discoverable" ]
           testList
+              "integration"
+              [ testCase "delegate validates operation arguments before dispatch and preserves cancellation"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let tool = DelegateTool.create limits store Map.empty
+
+                        let context =
+                            { session = SessionId.ofSelector "main" |> ok
+                              binding = binding root
+                              callId = CallId.derive [ "delegate" ] |> ok
+                              deadline = Instant Int64.MaxValue
+                              stream = ignore
+                              observeUsage = ignore }
+
+                        let request raw =
+                            { name = "delegate"
+                              arguments = exact raw }
+
+                        for raw in
+                            [ """{"operation":"start","objective":"Review","goal":"yes"}"""
+                              """{"operation":"start","objective":"Review","inputs":{"references":["invalid"]}}"""
+                              """{"operation":"start","objective":"Review","inputs":{"unknown":true}}"""
+                              """{"operation":"start","objective":"Review","tools":[false]}"""
+                              """{"operation":"send","target":"main","message":7}"""
+                              """{"operation":"followup","target":"main","message":"Review","goal_change":{"action":"clear","expected_revision":-1}}"""
+                              """{"operation":"followup","target":"main","message":"Review","goal_change":{"action":"clear","expected_revision":0,"objective":"Extra"}}"""
+                              """{"operation":"wait","timeout_ms":0}"""
+                              """{"operation":"wait","timeout_ms":60001}"""
+                              """{"operation":"wait","timeout_ms":1.5}""" ] do
+                            let call =
+                                request (
+                                    raw.Replace("\"main\"", JsonSerializer.Serialize(SessionId.toText context.session))
+                                )
+
+                            let reason =
+                                match tool.resources context.callId call with
+                                | Error diagnostic -> JsonValue.stringField (json diagnostic) "reason"
+                                | Ok _ -> failtestf "Expected argument rejection: %s" raw
+
+                            match
+                                tool.execute context call CancellationToken.None
+                                |> fun task -> task.GetAwaiter().GetResult()
+                            with
+                            | CallOutcome.Refused problem ->
+                                Expect.equal
+                                    (JsonValue.stringField (json (Content.preview problem.detail)) "reason")
+                                    reason
+                                    "execution must report the argument error before invocation lookup"
+                            | other -> failtestf "Expected argument refusal for %s: %A" raw other
+
+                        let wait = request """{"operation":"wait","timeout_ms":1}"""
+
+                        Expect.equal
+                            (tool.resources context.callId wait |> ok)
+                            CallResources.subscription
+                            "wait uses subscription capacity"
+
+                        use cancellation = new CancellationTokenSource()
+                        cancellation.Cancel()
+
+                        Expect.throwsT<OperationCanceledException>
+                            (fun () ->
+                                tool.execute context wait cancellation.Token
+                                |> fun task -> task.GetAwaiter().GetResult() |> ignore)
+                            "cancellation must not become a tool refusal") ]
+          testList
               "e2e"
               [ testCase "standalone completion includes unanswered questions only in accepted Sessions"
                 <| fun () ->

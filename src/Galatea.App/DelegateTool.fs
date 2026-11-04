@@ -4,6 +4,7 @@ open System
 open System.Text.Json
 open Galatea.Core
 open Galatea.Runtime
+open ResultWorkflow
 
 module internal DelegateTool =
     let private operations: ToolContracts.Operation list =
@@ -26,6 +27,140 @@ module internal DelegateTool =
             required = [ "target" ]
             optional = [] } ]
 
+    type private BriefInput =
+        { text: AgentContent
+          references: ContentDigest list }
+
+    type private StartRequest =
+        { definition: TaskDefinition
+          inputs: BriefInput
+          binding: BindingChange
+          preset: string option
+          goal: bool }
+
+    type private Operation =
+        | Start of StartRequest
+        | Send of SessionId * AgentContent
+        | Followup of SessionId * AgentContent * ChildGoalChange option
+        | Status of SessionId
+        | Wait of SessionId option * int
+        | Cancel of SessionId
+
+    // Only syntax readers throw here. Store operations keep their Result contract.
+    let private decode limits input =
+        ToolContracts.parseOperation "delegate" operations input
+        |> Result.bind (fun root ->
+            try
+                let require value =
+                    Result.defaultWith (JsonValue.InvalidJson >> raise) value
+
+                let text name = JsonValue.stringField root name
+                let optional name = JsonValue.optionalString root name
+
+                let strings name =
+                    JsonValue.field root name
+                    |> Option.map (JsonValue.items >> List.map JsonValue.asString)
+
+                let identity value =
+                    SessionId.tryParse value |> Result.mapError _.Message |> require
+
+                let content value = Content.text limits value |> require
+
+                let definition value =
+                    { objective =
+                        ExactText.tryCreate limits.maxInlineUtf8Bytes value
+                        |> Result.mapError _.Message
+                        |> require }
+
+                let fields allowed value =
+                    for field in (JsonValue.asObject value).EnumerateObject() do
+                        if not (List.contains field.Name allowed) then
+                            raise (JsonValue.InvalidJson("Unknown field: " + field.Name))
+
+                let briefInput (value: JsonElement option) =
+                    match value with
+                    | Some value when value.ValueKind = JsonValueKind.Object ->
+                        fields [ "text"; "references" ] value
+
+                        { text = JsonValue.optionalString value "text" |> Option.defaultValue "" |> content
+                          references =
+                            JsonValue.field value "references"
+                            |> Option.map JsonValue.items
+                            |> Option.defaultValue []
+                            |> List.map (
+                                JsonValue.asString
+                                >> ContentDigest.tryParse
+                                >> Result.mapError _.Message
+                                >> require
+                            ) }
+                    | value ->
+                        { text = value |> Option.map JsonValue.asString |> Option.defaultValue "" |> content
+                          references = [] }
+
+                let goalChange value =
+                    fields [ "action"; "expected_revision"; "objective" ] value
+                    let action = JsonValue.stringField value "action"
+                    let revision = (JsonValue.requiredField value "expected_revision").GetInt64()
+
+                    if revision < 0L then
+                        raise (JsonValue.InvalidJson "expected_revision cannot be negative.")
+
+                    if action <> "set" && (JsonValue.field value "objective").IsSome then
+                        raise (JsonValue.InvalidJson "Only set accepts an objective.")
+
+                    { expectedRevision = revision
+                      action =
+                        match action with
+                        | "set" -> ChildGoalAction.Set(definition (JsonValue.stringField value "objective"))
+                        | "clear" -> ChildGoalAction.Clear
+                        | "reactivate" -> ChildGoalAction.Reactivate
+                        | _ -> raise (JsonValue.InvalidJson "Unknown Goal change action.") }
+
+                match text "operation" with
+                | "start" ->
+                    Ok(
+                        Start
+                            { definition = definition (text "objective")
+                              inputs = briefInput (JsonValue.field root "inputs")
+                              binding =
+                                { BindingChange.empty with
+                                    workingDirectory = optional "workdir"
+                                    tools = strings "tools" |> Option.map Set.ofList
+                                    readScope = strings "read_scope"
+                                    writeScope = strings "write_scope" }
+                              preset = optional "preset"
+                              goal =
+                                JsonValue.field root "goal"
+                                |> Option.map JsonValue.asBoolean
+                                |> Option.defaultValue false }
+                    )
+                | "send" -> Ok(Send(identity (text "target"), content (text "message")))
+                | "followup" ->
+                    Ok(
+                        Followup(
+                            identity (text "target"),
+                            content (text "message"),
+                            JsonValue.field root "goal_change" |> Option.map goalChange
+                        )
+                    )
+                | "status" -> Ok(Status(identity (text "target")))
+                | "wait" ->
+                    let timeout =
+                        JsonValue.field root "timeout_ms"
+                        |> Option.map JsonValue.asInt32
+                        |> Option.defaultValue 30000
+
+                    if timeout < 1 || timeout > 60000 then
+                        Error "timeout_ms must be between 1 and 60000."
+                    else
+                        Ok(Wait(optional "target" |> Option.map identity, timeout))
+                | "cancel" -> Ok(Cancel(identity (text "target")))
+                | _ -> Error "Unknown delegation operation."
+            with
+            | JsonValue.InvalidJson reason -> Error reason
+            | :? InvalidOperationException as error -> Error error.Message
+            | :? FormatException as error -> Error error.Message)
+
     let create limits (store: Store) (presets: Map<string, DelegationPreset>) =
         let declaration =
             ToolContracts.operationDeclaration
@@ -36,256 +171,143 @@ module internal DelegateTool =
                 operations
 
 
-        let inputs session (value: JsonElement) =
-            match value.ValueKind with
-            | JsonValueKind.String -> Content.text limits (JsonValue.asString value) |> Result.defaultWith invalidOp
-            | JsonValueKind.Object ->
-                for field in value.EnumerateObject() do
-                    if field.Name <> "text" && field.Name <> "references" then
-                        invalidOp "Unknown brief input field."
+        let inputs session input =
+            result {
+                let! references =
+                    input.references
+                    |> traverse (fun digest ->
+                        result {
+                            let! allowed = store.CanReadContent(session, digest)
+                            do! check allowed "The parent cannot read this content reference."
+                            let! reference = store.ContentReference digest
 
-                let text =
-                    JsonValue.optionalString value "text"
-                    |> Option.defaultValue ""
-                    |> Content.text limits
-                    |> Result.defaultWith invalidOp
+                            return!
+                                reference
+                                |> ofOption "Content reference is unavailable."
+                                |> Result.map ContentPart.Reference
+                        })
 
-                let references =
-                    JsonValue.field value "references"
-                    |> Option.map JsonValue.items
-                    |> Option.defaultValue []
-                    |> List.map (fun item ->
-                        let digest =
-                            JsonValue.asString item
-                            |> ContentDigest.tryParse
-                            |> Result.mapError _.Message
-                            |> Result.defaultWith invalidOp
+                return!
+                    AgentContent.tryCreate limits (AgentContent.parts input.text @ references)
+                    |> Result.mapError _.Message
+            }
 
-                        if not (store.CanReadContent(session, digest) |> Result.defaultWith invalidOp) then
-                            invalidOp "The parent cannot read this content reference."
+        let start (context: OperationContext) request =
+            result {
+                let! existing = store.StartedChild context.callId
 
-                        store.ContentReference digest
-                        |> Result.defaultWith invalidOp
-                        |> Option.defaultWith (fun () -> invalidOp "Content reference is unavailable.")
-                        |> ContentPart.Reference)
+                match existing with
+                | Some child -> return child
+                | None ->
+                    let! parent = store.Session context.session
+                    let! parent = parent |> ofOption "Parent Session is unavailable."
 
-                AgentContent.tryCreate limits (AgentContent.parts text @ references)
-                |> Result.mapError _.Message
-                |> Result.defaultWith invalidOp
-            | _ -> invalidOp "inputs must be text or an object containing text and references."
+                    let! preset =
+                        request.preset
+                        |> traverseOption (fun name -> presets.TryFind name |> ofOption ("Unknown preset: " + name))
 
+                    let defaults select fallback =
+                        preset |> Option.bind select |> Option.defaultValue fallback
+
+                    let binding =
+                        { parent.binding with
+                            model = defaults _.model parent.binding.model
+                            reasoningEffort =
+                                preset
+                                |> Option.bind _.reasoningEffort
+                                |> Option.orElse parent.binding.reasoningEffort
+                            workingDirectory = defaults _.workingDirectory parent.binding.workingDirectory
+                            tools = defaults _.tools (Set.toList parent.binding.tools) |> Set.ofList
+                            readScope = defaults _.readScope parent.binding.readScope
+                            writeScope = defaults _.writeScope parent.binding.writeScope }
+
+                    let! content = inputs parent.id request.inputs
+
+                    return!
+                        store.StartChild(
+                            limits,
+                            context.callId,
+                            { definition = request.definition
+                              inputs = content
+                              binding = BindingChange.apply binding request.binding
+                              goal = request.goal }
+                        )
+            }
+
+        let execute (context: OperationContext) operation cancellation =
+            task {
+                match operation with
+                | Start request ->
+                    return
+                        start context request
+                        |> Result.map (fun child ->
+                            JsonSerializer.Serialize
+                                {| status = "pending"
+                                   source_invocation = CallId.toText context.callId
+                                   child = SessionId.toText child |})
+                | Send(target, message)
+                | Followup(target, message, _) ->
+                    let followup, change =
+                        match operation with
+                        | Followup(_, _, change) -> true, change
+                        | _ -> false, None
+
+                    return
+                        store.SendDelegateMessage(limits, context.callId, target, message, followup, change)
+                        |> Result.map (fun receipt ->
+                            JsonSerializer.Serialize
+                                {| status = "accepted"
+                                   target = SessionId.toText receipt.session
+                                   message = EntryId.toText receipt.entry |})
+                | Status target ->
+                    return
+                        store.DelegateStatus(context.callId, target)
+                        |> Result.map JsonSerializer.Serialize
+                | Wait(target, timeout) ->
+                    let! result = store.WaitDelegate(context.callId, target, timeout, cancellation)
+
+                    return
+                        result
+                        |> Result.map (fun status -> JsonSerializer.Serialize {| status = status |})
+                | Cancel target ->
+                    return
+                        store.ApplyControl(
+                            limits,
+                            target,
+                            CallId.toText context.callId,
+                            InputSource.Session context.session,
+                            SessionControl.Cancel,
+                            Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                            sourceCall = context.callId
+                        )
+                        |> Result.map (fun _ ->
+                            JsonSerializer.Serialize
+                                {| status = "cancelled"
+                                   target = SessionId.toText target |})
+            }
 
         { declaration = declaration
           isAvailable = fun _ -> true
           resources =
             fun _ call ->
-                ToolContracts.parseOperation "delegate" operations call.arguments
-                |> Result.bind (fun arguments ->
-                    match JsonValue.field arguments "operation" with
-                    | Some value when value.ValueKind = JsonValueKind.String ->
-                        Ok(
-                            if value.GetString() = "wait" then
-                                CallResources.subscription
-                            else
-                                CallResources.execution None
-                        )
-                    | _ -> Error "A delegation operation is required.")
+                decode limits call.arguments
+                |> Result.map (function
+                    | Wait _ -> CallResources.subscription
+                    | _ -> CallResources.execution None)
                 |> Result.mapError (ToolContracts.diagnosticText "delegate" "invalid_arguments")
-
           execute =
             fun context call cancellation ->
                 task {
                     do! System.Threading.Tasks.Task.Yield()
+                    cancellation.ThrowIfCancellationRequested()
 
-                    try
-                        let arguments =
-                            ToolContracts.parseOperation "delegate" operations call.arguments
-                            |> Result.defaultWith invalidOp
+                    let! result =
+                        match decode limits call.arguments with
+                        | Ok operation -> execute context operation cancellation
+                        | Error reason -> System.Threading.Tasks.Task.FromResult(Error reason)
 
-                        let text name = JsonValue.stringField arguments name
-
-                        let optional name = JsonValue.optionalString arguments name
-
-                        let strings name fallback =
-                            JsonValue.field arguments name
-                            |> Option.map (fun value -> JsonValue.items value |> List.map JsonValue.asString)
-                            |> Option.defaultValue fallback
-
-                        let operation = text "operation"
-
-                        let target () =
-                            text "target"
-                            |> SessionId.tryParse
-                            |> Result.mapError _.Message
-                            |> Result.defaultWith invalidOp
-
-                        let! waitResult =
-                            if operation = "wait" then
-                                let target =
-                                    optional "target"
-                                    |> Option.map (
-                                        SessionId.tryParse >> Result.mapError _.Message >> Result.defaultWith invalidOp
-                                    )
-
-                                let timeout =
-                                    JsonValue.field arguments "timeout_ms"
-                                    |> Option.map _.GetInt32()
-                                    |> Option.defaultValue 30000
-
-                                store.WaitDelegate(context.callId, target, timeout, cancellation)
-                            else
-                                System.Threading.Tasks.Task.FromResult(Ok "")
-
-                        let result =
-                            match operation with
-                            | "start" ->
-                                let child =
-                                    match store.StartedChild context.callId |> Result.defaultWith invalidOp with
-                                    | Some child -> child
-                                    | None ->
-                                        let parent =
-                                            store.Session context.session |> Result.defaultWith invalidOp |> Option.get
-
-                                        let preset =
-                                            optional "preset"
-                                            |> Option.map (fun name ->
-                                                presets
-                                                |> Map.tryFind name
-                                                |> Option.defaultWith (fun () -> invalidOp ("Unknown preset: " + name)))
-
-                                        let defaults select fallback =
-                                            preset |> Option.bind select |> Option.defaultValue fallback
-
-                                        let write =
-                                            strings "write_scope" (defaults _.writeScope parent.binding.writeScope)
-
-                                        let offered =
-                                            strings "tools" (defaults _.tools (Set.toList parent.binding.tools))
-                                            |> Set.ofList
-
-                                        let binding =
-                                            { parent.binding with
-                                                model = defaults _.model parent.binding.model
-                                                reasoningEffort =
-                                                    preset
-                                                    |> Option.bind _.reasoningEffort
-                                                    |> Option.orElse parent.binding.reasoningEffort
-                                                workingDirectory =
-                                                    optional "workdir"
-                                                    |> Option.defaultValue (
-                                                        defaults _.workingDirectory parent.binding.workingDirectory
-                                                    )
-                                                tools = offered
-                                                readScope =
-                                                    strings "read_scope" (defaults _.readScope parent.binding.readScope)
-                                                writeScope = write }
-
-                                        let inputs =
-                                            JsonValue.field arguments "inputs"
-                                            |> Option.map (inputs parent.id)
-                                            |> Option.defaultWith (fun () ->
-                                                Content.text limits "" |> Result.defaultWith invalidOp)
-
-                                        let brief =
-                                            { definition =
-                                                { objective =
-                                                    ExactText.tryCreate limits.maxInlineUtf8Bytes (text "objective")
-                                                    |> Result.mapError _.Message
-                                                    |> Result.defaultWith invalidOp }
-                                              inputs = inputs
-                                              binding = binding
-                                              goal =
-                                                JsonValue.field arguments "goal"
-                                                |> Option.map (fun value -> value.GetBoolean())
-                                                |> Option.defaultValue false }
-
-                                        store.StartChild(limits, context.callId, brief) |> Result.defaultWith invalidOp
-
-
-                                JsonSerializer.Serialize
-                                    {| status = "pending"
-                                       source_invocation = CallId.toText context.callId
-                                       child = SessionId.toText child |}
-                            | "send"
-                            | "followup" ->
-                                let change =
-                                    JsonValue.field arguments "goal_change"
-                                    |> Option.map (fun value ->
-                                        for field in value.EnumerateObject() do
-                                            if
-                                                not (
-                                                    List.contains
-                                                        field.Name
-                                                        [ "action"; "expected_revision"; "objective" ]
-                                                )
-                                            then
-                                                invalidOp ("Unknown Goal change field: " + field.Name)
-
-                                        let action = JsonValue.stringField value "action"
-
-                                        if action <> "set" && (JsonValue.field value "objective").IsSome then
-                                            invalidOp "Only set accepts an objective."
-
-                                        let action =
-                                            match action with
-                                            | "set" ->
-                                                ChildGoalAction.Set
-                                                    { objective =
-                                                        JsonValue.stringField value "objective"
-                                                        |> ExactText.tryCreate limits.maxInlineUtf8Bytes
-                                                        |> Result.mapError _.Message
-                                                        |> Result.defaultWith invalidOp }
-                                            | "clear" -> ChildGoalAction.Clear
-                                            | "reactivate" -> ChildGoalAction.Reactivate
-                                            | _ -> invalidOp "Unknown Goal change action."
-
-                                        { expectedRevision = value.GetProperty("expected_revision").GetInt64()
-                                          action = action })
-
-                                let receipt =
-                                    store.SendDelegateMessage(
-                                        limits,
-                                        context.callId,
-                                        target (),
-                                        Content.text limits (text "message") |> Result.defaultWith invalidOp,
-                                        (operation = "followup"),
-                                        change
-                                    )
-                                    |> Result.defaultWith invalidOp
-
-                                JsonSerializer.Serialize
-                                    {| status = "accepted"
-                                       target = SessionId.toText receipt.session
-                                       message = EntryId.toText receipt.entry |}
-                            | "status" ->
-                                store.DelegateStatus(context.callId, target ())
-                                |> Result.defaultWith invalidOp
-                                |> JsonSerializer.Serialize
-                            | "wait" ->
-                                JsonSerializer.Serialize {| status = waitResult |> Result.defaultWith invalidOp |}
-                            | _ ->
-                                let child = target ()
-
-                                store.ApplyControl(
-                                    limits,
-                                    child,
-                                    CallId.toText context.callId,
-                                    InputSource.Session context.session,
-                                    SessionControl.Cancel,
-                                    Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
-                                    sourceCall = context.callId
-                                )
-                                |> Result.defaultWith invalidOp
-                                |> ignore
-
-                                JsonSerializer.Serialize
-                                    {| status = "cancelled"
-                                       target = SessionId.toText child |}
-
-                        return CallOutcome.Returned(ToolOutput.Content(Some(Content.resultText result)))
-                    with
-                    | :? StoreFailure as failure -> return raise failure
-                    | :? OperationCanceledException -> return raise (OperationCanceledException(cancellation))
-                    | failure ->
-                        return CallOutcome.Refused(ToolContracts.refusal limits "delegate" "refused" failure.Message)
+                    return
+                        match result with
+                        | Ok result -> CallOutcome.Returned(ToolOutput.Content(Some(Content.resultText result)))
+                        | Error reason -> CallOutcome.Refused(ToolContracts.refusal limits "delegate" "refused" reason)
                 } }
