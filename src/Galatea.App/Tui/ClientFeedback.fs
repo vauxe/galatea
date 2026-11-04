@@ -30,6 +30,14 @@ type ClientOperation =
     | Settings of SettingsOperation
     | Workspace of WorkspaceOperation
 
+    static member ofHistory(request: HistoryRead) =
+        match request.view with
+        | HistoryReadView.RecordText _ -> ClientOperation.RecordText
+        | HistoryReadView.ContentBytes _ -> ClientOperation.ContentBytes
+        | HistoryReadView.Conversation query when query.record.IsSome -> ClientOperation.Detail
+        | HistoryReadView.Conversation query when query.query.IsSome -> ClientOperation.Search
+        | HistoryReadView.Conversation _ -> ClientOperation.History
+
     static member ofRequest request =
         match request with
         | Request.Message _ -> ClientOperation.Message
@@ -37,10 +45,9 @@ type ClientOperation =
         | Request.Diagnostics _ -> ClientOperation.History
         | Request.Sessions _ -> ClientOperation.Sessions
         | Request.Rename _ -> ClientOperation.Rename
+        | Request.Control(_, ControlRequest.Goal _) -> ClientOperation.Goal
         | Request.Control _ -> ClientOperation.Control
-        | Request.ReadHistory(_, { view = HistoryReadView.RecordText _ }) -> ClientOperation.RecordText
-        | Request.ReadHistory(_, { view = HistoryReadView.ContentBytes _ }) -> ClientOperation.ContentBytes
-        | Request.ReadHistory _ -> ClientOperation.History
+        | Request.ReadHistory(_, request) -> ClientOperation.ofHistory request
         | Request.Settings(_, request) -> ClientOperation.Settings(SettingsRequest.operation request)
         | Request.Workspace(_, request) -> ClientOperation.Workspace(WorkspaceAction.operation request.action)
         | Request.QuitAgent _ -> ClientOperation.QuitAgent

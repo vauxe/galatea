@@ -1596,7 +1596,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
                       match retained |> Option.bind _.call with
                       | Some callId when not ((ClientState.conversation latest).toolDetails.ContainsKey callId) ->
                           ClientState.queryHistory
-                              PendingPurpose.Detail
                               { ConversationQuery.empty with
                                   record = Some(RecordId.create callId) }
                               latest
@@ -2406,7 +2405,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
             let search cursor =
                 query (
                     ClientState.queryHistory
-                        PendingPurpose.Search
                         { ConversationQuery.empty with
                             query = Some (pageModel ()).queryText
                             cursor = cursor }

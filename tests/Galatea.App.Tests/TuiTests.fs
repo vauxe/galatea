@@ -684,7 +684,6 @@ let tests =
 
                     let detail =
                         ClientState.queryHistory
-                            PendingPurpose.Detail
                             { ConversationQuery.empty with
                                 record = Some(RecordId.create "c") }
                             bound

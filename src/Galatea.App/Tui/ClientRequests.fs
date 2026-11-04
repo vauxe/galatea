@@ -33,9 +33,9 @@ module internal ClientRequests =
         | Request.Message message -> FeedbackOwner.Message(pending.target, message.id)
         | request ->
             let source =
-                match request, pending.purpose with
+                match request, pending.context with
                 | Request.Answer(_, _, question, _), _ -> RequestSource.Answer question
-                | Request.Settings(_, SettingsRequest.Get _), PendingPurpose.SettingsRead panel ->
+                | Request.Settings(_, SettingsRequest.Get _), RequestContext.SettingsRead panel ->
                     RequestSource.SettingsPanel panel
                 | Request.ReadHistory(_, { view = HistoryReadView.ContentBytes(digest, _) }), _ ->
                     RequestSource.Content digest
@@ -196,8 +196,15 @@ module internal ClientRequests =
     let savingDefaults (state: ClientSnapshot) =
         state.pending |> Map.exists (fun _ pending -> isDefaultSave pending.request)
 
-    let sendAs target view (purpose: PendingPurpose) request state =
-        let operation = purpose.operation (ClientOperation.ofRequest request)
+    let sendAs target view context request state =
+        let pending =
+            { target = target
+              view = view
+              context = context
+              request = request
+              current = true }
+
+        let operation = pending.operation
 
         if not state.connected then
             { state with
@@ -207,13 +214,6 @@ module internal ClientRequests =
             state, []
         else
             let id = Request.id request
-
-            let pending =
-                { target = target
-                  view = view
-                  purpose = purpose
-                  request = request
-                  current = true }
 
             let owner = requestOwner pending
             let directory = directoryPath state pending

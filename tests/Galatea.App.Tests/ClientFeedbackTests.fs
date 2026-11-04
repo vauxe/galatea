@@ -235,13 +235,55 @@ let tests =
                         (retried.feedback.conditions.ContainsKey(FeedbackOwner.Local("main", ClientOperation.Budget)))
                         "another action retains its failure"
 
+                testCase "goal controls share edit feedback without clearing unrelated failures"
+                <| fun () ->
+                    let failed =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> act (ClientAction.ValidationFailed(ClientOperation.Goal, "Review the objective"))
+                        |> act (ClientAction.ValidationFailed(ClientOperation.Budget, "Enter a number"))
+
+                    let pending =
+                        failed
+                        |> act (
+                            ClientAction.SendControl(
+                                ControlRequest.Goal
+                                    { session = "s"
+                                      expected_revision = 0L
+                                      definition = None }
+                            )
+                        )
+
+                    Expect.isFalse
+                        (pending.feedback.conditions.ContainsKey(FeedbackOwner.Local("main", ClientOperation.Goal)))
+                        "clearing the Goal retires the same Goal validation"
+
+                    Expect.isTrue
+                        (pending.feedback.conditions.ContainsKey(FeedbackOwner.Local("main", ClientOperation.Budget)))
+                        "an unrelated budget validation remains"
+
+                    let id = pending.pending |> Map.keys |> Seq.exactlyOne
+
+                    let rejected =
+                        pending
+                        |> event (
+                            Notification.Problem
+                                { id = Some id
+                                  session = None
+                                  text = "Goal changed" }
+                        )
+
+                    Expect.isTrue
+                        (rejected.feedback.conditions.ContainsKey(
+                            FeedbackOwner.Request("main", ClientOperation.Goal, RequestSource.Operation)
+                        ))
+                        "Goal rejection retains its semantic owner"
+
                 testCase "history and workspace searches cannot supersede each other"
                 <| fun () ->
                     let history =
                         ClientState.create (absolutePath "/project") "main"
                         |> act (
                             ClientAction.QueryHistory(
-                                PendingPurpose.Search,
                                 { session = "s"
                                   view =
                                     HistoryReadView.Conversation

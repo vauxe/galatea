@@ -94,7 +94,79 @@ let tests =
         "client history state"
         [ testList
               "unit"
-              [ testCase "a jump during the initial page starts after that page completes"
+              [ testCase "request contents keep search and details independent of transcript synchronization"
+                <| fun _ ->
+                    let loading, effects =
+                        seeded "main" "session" |> apply (ClientAction.LoadHistory(None, None))
+
+                    let historyId, _ = sentHistory effects
+
+                    let send id query state =
+                        apply
+                            (ClientAction.SendRequest(
+                                Request.ReadHistory(
+                                    id,
+                                    { session = "session"
+                                      view = HistoryReadView.Conversation query }
+                                )
+                            ))
+                            state
+                        |> fst
+
+                    let pending =
+                        loading
+                        |> send
+                            "search"
+                            { ConversationQuery.empty with
+                                query = Some "needle" }
+                        |> send
+                            "detail"
+                            { ConversationQuery.empty with
+                                record = Some(RecordId.create "turn") }
+
+                    Expect.isTrue pending.pending[historyId].current "inspection preserves the transcript request"
+                    Expect.isTrue pending.pending["search"].current "details do not supersede search"
+
+                    let detailed =
+                        receive
+                            (HistoryResponseFixtures.notification (
+                                "detail",
+                                JsonSerializer.SerializeToElement
+                                    {| entries =
+                                        [| {| id = "observation"
+                                              kind = "observation"
+                                              call = "turn"
+                                              text = "detail"
+                                              sequence = 1L |} |] |}
+                            ))
+                            pending
+
+                    Expect.equal
+                        detailed.conversations["main"].toolDetails["turn"].Head.text
+                        "detail"
+                        "raw requests populate their detail destination"
+
+                    Expect.equal
+                        detailed.conversations["main"].historyRequest
+                        loading.conversations["main"].historyRequest
+                        "details leave synchronization pending"
+
+                    let searched, _ = answer "search" detailed
+
+                    Expect.equal
+                        searched.conversations["main"].historyRequest
+                        loading.conversations["main"].historyRequest
+                        "search does not complete synchronization"
+
+                    let completed, _ = answer historyId searched
+
+                    Expect.isNone
+                        completed.conversations["main"].historyRequest
+                        "the matching history reply completes synchronization"
+
+                    Expect.isTrue completed.conversations["main"].historyLoaded "transcript data is accepted"
+
+                testCase "a jump during the initial page starts after that page completes"
                 <| fun _ ->
                     let initial = seeded "main" "session"
                     let loading, effects = apply (ClientAction.LoadHistory(None, None)) initial

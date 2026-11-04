@@ -977,46 +977,34 @@ type QueuedMessage =
       origin: MessageOrigin }
 
 [<RequireQualifiedAccess>]
-type PendingPurpose =
+type RequestContext =
     | Message of MessageOrigin
     | ContentBytes of ContentReadTarget
     | Capture of draft: (EditorKey * int64 * int * int) option
     | SettingsRead of panel: PanelKind
     | Configuration
     | SessionMetadata
-    | Search
-    | Detail
-    | Goal
-    | Operation
-
-    member this.operation ordinary =
-        match this with
-        | PendingPurpose.Message _ -> ClientOperation.Message
-        | PendingPurpose.ContentBytes _ -> ClientOperation.ContentBytes
-        | PendingPurpose.Capture _ -> (ClientOperation.Workspace WorkspaceOperation.Capture)
-        | PendingPurpose.SettingsRead _ -> (ClientOperation.Settings SettingsOperation.Get)
-        | PendingPurpose.Configuration -> ClientOperation.Configuration
-        | PendingPurpose.SessionMetadata -> ClientOperation.SessionMetadata
-        | PendingPurpose.Search -> ClientOperation.Search
-        | PendingPurpose.Detail -> ClientOperation.Detail
-        | PendingPurpose.Goal -> ClientOperation.Goal
-        | PendingPurpose.Operation -> ordinary
+    | Default
 
 type PendingRequest =
     {
         target: string
         view: int64 option
-        purpose: PendingPurpose
+        context: RequestContext
         /// Latest request for this operation and source; older receipts still retire independently.
         current: bool
         request: Request
     }
 
-    member this.operation = this.purpose.operation (ClientOperation.ofRequest this.request)
+    member this.operation =
+        match this.context with
+        | RequestContext.Configuration -> ClientOperation.Configuration
+        | RequestContext.SessionMetadata -> ClientOperation.SessionMetadata
+        | _ -> ClientOperation.ofRequest this.request
 
     member this.messageOrigin =
-        match this.purpose with
-        | PendingPurpose.Message origin -> origin
+        match this.context with
+        | RequestContext.Message origin -> origin
         | _ -> MessageOrigin.Composer
 
     member this.recordRead =
@@ -1029,14 +1017,14 @@ type PendingRequest =
         | _ -> None
 
     member this.contentRead =
-        match this.request, this.purpose with
+        match this.request, this.context with
         | Request.ReadHistory(_, { view = HistoryReadView.ContentBytes(digest, range) }),
-          PendingPurpose.ContentBytes target -> Some(target, digest, range)
+          RequestContext.ContentBytes target -> Some(target, digest, range)
         | _ -> None
 
     member this.referenceDraft =
-        match this.purpose with
-        | PendingPurpose.Capture draft -> draft
+        match this.context with
+        | RequestContext.Capture draft -> draft
         | _ -> None
 
 type SubmittedDraft =
@@ -1238,7 +1226,7 @@ type ClientAction =
     | QuerySessions of SessionsQuery
     | QueryWorkspace of WorkspaceRequest
     | QuerySettings of SettingsRequest
-    | QueryHistory of purpose: PendingPurpose * request: HistoryRead
+    | QueryHistory of request: HistoryRead
     | QueryConfiguration
     | ApplyDefaults
     | SendRequest of request: Request

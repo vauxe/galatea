@@ -51,7 +51,7 @@ module internal ClientReads =
                         ) }
                 )
 
-            sendAs target None PendingPurpose.Operation request state
+            sendAs target None RequestContext.Default request state
 
     let private loadContentPart target (source: ContentReadTarget) digest offset state =
         match state.conversations[target].session with
@@ -71,7 +71,7 @@ module internal ClientReads =
                         ) }
                 )
 
-            sendAs target None (PendingPurpose.ContentBytes source) request state
+            sendAs target None (RequestContext.ContentBytes source) request state
 
     let private copyFieldText (item: ClientItem) field text =
         if field = CopyContent.ShellOutput then

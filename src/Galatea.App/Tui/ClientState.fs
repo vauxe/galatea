@@ -21,15 +21,15 @@ module ClientState =
         state.pending
         |> Map.exists (fun _ pending ->
             pending.target = target
-            && (match pending.purpose with
-                | PendingPurpose.Capture _ -> true
+            && (match pending.context with
+                | RequestContext.Capture _ -> true
                 | _ -> false))
 
     let hasPendingMetadata target (state: ClientSnapshot) =
         state.pending
         |> Map.exists (fun _ pending ->
             pending.current
-            && pending.purpose = PendingPurpose.SessionMetadata
+            && pending.context = RequestContext.SessionMetadata
             && Option.forall ((=) pending.target) target)
 
     let hasPendingCancel target (state: ClientSnapshot) =
@@ -55,7 +55,8 @@ module ClientState =
         | ClientAction.SubmitDraft _ -> Some ClientOperation.Message
         | ClientAction.BeginGoalEdit
         | ClientAction.ReviewGoalEdit
-        | ClientAction.ApplyGoalEdit -> Some ClientOperation.Goal
+        | ClientAction.ApplyGoalEdit
+        | ClientAction.SendControl(ControlRequest.Goal _) -> Some ClientOperation.Goal
         | ClientAction.CopyLatest
         | ClientAction.CopyItem _
         | ClientAction.CopySelection _
@@ -79,7 +80,7 @@ module ClientState =
         | ClientAction.QueryConfiguration -> Some ClientOperation.Configuration
         | ClientAction.ApplyDefaults -> Some(ClientOperation.Settings SettingsOperation.SetDefaults)
         | ClientAction.QuerySettings request -> Some(ClientOperation.Settings(SettingsRequest.operation request))
-        | ClientAction.QueryHistory(purpose, _) -> Some(purpose.operation ClientOperation.History)
+        | ClientAction.QueryHistory request -> Some(ClientOperation.ofHistory request)
         | ClientAction.SendRequest request -> Some(ClientOperation.ofRequest request)
         | _ -> None
 
@@ -233,12 +234,10 @@ module ClientState =
                 | None -> WorkspaceTarget.Directory view.workdir
               action = action }
 
-    let queryHistory operation query state =
-        ClientAction.QueryHistory(
-            operation,
+    let queryHistory query state =
+        ClientAction.QueryHistory
             { session = (conversation state).session |> Option.defaultValue ""
               view = HistoryReadView.Conversation query }
-        )
 
     let private currentDefaults (pending: PendingRequest) state =
         pending.current
@@ -263,7 +262,7 @@ module ClientState =
 
         ClientAction.SendControl(create target)
 
-    let private requestPurpose request state =
+    let private requestContext request state =
         match request with
         | Request.Workspace(_, { action = WorkspaceAction.CaptureText _ | WorkspaceAction.CaptureFile _ }) ->
             state.interaction.referenceOrigin
@@ -277,10 +276,10 @@ module ClientState =
                         ending <- ending + 1
 
                     (EditorKey.composer owner false), editor.Version, start, ending - start))
-            |> PendingPurpose.Capture
+            |> RequestContext.Capture
         | Request.Settings(_, SettingsRequest.Get _) ->
-            PendingPurpose.SettingsRead(state.panel |> Option.map _.name |> Option.defaultValue PanelKind.Settings)
-        | _ -> PendingPurpose.Operation
+            RequestContext.SettingsRead(state.panel |> Option.map _.name |> Option.defaultValue PanelKind.Settings)
+        | _ -> RequestContext.Default
 
     let private requestSessionMetadata target session state =
         let id, next = requestId state
@@ -293,13 +292,13 @@ module ClientState =
                     include_ended = true }
             )
 
-        sendAs target None PendingPurpose.SessionMetadata request next
+        sendAs target None RequestContext.SessionMetadata request next
 
-    let private sendRequest purpose request (state: ClientSnapshot) =
+    let private sendRequest context request (state: ClientSnapshot) =
         let view =
-            match request, purpose with
+            match request, context with
             | Request.Settings(_, SettingsRequest.SetDefaults _), _
-            | _, PendingPurpose.Configuration -> None
+            | _, RequestContext.Configuration -> None
             | Request.Workspace(_, { action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ }), _ when
                 state.panel |> Option.forall (fun panel -> panel.name <> PanelKind.Reference)
                 ->
@@ -312,7 +311,7 @@ module ClientState =
                     else
                         None)
 
-        let next, effects = sendAs state.selected view purpose request state
+        let next, effects = sendAs state.selected view context request state
 
         if effects.IsEmpty then
             next, effects
@@ -320,15 +319,14 @@ module ClientState =
             let id = Request.id request
 
             let next =
-                match request, purpose with
-                | Request.Settings(_, SettingsRequest.SetDefaults _), _ ->
+                match request with
+                | Request.Settings(_, SettingsRequest.SetDefaults _) ->
                     ClientPanels.mapConfiguration (fun _ panel -> { panel with notice = None }) next
-                | Request.Workspace(_, { action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ }), _ when
+                | Request.Workspace(_, { action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ }) when
                     next.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
                     ->
                     next
-                | Request.Workspace(_, ({ action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ } as payload)),
-                  _ ->
+                | Request.Workspace(_, ({ action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ } as payload)) ->
                     let kind =
                         match payload.action with
                         | WorkspaceAction.Preview _ -> PanelKind.Files
@@ -388,7 +386,7 @@ module ClientState =
 
             let payload: RenameRequest = { session_id = session; title = title }
 
-            sendAs state.selected None PendingPurpose.Operation (Request.Rename(id, payload)) state
+            sendAs state.selected None RequestContext.Default (Request.Rename(id, payload)) state
 
     let private requestHistory target reveal (query: ConversationQuery) state =
         let view = state.conversations[target]
@@ -415,7 +413,7 @@ module ClientState =
                             reveal = reveal |> Option.orElse value.reveal })
                     state
 
-            sendAs target None PendingPurpose.Operation request next
+            sendAs target None RequestContext.Default request next
 
     let private historyBoundary target state =
         state.conversations[target].session
@@ -470,17 +468,15 @@ module ClientState =
                 state
 
     let private historySnapshot request (data: HistoryPage) =
-        let expected =
-            match request with
-            | Request.ReadHistory(_, { view = HistoryReadView.Conversation query }) -> query.through
-            | _ -> None
-
-        match data.snapshot with
-        | None when expected.IsNone -> Ok None
-        | None -> Error "History response omitted its snapshot boundary."
-        | Some position when expected |> Option.exists ((<>) position) ->
-            Error "History response does not match the requested snapshot boundary."
-        | Some position -> Ok(Some position)
+        match request with
+        | Request.ReadHistory(_, { view = HistoryReadView.Conversation query }) ->
+            match data.snapshot with
+            | None when query.through.IsNone -> Ok(query, None)
+            | None -> Error "History response omitted its snapshot boundary."
+            | Some position when query.through |> Option.exists ((<>) position) ->
+                Error "History response does not match the requested snapshot boundary."
+            | Some position -> Ok(query, Some position)
+        | _ -> Error "History response has no conversation request."
 
     let private finishHistory target id state =
         match state.conversations.TryFind target with
@@ -829,7 +825,7 @@ module ClientState =
                         queued = next.queued.Add(target, waiting @ [ { message = message; origin = origin } ]) },
                     []
                 else
-                    sendAs target None (PendingPurpose.Message origin) (Request.Message message) next
+                    sendAs target None (RequestContext.Message origin) (Request.Message message) next
 
             if contextOnly then
                 next, effects
@@ -906,7 +902,7 @@ module ClientState =
                 let owner = requestOwner pending
 
                 let applies =
-                    if pending.purpose = PendingPurpose.Configuration then
+                    if pending.context = RequestContext.Configuration then
                         currentDefaults pending before
                     elif
                         (match pending.request with
@@ -1189,7 +1185,6 @@ module ClientState =
                         apply
                             (ClientEvent.Act(
                                 queryHistory
-                                    PendingPurpose.Detail
                                     { ConversationQuery.empty with
                                         record = Some(RecordId.create callId) }
                                     opened
@@ -1951,12 +1946,12 @@ module ClientState =
                             sendAs
                                 state.selected
                                 None
-                                PendingPurpose.Goal
+                                RequestContext.Default
                                 (Request.Control(id, ControlRequest.Goal request))
                                 next
             | ClientAction.QuerySessions query ->
                 let id, next = requestId state
-                sendRequest PendingPurpose.Operation (Request.Sessions(id, query)) next
+                sendRequest RequestContext.Default (Request.Sessions(id, query)) next
             | ClientAction.ApplyDefaults ->
                 let request =
                     (panelModel state).defaultsDraft
@@ -1987,13 +1982,14 @@ module ClientState =
                 | Ok() ->
                     let id, next = requestId state
                     let request = Request.Workspace(id, request)
-                    sendRequest (requestPurpose request next) request next
+                    sendRequest (requestContext request next) request next
             | ClientAction.QuerySettings request ->
                 let id, next = requestId state
 
-                sendRequest (requestPurpose (Request.Settings(id, request)) next) (Request.Settings(id, request)) next
-            | ClientAction.QueryHistory(purpose, request) ->
-                let operation = purpose.operation ClientOperation.History
+                let request = Request.Settings(id, request)
+                sendRequest (requestContext request next) request next
+            | ClientAction.QueryHistory request ->
+                let operation = ClientOperation.ofHistory request
 
                 if String.IsNullOrWhiteSpace request.session then
                     apply
@@ -2001,13 +1997,13 @@ module ClientState =
                         state
                 else
                     let id, next = requestId state
-                    sendRequest purpose (Request.ReadHistory(id, request)) next
+                    sendRequest RequestContext.Default (Request.ReadHistory(id, request)) next
             | ClientAction.QueryConfiguration ->
                 let view = conversation state
                 let directory = if view.session.IsNone then Some view.workdir else None
 
                 let id, next = requestId state
-                sendRequest PendingPurpose.Configuration (Request.Settings(id, SettingsRequest.Get directory)) next
+                sendRequest RequestContext.Configuration (Request.Settings(id, SettingsRequest.Get directory)) next
 
             | ClientAction.AnswerQuestion(session, question, text) ->
                 let active = selectedSession state
@@ -2052,11 +2048,11 @@ module ClientState =
                                 ) }
 
                     let id, next = requestId state
-                    sendRequest PendingPurpose.Operation (Request.Answer(id, session, question, text)) next
-            | ClientAction.SendRequest request -> sendRequest (requestPurpose request state) request state
+                    sendRequest RequestContext.Default (Request.Answer(id, session, question, text)) next
+            | ClientAction.SendRequest request -> sendRequest (requestContext request state) request state
             | ClientAction.SendControl control ->
                 let id, next = requestId state
-                sendRequest PendingPurpose.Operation (Request.Control(id, control)) next
+                sendRequest RequestContext.Default (Request.Control(id, control)) next
             | ClientAction.RenameSession title -> rename title state
             | ClientAction.LoadHistory(cursor, around) ->
                 let view = conversation state
@@ -2107,7 +2103,6 @@ module ClientState =
                     apply
                         (ClientEvent.Act(
                             queryHistory
-                                PendingPurpose.Detail
                                 { ConversationQuery.empty with
                                     record = Some(RecordId.create value.call.Value) }
                                 next
@@ -2503,7 +2498,7 @@ module ClientState =
                                 (state.pending
                                  |> Map.fold
                                      (fun feedback id pending ->
-                                         if pending.current && pending.purpose = PendingPurpose.SessionMetadata then
+                                         if pending.current && pending.context = RequestContext.SessionMetadata then
                                              ClientFeedback.report
                                                  (requestOwner pending)
                                                  id
@@ -2902,7 +2897,7 @@ module ClientState =
                                         sendAs
                                             pending.target
                                             None
-                                            (PendingPurpose.Message queued.origin)
+                                            (RequestContext.Message queued.origin)
                                             (Request.Message request)
                                             current
 
@@ -2970,7 +2965,7 @@ module ClientState =
                             request.target
                             (fun v ->
                                 let failedDefaults =
-                                    request.purpose = PendingPurpose.Configuration && currentDefaults request state
+                                    request.context = RequestContext.Configuration && currentDefaults request state
 
                                 { v with
                                     modelChoice =
@@ -3060,7 +3055,7 @@ module ClientState =
                             capabilities = capabilities },
                         []
                     | _ when
-                        request.purpose = PendingPurpose.Operation
+                        request.operation = ClientOperation.History
                         && (match request.request with
                             | Request.ReadHistory(_, { view = HistoryReadView.Conversation _ }) -> true
                             | _ -> false)
@@ -3090,7 +3085,7 @@ module ClientState =
 
                     if not pending.current then
                         next, []
-                    elif pending.purpose = PendingPurpose.Configuration then
+                    elif pending.context = RequestContext.Configuration then
                         let projectMatches =
                             settings.project
                             |> Option.forall (fun project ->
@@ -3136,8 +3131,8 @@ module ClientState =
                         let retired, remaining =
                             next.pending
                             |> Map.partition (fun _ pending ->
-                                match pending.purpose with
-                                | PendingPurpose.SettingsRead _ -> true
+                                match pending.context with
+                                | RequestContext.SettingsRead _ -> true
                                 | _ -> false)
 
                         let feedback =
@@ -3326,25 +3321,14 @@ module ClientState =
                                 feedback = requestFeedback pending id "Record response has no matching reader." next },
                             []
                     | HistoryReply.Conversation data ->
-                        if
-                            pending.purpose = PendingPurpose.Operation
-                            && not (currentHistory pending.target id pending.request next)
-                        then
+                        match pending.operation, historySnapshot pending.request data with
+                        | ClientOperation.History, _ when not (currentHistory pending.target id pending.request next) ->
                             next, []
-                        elif
-                            pending.purpose = PendingPurpose.Operation
-                            && Result.isError (historySnapshot pending.request data)
-                        then
-                            let reason =
-                                historySnapshot pending.request data
-                                |> function
-                                    | Error reason -> reason
-                                    | _ -> "Invalid history snapshot."
-
+                        | ClientOperation.History, Error reason ->
                             { next with
                                 feedback = requestFeedback pending id reason next }
                             |> finishHistory pending.target id
-                        elif pending.purpose = PendingPurpose.Operation then
+                        | ClientOperation.History, Ok(query, snapshot) ->
                             let included =
                                 data.entries
                                 |> List.collect (fun entry ->
@@ -3411,13 +3395,6 @@ module ClientState =
                                     next
 
                             let freshCursor = data.cursor
-
-                            let query =
-                                match pending.request with
-                                | Request.ReadHistory(_, { view = HistoryReadView.Conversation query }) -> query
-                                | _ -> invalidOp "History response has no conversation request."
-
-                            let snapshot = historySnapshot pending.request data |> Result.defaultValue None
                             let catchingUp = query.after.IsSome
                             let completeWindow = not catchingUp || freshCursor.IsNone
 
@@ -3459,7 +3436,7 @@ module ClientState =
                                 synchronizeHistory pending.target next
                             else
                                 next, []
-                        elif pending.purpose = PendingPurpose.Detail then
+                        | ClientOperation.Detail, _ ->
                             let next =
                                 ClientPanels.reply pending id (fun panel -> { panel with request = None }) next
 
@@ -3478,7 +3455,7 @@ module ClientState =
                                     { view with toolDetails = details })
                                 next,
                             []
-                        else
+                        | _ ->
                             ClientPanels.reply
                                 pending
                                 id
@@ -3497,7 +3474,7 @@ module ClientState =
                         { state with
                             pending = state.pending.Remove id }
 
-                    if pending.purpose = PendingPurpose.SessionMetadata then
+                    if pending.context = RequestContext.SessionMetadata then
                         if not pending.current then
                             next, []
                         else

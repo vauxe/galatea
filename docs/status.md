@@ -152,6 +152,7 @@ See [terminal interaction](terminal-client.md) and [avatar rendering](avatar.md)
 [AGENTS.md](../AGENTS.md#build-test-and-run) defines automated checks.
 They cover execution, persistence, recovery, tools, provider protocols, client state, and terminal behavior using fixtures and local processes.
 Regression fixtures cover completion target mismatches, running-tool and waiting-Goal filters, and delegation argument refusal before dispatch.
+Client fixtures cover independent history synchronization, search, and details, including requests sent through the general submission path.
 Linux PTY checks exercise the real client with fixtures; they do not establish human visual acceptance.
 
 | boundary | current qualification |
