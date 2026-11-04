@@ -463,16 +463,19 @@ type PanelField =
     | SessionTitle
     | TokenBudget
     | ByteOffset of path: string
+    | ReferenceQuery
+    | Line
+
+[<RequireQualifiedAccess>]
+type PageField =
     | Query
     | SessionQuery
     | DirectoryFilter
     | Path
-    | ReferenceQuery
-    | Line
 
 /// Interaction values belong to a navigation page, including when another page covers it.
 type PanelViewState =
-    { fields: Map<PanelField, TextEditor>
+    { fields: Map<PageField, TextEditor>
       listSelections: Map<PanelListKey, string>
       expandedSessions: Set<string>
       focusedSessionId: string option
@@ -501,10 +504,10 @@ type PanelViewState =
         this.fields.TryFind field |> Option.defaultWith (fun () -> TextEditor fallback)
 
     member this.text field fallback = (this.editor field fallback).Text
-    member this.queryText = this.text PanelField.Query ""
-    member this.sessionQuery = this.text PanelField.SessionQuery ""
-    member this.directoryFilter = this.text PanelField.DirectoryFilter ""
-    member this.path = this.text PanelField.Path "."
+    member this.queryText = this.text PageField.Query ""
+    member this.sessionQuery = this.text PageField.SessionQuery ""
+    member this.directoryFilter = this.text PageField.DirectoryFilter ""
+    member this.path = this.text PageField.Path "."
 
 type ClientPanel =
     { saveOnClose: bool
@@ -772,46 +775,28 @@ type TerminalPanelAction =
     | SelectDefaultField of field: SettingField * value: string * version: string
     | ReviewDefaults of version: string
     | DiscardDefaults
-    | SelectList of PanelListKey * string
     | SetContext of id: string * text: string * selected: bool
     | SetCodeBlock of string option
     | SetPart of int option
-    | SetAttentionOnly of bool
-    | SetStateFilter of SessionRunState option
     | SetCall of string
     | SetSettingsScope of SettingsScope
     | SelectSessionField of SettingField * string
     | CancelGoalEdit
+
+
+[<RequireQualifiedAccess>]
+type PageAction =
+    | SetField of PageField * TextEditor
+    | SetFieldText of PageField * string
+    | SelectList of PanelListKey * string
+    | SetAttentionOnly of bool
+    | SetStateFilter of SessionRunState option
     | SetStaged of bool
     | SetWorkspaceOptions of bool
     | SetShowIgnored of bool
     | SetFocusedSession of string option
     | ToggleExpandedSession of string
     | SetFileSearch of query: string * directory: string
-
-module TerminalPanelAction =
-    let pageField =
-        function
-        | PanelField.Query
-        | PanelField.SessionQuery
-        | PanelField.DirectoryFilter
-        | PanelField.Path -> true
-        | _ -> false
-
-    let isPage =
-        function
-        | TerminalPanelAction.SetField(field, _)
-        | TerminalPanelAction.SetFieldText(field, _) -> pageField field
-        | TerminalPanelAction.SelectList _
-        | TerminalPanelAction.SetAttentionOnly _
-        | TerminalPanelAction.SetStateFilter _
-        | TerminalPanelAction.SetStaged _
-        | TerminalPanelAction.SetWorkspaceOptions _
-        | TerminalPanelAction.SetShowIgnored _
-        | TerminalPanelAction.SetFocusedSession _
-        | TerminalPanelAction.ToggleExpandedSession _
-        | TerminalPanelAction.SetFileSearch _ -> true
-        | _ -> false
 
 module PanelViewState =
     let setText field value (model: PanelViewState) =
@@ -822,38 +807,36 @@ module PanelViewState =
 
     let update action (model: PanelViewState) =
         match action with
-        | TerminalPanelAction.SetFieldText(field, value) when TerminalPanelAction.pageField field ->
-            setText field value model
-        | TerminalPanelAction.SetField(field, editor) when TerminalPanelAction.pageField field ->
+        | PageAction.SetFieldText(field, value) -> setText field value model
+        | PageAction.SetField(field, editor) ->
             { model with
                 fields = model.fields.Add(field, editor) }
-        | TerminalPanelAction.SelectList(key, value) ->
+        | PageAction.SelectList(key, value) ->
             { model with
                 listSelections = model.listSelections.Add(key, value) }
-        | TerminalPanelAction.SetAttentionOnly value -> { model with attentionOnly = value }
-        | TerminalPanelAction.SetStateFilter value -> { model with stateFilter = value }
-        | TerminalPanelAction.SetStaged value -> { model with staged = value }
-        | TerminalPanelAction.SetWorkspaceOptions value -> { model with workspaceOptions = value }
-        | TerminalPanelAction.SetShowIgnored value -> { model with showIgnored = value }
-        | TerminalPanelAction.SetFocusedSession id -> { model with focusedSessionId = id }
-        | TerminalPanelAction.ToggleExpandedSession id ->
+        | PageAction.SetAttentionOnly value -> { model with attentionOnly = value }
+        | PageAction.SetStateFilter value -> { model with stateFilter = value }
+        | PageAction.SetStaged value -> { model with staged = value }
+        | PageAction.SetWorkspaceOptions value -> { model with workspaceOptions = value }
+        | PageAction.SetShowIgnored value -> { model with showIgnored = value }
+        | PageAction.SetFocusedSession id -> { model with focusedSessionId = id }
+        | PageAction.ToggleExpandedSession id ->
             { model with
                 expandedSessions =
                     if model.expandedSessions.Contains id then
                         model.expandedSessions.Remove id
                     else
                         model.expandedSessions.Add id }
-        | TerminalPanelAction.SetFileSearch(query, directory) ->
+        | PageAction.SetFileSearch(query, directory) ->
             { model with
                 fileSearch = query
                 fileSearchDirectory = directory }
 
-        | _ -> invalidArg "action" "This interaction belongs to the conversation model."
 
     let resetWorkspace (model: PanelViewState) =
         { model with
             listSelections = Map.empty
-            fields = model.fields.Remove PanelField.Path
+            fields = model.fields.Remove PageField.Path
             fileSearch = ""
             fileSearchDirectory = "." }
 
@@ -904,9 +887,6 @@ module TerminalPanelModel =
                     | _ -> true) }
 
     let update action (model: TerminalPanelModel) =
-        if TerminalPanelAction.isPage action then
-            invalidArg "action" "Page interaction requires a page identity."
-
         match action with
         | TerminalPanelAction.SetFieldText(key, value) -> setText key value model
         | TerminalPanelAction.SetField(key, editor) ->
@@ -954,7 +934,6 @@ module TerminalPanelModel =
         | TerminalPanelAction.CancelGoalEdit ->
             { model with
                 goalEdit = GoalEdit.Viewing }
-        | _ -> invalidArg "action" "Page interaction requires a page identity."
 
     let private resetWorkspace owner model =
         { model with
@@ -1228,7 +1207,7 @@ type ClientAction =
     | RevealSearchResult of HistoryTarget
     | ReturnToSearch
     | InsertComposerText of string
-    | UpdatePage of page: int64 * action: TerminalPanelAction
+    | UpdatePage of page: int64 * action: PageAction
     | UpdatePanel of target: string * TerminalPanelAction
     | ClosePanel
     | RestorePanel of int64

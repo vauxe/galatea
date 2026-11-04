@@ -930,7 +930,7 @@ module TerminalClient =
                                                 actReference (fun page ->
                                                     ClientAction.UpdatePage(
                                                         page,
-                                                        TerminalPanelAction.SelectList(
+                                                        PageAction.SelectList(
                                                             { panel = PanelKind.Reference
                                                               slot = PanelListSlot.Completion },
                                                             candidates[next].path

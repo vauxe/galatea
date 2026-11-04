@@ -97,6 +97,8 @@ Editors and readers expose immutable values from the client snapshot.
 Each form field owns one editor containing its text, cursor, selection, and undo history.
 Each conversation owns its drafts and configuration editors.
 Each browser page owns its filter and path editors. Typed field keys identify their scope and purpose.
+Page actions and field keys are separate types from conversation actions and field keys.
+Each update function accepts only its owner's actions.
 
 Page kinds, settings scopes, and setting fields use closed types.
 Labels and terminal control keys are produced at presentation boundaries.

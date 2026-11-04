@@ -1282,7 +1282,7 @@ module ClientState =
                                     { panel with
                                         view =
                                             PanelViewState.update
-                                                (TerminalPanelAction.SetFileSearch(queryText, directory))
+                                                (PageAction.SetFileSearch(queryText, directory))
                                                 panel.view })
                                 state
                         | None -> state

@@ -155,7 +155,7 @@ let tests =
                             initial
                             |> act (ClientAction.OpenPanel PanelKind.Sessions)
                             |> fst
-                            |> updatePage (TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "original"))
+                            |> updatePage (PageAction.SetFieldText(PageField.SessionQuery, "original"))
                             |> fst
 
                         let sessions, effects = act (ClientAction.OpenPanel PanelKind.Sessions) filtered
@@ -394,7 +394,7 @@ let tests =
                         ClientState.create (absolutePath "/project") "draft"
                         |> act (ClientAction.OpenPanel PanelKind.Sessions)
                         |> fst
-                        |> updatePage (TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "original"))
+                        |> updatePage (PageAction.SetFieldText(PageField.SessionQuery, "original"))
                         |> fst
 
                     let originalId = state.activePanel.Value
@@ -573,7 +573,7 @@ let tests =
 
                     let original =
                         original
-                        |> updatePage (TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "keep"))
+                        |> updatePage (PageAction.SetFieldText(PageField.SessionQuery, "keep"))
                         |> fst
 
                     let originalId = original.activePanel.Value
@@ -582,12 +582,7 @@ let tests =
 
                     let stale id state =
                         state
-                        |> act (
-                            ClientAction.UpdatePage(
-                                id,
-                                TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "stale")
-                            )
-                        )
+                        |> act (ClientAction.UpdatePage(id, PageAction.SetFieldText(PageField.SessionQuery, "stale")))
                         |> fst
 
                     let covered = stale originalId attention
@@ -625,12 +620,12 @@ let tests =
 
                     let original =
                         original
-                        |> updatePage (TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "original"))
+                        |> updatePage (PageAction.SetFieldText(PageField.SessionQuery, "original"))
                         |> fst
 
                     let previousModel =
                         { (ClientState.pageState original
-                           |> PanelViewState.setText PanelField.DirectoryFilter (absolutePath "/project")) with
+                           |> PanelViewState.setText PageField.DirectoryFilter (absolutePath "/project")) with
                             stateFilter = Some SessionRunState.Idle
                             focusedSessionId = Some "session-a"
                             listSelections =
@@ -779,13 +774,11 @@ let tests =
 
                     let filtered =
                         opened
-                        |> updatePage (TerminalPanelAction.SetFieldText(PanelField.SessionQuery, "hello"))
+                        |> updatePage (PageAction.SetFieldText(PageField.SessionQuery, "hello"))
                         |> fst
-                        |> updatePage (
-                            TerminalPanelAction.SetFieldText(PanelField.DirectoryFilter, absolutePath "/project")
-                        )
+                        |> updatePage (PageAction.SetFieldText(PageField.DirectoryFilter, absolutePath "/project"))
                         |> fst
-                        |> updatePage (TerminalPanelAction.SetStateFilter(Some SessionRunState.Idle))
+                        |> updatePage (PageAction.SetStateFilter(Some SessionRunState.Idle))
                         |> fst
                         |> act ClientAction.ClosePanel
                         |> fst
@@ -932,7 +925,7 @@ let tests =
 
                     let selected, _ =
                         updatePage
-                            (TerminalPanelAction.SelectList(
+                            (PageAction.SelectList(
                                 { panel = PanelKind.Files
                                   slot = PanelListSlot.Main },
                                 "src/One.fs"
@@ -1040,8 +1033,7 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "first"
                     let opened, _ = act (ClientAction.OpenPanel PanelKind.Files) initial
 
-                    let searching, _ =
-                        updatePage (TerminalPanelAction.SetFileSearch("needle", "src")) opened
+                    let searching, _ = updatePage (PageAction.SetFileSearch("needle", "src")) opened
 
                     let search =
                         WorkspaceResponseFixtures.query
@@ -1074,7 +1066,7 @@ let tests =
 
                     let selected, _ =
                         updatePage
-                            (TerminalPanelAction.SelectList(
+                            (PageAction.SelectList(
                                 { panel = PanelKind.Files
                                   slot = PanelListSlot.Main },
                                 hitId
@@ -1366,8 +1358,7 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "first"
                     let opened, _ = act (ClientAction.OpenPanel PanelKind.Files) initial
 
-                    let searching, _ =
-                        updatePage (TerminalPanelAction.SetFileSearch("alpha", "src")) opened
+                    let searching, _ = updatePage (PageAction.SetFileSearch("alpha", "src")) opened
 
                     let alpha =
                         WorkspaceResponseFixtures.query
@@ -1396,8 +1387,7 @@ let tests =
                                    continuation = "" |})
                             loading
 
-                    let betaReady, _ =
-                        updatePage (TerminalPanelAction.SetFileSearch("beta", "src")) found
+                    let betaReady, _ = updatePage (PageAction.SetFileSearch("beta", "src")) found
 
                     let beta =
                         WorkspaceResponseFixtures.query
@@ -1524,7 +1514,7 @@ let tests =
 
                     let selected, _ =
                         updatePage
-                            (TerminalPanelAction.SelectList(
+                            (PageAction.SelectList(
                                 { panel = PanelKind.Changes
                                   slot = PanelListSlot.Main },
                                 "src/One.fs"

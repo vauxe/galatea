@@ -1588,8 +1588,8 @@ let tests =
 
                     let model =
                         { (PanelViewState.Empty
-                           |> PanelViewState.setText PanelField.SessionQuery "keep"
-                           |> PanelViewState.setText PanelField.DirectoryFilter (absolutePath "/project")) with
+                           |> PanelViewState.setText PageField.SessionQuery "keep"
+                           |> PanelViewState.setText PageField.DirectoryFilter (absolutePath "/project")) with
                             stateFilter = Some SessionRunState.Running }
 
                     let initial, _ = apply (ClientAction.OpenPanel PanelKind.Sessions) initial
@@ -1843,8 +1843,8 @@ let tests =
 
                     let model =
                         { (ClientState.pageState sessions
-                           |> PanelViewState.setText PanelField.SessionQuery "child"
-                           |> PanelViewState.setText PanelField.DirectoryFilter (absolutePath "/project")) with
+                           |> PanelViewState.setText PageField.SessionQuery "child"
+                           |> PanelViewState.setText PageField.DirectoryFilter (absolutePath "/project")) with
                             focusedSessionId = Some "child" }
 
                     let sessions =

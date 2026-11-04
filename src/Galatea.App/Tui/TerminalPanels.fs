@@ -541,10 +541,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
             |> Option.map _.view
             |> Option.defaultValue panel.view
 
+        let changePage action =
+            pageId |> Option.iter (fun id -> dispatch (ClientAction.UpdatePage(id, action)))
+
         let change action =
-            if TerminalPanelAction.isPage action then
-                pageId |> Option.iter (fun id -> dispatch (ClientAction.UpdatePage(id, action)))
-            elif (current ()).selected = actions.target then
+            if (current ()).selected = actions.target then
                 dispatch (ClientAction.UpdatePanel(actions.target, action))
 
         if panel.name <> PanelKind.Diagnostics then
@@ -717,24 +718,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         let mutable enterAction: unit -> unit = ignore
 
-        let entry (label: string) key (value: string) =
-            let multiline = false
-
-            let editor =
-                if TerminalPanelAction.pageField key then
-                    panel.view.editor key value
-                else
-                    panelState.editor key value
-
-            let onChange (next: TextEditor) =
-                let action =
-                    match key with
-                    | PanelField.Default name when next.Text <> editor.Text ->
-                        TerminalPanelAction.EditDefault(name, next, settingsVersion)
-                    | _ -> TerminalPanelAction.SetField(key, next)
-
-                change action
-
+        let editorRow (label: string) editor onChange =
             Ui.horizontal
                 [ (text (label + ": ")).FixedWidth(min (label.Length + 2) (max 1 (width / 3)))
                   Ui.editor
@@ -743,17 +727,28 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         Prompt = ""
                         PromptStyle = Style.Default
                         Placeholder = ""
-                        Wrap = multiline
-                        Multiline = multiline
-                        MaximumRows = if multiline then 4 else 1 }
+                        Wrap = false
+                        Multiline = false
+                        MaximumRows = 1 }
                   |> Ui.key (metricName "entry" label)
-                  |> Ui.fixedHeight (if multiline then 4 else 1)
+                  |> Ui.fixedHeight 1
                   |> Ui.bind (fun bindings ->
                       configurePanelEditor editor onChange bindings
 
-                      if not multiline then
-                          TerminalKeys.configureEditorAccept (preferences ()) (fun () -> enterAction ()) bindings) ]
-            |> Ui.fixedHeight (if multiline then 4 else 1)
+                      TerminalKeys.configureEditorAccept (preferences ()) (fun () -> enterAction ()) bindings) ]
+            |> Ui.fixedHeight 1
+
+        let entry label key value =
+            let editor = panelState.editor key value
+
+            editorRow label editor (fun next ->
+                match key with
+                | PanelField.Default name when next.Text <> editor.Text ->
+                    change (TerminalPanelAction.EditDefault(name, next, settingsVersion))
+                | _ -> change (TerminalPanelAction.SetField(key, next)))
+
+        let pageEntry label key value =
+            editorRow label (panel.view.editor key value) (fun next -> changePage (PageAction.SetField(key, next)))
 
         let listNamed slot (values: (string * string * (unit -> unit)) list) =
             let rows =
@@ -784,7 +779,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             fun index ->
                                 if index >= 0 && index < values.Length then
                                     let id, _, _ = values[index]
-                                    change (TerminalPanelAction.SelectList(key, id))
+                                    changePage (PageAction.SelectList(key, id))
                           OnActivate =
                             fun index ->
                                 if index >= 0 && index < values.Length then
@@ -1127,8 +1122,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             candidates
                             |> List.tryItem index
                             |> Option.iter (fun item ->
-                                change (
-                                    TerminalPanelAction.SelectList(
+                                changePage (
+                                    PageAction.SelectList(
                                         { panel = PanelKind.Reference
                                           slot = PanelListSlot.Completion },
                                         item.path
@@ -2070,7 +2065,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
             enterAction <- (fun () -> dispatch (ClientAction.RenameSession(liveDraft ())))
             rows.Add(button "Rename" enterAction)
         | PanelKind.Sessions ->
-            rows.Add(entry "Search" PanelField.SessionQuery sessionQuery)
+            rows.Add(pageEntry "Search" PageField.SessionQuery sessionQuery)
 
             rows.Add(
                 button
@@ -2079,12 +2074,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
                      else
                          "Attention only: off")
                     (fun () ->
-                        change (TerminalPanelAction.SetAttentionOnly(not (pageModel ()).attentionOnly))
+                        changePage (PageAction.SetAttentionOnly(not (pageModel ()).attentionOnly))
                         let latest = pageModel ()
                         dispatch (ClientAction.QuerySessions(ClientState.sessionQuery latest)))
             )
 
-            rows.Add(entry "Directory (exact)" PanelField.DirectoryFilter directoryFilter)
+            rows.Add(pageEntry "Directory (exact)" PageField.DirectoryFilter directoryFilter)
 
             rows.Add(
                 button ("State: " + (stateFilter |> Option.map _.key |> Option.defaultValue "all")) (fun () ->
@@ -2100,7 +2095,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                           Some SessionRunState.Ended ]
 
                     let index = choices |> List.findIndex ((=) (pageModel ()).stateFilter)
-                    change (TerminalPanelAction.SetStateFilter choices[(index + 1) % choices.Length]))
+                    changePage (PageAction.SetStateFilter choices[(index + 1) % choices.Length]))
             )
 
             let fetch (cursor: string option) =
@@ -2291,7 +2286,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                           OnFocus =
                             fun index ->
                                 if index >= 0 && index < rowsArray.Length && rowsArray[index].id <> "" then
-                                    change (TerminalPanelAction.SetFocusedSession(Some rowsArray[index].id))
+                                    changePage (PageAction.SetFocusedSession(Some rowsArray[index].id))
                           OnActivate =
                             fun index ->
                                 if index >= 0 && index < rowsArray.Length then
@@ -2342,7 +2337,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                              "Hide children"
                          else
                              "Show children")
-                        (fun () -> change (TerminalPanelAction.ToggleExpandedSession selected.id))
+                        (fun () -> changePage (PageAction.ToggleExpandedSession selected.id))
                 )
             | _ -> ()
 
@@ -2418,7 +2413,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 )
 
             enterAction <- (fun () -> search None)
-            rows.Add(entry "Find in conversation" PanelField.Query queryText)
+            rows.Add(pageEntry "Find in conversation" PageField.Query queryText)
             rows.Add(button "Search" (fun () -> search None))
 
             let page =
@@ -2523,7 +2518,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
         | PanelKind.Reader
         | PanelKind.ReaderActions ->
             if panel.name = PanelKind.Files then
-                rows.Add(entry "Path or name" PanelField.Path path)
+                rows.Add(pageEntry "Path or name" PageField.Path path)
 
             let changeDirectory action =
                 state.activePanel
@@ -2579,11 +2574,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                       openDirectory (if directoryRoot = "" then "." else directoryRoot))
 
                               button "Changes" (fun () ->
-                                  change (TerminalPanelAction.SetWorkspaceOptions false)
+                                  changePage (PageAction.SetWorkspaceOptions false)
                                   dispatch (ClientAction.OpenPanel PanelKind.Changes))
 
                               button (if workspaceOptions then "Hide options" else "Options") (fun () ->
-                                  change (TerminalPanelAction.SetWorkspaceOptions(not (pageModel ()).workspaceOptions))) ]
+                                  changePage (PageAction.SetWorkspaceOptions(not (pageModel ()).workspaceOptions))) ]
                 )
 
                 if workspaceOptions && panel.name <> PanelKind.Changes then
@@ -2591,7 +2586,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         buttons
                             [ button "Refresh" refresh
                               button (if showIgnored then "Hide ignored" else "Show ignored") (fun () ->
-                                  change (TerminalPanelAction.SetShowIgnored(not (pageModel ()).showIgnored))
+                                  changePage (PageAction.SetShowIgnored(not (pageModel ()).showIgnored))
                                   changeDirectory DirectoryAction.Clear
                                   openDirectory (if directoryRoot = "" then "." else directoryRoot))
 
@@ -2798,7 +2793,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                 let label = prefix + item.name + (if marks = "" then "" else " [" + marks + "]")
 
                                 let action () =
-                                    change (TerminalPanelAction.SetFieldText(PanelField.Path, file))
+                                    changePage (PageAction.SetFieldText(PageField.Path, file))
 
                                     if isDirectory then
                                         if
@@ -2837,7 +2832,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                             file,
                             item.index + item.worktree + " " + file,
                             fun () ->
-                                change (TerminalPanelAction.SetFieldText(PanelField.Path, file))
+                                changePage (PageAction.SetFieldText(PageField.Path, file))
                                 loadDiff file 0L)
                     elif searchPage.IsSome then
                         (searchPage |> Option.map _.hits |> Option.defaultValue [])
@@ -2852,7 +2847,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                   string (defaultArg item.column 0L) ]),
                             file + " " + defaultArg item.preview "",
                             fun () ->
-                                change (TerminalPanelAction.SetFieldText(PanelField.Path, file))
+                                changePage (PageAction.SetFieldText(PageField.Path, file))
 
                                 workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset 0L, 8192)))
                     elif directoryRoot = "" then
@@ -2867,7 +2862,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                  "Diff: HEAD → index"
                              else
                                  "Diff: index → working tree")
-                            (fun () -> change (TerminalPanelAction.SetStaged(not (pageModel ()).staged)))
+                            (fun () -> changePage (PageAction.SetStaged(not (pageModel ()).staged)))
                     )
 
                 if fileBrowser then
