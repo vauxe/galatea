@@ -70,6 +70,23 @@ The [source maps](README.md#documentation) identify implementation files.
   expensive-to-reverse decision is made and after matching an established
   repository convention.
 
+## Store compatibility
+
+A compatibility baseline is a stored format whose data must remain usable, including internal-use data.
+Before changing persisted data, identify the compatibility baseline.
+Increment `Schema.formatVersion` when SQL, stored records, or codecs become incompatible with that baseline.
+Keep the version unchanged for compatible changes.
+
+Within one unpublished change, use one new version while no intermediate format requires continued use.
+Use fresh temporary stores when testing intermediate formats.
+If intermediate data must remain usable, treat its format as another compatibility baseline.
+Do not reuse a version that identifies a compatibility baseline.
+
+Before the first public release, define the supported storage baseline.
+Add migrations only for formats that need continued use with newer builds.
+Keep strict format and record validation instead of guessing missing fields.
+[Store and backup](docs/layout-and-config.md#store-and-backup) defines current compatibility checks and preservation procedures.
+
 ## Build, test, and run
 
 Use the SDK in `global.json` and the FAKE build project in `tools/Build`:

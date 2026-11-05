@@ -120,10 +120,66 @@ let private seedWithEnvelopes store root =
 
 let private seed store root = seedHistory None store root
 
+let private seedToolHistory messages (store: Store) root =
+    let declaration =
+        { name = "work"
+          description = "work"
+          inputSchema = ExactText.tryCreate 4096L "{}" |> ok
+          contractKey = "work" }
+
+    let mutable session = None
+
+    for index, message in List.indexed messages do
+        let receipt = admit store root "tool-history" (string index) message
+        session <- Some receipt.session
+
+        let turn =
+            { request store root receipt.session with
+                tools = [ declaration ] }
+
+        let _, observation = store.BeginModelStep(turn, now ()) |> ok
+
+        let output =
+            { response "" with
+                items =
+                    [ ModelItem.ToolCall
+                          { providerCallId = string index
+                            name = "work"
+                            arguments = declaration.inputSchema } ]
+                envelope =
+                    Some
+                        { startIndex = turn.conversation.Length
+                          itemCount = 1
+                          outputTokens = Some 10L
+                          dialect = turn.binding.dialect
+                          model = turn.binding.model
+                          prefixDigest = turn.prefixDigest
+                          predecessorsRemoved = false
+                          content = ExactText.tryCreate 4096L "native-call" |> ok } }
+
+        let _, children, _ =
+            store.CommitTurn(limits, observation.id, output, (fun _ _ -> Ok(CallResources.execution None)), now ())
+            |> ok
+
+        let _, running = store.StartTool(children.Head.id, now ()) |> ok
+
+        store.CompleteTool(limits, running.id, CallOutcome.Returned(Some(body (String.replicate 10000 "r"))), now ())
+        |> ok
+        |> ignore
+
+        let turn = request store root receipt.session
+        let _, observation = store.BeginModelStep(turn, now ()) |> ok
+
+        store.CommitTurn(limits, observation.id, response "Result observed.", (fun _ _ -> Error "no tools"), now ())
+        |> ok
+        |> ignore
+
+    session.Value
+
 let private compact (store: Store) root session =
     let request = request store root session
 
-    store.CompactionRequest(request, request.conversation.Length - request.inputs.Length, 128_000L, 4096L, limits)
+    store.CompactionRequest(request, request.conversation.Length - request.inputs.Length, 128_000L, 96_000L, limits)
     |> ok
     |> Option.get
 
@@ -211,13 +267,25 @@ let tests =
                         Expect.isFalse
                             (store.Controls first.session |> ok).compactRequested
                             "compaction request was fulfilled")
-                testCase "summary and exact retained tail retain rebased envelopes after reopening"
+                testCase "a bounded prefix preserves user originals and rebased native tail after reopening"
                 <| fun () ->
                     temporary (fun root ->
                         let session, expected =
                             use store = Store.openDirectory root |> ok
                             let session = seedWithEnvelopes store root
-                            let compact = compact store root session
+                            let ordinary = request store root session
+
+                            let compact =
+                                store.CompactionRequest(
+                                    ordinary,
+                                    ordinary.conversation.Length - 2,
+                                    128_000L,
+                                    96_000L,
+                                    limits
+                                )
+                                |> ok
+                                |> Option.get
+
                             Expect.isEmpty compact.tools "summary cannot invoke tools"
                             Expect.isEmpty compact.envelopes "portable compaction drops envelopes"
 
@@ -227,18 +295,19 @@ let tests =
                                 | _ -> failtest "purpose"
 
                             let prior, native = store.Conversation(session, limits) |> ok
-                            let retained = prior |> List.skip cut.itemCount
+                            let tail = prior |> List.skip cut.itemCount
+
+                            let retained = [ prior[2] ] @ tail
 
                             let retainedEnvelopes =
-                                SessionContext.retainedEnvelopes cut.itemCount prior.Length native
+                                SessionContext.retainedEnvelopes cut.itemCount prior.Length 2 native
 
-                            Expect.isEmpty retainedEnvelopes "completed prefix has no surviving native spans"
-                            Expect.isEmpty retained "latest complete exchange defines the cut"
+                            Expect.equal retainedEnvelopes.Length 1 "the recent native response survives"
+                            Expect.equal tail.Length 2 "the latest complete exchange remains exact"
                             let _, observation = store.BeginCompaction(compact, now ()) |> ok
 
                             store.CompleteCompaction(
                                 limits,
-                                4096L,
                                 observation.id,
                                 CallOutcome.Returned(response "Task and decisions."),
                                 now ()
@@ -249,7 +318,36 @@ let tests =
                             let history, envelopes = store.Conversation(session, limits) |> ok
                             Expect.equal (List.tail history) retained "retained tail is unchanged"
                             Expect.equal envelopes retainedEnvelopes "safe spans are committed with the checkpoint"
-                            Expect.equal history.Length 1 "one summary replaces the eligible prefix"
+
+                            Expect.equal
+                                history.Length
+                                (1 + retained.Length)
+                                "summary precedes originals and the retained exchange"
+
+                            let next = request store root session
+
+                            let result =
+                                (store.ModelDiagnostics(session, Some observation.id) |> ok)
+                                    .compaction.Value.result.Value
+
+                            Expect.equal
+                                (result.GetProperty("estimated_input_tokens_after").GetInt64())
+                                (Context.estimate next)
+                                "a bounded cutoff includes the complete retained native tail in its estimate"
+
+                            let nextPlan =
+                                store.CompactionRequest(next, next.conversation.Length, 128_000L, 96_000L, limits)
+                                |> ok
+                                |> Option.get
+
+                            match nextPlan.purpose with
+                            | ModelPurpose.Compact nextCut ->
+                                Expect.equal
+                                    nextCut.itemCount
+                                    history.Length
+                                    "retained cutoff is rebased with the context"
+                            | _ -> failtest "expected compaction"
+
                             session, (history, envelopes)
 
                         use reopened = Store.openDirectory root |> ok
@@ -283,7 +381,7 @@ let tests =
                                     envelopes = original.envelopes @ malformed },
                                 original.conversation.Length - 2,
                                 128_000L,
-                                4096L,
+                                96_000L,
                                 limits
                             )
                             |> ok
@@ -297,9 +395,442 @@ let tests =
                                 (SessionContext.retainedEnvelopes
                                     cut.itemCount
                                     (original.conversation.Length - 2)
+                                    3
                                     malformed)
                                 "no span outside the retained history survives"
                         | _ -> failtest "expected compaction")
+                testCase "user originals survive large tool results repeated compaction cleanup and restart"
+                <| fun () ->
+                    temporary (fun root ->
+                        let messages =
+                            [ "Keep the original public API."
+                              "Correction: change only the internal implementation."
+                              "Continue with that constraint." ]
+
+                        let session, selected, savedDiagnostics =
+                            use store = Store.openDirectory root |> ok
+                            let session = seedToolHistory messages store root
+                            let before, native = store.Conversation(session, limits) |> ok
+                            let planned = compact store root session
+
+                            let cut =
+                                match planned.purpose with
+                                | ModelPurpose.Compact value -> value
+                                | _ -> failtest "expected compaction"
+
+                            Expect.equal cut.itemCount before.Length "the latest complete boundary is selected"
+
+                            let _, observation = store.BeginCompaction(planned, Instant 100L) |> ok
+                            let pending = store.ModelDiagnostics(session, Some observation.id) |> ok
+                            Expect.isNone pending.compaction.Value.result "an unfinished call has no success result"
+                            Expect.isNone pending.elapsed_ms "an unfinished call has no duration"
+
+                            store.CompleteCompaction(
+                                limits,
+                                observation.id,
+                                CallOutcome.Returned(response "Work so far."),
+                                Instant 125L
+                            )
+                            |> ok
+                            |> ignore
+
+                            let continued = request store root session
+
+                            let originals =
+                                before
+                                |> List.filter (function
+                                    | TranscriptItem.Input(InputSource.User, _) -> true
+                                    | _ -> false)
+
+                            Expect.equal
+                                continued.conversation
+                                (continued.conversation.Head :: (originals @ (before |> List.skip cut.itemCount)))
+                                "originals precede the exact recent tail"
+
+                            Expect.equal
+                                continued.envelopes
+                                (SessionContext.retainedEnvelopes
+                                    cut.itemCount
+                                    before.Length
+                                    (1 + originals.Length)
+                                    native)
+                                "native calls move with their complete exchanges"
+
+                            Expect.isTrue (Context.closed continued.conversation) "native pairing remains valid"
+                            let diagnostics = store.ModelDiagnostics(session, Some observation.id) |> ok
+                            let result = diagnostics.compaction.Value.result.Value
+
+                            Expect.equal
+                                (result.GetProperty("status").GetString())
+                                "installed"
+                                "installation is recorded"
+
+                            Expect.equal
+                                (result.GetProperty("estimated_input_tokens_after").GetInt64())
+                                (Context.estimate continued)
+                                "the saved projection matches the installed request"
+
+                            Expect.equal diagnostics.elapsed_ms (Some 25L) "duration reuses invocation timestamps"
+
+                            Expect.equal
+                                (diagnostics.compaction.Value.result.Value
+                                    .GetProperty("retained_user_count")
+                                    .GetInt32())
+                                originals.Length
+                                "retained original count is inspectable"
+
+                            Expect.isNone
+                                (store.CompactionRequest(
+                                    continued,
+                                    continued.conversation.Length,
+                                    128_000L,
+                                    96_000L,
+                                    limits
+                                 )
+                                 |> ok)
+                                "unchanged summarized history cannot trigger another compaction"
+
+                            admit store root "tool-history" "after-compaction" "Keep going." |> ignore
+                            let turn = request store root session
+                            let _, nextTurn = store.BeginModelStep(turn, now ()) |> ok
+
+                            store.CommitTurn(
+                                limits,
+                                nextTurn.id,
+                                response (String.replicate 10000 "a"),
+                                (fun _ _ -> Error "no tools"),
+                                now ()
+                            )
+                            |> ok
+                            |> ignore
+
+                            let next = compact store root session
+                            let _, nextObservation = store.BeginCompaction(next, now ()) |> ok
+
+                            store.CompleteCompaction(
+                                limits,
+                                nextObservation.id,
+                                CallOutcome.Returned(response "Updated handoff."),
+                                now ()
+                            )
+                            |> ok
+                            |> ignore
+
+                            let selected = store.Conversation(session, limits) |> ok
+
+                            let users =
+                                fst selected
+                                |> List.choose (function
+                                    | TranscriptItem.Input(InputSource.User, content) -> Some(Content.preview content)
+                                    | _ -> None)
+
+                            Expect.equal
+                                users
+                                (messages @ [ "Keep going." ])
+                                "repeated compaction retains original user order without duplicates"
+
+                            store.CleanHistory(0L, 1024) |> ok |> ignore
+                            session, selected, (store.ModelDiagnostics(session, Some nextObservation.id) |> ok)
+
+                        use reopened = Store.openDirectory root |> ok
+
+                        Expect.equal
+                            (reopened.Conversation(session, limits) |> ok)
+                            selected
+                            "cleanup and restart preserve selected original records"
+
+                        let call = CallId.tryParse savedDiagnostics.call_id |> ok
+                        let diagnostics = reopened.ModelDiagnostics(session, Some call) |> ok
+
+                        Expect.equal
+                            (diagnostics.compaction.Value.result.Value.GetProperty("retained_user_count").GetInt32())
+                            (savedDiagnostics.compaction.Value.result.Value
+                                .GetProperty("retained_user_count")
+                                .GetInt32())
+                            "retention diagnostics survive restart"
+
+                        Expect.equal
+                            (diagnostics.compaction.Value.result.Value.GetRawText())
+                            (savedDiagnostics.compaction.Value.result.Value.GetRawText())
+                            "completion diagnostics survive restart")
+                testCase "actual summary size controls whole-message retention below the trigger"
+                <| fun () ->
+                    for summary, retainedCount in
+                        [ String.replicate 512 "s", 2
+                          String.replicate 5000 "s", 1
+                          String.replicate 9000 "s", 0
+                          String.replicate 2000 "界", 0
+                          String.replicate 1250 "😀", 1 ] do
+                        temporary (fun root ->
+                            use store = Store.openDirectory root |> ok
+                            let session = seedWithEnvelopes store root
+                            let ordinary = request store root session
+                            let history, _ = store.Conversation(session, limits) |> ok
+
+                            let planned =
+                                store.CompactionRequest(ordinary, history.Length, 128_000L, 11_000L, limits)
+                                |> ok
+                                |> Option.get
+
+                            Expect.isFalse
+                                ((Content.preview planned.prefix).Contains("UTF-8 bytes"))
+                                "handoff instructions do not impose a separate summary length"
+
+                            let _, observation = store.BeginCompaction(planned, now ()) |> ok
+
+                            store.CompleteCompaction(
+                                limits,
+                                observation.id,
+                                CallOutcome.Returned(response summary),
+                                now ()
+                            )
+                            |> ok
+                            |> ignore
+
+                            let continued = request store root session
+
+                            let originals =
+                                [ 0; 2; 4 ]
+                                |> List.skip (3 - retainedCount)
+                                |> List.map (fun index -> history[index])
+
+                            Expect.equal
+                                (List.tail continued.conversation)
+                                originals
+                                "actual space retains the newest complete originals without copying"
+
+                            Expect.isLessThanOrEqual
+                                (Context.estimate continued)
+                                11_000L
+                                "the replacement is below the trigger"
+
+                            Expect.isLessThan
+                                (Context.estimate continued)
+                                (Context.estimate ordinary)
+                                "the request shrinks"
+
+                            let result =
+                                (store.ModelDiagnostics(session, Some observation.id) |> ok)
+                                    .compaction.Value.result.Value
+
+                            Expect.equal (result.GetProperty("status").GetString()) "installed" "summary accepted"
+
+                            Expect.equal
+                                (result.GetProperty("estimated_input_tokens_after").GetInt64())
+                                (Context.estimate continued)
+                                "diagnostics measure the actual selection"
+
+                            Expect.equal
+                                (result.GetProperty("retained_user_count").GetInt32())
+                                retainedCount
+                                "only installed originals are counted")
+                testCase "user originals have no independent twenty-thousand unit ceiling"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let messages = [ "Old constraint."; String.replicate 24000 "u" ]
+                        let session = seedToolHistory messages store root
+                        let planned = compact store root session
+                        let _, observation = store.BeginCompaction(planned, now ()) |> ok
+
+                        store.CompleteCompaction(
+                            limits,
+                            observation.id,
+                            CallOutcome.Returned(response "Current constraints."),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        let users =
+                            (request store root session).conversation
+                            |> List.choose (function
+                                | TranscriptItem.Input(InputSource.User, value) -> Some(Content.preview value)
+                                | _ -> None)
+
+                        Expect.equal users messages "complete large user input fits the actual request budget")
+                testCase "oversized newer user text does not retain older corrections alone"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+
+                        let session =
+                            seedToolHistory [ "Old constraint."; String.replicate 24000 "u" ] store root
+
+                        let ordinary = request store root session
+
+                        let planned =
+                            store.CompactionRequest(ordinary, ordinary.conversation.Length, 128_000L, 16_000L, limits)
+                            |> ok
+                            |> Option.get
+
+                        let _, observation = store.BeginCompaction(planned, now ()) |> ok
+
+                        store.CompleteCompaction(
+                            limits,
+                            observation.id,
+                            CallOutcome.Returned(response "The current constraints."),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        let continued = request store root session
+
+                        Expect.isFalse
+                            (continued.conversation
+                             |> List.exists (function
+                                 | TranscriptItem.Input(InputSource.User, _) -> true
+                                 | _ -> false))
+                            "retention stops at the newest message that cannot fit")
+                testCase "mandatory context and pending guidance consume the replacement budget"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+
+                        store.Configure
+                            { ExecutionLimits.defaults with
+                                maxOutputTokens = 128L }
+
+                        let session = seed store root
+                        let guidance = admit store root "main" "pending" (String.replicate 1000 "g")
+
+                        let ordinary =
+                            { request store root session with
+                                prefix = body (String.replicate 16000 "i") }
+
+                        let historyLength = ordinary.conversation.Length - ordinary.inputs.Length
+
+                        let planned =
+                            store.CompactionRequest(ordinary, historyLength, 20_000L, 19_000L, limits)
+                            |> ok
+                            |> Option.get
+
+                        Expect.isEmpty planned.inputs "the summary cannot consume new guidance"
+                        let _, observation = store.BeginCompaction(planned, now ()) |> ok
+
+                        store.CompleteCompaction(
+                            limits,
+                            observation.id,
+                            CallOutcome.Returned(response "Earlier work."),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.isTrue
+                            (store.PendingInputs session
+                             |> ok
+                             |> List.exists (fun input -> input.id = guidance.entry))
+                            "guidance remains exact and pending"
+
+                        let continued =
+                            { request store root session with
+                                prefix = ordinary.prefix }
+
+                        Expect.isLessThanOrEqual
+                            (Context.estimate continued)
+                            19_000L
+                            "instructions and pending guidance count toward the trigger target"
+
+                        let history, _ = store.Conversation(session, limits) |> ok
+                        Expect.equal history.Length 1 "required content leaves no room for original copies")
+                testCase "a fitting summary above the retention target does not restore optional originals"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session = seed store root
+                        let ordinary = request store root session
+
+                        let planned =
+                            store.CompactionRequest(ordinary, ordinary.conversation.Length, 128_000L, 5000L, limits)
+                            |> ok
+                            |> Option.get
+
+                        let _, observation = store.BeginCompaction(planned, now ()) |> ok
+
+                        store.CompleteCompaction(
+                            limits,
+                            observation.id,
+                            CallOutcome.Returned(response (String.replicate 6000 "s")),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        let continued = request store root session
+                        Expect.equal continued.conversation.Length 1 "only the summary is selected"
+
+                        Expect.isLessThan
+                            (Context.estimate continued)
+                            (Context.estimate ordinary)
+                            "the request shrinks"
+
+                        Expect.isFalse
+                            (store.Controls session |> ok).paused
+                            "a soft threshold does not block a fitting summary"
+
+                        let result =
+                            (store.ModelDiagnostics(session, Some observation.id) |> ok).compaction.Value.result.Value
+
+                        Expect.equal (result.GetProperty("status").GetString()) "installed" "installation is recorded"
+
+                        Expect.equal
+                            (result.GetProperty("retained_user_count").GetInt32())
+                            0
+                            "no originals refill the request")
+                testCase "oversized summary instructions refuse compaction without a store failure"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session = seed store root
+                        let ordinary = request store root session
+                        let before = store.Conversation(session, limits) |> ok
+                        let observations = store.Observations() |> ok
+
+                        Expect.isError
+                            (store.CompactionRequest(
+                                ordinary,
+                                ordinary.conversation.Length,
+                                128_000L,
+                                96_000L,
+                                { limits with
+                                    maxInlineUtf8Bytes = 512L }
+                            ))
+                            "bounded prompt construction returns an explicit refusal"
+
+                        Expect.equal
+                            (store.Conversation(session, limits) |> ok)
+                            before
+                            "the selected context remains intact"
+
+                        Expect.equal (store.Observations() |> ok) observations "no summary call was admitted")
+                testCase "summary header and multibyte text must fit the content limit together"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session = seed store root
+                        let before = store.Conversation(session, limits) |> ok
+                        let planned = compact store root session
+                        let _, observation = store.BeginCompaction(planned, now ()) |> ok
+
+                        store.CompleteCompaction(
+                            limits,
+                            observation.id,
+                            CallOutcome.Returned(response (String.replicate 21845 "界")),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        Expect.equal
+                            (store.Conversation(session, limits) |> ok)
+                            before
+                            "valid 65535-byte response plus header cannot replace context"
+
+                        Expect.isTrue
+                            (store.Controls session |> ok).paused
+                            "content overflow is a recoverable compaction failure")
                 testCase "oversized compaction output preserves context and records a bounded failure"
                 <| fun () ->
                     temporary (fun root ->
@@ -313,13 +844,7 @@ let tests =
                                 items = List.replicate 2 (ModelItem.Text(body (String.replicate 40000 "x"))) }
 
                         let completed =
-                            store.CompleteCompaction(
-                                limits,
-                                4096L,
-                                observation.id,
-                                CallOutcome.Returned output,
-                                now ()
-                            )
+                            store.CompleteCompaction(limits, observation.id, CallOutcome.Returned output, now ())
                             |> ok
 
                         Expect.equal
@@ -382,7 +907,12 @@ let tests =
                                     removeField field envelope |> Serialization.decode<NativeEnvelope> |> ignore)
                                 "every envelope field is required"
 
-                        for field in [ "itemCount"; "remainingTokens"; "windowTokens" ] do
+                        for field in
+                            [ "itemCount"
+                              "originalTokens"
+                              "requiredTokens"
+                              "maxInputTokens"
+                              "targetTokens" ] do
                             Expect.throws
                                 (fun () -> removeField field cut |> Serialization.decode<CompactionCut> |> ignore)
                                 "the compaction checkpoint and estimation model are required")
@@ -404,7 +934,6 @@ let tests =
                         let complete () =
                             store.CompleteCompaction(
                                 limits,
-                                4096L,
                                 observation.id,
                                 CallOutcome.Returned(response "Summary."),
                                 now ()
@@ -428,15 +957,15 @@ let tests =
 
                         Expect.equal
                             (store.Conversation(session, limits) |> ok |> fst |> List.length)
-                            1
-                            "one summary replaces the covered history")
+                            4
+                            "one summary and all fitting originals replace the covered prefix")
                 testCase "invalid summaries preserve context and suspend without an automatic retry"
                 <| fun () ->
                     for invalid in
                         [ CallOutcome.Returned
                               { response "" with
                                   items = [ ModelItem.Invalid "broken item" ] }
-                          CallOutcome.Returned(response (String.replicate 4097 "x"))
+                          CallOutcome.Returned(response (String.replicate 20000 "x"))
                           CallOutcome.Failed(Problem.create (body "provider failed"))
                           CallOutcome.Refused(Problem.create (body "try again")) ] do
                         temporary (fun root ->
@@ -446,7 +975,7 @@ let tests =
                             let compact = compact store root session
                             let call, observation = store.BeginCompaction(compact, now ()) |> ok
 
-                            store.CompleteCompaction(limits, 4096L, observation.id, invalid, now ())
+                            store.CompleteCompaction(limits, observation.id, invalid, now ())
                             |> ok
                             |> ignore
 
@@ -480,7 +1009,24 @@ let tests =
                                  |> List.exists (fun input ->
                                      input.kind = InputKind.Notice
                                      && (Content.preview input.content).Contains "Previous context remains selected"))
-                                "failure is retained")
+                                "failure is retained"
+
+                            let diagnostics = store.ModelDiagnostics(session, Some call.id) |> ok
+                            let result = diagnostics.compaction.Value.result.Value
+
+                            Expect.equal
+                                (result.GetProperty("status").GetString())
+                                "failed"
+                                "failed replacements are identifiable"
+
+                            Expect.isFalse
+                                (String.IsNullOrWhiteSpace(result.GetProperty("failure").GetString()))
+                                "validation failure has a reason"
+
+                            Expect.equal
+                                (result.GetProperty("estimated_input_tokens_after").ValueKind)
+                                System.Text.Json.JsonValueKind.Null
+                                "failure never claims a smaller installed request")
                 testCase "compaction preserves unconsumed native results and their calls outside its cut"
                 <| fun () ->
                     temporary (fun root ->
@@ -561,7 +1107,6 @@ let tests =
 
                         store.CompleteCompaction(
                             limits,
-                            4096L,
                             observation.id,
                             CallOutcome.Returned(response "The completed tool result."),
                             now ()
@@ -581,9 +1126,14 @@ let tests =
                             "guidance survives"
 
                         let selected, native = store.Conversation(receipt.session, limits) |> ok
-                        Expect.equal selected.Length 3 "summary, pending round input and tool request remain selected"
+
+                        Expect.equal
+                            selected.Length
+                            6
+                            "summary, retained user originals and pending tool round remain selected"
+
                         Expect.equal native.Length 1 "the native tool response remains available"
-                        Expect.equal native.Head.startIndex 2 "the native span moves with its retained tool request"
+                        Expect.equal native.Head.startIndex 5 "the native span moves with its retained tool request"
                         Expect.isTrue native.Head.predecessorsRemoved "native replay sees the removed predecessor"
                         store.CleanHistory(0L, 1024) |> ok |> ignore
 
@@ -599,7 +1149,7 @@ let tests =
                             (reopened.Conversation(receipt.session, limits) |> ok)
                             (selected, native)
                             "rebased references survive restart")
-                testCase "a smaller summary that cannot fit with pending guidance preserves the old context"
+                testCase "oversized mandatory guidance refuses compaction before model execution"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
@@ -612,30 +1162,14 @@ let tests =
                         let before = store.Conversation(session, limits) |> ok
                         let guidance = admit store root "main" "huge-guidance" (String.replicate 20000 "x")
                         let ordinary = request store root session
+                        let observations = store.Observations() |> ok
 
-                        let compact =
-                            store.CompactionRequest(ordinary, fst before |> List.length, 20000L, 4096L, limits)
-                            |> ok
-                            |> Option.get
+                        Expect.isError
+                            (store.CompactionRequest(ordinary, fst before |> List.length, 20000L, 19_872L, limits))
+                            "no summary request can make the mandatory guidance fit"
 
-                        let _, observation = store.BeginCompaction(compact, now ()) |> ok
-
-                        store.CompleteCompaction(
-                            limits,
-                            4096L,
-                            observation.id,
-                            CallOutcome.Returned(response "Earlier work."),
-                            now ()
-                        )
-                        |> ok
-                        |> ignore
-
-                        Expect.equal
-                            (store.Conversation(session, limits) |> ok)
-                            before
-                            "failed fit cannot select the smaller summary"
-
-                        Expect.isTrue (store.Controls session |> ok).paused "hard fit failure suspends the Session"
+                        Expect.equal (store.Conversation(session, limits) |> ok) before "context is unchanged"
+                        Expect.equal (store.Observations() |> ok) observations "no model call was admitted"
 
                         Expect.isTrue
                             (store.PendingInputs session
@@ -714,7 +1248,6 @@ let tests =
 
                         store.CompleteCompaction(
                             limits,
-                            4096L,
                             observation.id,
                             CallOutcome.Returned(response "must not install"),
                             now ()
@@ -723,7 +1256,19 @@ let tests =
                         |> ignore
 
                         Expect.equal (store.Conversation(session, limits) |> ok) before "cancel cannot change context"
-                        Expect.equal (store.BudgetUsage session |> ok) 80L "all four provider usages remain charged") ]
+                        Expect.equal (store.BudgetUsage session |> ok) 80L "all four provider usages remain charged"
+                        let diagnostics = store.ModelDiagnostics(session, Some observation.id) |> ok
+                        let result = diagnostics.compaction.Value.result.Value
+
+                        Expect.equal
+                            (result.GetProperty("status").GetString())
+                            "cancelled"
+                            "cancellation is distinct from validation failure"
+
+                        Expect.equal
+                            (result.GetProperty("estimated_input_tokens_after").ValueKind)
+                            System.Text.Json.JsonValueKind.Null
+                            "cancelled output has no installed estimate") ]
           testList
               "e2e"
               [ testCase "automatic compaction continues the task and consumes each new input once"
@@ -838,11 +1383,6 @@ let tests =
                                     match request.purpose with
                                     | ModelPurpose.Compact _ ->
                                         Expect.isEmpty request.tools "summary cannot invoke tools"
-
-                                        Expect.stringContains
-                                            (Content.preview request.prefix)
-                                            "4096 UTF-8 bytes"
-                                            "summary receives its byte bound"
 
                                         Task.FromResult(CallOutcome.Returned(response "Earlier work completed."))
                                     | ModelPurpose.Respond -> Task.FromResult(CallOutcome.Returned(response "done")) }

@@ -296,7 +296,7 @@ let tests =
                                     current,
                                     current.conversation.Length - current.inputs.Length,
                                     128000L,
-                                    4096L,
+                                    96_000L,
                                     limits
                                 )
                                 |> ok

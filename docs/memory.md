@@ -42,7 +42,7 @@ Exact serialized request dumps remain optional, bounded diagnostics.
 
 Current context keeps ordered references to retained inputs and model response items.
 Commit a response and its context references in the same transaction.
-Compaction replaces the covered references with a summary reference and retains the exact tail.
+Compaction replaces covered references with a summary and selected original user inputs, followed by the exact tail.
 Keep referenced history records available until they leave active context or the Session closes.
 If a required source is unavailable, stop request composition with an explicit error.
 
@@ -84,6 +84,11 @@ Missing bytes remain unavailable; a current workspace file cannot replace a reta
 ### Request fit
 
 Estimate the complete request, including instructions, tools, native continuity data, and output allowance.
+Request fitting and compaction use the same context estimator for token costs.
+Measure summary growth by comparing the complete summary item with its header-only item.
+UTF-8 byte counts bound content size; they do not enter token arithmetic outside the estimator.
+Provider-reported token usage remains separate from these estimates.
+
 Trigger compaction before the remaining space becomes insufficient for another model step and bounded tool observations.
 The estimate reserves working space; unknown future output can still exceed it.
 Reported usage can improve estimates but cannot guarantee provider acceptance.
@@ -98,12 +103,34 @@ The threshold is an early trigger; `P + O <= C` remains the hard fit condition.
 `compaction.threshold_tokens` can lower or raise it within `0 < threshold <= C - O`.
 Reject settings that leave no input space.
 
-`compaction.max_summary_bytes` defaults to 4,096 UTF-8 bytes and must be positive within the configured content limit.
-Pass this bound to the summary request and reject oversized returned text without silently truncating it.
+Summaries use the model output allowance and the content limits, without a separate summary-length setting.
+The returned text and its summary header must fit the inline content limit together.
+Reject oversized text without truncation.
+
+The planner uses the latest eligible complete boundary.
+It measures the complete task request, including instructions, tools, pending input, and retained native data.
+Replace the covered history with an empty summary header to measure required context.
+The hard replacement limit is the minimum of `C - O` and `P - 1`.
+The retention target is the minimum of that limit and the trigger threshold.
+If required context leaves no positive space below the hard limit, refuse compaction before model execution.
+Record the required estimate, hard limit, and retention target with the compaction request.
+
+After summary generation, measure the actual summary and subtract it from the retention target, together with required context.
+Use the remaining space for original user messages from the covered prefix, without a separate retention ceiling.
+Select these messages newest first, stopping when the next complete message cannot fit.
+Do not truncate a message or skip it to retain older corrections alone.
+Only original inputs with user attribution and message kind qualify; generated summaries and tool output cannot qualify.
+Count their complete content, including attachments, with the destination request estimator.
+History after the eligible boundary remains exact, including calls whose results await their first task-model request.
+Limiting the eligible cutoff does not exclude the remaining committed history or its native data from budget estimates.
+
+The summary request must also fit its own model window and output allowance.
+If required input cannot fit, preserve the previous context and report the refusal before dispatching a summary request.
+Before replacement, require valid summary content and a composed request within the saved hard limit.
 A candidate must reduce the composed input and fit the output allowance within the model window.
-Aim to restore space below the threshold; do not repeatedly summarize unchanged context solely to meet that soft target.
-The output allowance still applies independently.
-The default headroom supports further observations; it cannot guarantee that every future result fits.
+Optional originals cannot refill the request above the trigger threshold.
+If the summary and required context already exceed that threshold, retain no optional originals.
+The trigger threshold does not block a smaller request that fits the hard limit.
 
 Request fit concerns model context, not transport byte limits or storage capacity.
 [Application interfaces](client.md#inbound-objects) defines those other boundaries.
@@ -133,6 +160,15 @@ Input IDs and changed tool names are capped at 32, with explicit truncation flag
 Current Session controls are labeled separately from dispatch facts.
 Missing historical estimates remain unavailable; current conversation state cannot reconstruct an earlier serialized provider request.
 
+Compaction diagnostics include the original request estimate, required estimate, retention target, hard limit, and covered item count.
+Successful results report the retained user count and up to 32 original item indices, with an explicit truncation flag.
+Completion records installation, failure, or cancellation in the same transaction as context replacement.
+The result includes valid summary bytes and the installed request estimate; failed or cancelled replacements have no installed estimate or retained selection.
+Validation failures include a reason; the invocation outcome retains provider failures and reported usage.
+Elapsed milliseconds use the saved start and completion times, and remain unavailable until both exist.
+Estimates describe the planned request; later inputs or configuration changes can change the next request.
+These measurements establish mechanism and cost evidence, not task-quality improvement.
+
 ## Compaction
 
 Context is the model's working information for its next decision.
@@ -148,11 +184,11 @@ Access to retained originals reduces information loss but does not guarantee tha
 ### What the model keeps
 
 Use the Session's model slot at a boundary where required initial tool results are saved.
-Choose the latest cutoff between complete exchanges before any unconsumed guidance or tool observation.
+Choose the latest cutoff between complete exchanges before unconsumed guidance and tool observations.
 A tool observation awaiting its first task-model request stays outside the summarized prefix, together with its required call.
 Keep subsequent entries outside the summary's coverage.
 
-Summarize the eligible prefix without a fixed count of recent turns or a separate relevance-ranking service.
+Summarize the selected prefix without a fixed count of recent turns or a separate relevance-ranking service.
 If automatic compaction has no eligible prefix, proceed only when the unchanged request still satisfies the hard fit condition.
 A manual request with no eligible prefix reports unchanged context without starting a summary request.
 
@@ -162,6 +198,8 @@ The summary request itself must fit the selected model.
 
 Ask the model to preserve current intent, accepted corrections, constraints, decisions, relevant evidence, and unfinished work.
 Ask it to identify uncertain outcomes, known omissions, and source references needed for further inspection.
+Preserve failed approaches and their reasons, so continued work does not repeat them.
+Connect important conclusions to source references for later inspection.
 Preserve exact excerpts when the next action needs precise code, errors, identifiers, or values.
 These excerpts can appear within the summary with their sources.
 Do not summarize by chronology alone or preserve content solely because it is recent.
@@ -179,6 +217,10 @@ Protocol pairing requires valid calls and results, not permanent inclusion of ev
 A compacted completed exchange need not remain a native tool exchange in later requests.
 
 Compose the next request from required current state, the summary, retained exact content, and history after the cutoff.
+Place selected user originals after the summary, in their original order, and before the exact tail.
+Keep their existing input identities and content references.
+Do not copy their bodies into new messages.
+Rebase surviving native spans and future cutoffs by the complete replacement length.
 Messages accepted during compaction stay after that cutoff and join the next eligible request.
 Check the candidate's size and protocol validity before selecting it.
 Commit its summary, covered boundary, and retained references together before using the new context.
@@ -187,7 +229,7 @@ Keep surviving native envelopes only when their complete item spans remain valid
 
 ### Failure and cancellation
 
-Require nonempty bounded summary text and a smaller composed request that fits with its output allowance.
+Require nonempty bounded summary text and a smaller composed request within the saved hard limit.
 Compare sizes with the destination model's estimator.
 Structural checks cannot establish that the summary preserves every important fact.
 If summarization, validation, or persistence fails, keep the previous context selection and report the failure.

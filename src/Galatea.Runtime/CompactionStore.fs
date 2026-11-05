@@ -6,31 +6,68 @@ open StoreRecords
 
 [<AutoOpen>]
 module CompactionStore =
+    let private summaryContent limits text =
+        ExactText.tryCreate limits.maxInlineUtf8Bytes text
+        |> Result.bind (ContentPart.Text >> List.singleton >> AgentContent.tryCreate limits)
+        |> Result.mapError _.Message
+        |> Result.defaultWith Dispatch.reject
+
     type Store with
-        member this.CompactionRequest
-            (request: TurnRequest, historyLength: int, window: int64, summaryBytes: int64, limits)
-            =
+        member this.CompactionRequest(request: TurnRequest, cutoffLimit: int, window: int64, threshold: int64, limits) =
             this.Transact(fun transaction ->
+                let historyLength = request.conversation.Length - request.inputs.Length
+
                 if
-                    historyLength < 0
-                    || historyLength > request.conversation.Length
-                    || summaryBytes <= 0L
+                    cutoffLimit < 0
+                    || cutoffLimit > historyLength
+                    || threshold <= 0L
+                    || window <= transaction.limits.maxOutputTokens
                 then
                     Dispatch.reject "Compaction bounds are invalid."
 
                 let history = request.conversation |> List.take historyLength
 
-                let candidates =
+                let latest =
                     query
                         transaction
-                        "SELECT position, item_count FROM context_cuts WHERE session_id = @session AND item_count <= @length ORDER BY item_count DESC;"
+                        "SELECT position, item_count FROM context_cuts WHERE session_id = @session AND item_count <= @length ORDER BY item_count DESC LIMIT 1;"
                         [ "@session", box (SessionId.toText request.session)
-                          "@length", box historyLength ]
+                          "@length", box cutoffLimit ]
                         (fun reader -> reader.GetInt64 0, reader.GetInt32 1)
 
-                candidates
-                |> List.tryHead
-                |> Option.map (fun (position, count) ->
+                match List.tryHead latest with
+                | None -> None
+                | Some(position, count) ->
+                    let header = Context.summaryHeader position
+                    let headerContent = summaryContent limits header
+
+                    // Call identities have fixed width. This placeholder measures only
+                    // attribution framing; it is never stored or sent to the model.
+                    let source =
+                        CallId.derive [ "summary-estimate" ]
+                        |> Result.mapError _.Message
+                        |> Database.require
+                        |> InputSource.Call
+
+                    let requiredTokens =
+                        { request with
+                            conversation =
+                                TranscriptItem.Input(source, headerContent)
+                                :: (request.conversation |> List.skip count)
+                            envelopes = SessionContext.retainedEnvelopes count historyLength 1 request.envelopes }
+                        |> Context.estimate
+
+                    let originalTokens = Context.estimate request
+
+                    let maxInputTokens =
+                        min (window - transaction.limits.maxOutputTokens) (originalTokens - 1L)
+
+                    let targetTokens = min threshold maxInputTokens
+
+                    if requiredTokens >= maxInputTokens then
+                        Dispatch.reject
+                            "Required context leaves no room for a smaller summary. Previous context remains selected."
+
                     let covered = history |> List.take count
 
                     let sources =
@@ -49,37 +86,25 @@ module CompactionStore =
                         |> String.concat "\n"
 
                     let prefix =
-                        content
+                        summaryContent
                             limits
                             (Context.instruction
-                             + $" Keep the summary within %d{summaryBytes} UTF-8 bytes."
                              + " Preserve relevant source identities from this zero-based item index for later open(entry_id) reads.\n"
                              + sources)
-
-                    // Prefix, declarations and Inputs outside the cut do not change.
-                    // Compare the affected conversation under the same estimate as
-                    // model dispatch, including replay that compaction discards.
-                    let originalTokens =
-                        Context.estimate
-                            { request with
-                                prefix = prefix
-                                tools = []
-                                conversation = history
-                                inputs = [] }
 
                     let cut =
                         { position = position
                           itemCount = count
                           originalTokens = originalTokens
-                          remainingTokens = Context.estimate request - originalTokens
-                          windowTokens = window }
+                          requiredTokens = requiredTokens
+                          maxInputTokens = maxInputTokens
+                          targetTokens = targetTokens }
 
                     let compact =
                         { request with
                             purpose = ModelPurpose.Compact cut
                             prefix = prefix
-                            prefixDigest =
-                                Serialization.encode prefix |> ContentDigest.compute |> ContentDigest.toText
+                            prefixDigest = Serialization.encode prefix |> ContentDigest.compute |> ContentDigest.toText
                             conversation = covered
                             envelopes = []
                             tools = []
@@ -92,7 +117,7 @@ module CompactionStore =
                         Dispatch.reject
                             "The eligible history prefix exceeds the summary model context window. Previous context remains selected."
 
-                    compact))
+                    Some compact)
 
         member internal this.BeginCompactionForDispatch
             (request: TurnRequest, now, ?expectedBinding: SessionBinding, ?expectedCancelPosition: int64)
@@ -154,9 +179,7 @@ module CompactionStore =
                         |> Database.require)
                 |> List.tryHead)
 
-        member this.CompleteCompaction
-            (limits, summaryBytes: int64, observationId, outcome: CallOutcome<TurnResponse>, now)
-            =
+        member this.CompleteCompaction(limits, observationId, outcome: CallOutcome<TurnResponse>, now) =
             this.Transact(fun transaction ->
                 let observation = observationIn transaction observationId
 
@@ -167,16 +190,16 @@ module CompactionStore =
                 let call, _ = callIn transaction observation.id
                 let cancelled = callCancelled transaction call
 
-                let request =
-                    if cancelled then
-                        ModelRequestRecord.compose record [] []
-                    else
-                        SessionContext.compose transaction record
-
                 let cut =
-                    match request.purpose with
+                    match record.purpose with
                     | ModelPurpose.Compact cut -> cut
                     | _ -> Dispatch.reject "Expected a compaction CallObservation."
+
+                let activeRequest =
+                    if cancelled then
+                        None
+                    else
+                        Some(SessionContext.compose transaction record)
 
                 let outcome = boundedModelOutcomeIn transaction limits observationId outcome
 
@@ -208,7 +231,10 @@ module CompactionStore =
                                     | _ -> true)
                             then
                                 None
-                            elif String.IsNullOrWhiteSpace text || int64 (Utf8.byteCount text) > summaryBytes then
+                            elif
+                                String.IsNullOrWhiteSpace text
+                                || int64 (Utf8.byteCount (Context.summaryHeader cut.position + text)) > limits.maxInlineUtf8Bytes
+                            then
                                 None
                             else
                                 Some text
@@ -241,6 +267,8 @@ module CompactionStore =
                         (content limits ("Compaction failed. Previous context remains selected. " + reason))
                     |> ignore
 
+                    None, Some reason
+
                 if not cancelled then
                     saveControls
                         transaction
@@ -248,92 +276,97 @@ module CompactionStore =
                         { controlsIn transaction call.session with
                             compactRequested = false }
 
-                match summary with
-                | None when not cancelled ->
-                    fail "No valid bounded summary was returned. Resume after correcting the cause."
-                | Some text when not cancelled ->
-                    let header =
-                        $"Conversation summary through position %d{cut.position}. This summary may omit details. Read available files and retained content when necessary.\n"
+                let installed, failure =
+                    match summary, activeRequest with
+                    | None, Some _ -> fail "No valid bounded summary was returned. Resume after correcting the cause."
+                    | Some text, Some compact ->
+                        let body = content limits (Context.summaryHeader cut.position + text)
 
-                    let body = content limits (header + text)
+                        let estimateSummary content =
+                            TranscriptItem.Input(InputSource.Call call.id, content)
+                            |> Context.estimateItem record.imageDetailPolicy
 
-                    let source = InputSource.Call call.id
+                        let header = summaryContent limits (Context.summaryHeader cut.position)
 
-                    let history, envelopes = SessionContext.read transaction call.session
-                    let retained = history |> List.skip cut.itemCount
+                        let requiredWithSummaryTokens =
+                            cut.requiredTokens + estimateSummary body - estimateSummary header
 
-                    let retainedEnvelopes =
-                        SessionContext.retainedEnvelopes cut.itemCount history.Length envelopes
+                        if requiredWithSummaryTokens > cut.maxInputTokens then
+                            fail "The summarized request does not shrink within the model input allowance."
+                        else
+                            // Use actual summary size. Preserve a contiguous suffix of complete
+                            // user messages, so an older constraint never skips a newer correction.
+                            let history = List.toArray compact.conversation
 
-                    let rebuilt = TranscriptItem.Input(source, body) :: retained
+                            let rec retainUsers used selected =
+                                function
+                                | [] -> selected, used
+                                | index :: rest ->
+                                    let cost = Context.estimateItem compact.imageDetailPolicy history[index]
 
-                    let rebuiltTokens =
-                        Context.estimate
-                            { request with
-                                conversation = rebuilt
-                                envelopes = retainedEnvelopes
-                                inputs = [] }
+                                    if used + cost > cut.targetTokens then
+                                        selected, used
+                                    else
+                                        retainUsers (used + cost) (index :: selected) rest
 
-                    if rebuiltTokens >= cut.originalTokens then
-                        fail "The summary does not reduce the request."
-                    elif
-                        rebuiltTokens + cut.remainingTokens + transaction.limits.maxOutputTokens > cut.windowTokens
-                    then
-                        fail "The summarized request still exceeds the context window."
-                    else
-                        call.parent
-                        |> Option.iter (fun parent ->
+                            let retainedUsers, rebuiltTokens =
+                                SessionContext.userMessageIndices transaction call.session cut.itemCount
+                                |> List.rev
+                                |> retainUsers requiredWithSummaryTokens []
+
+                            call.parent
+                            |> Option.iter (fun parent ->
+                                execute
+                                    transaction
+                                    "UPDATE calls SET context_wait = 0 WHERE id = @id;"
+                                    [ "@id", box (CallId.toText parent) ]
+                                |> ignore)
+
+                            let input =
+                                derivedInput
+                                    transaction
+                                    call.session
+                                    call.id
+                                    "summary"
+                                    (InputKind.Summary cut.position)
+                                    body
+
                             execute
                                 transaction
-                                "UPDATE calls SET context_wait = 0 WHERE id = @id;"
-                                [ "@id", box (CallId.toText parent) ]
-                            |> ignore)
-
-                        let input =
-                            derivedInput
-                                transaction
-                                call.session
-                                call.id
-                                "summary"
-                                (InputKind.Summary cut.position)
-                                body
-
-                        execute
-                            transaction
-                            "UPDATE entries SET consumed_by = @call WHERE id = @id;"
-                            [ "@call", box (CallId.toText call.id); "@id", box (EntryId.toText input.id) ]
-                        |> ignore
-
-                        execute
-                            transaction
-                            "UPDATE observations SET context_committed = 1 WHERE id = @id;"
-                            [ "@id", box (CallId.toText observationId) ]
-                        |> ignore
-
-                        SessionContext.compact transaction call.session cut.itemCount input
-                        // Rebuild current boundaries without rewriting original history.
-                        let retainedCuts =
-                            query
-                                transaction
-                                "SELECT position, item_count FROM context_cuts WHERE session_id = @session AND item_count > @cut;"
-                                [ "@session", box (SessionId.toText call.session); "@cut", box cut.itemCount ]
-                                (fun reader -> reader.GetInt64 0, reader.GetInt32 1)
-
-                        execute
-                            transaction
-                            "DELETE FROM context_cuts WHERE session_id = @session;"
-                            [ "@session", box (SessionId.toText call.session) ]
-                        |> ignore
-
-                        for position, count in retainedCuts do
-                            execute
-                                transaction
-                                "INSERT INTO context_cuts(session_id, position, item_count) VALUES (@session, @position, @count);"
-                                [ "@session", box (SessionId.toText call.session)
-                                  "@position", box position
-                                  "@count", box (count - cut.itemCount + 1) ]
+                                "UPDATE entries SET consumed_by = @call WHERE id = @id;"
+                                [ "@call", box (CallId.toText call.id); "@id", box (EntryId.toText input.id) ]
                             |> ignore
 
-                | _ -> ()
+                            execute
+                                transaction
+                                "UPDATE observations SET context_committed = 1 WHERE id = @id;"
+                                [ "@id", box (CallId.toText observationId) ]
+                            |> ignore
+
+                            SessionContext.compact transaction call.session cut retainedUsers input
+                            Some(rebuiltTokens, retainedUsers), None
+
+                    | _ -> None, None
+
+                let diagnostics =
+                    {| status =
+                        if cancelled then "cancelled"
+                        elif installed.IsSome then "installed"
+                        else "failed"
+                       failure = failure
+                       summary_utf8_bytes = summary |> Option.map Utf8.byteCount
+                       estimated_input_tokens_after = installed |> Option.map fst
+                       retained_user_items = installed |> Option.map (snd >> List.truncate 32)
+                       retained_user_items_more =
+                        installed |> Option.map (snd >> List.length >> (fun count -> count > 32))
+                       retained_user_count = installed |> Option.map (snd >> List.length) |}
+                    |> Serialization.encode
+                    |> Utf8.decode
+
+                execute
+                    transaction
+                    "UPDATE observations SET metadata = CAST(json_set(metadata, '$.compaction_result', json(@details)) AS BLOB) WHERE id = @id;"
+                    [ "@id", box (CallId.toText observationId); "@details", box diagnostics ]
+                |> ignore
 
                 completed)

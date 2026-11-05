@@ -306,17 +306,21 @@ The optional `compaction` object accepts:
 | field | default | accepted values |
 |---|---|---|
 | `threshold_tokens` | `min(floor(0.75 × C), C − O)` | positive and at most `C − O` |
-| `max_summary_bytes` | 4,096 | 1–65,024 |
 
 Here, `C` is `model.context_window`, and `O` is `model.max_tokens`.
-Remove `compaction.model`, `compaction.context_window`, and `compaction.keep_recent_turns` from older configuration.
+Summaries use model output and content limits; no separate summary-length setting applies.
+[Request fit](memory.md#request-fit) defines summary bounds and original-message retention.
+Remove obsolete `compaction` fields: `model`, `context_window`, `keep_recent_turns`, and `max_summary_bytes`.
 Configuration loading rejects these fields with a replacement instruction.
 Summaries use the Session model and its request settings.
 
 Runtime summarizes the latest complete history prefix before unconsumed guidance and tool results.
+After generating the summary, Runtime retains complete original user messages from that prefix within the remaining retention target.
+These messages retain their existing identities and contents.
 Pending results and their native calls remain outside the summarized prefix.
 The summary request must fit the model window.
-The candidate must reduce input and leave room for retained input and reserved output.
+The candidate must reduce input and leave room for reserved output.
+Optional original messages cannot refill the request above the trigger threshold.
 
 When a batch is too large, fitting messages wait for successive turns.
 If an accepted message cannot fit alone, the Session pauses and identifies that message.
@@ -672,8 +676,8 @@ At store open, Runtime checks SQL structure and the store format version before 
 Runtime validates serialized records when reading them. Malformed records cause a store failure.
 Validated identities and content values pass through their constructors during decoding. Text lengths are recomputed from the saved text.
 
-Store format 7 covers SQL structure, stored records, and their codecs.
-Increment `Schema.formatVersion` for incompatible changes to any of these, even when SQL structure remains unchanged.
+Store format 10 covers SQL structure, stored records, and their codecs.
+[Store compatibility](../AGENTS.md#store-compatibility) defines when development changes require a new version.
 Runtime does not migrate records or supply missing field defaults.
 
 Runtime owns transactions and content locks. App accesses store operations through the public API.

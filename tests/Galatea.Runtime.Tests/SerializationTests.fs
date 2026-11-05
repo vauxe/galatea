@@ -233,7 +233,7 @@ let tests =
                             use command = connection.CreateCommand()
 
                             command.CommandText <-
-                                "PRAGMA ignore_check_constraints = ON; UPDATE metadata SET format_version = 6; PRAGMA wal_checkpoint(TRUNCATE);"
+                                "PRAGMA ignore_check_constraints = ON; UPDATE metadata SET format_version = 9; PRAGMA wal_checkpoint(TRUNCATE);"
 
                             command.ExecuteNonQuery() |> ignore
 

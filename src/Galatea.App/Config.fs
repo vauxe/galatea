@@ -484,13 +484,13 @@ module Config =
             let compaction =
                 optional root "compaction" |> Option.defaultValue emptyDocument.RootElement
 
-            for obsolete in [ "model"; "context_window"; "keep_recent_turns" ] do
+            for obsolete in [ "model"; "context_window"; "keep_recent_turns"; "max_summary_bytes" ] do
                 if (optional compaction obsolete).IsSome then
                     invalidOp (
-                        $"compaction.%s{obsolete} is no longer supported. Summaries use the Session model and the latest eligible history cutoff."
+                        $"compaction.%s{obsolete} is no longer supported. Remove this field. Summaries use the Session model, content limits, and available request space."
                     )
 
-            fields [ "threshold_tokens"; "max_summary_bytes" ] compaction
+            fields [ "threshold_tokens" ] compaction
 
             let context =
                 { windowTokens = provider.contextWindow
@@ -500,15 +500,10 @@ module Config =
                         "threshold_tokens"
                         (min
                             (provider.contextWindow / 4L * 3L + provider.contextWindow % 4L * 3L / 4L)
-                            (provider.contextWindow - outputTokens))
-                  summaryBytes = number compaction "max_summary_bytes" 4096L }
+                            (provider.contextWindow - outputTokens)) }
 
-            if
-                context.thresholdTokens > context.windowTokens - outputTokens
-                || context.summaryBytes > 65_024L
-            then
-                invalidOp
-                    "Compaction threshold must leave room for max_tokens; max_summary_bytes must not exceed 65024."
+            if context.thresholdTokens > context.windowTokens - outputTokens then
+                invalidOp "Compaction threshold must leave room for max_tokens."
 
             Ok
                 { context = context

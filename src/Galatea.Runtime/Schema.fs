@@ -3,8 +3,8 @@ namespace Galatea.Runtime
 open Microsoft.Data.Sqlite
 
 module internal Schema =
-    // Increment for incompatible SQL, stored-record, or converter changes.
-    let formatVersion = 7
+    // See AGENTS.md#store-compatibility for versioning against compatibility baselines.
+    let formatVersion = 10
 
     let statements =
         [ $"""

@@ -95,7 +95,7 @@ let private compactionFixture (store: Store) path id historyText =
             envelopes = envelopes }
 
     let compact =
-        store.CompactionRequest(ordinary, history.Length, 128_000L, 4096L, limits)
+        store.CompactionRequest(ordinary, history.Length, 128_000L, 96_000L, limits)
         |> ok
         |> Option.get
 
@@ -631,15 +631,13 @@ let tests =
 
                         Expect.isGreaterThan
                             (Context.estimate
-                                { compact with
-                                    conversation = rebuilt
-                                    envelopes = [] })
+                                { request path with
+                                    conversation = rebuilt })
                             cut.originalTokens
                             "the rebuilt model request actually grows"
 
                         store.CompleteCompaction(
                             limits,
-                            4096L,
                             observation.id,
                             CallOutcome.Returned(
                                 { response with
@@ -663,7 +661,6 @@ let tests =
 
                         store.CompleteCompaction(
                             limits,
-                            4096L,
                             observation.id,
                             CallOutcome.Returned(
                                 { response with

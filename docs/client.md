@@ -276,6 +276,13 @@ A `diagnostics` request contains `id`, `session_id`, and optional `call_id`.
 Without `call_id`, it selects the latest model call in that Session.
 The reply contains `kind: "diagnostics"`, the request `id`, and a `data` object.
 It includes the saved estimate, reported usage, retained request provenance, and current controls.
+`compaction` contains the saved plan and completion result when the selected compaction request remains available.
+Its plan reports `estimated_input_tokens_before`, `required_input_tokens`, `estimated_input_tokens_target`, `estimated_input_tokens_limit`, and `covered_items`.
+The target limits optional original retention; the limit bounds the complete replacement request.
+Successful results report `retained_user_count`, `retained_user_items`, and `retained_user_items_more`; failed and cancelled results leave these fields null.
+Retained item indices are capped at 32, with `retained_user_items_more` indicating omitted indices.
+The result distinguishes `installed`, `failed`, and `cancelled`; it remains null before completion or when no result was recorded.
+`elapsed_ms` uses the saved invocation timestamps and remains null until both exist.
 Unavailable historical data remains null; `exact_request_available` is false.
 The query reads at most two model records and never reconstructs historical wire bytes.
 

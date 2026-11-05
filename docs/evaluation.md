@@ -132,7 +132,10 @@ Repository tests must check the following contracts without a real provider:
 - Failed summary validation or persistence preserves the previous context selection. Cancellation rejects a late summary.
 - Oversized summary inputs or task requests suspend explicitly without silently deleting history from the request.
 - Default and configured compaction thresholds reserve output space; unconsumed observations stay outside the summarized prefix.
-- Summary byte limits reject oversized text without truncation; absence of an eligible prefix permits unchanged dispatch only within the hard context limit.
+- Summary text and its header must fit content limits without truncation.
+- Actual summary size determines original-message retention; optional originals cannot refill the request above the trigger threshold.
+- Required context can exceed that soft threshold; replacement still reduces the request and reserves output within the hard window.
+- Absence of an eligible prefix permits unchanged dispatch only within the hard context limit.
 - Tool truncation identifies unavailable output. Retained source references read saved bytes rather than changed workspace files.
 - Child insertion is transactional and deduplicated. A pending report survives restart without requiring another tool execution.
 - Long-operation handles report tool-specific status. Unknown outcomes remain unknown until a new attributed observation arrives.
@@ -141,6 +144,10 @@ Repository tests must check the following contracts without a real provider:
 Evaluate compaction on tasks that require an early constraint, a precise error, or an unresolved external outcome.
 Include large repetitive tool results and instructions arriving during summarization.
 Measure continued task success, source rereads, token cost, and delay; summary length alone does not establish quality.
+Query diagnostics with the compaction Call ID.
+Collect estimated sizes, retained user counts, reported usage, and elapsed milliseconds.
+Record installation failures and cancellations separately from successful compactions.
+Keep those records with the task outcome before history retention removes request payloads.
 These semantic checks use task evaluations, not structural validation of summary text.
 
 Compare a simpler harness against the existing implementation before replacing its execution path.

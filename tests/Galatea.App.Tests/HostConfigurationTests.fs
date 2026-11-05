@@ -97,7 +97,6 @@ let tests =
                             |> ok
 
                         Expect.equal config.context.thresholdTokens expected "default threshold reserves output"
-                        Expect.equal config.context.summaryBytes 4096L "default UTF-8 summary bound"
 
                     for threshold, accepted in [ 19000, true; 19001, false ] do
                         let result =
@@ -132,7 +131,8 @@ let tests =
                     for field in
                         [ "\"model\":\"summary-model\""
                           "\"context_window\":64000"
-                          "\"keep_recent_turns\":0" ] do
+                          "\"keep_recent_turns\":0"
+                          "\"max_summary_bytes\":4096" ] do
                         match Config.parse ("{\"model\":{\"kind\":\"stub\"},\"compaction\":{" + field + "}}") with
                         | Ok _ -> failtest "obsolete settings must not be ignored"
                         | Error reason ->

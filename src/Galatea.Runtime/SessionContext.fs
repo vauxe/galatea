@@ -130,6 +130,13 @@ module internal SessionContext =
 
             rank, input.position)
 
+    let userMessageIndices transaction session count =
+        query
+            transaction
+            "SELECT x.ordinal FROM session_context x JOIN entries i ON i.id = x.input_id WHERE x.session_id = @session AND x.ordinal < @count AND i.kind = 'message' AND json_extract(i.metadata, '$.source') = 'user' ORDER BY x.ordinal;"
+            [ "@session", box (SessionId.toText session); "@count", box count ]
+            (fun reader -> reader.GetInt32 0)
+
     let compose transaction (record: ModelRequestRecord) =
         let history, envelopes = read transaction record.session
 
@@ -206,7 +213,7 @@ module internal SessionContext =
                   "@removed", box envelope.predecessorsRemoved ]
             |> ignore)
 
-    let retainedEnvelopes count length (envelopes: NativeEnvelope list) =
+    let retainedEnvelopes count length replacementCount (envelopes: NativeEnvelope list) =
         envelopes
         |> List.choose (fun envelope ->
             if
@@ -217,14 +224,15 @@ module internal SessionContext =
             then
                 Some
                     { envelope with
-                        startIndex = envelope.startIndex - count + 1
+                        startIndex = envelope.startIndex - count + replacementCount
                         predecessorsRemoved = count > 0 || envelope.predecessorsRemoved }
             else
                 None)
 
-    let compact transaction session count (summary: Input) =
+    let compact transaction session (cut: CompactionCut) retainedUserItems (summary: Input) =
         let prior = references transaction session
-        let retained = prior |> List.skip count
+        let preserved = retainedUserItems |> List.map (fun index -> prior[index])
+        let retained = preserved @ (prior |> List.skip cut.itemCount)
         let key = [ "@session", box (SessionId.toText session) ]
 
         execute transaction "DELETE FROM session_context WHERE session_id = @session;" key
@@ -242,8 +250,9 @@ module internal SessionContext =
 
             let retained =
                 retainedEnvelopes
-                    count
+                    cut.itemCount
                     prior.Length
+                    (1 + preserved.Length)
                     [ { original with
                           startIndex = start
                           predecessorsRemoved = removed } ]
@@ -263,3 +272,26 @@ module internal SessionContext =
                     "DELETE FROM context_envelopes WHERE observation_id = @id;"
                     [ "@id", box (CallId.toText id) ]
                 |> ignore
+
+        // Rebuild current boundaries without rewriting original history.
+        let retainedCuts =
+            query
+                transaction
+                "SELECT position, item_count FROM context_cuts WHERE session_id = @session AND item_count > @cut;"
+                [ "@session", box (SessionId.toText session); "@cut", box cut.itemCount ]
+                (fun reader -> reader.GetInt64 0, reader.GetInt32 1)
+
+        execute
+            transaction
+            "DELETE FROM context_cuts WHERE session_id = @session;"
+            [ "@session", box (SessionId.toText session) ]
+        |> ignore
+
+        for position, count in retainedCuts do
+            execute
+                transaction
+                "INSERT INTO context_cuts(session_id, position, item_count) VALUES (@session, @position, @count);"
+                [ "@session", box (SessionId.toText session)
+                  "@position", box position
+                  "@count", box (count - cut.itemCount + 1 + retainedUserItems.Length) ]
+            |> ignore

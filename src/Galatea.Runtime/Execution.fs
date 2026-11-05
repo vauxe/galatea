@@ -263,7 +263,6 @@ type Execution
             settings.context.windowTokens <= settings.limits.maxOutputTokens
             || settings.context.thresholdTokens <= 0L
             || settings.context.thresholdTokens > settings.context.windowTokens - settings.limits.maxOutputTokens
-            || settings.context.summaryBytes <= 0L
         then
             invalidArg "settings" "Context limits are invalid."
 
@@ -591,13 +590,7 @@ type Execution
             match request.purpose, outcome with
             | ModelPurpose.Compact _, _ ->
                 { observation =
-                    store.CompleteCompaction(
-                        settings.contentLimits,
-                        min settings.context.summaryBytes (max 1L (settings.contentLimits.maxInlineUtf8Bytes - 512L)),
-                        observation.id,
-                        outcome,
-                        at
-                    )
+                    store.CompleteCompaction(settings.contentLimits, observation.id, outcome, at)
                     |> require
                   admitted = []
                   replies = [] }
@@ -905,7 +898,7 @@ type Execution
                             request,
                             request.conversation.Length - request.inputs.Length,
                             settings.context.windowTokens,
-                            settings.context.summaryBytes,
+                            settings.context.thresholdTokens,
                             settings.contentLimits
                         )
                         |> require

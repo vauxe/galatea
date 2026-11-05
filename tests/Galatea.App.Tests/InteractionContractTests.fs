@@ -156,7 +156,7 @@ let private compact (store: Store) session =
           inputs = [] }
 
     let request =
-        store.CompactionRequest(request, history.Length, 128000L, 4096L, limits)
+        store.CompactionRequest(request, history.Length, 128000L, 96_000L, limits)
         |> ok
         |> Option.get
 
@@ -164,7 +164,6 @@ let private compact (store: Store) session =
 
     store.CompleteCompaction(
         limits,
-        4096L,
         observation.id,
         CallOutcome.Returned
             { items = [ ModelItem.Text(body "The implementation question remains unanswered.") ]

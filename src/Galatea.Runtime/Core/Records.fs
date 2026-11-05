@@ -164,11 +164,18 @@ type NativeEnvelope =
       content: ExactText }
 
 type CompactionCut =
-    { position: int64
-      itemCount: int
-      originalTokens: int64
-      remainingTokens: int64
-      windowTokens: int64 }
+    {
+        position: int64
+        itemCount: int
+        /// Complete task-request estimate before compaction.
+        originalTokens: int64
+        /// Task-request estimate with the summary header, excluding summary text and retained originals.
+        requiredTokens: int64
+        /// Hard replacement input ceiling, reserving output and requiring a smaller request.
+        maxInputTokens: int64
+        /// Soft target for retaining optional originals, bounded by the compaction trigger.
+        targetTokens: int64
+    }
 
 [<RequireQualifiedAccess>]
 type ModelPurpose =

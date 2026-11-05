@@ -418,7 +418,7 @@ module HistoryStore =
                 let rows =
                     query
                         transaction
-                        "SELECT c.id, c.position, c.state, a.payload, json_extract(a.metadata, '$.request_diagnostics') FROM calls c JOIN observations a ON a.id = c.id WHERE c.session_id = @session AND c.kind = 'model' AND (@selected IS NULL OR c.position <= (SELECT position FROM calls WHERE id = @selected AND session_id = @session)) ORDER BY c.position DESC LIMIT 2;"
+                        "SELECT c.id, c.position, c.state, a.payload, json_extract(a.metadata, '$.request_diagnostics'), json_extract(a.metadata, '$.compaction_result') FROM calls c JOIN observations a ON a.id = c.id WHERE c.session_id = @session AND c.kind = 'model' AND (@selected IS NULL OR c.position <= (SELECT position FROM calls WHERE id = @selected AND session_id = @session)) ORDER BY c.position DESC LIMIT 2;"
                         [ "@session", box (SessionId.toText session)
                           "@selected", selected |> Option.map CallId.toText |> Database.optionalText ]
                         (fun reader ->
@@ -429,11 +429,12 @@ module HistoryStore =
                                  None
                              else
                                  Some(Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 3))),
-                            (if reader.IsDBNull 4 then None else Some(reader.GetString 4)))
+                            (if reader.IsDBNull 4 then None else Some(reader.GetString 4)),
+                            (if reader.IsDBNull 5 then None else Some(reader.GetString 5)))
 
                 match rows with
                 | [] -> Dispatch.reject "Model request diagnostics are unavailable for this Session."
-                | (identity, position, state, observation, details) :: rest ->
+                | (identity, position, state, observation, details, compactionResult) :: rest ->
                     if selected |> Option.exists (fun id -> CallId.toText id <> identity) then
                         Dispatch.reject "The selected record is not a model request in this Session."
 
@@ -442,7 +443,7 @@ module HistoryStore =
                     let previous =
                         rest
                         |> List.tryHead
-                        |> Option.bind (fun (_, _, _, value, _) -> value |> Option.bind _.request)
+                        |> Option.bind (fun (_, _, _, value, _, _) -> value |> Option.bind _.request)
 
                     let tools value =
                         value
@@ -473,18 +474,46 @@ module HistoryStore =
                         |> Option.map (fun text ->
                             use doc = System.Text.Json.JsonDocument.Parse text in doc.RootElement.Clone())
 
+                    let compaction =
+                        request
+                        |> Option.bind (fun value ->
+                            match value.purpose with
+                            | ModelPurpose.Respond -> None
+                            | ModelPurpose.Compact plan ->
+                                Some
+                                    {| estimated_input_tokens_before = plan.originalTokens
+                                       estimated_input_tokens_target = plan.targetTokens
+                                       estimated_input_tokens_limit = plan.maxInputTokens
+                                       required_input_tokens = plan.requiredTokens
+                                       covered_items = plan.itemCount
+                                       result =
+                                        compactionResult
+                                        |> Option.map (fun text ->
+                                            use doc = System.Text.Json.JsonDocument.Parse text
+                                            doc.RootElement.Clone()) |})
+
+                    let elapsed =
+                        observation
+                        |> Option.bind (fun value ->
+                            Option.map2
+                                (fun (Instant started) (Instant finished) -> max 0L (finished - started))
+                                value.startedAt
+                                value.completedAt)
+
                     {| session_id = SessionId.toText session
                        call_id = identity
                        position = position
                        state = state
                        purpose = purpose
                        compact_through = cut
+                       compaction = compaction
+                       elapsed_ms = elapsed
                        dispatch_estimate = parsed
                        usage = observation |> Option.map _.usage
                        request_available = request.IsSome
                        exact_request_available = false
                        prefix_digest = request |> Option.map _.prefixDigest
-                       previous_call_id = rest |> List.tryHead |> Option.map (fun (id, _, _, _, _) -> id)
+                       previous_call_id = rest |> List.tryHead |> Option.map (fun (id, _, _, _, _, _) -> id)
                        prefix_changed =
                         Option.map2
                             (fun (a: ModelRequestRecord) (b: ModelRequestRecord) -> a.prefixDigest <> b.prefixDigest)

@@ -94,11 +94,17 @@ let private turn (store: Store) binding session tools items =
 
     call, children
 
-let private compact (store: Store) binding session =
+let private compactAt threshold (store: Store) binding session =
     let request = request store binding session []
 
     let compact =
-        store.CompactionRequest(request, request.conversation.Length - request.inputs.Length, 128000L, 4096L, limits)
+        store.CompactionRequest(
+            request,
+            request.conversation.Length - request.inputs.Length,
+            128000L,
+            threshold,
+            limits
+        )
         |> ok
         |> Option.get
 
@@ -106,13 +112,14 @@ let private compact (store: Store) binding session =
 
     store.CompleteCompaction(
         limits,
-        4096L,
         observation.id,
         CallOutcome.Returned(response [ ModelItem.Text(body "Current task facts.") ]),
         Instant 4L
     )
     |> ok
     |> ignore
+
+let private compact store binding session = compactAt 96_000L store binding session
 
 // Inspect retained storage facts without depending on a model-facing search tool.
 let private retainedInput (store: Store) session id =
@@ -783,7 +790,7 @@ let tests =
                         turn store binding first.session [] [] |> ignore
                         admit "third" (body (String.replicate 4000 "recent")) |> ignore
                         turn store binding first.session [] [] |> ignore
-                        compact store binding first.session
+                        compactAt 32_000L store binding first.session
                         store.CleanHistory(0L, 1024) |> ok |> ignore
 
                         Expect.isTrue

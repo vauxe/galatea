@@ -7,21 +7,18 @@ Update this page when a gap or qualification boundary changes.
 
 ## Design transition
 
-The store uses format 7. The host protocol uses version 2.
+The store uses format 10. The host protocol uses version 2.
 Clients reject missing or incompatible host versions.
 Stores require the exact current schema and store format version.
-Format 7 records image detail alongside retained references and the effective image policy with model requests.
-It also removes Session path grants, assignment binding copies, and the former `content_access` table.
-The protocol removes path-scope fields from bindings, snapshots, capability pages, and settings controls.
+
+Store formats 1 through 9 are incompatible.
+No automatic migration or importer exists; incompatible stores are rejected without modification.
+Stores containing the removed `tool_selections` table are incompatible.
+Retain the matching build for old history, or select a fresh data directory.
+
+Session bindings and settings have no path-scope fields.
 `read_scope`, `write_scope`, and MCP mount `writes` are rejected in controls, delegation arguments, and configuration where applicable.
 Use explicit tool selections for restricted tasks; selecting shell grants commands under the configured sandbox policy.
-Domain values remain validated during decoding; completion time remains stored with its outcome.
-Store formats 1 through 6 are incompatible.
-No automatic migration or importer exists; incompatible stores are rejected without modification.
-
-Stores containing the removed `tool_selections` table are incompatible.
-Incompatible SQL, domain-record, or codec changes require a new store format version and store.
-Retain the matching build for old history, or select a fresh data directory.
 
 `operation_timeout_ms` replaces `attempt_timeout_ms`.
 Obsolete retry, completion-requirement, detachment, and idle-exit settings are rejected.
@@ -40,6 +37,10 @@ See [layout and configuration](layout-and-config.md) for supported settings and 
   After a Session ends, its model tools cannot collect remaining shell output.
 - Backups preserve saved evidence, not workspace contents or external process state.
   Active local writers can prevent a consistent backup; restore grants no authority over copied process handles.
+- Compaction uses actual summary size to retain complete user originals within the retention target at the latest eligible complete boundary.
+  Summaries use model output and content limits; `compaction.max_summary_bytes` is rejected.
+  Diagnostics expose planned sizes, installed retention counts, completion status, and invocation duration.
+  Scripted fixtures check budget accounting and preservation; real-model task quality and cost improvements remain unqualified.
 - Goal completion records model judgment. Checks and reviews do not lock shared files or certify their future state.
 - Content collection waits for active preparation and unsettled work to finish.
   The optional content capacity limit refuses new bytes while protected objects occupy that capacity.
