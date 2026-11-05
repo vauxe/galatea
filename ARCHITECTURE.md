@@ -34,7 +34,16 @@ Shared mode runs an explicitly started foreground host with clients connected th
 Both modes use the same Runtime operations.
 The application does not automatically detach a host or convert standalone mode into shared mode.
 
-Tool authority comes from process identity, configured grants, and the execution environment.
+Tool authority comes from backend policy, process identity, and the execution environment.
+App applies shared authorization to every tool; Runtime records decisions and atomically consumes invocation permission.
+An isolated model request reviews actions by default; backend configuration can select user approval.
+Explicit task grants can authorize reuse within an adapter's configured boundary. Children inherit grants without widening them.
+[Tool authorization](docs/tool-interface.md#tool-authorization) defines scope, lifetime, review, and revocation.
+Shell defaults to Docker Sandbox. Optional host execution requires separate approval before each launch or stdin delivery.
+Docker mounts and network policy define a fixed scope; command arguments and tool approvals cannot expand it.
+Explicit host requests use account-level execution outside Docker.
+App executes the retained action without another model-issued tool call.
+[Durable shell](docs/shell.md#host-execution) defines host execution scope.
 Local transport access checks apply to connected clients; browser requests also require origin checks.
 Direct in-process operations do not need connection credentials.
 Other users, agents, and processes can change workspace files independently.

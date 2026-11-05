@@ -176,10 +176,107 @@ Operating-system, sandbox, or service policy supplies the actual execution bound
 An adapter must refuse operations whose required boundary it cannot enforce.
 [Process and network boundary](sandbox.md) describes deployment responsibilities.
 
-Confirmation is action-specific.
-When confirmation is required, the adapter checks recorded authorization for the exact action and scope.
-A broad affirmative message is not blanket permission.
+### Tool authorization
+
+App applies backend authorization policy to every activated tool, including MCP tools.
+Tool selection permits dispatch; it does not authorize every possible effect.
+Built-in tools default to their existing configured authority. MCP tools default to review for each invocation.
+Backend configuration selects `allow`, `deny`, `call`, or `task` for individual tools.
+[Configuration](layout-and-config.md#tool-authorization) defines these settings and the shared reviewer budgets.
+
+Authorization uses one lifecycle: register the retained request, review, wait if necessary, and atomically consume permission before execution.
+Model review is the default. User mode requires an explicit answer linked to that invocation.
+Denial, cancellation, invalid evidence, and reviewer failure prevent dispatch.
+The original invocation continues after approval; the model does not receive an authorization token.
+Approval state and the recorded reason use the existing Call presentation and diagnostics.
+
 Goal completion never grants publication or deployment authority.
+
+A `call` policy reviews the exact retained arguments and the backend-defined boundary for each invocation.
+A `task` policy requests continuing authority for all valid calls to that configured tool within its actual boundary.
+The task scope includes child Sessions and lasts until root Stop, root Close, or backend restart.
+Root Session binding and adapter authority must still match before reuse.
+Only the root Session can establish a task grant. Children can reuse it but cannot widen it.
+
+Each invocation consumes its own permission once. A reusable grant is separate evidence for that permission.
+Task grants survive compaction; retention protects their source until the root task stops or closes.
+A new root Session cannot inherit another root's grant.
+
+The backend defines tool identity and scope; model arguments cannot replace them.
+For MCP tools, the scope identifies the configured service and tool declaration.
+The reviewer receives the declaration as untrusted evidence about the operation, not as permission.
+Task authority covers all valid arguments to that tool, including different paths or recipients.
+It does not claim narrower file, object, or destination restrictions that the service cannot enforce.
+
+Use `call` when continuing service authority is broader than the user's intended task.
+An MCP transport starts under backend configuration before tool-call approval; its process and credentials remain deployment authority.
+Approval does not isolate a local MCP process or constrain a remote service's implementation.
+
+Shell retains its environment-specific enforcement: Docker controls ordinary commands; each explicit host action requires separate approval.
+Shell accepts only `allow` or `deny` in the tool policy map; `allow` preserves host-action review.
+`ask_user` also accepts only `allow` or `deny`, preserving its question and answer identity.
+Runtime's internal `goal_decide` follows the Goal control contract; it is not an activated external adapter.
+Neither task grants nor model judgments change Docker mounts or network policy.
+
+[Host execution](shell.md#host-execution) defines launch and stdin scope.
+
+### Shared review
+
+`tools.approval` defaults to `model`.
+An isolated conversation uses the Session's selected model to review the exact action and resource scope.
+The reviewer receives original user guidance, ancestor guidance, Goal definitions with their sources, operating context, and recent working history.
+It receives no native conversation envelopes.
+Its only tool, `review_files`, reads UTF-8 files or lists names inside the root Session workspace.
+
+Inspection uses fixed read-only file operations, without network or host account authority.
+Linux `openat2` binds each lookup to a workspace directory descriptor.
+Inspection paths cannot contain symlink components, including links to mounted system runtime files.
+Inspection starts no process and requires no shell or GNU utilities.
+Each result contains at most 4,096 source bytes and reports truncation.
+
+Reads accept byte offsets through 1,048,576; directory listings do not paginate.
+Normal inspection rounds do not consume retries or have a separate fixed count limit.
+Each review defaults to three evidence attempts, including the first, sharing 90 seconds and a 262,144-token reservation budget.
+Backend [review settings](layout-and-config.md#tool-authorization) configure these limits.
+The invocation deadline can shorten the review deadline.
+
+Before each provider request, reserve its estimated input tokens plus the configured maximum output tokens.
+Reservations remain charged across inspection rounds and evidence refreshes, even when provider usage is unavailable.
+This conservative admission budget is not an exact billing estimate; normal usage accounting remains unchanged.
+If required evidence remains unavailable, the reviewer must deny.
+Exhausted budgets report an incomplete review, not a safety denial, and never authorize execution.
+
+For task authorization, the reviewer must assess the complete continuing scope, including later calls with different arguments.
+Its output is a strict JSON decision with `outcome` and `rationale`.
+Approval starts execution; denial, malformed output, cancellation, provider failure, or insufficient evidence prevents execution.
+There is no automatic fallback to user approval.
+
+Each review turn and inspection is recorded beneath the tool action, with the retained `host_review` purpose metadata for store compatibility.
+It uses the existing provider concurrency limit, budget reservation, and reported token accounting.
+Concurrent actions wait for model capacity within their invocation deadlines.
+Original guidance remains complete across at most 32 ancestor Sessions.
+The configured inline-content limit and model context window bound review evidence.
+
+Recent working history fills the remaining capacity; the evidence reports omitted history items.
+Missing or oversized original guidance fails review instead of silently removing authorization evidence.
+Changed guidance or Goal definitions discard the review result and trigger fresh evidence collection within the shared attempt, time, and token limits.
+Changes detected before a file inspection refuse the review instead of executing that inspection.
+Goal waiting, completion, and clearing automatic pursuit do not independently revoke already admitted actions.
+
+Manual approval does not use this evidence check.
+Changed Session bindings refuse execution.
+If evidence changes after the final review, execution is refused; the agent must submit a new action.
+Summaries, proposed reasons, and tool output cannot establish user authorization.
+Model judgment is not a deterministic safety guarantee.
+
+In user mode, questions show the retained arguments, backend boundary, and authorization lifetime.
+`Deny` is the first choice. Only the linked `Approve once` or `Approve for task` answer grants its stated scope.
+Ordinary chat messages and unrelated answers cannot replace that answer.
+The invocation deadline bounds the wait. Pause delays permission consumption; resume rechecks authority.
+Stop and Close invalidate pending actions, including answered approvals.
+
+Generic reviewed tool arguments and serialized declarations each permit 16,384 bytes; boundary text permits 8,192 UTF-8 bytes.
+Complete manual questions permit 32,768 UTF-8 bytes. Oversized requests fail before execution.
 
 ## Unknown outcomes
 
@@ -206,7 +303,7 @@ Add new tool names only when the operation distinction justifies their selection
 | `goal_decide` | Record a current Goal decision with a reason and optional observations. |
 | `ask_user` | Record one question with optional choices and an explicit answer identity. |
 | `open` | Read shared retained content by digest or entry ID. |
-| `shell` | Read, search, edit, or check workspace files through sandbox commands; inspect and control running commands. |
+| `shell` | Run sandbox commands or approved host commands, and inspect or control running commands. |
 | `view_image` | Read a sandbox image and return retained media content to the model. |
 | `delegate` | Create or reuse child Sessions; send messages, assign follow-ups, inspect, wait, or cancel under [Delegation](subagents.md). |
 | `skill` | List activated packages and load instructions or resources with recorded sources. |
@@ -248,16 +345,22 @@ The App tool calls this contract and presents the result.
 Users can always answer with free text.
 The terminal presents choices and a free-text field through its Question panel.
 Clients submit the selected answer with the typed `answer` operation.
-Question text permits 4,096 UTF-8 bytes; each choice permits 256 bytes.
+Ordinary question text permits 4,096 UTF-8 bytes; each choice permits 256 bytes.
 The returned `question_id` is the invocation ID.
+In user approval mode, a running host shell command uses this question transport with a Runtime-generated question and fixed choices.
+[Host execution](shell.md#host-execution) defines the larger bound for complete host approval questions.
+Its linked answer resumes the same invocation after authorization checks.
+Ordinary `ask_user` answers never authorize host execution.
 The result means `awaiting_answer`; it does not represent consent or a selected choice.
 
 At most 32 unanswered questions remain active per Session.
 Runtime presents their identities and question previews, bounded to 256 UTF-8 bytes with explicit truncation flags.
 Question changes refresh this presentation before the next model request.
 Compaction and recovery also refresh it; an empty list explicitly clears resolved or canceled questions.
-Questions survive restart and history compaction until answered, canceled, or released by Session closure.
-An answer must identify a completed question in the same Session after its latest stop boundary.
+Ordinary questions survive restart and history compaction until answered, canceled, or released by Session closure.
+Host approval questions close when their invocation ends or recovery interrupts it.
+An answer must identify a question in the same Session after its latest stop boundary.
+Ordinary questions must have completed; reviewed actions must still await user approval.
 Identical answer redelivery returns the existing receipt; conflicting redelivery is refused.
 The answer becomes attributed user input, and its question resolves in the same transaction.
 
@@ -365,7 +468,8 @@ Frontmatter `allowed-tools` is advisory and grants no permission.
 
 ## Workspace access and retained content
 
-`shell` and `view_image` use the configured Docker Sandbox for workspace file operations.
+Ordinary `shell` operations and `view_image` use the configured Docker Sandbox for workspace file operations.
+Explicitly approved [host execution](shell.md#host-execution) is a separate shell operation.
 Use commands such as `cat`, `rg`, and editing scripts when installed in the sandbox.
 For unified diffs, run `git apply --no-index` through shell when Git is installed.
 Filesystem, process, and network policy belongs to Docker Sandbox.
@@ -374,6 +478,7 @@ Patch context checks do not lock files or provide an atomic multi-file transacti
 Commands must implement any additional version checks or atomic updates.
 
 Runtime offers each sandbox tool when the sandbox is activated and the Session selects that tool.
+Configured host execution can independently activate shell; it does not activate `view_image`.
 Selecting `view_image` does not require selecting `shell`.
 Selecting shell permits commands under the configured sandbox policy; path fields cannot make that shell read-only.
 For read-only tasks, select only suitable tools or configure a genuinely read-only execution environment.
@@ -448,7 +553,7 @@ Provider adapters check image capability and source integrity before presenting 
 The Docker reader uses bounded `head` execution because this backend has no filesystem RPC.
 This implementation detail belongs to the execution environment; the tool does not construct shell commands.
 The shell worker uses the same environment and keeps its durable command lifecycle.
-Production selects Docker Sandbox; the direct host filesystem reader is available only to tests.
+Production `view_image` selects Docker Sandbox; its direct host filesystem reader is available only to tests.
 The Docker reader requires `head`, uses a 30-second deadline, and bounds each diagnostic stream to 65,536 bytes.
 Runtime cancellation can end the operation earlier.
 The process owner stops the local command client during cancellation and cleanup.

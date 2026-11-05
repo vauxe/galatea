@@ -56,6 +56,7 @@ let private call state =
 
       arguments = None
       result = None
+      approval = None
       problem = Some "Requires operator result" }
 
 let private initial panelName =

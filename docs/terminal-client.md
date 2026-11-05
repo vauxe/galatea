@@ -688,10 +688,11 @@ declare the condition resolved. For several conditions, let the user choose a
 labelled source. Inspecting a child names that child and its parent. Mutation
 controls never silently target the parent.
 
-Confirmation follows [tool authority](tool-interface.md#authority): the model
-asks for a sourced answer and then issues a new operation. There is no suspended tool
-awaiting a client-side Approve button. When requesting confirmation, make the
-proposed action, target, and requested scope readable. Show long commands or
+Confirmation follows [tool authority](tool-interface.md#authority).
+A reviewed tool waits within its invocation when backend configuration requires user approval.
+The Question panel submits an action-specific answer; Runtime validates it before continuing that action.
+Other questions return sourced answers to the model.
+When requesting confirmation, make the proposed action, target, and requested scope readable. Show long commands or
 evidence in the existing detail reader. Provide a return to the same source.
 
 A short affirmative reply is not a general permission grant. Adapters still
@@ -729,6 +730,19 @@ Do not make a model call to summarize the display. Label running, waiting,
 interrupted, and unknown states explicitly. A successful process does not prove
 task success. Show each fact at the level where it is useful. Ordinary success
 needs no banner.
+
+A host command uses one `Run on host` entry throughout review and execution.
+Structured backend state supplies reviewing, awaiting approval, approved, denied, review failed, and review cancelled labels.
+The body shows the command, backend directory, account access scope, request reason, and recorded decision reason.
+Historical resource requests retain their original scope display.
+Host input uses an `Interact` entry with its own approval and exact input; it retains the original process scope.
+Command and reviewer text remain literal.
+Internal reviewer responses remain inspectable records and do not appear as separate assistant replies when history reloads.
+The same entry shows the process result separately; approval never implies successful execution.
+Retained metadata supplies the decision after reconnect without another request lookup.
+Other reviewed tools use the same approval labels and retained decision reasons.
+Manual task-grant questions show the full boundary and `Approve for task`; single-action questions show `Approve once`.
+The [tool authorization contract](tool-interface.md#tool-authorization) defines scope, validity, and execution checks.
 
 The 20-row limit counts wrapped body rows and excludes the header and disclosure
 control. Short results need no disclosure. Longer bodies show the first 20 rows

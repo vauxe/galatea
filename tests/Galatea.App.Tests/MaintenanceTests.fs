@@ -56,9 +56,49 @@ let tests =
 
                             writer.Flush()
 
+                        let hostEvidence =
+                            Path.Combine(source, "store", "host-shell-sessions", "host-command")
+
+                        Directory.CreateDirectory hostEvidence |> ignore
+                        File.WriteAllText(Path.Combine(hostEvidence, "output.txt"), "host bytes")
+
+                        do
+                            use writer =
+                                new FileStream(
+                                    Path.Combine(hostEvidence, "worker.lock"),
+                                    FileMode.OpenOrCreate,
+                                    FileAccess.ReadWrite,
+                                    FileShare.None
+                                )
+
+                            Expect.isError
+                                (Maintenance.backup source archive)
+                                "host worker also prevents inconsistent backup"
+
+                            writer.Flush()
+
                         Maintenance.backup source archive |> ok
                         let target = Path.Combine(root, "target")
                         Maintenance.restore target archive |> ok
+
+                        Expect.equal
+                            (File.ReadAllText(
+                                Path.Combine(
+                                    target,
+                                    "store",
+                                    "evidence",
+                                    "host-shell-sessions",
+                                    "host-command",
+                                    "output.txt"
+                                )
+                            ))
+                            "host bytes"
+                            "host evidence survives restore"
+
+                        Expect.isFalse
+                            (Directory.Exists(Path.Combine(target, "store", "host-shell-sessions")))
+                            "restored evidence cannot resume host commands"
+
 
                         Expect.equal
                             (File.ReadAllText(

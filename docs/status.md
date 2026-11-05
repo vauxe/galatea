@@ -7,7 +7,7 @@ Update this page when a gap or qualification boundary changes.
 
 ## Design transition
 
-The store uses format 10. The host protocol uses version 2.
+The store uses format 10. The host protocol uses version 3.
 Clients reject missing or incompatible host versions.
 Stores require the exact current schema and store format version.
 
@@ -50,6 +50,34 @@ The provider name `openai-chatgpt-lite` and capability `legacy_chat` are rejecte
 Use `openai-chatgpt` for subscription access. Chat Completions endpoints must accept developer instructions and `max_completion_tokens`.
 
 ## Tools and providers
+
+- Shared authorization wraps all activated tools. Backend policy selects allow, deny, review per invocation, or explicit task authority.
+  MCP tools default to individual review; built-ins retain their configured authority.
+  Root task grants survive compaction. Children inherit them; root Stop, root Close, backend restart, or changed authority prevent reuse.
+  Generic task grants cover the configured tool's complete service boundary, not inferred per-file or per-recipient restrictions.
+  Service-specific narrower grants and automatic Docker resource reconfiguration remain unimplemented.
+  Review and manual approval share the existing cancellation, provider-budget, presentation, and atomic-consumption lifecycle.
+  Legacy approval settings and durable review metadata remain readable without changing the storage or wire version.
+- Optional `tools.host_execution` adds review and backend execution within one Session-bound shell invocation.
+  Host commands require explicit unrestricted account access; native resource sandboxing has been removed.
+  Retired restricted requests remain readable but cannot enter approval or execution.
+  Docker Sandbox mounts and network policy define the fixed resource scope.
+  Galatea binds a pre-created sandbox; automatic provisioning and per-Session sandbox selection remain unimplemented.
+  `tools.approval` defaults to isolated model review; `user` retains manual approval.
+  Review invocations use provider concurrency limits, budget reservation, and actual usage accounting.
+  Ordinary and review providers share physical-task capacity; timeout does not free a still-running provider slot.
+  Insufficient required context or invalid output prevents approval.
+  Changed guidance or Goal definitions refresh model review within shared attempt, time, and token budgets; changes after final review refuse execution.
+  Manual answers bind the exact action independently of later messages; pause delays consumption until resume.
+  Requests expire on stop or backend restart. Host stdin and EOF receive independent review within the launch scope.
+  Fixed reviewer operations inspect workspace files through directory-bound descriptors; normal inspection rounds do not consume retry attempts.
+  Backend settings default to three evidence attempts, 90 seconds, and a 262,144-token reservation budget per review.
+  Manual questions support complete bounded stdin and launch text through wire protocol version 3.
+  Host bodies and approval reasons use payload retention; issued launch arguments remain protected until Session closure.
+  Docker manages destination-based network policy; Galatea does not mutate those rules. PTY interaction remains unimplemented.
+  Local fixtures exercise retired-request refusal, stdin approval, reviewer inspection, denial, cancellation, Session boundaries, and host command control.
+  Host execution fixtures run on Linux x64; other platforms, arm64, and live-model review behavior remain unqualified.
+
 
 See [provider contracts](providers.md) and the [tool interface](tool-interface.md) for supported behavior.
 
@@ -110,6 +138,10 @@ The [client architecture](client-architecture.md) and [terminal scope](terminal-
 - WebUI, separately packaged clients, and generated cross-language contracts are unimplemented.
   Framework replacement and language migration have no comparative benchmark; they remain conditional options.
 - Protocol errors contain text and request correlation, without stable machine-readable error codes.
+- Host approval and execution share one command entry with separate backend review state and execution results.
+  Structured decisions survive reconnect and history loading; reviewer purpose is explicit metadata.
+  Automated projection and terminal-frame fixtures cover updates, narrow layouts, retained decisions, and Color Off.
+  Real-window acceptance of these approval views remains unqualified.
 - History search matches serialized retained record text.
   Each request scans at most 128 records; a continuation cursor can accompany an empty result page.
   Paging sorts record identities before reading payloads and batches dispatched-input associations.

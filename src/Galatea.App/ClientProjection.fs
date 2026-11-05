@@ -55,6 +55,11 @@ module ClientProjection =
                   byte_length = Some(ExactContentRef.byteLength value)
                   preview = ExactContentRef.preview value |> Option.map ExactText.value })
 
+    let private approvalSnapshot (approval: ToolApproval) : ApprovalSnapshot =
+        { reviewer = approval.reviewer
+          status = approval.status
+          rationale = approval.rationale }
+
     let conversation (session: SessionId) (record: ConversationRecord) =
         let baseItem kind label body =
             let contentParts = body |> Option.map parts |> Option.defaultValue []
@@ -155,7 +160,9 @@ module ClientProjection =
                                 {| included_inputs = record.includedInputs |> List.map EntryId.toText |}
                         )
                     else
-                        None
+                        record.approval
+                        |> Option.map (fun approval ->
+                            JsonSerializer.SerializeToElement {| approval = approvalSnapshot approval |})
                 availability =
                     if body.IsSome || kind <> ItemKind.Reply then
                         ContentAvailability.Exact
@@ -214,10 +221,14 @@ module ClientProjection =
                 call = Some(CallId.toText observation.id)
                 turn = Some(CallId.toText observation.id)
                 metadata =
-                    observation.request
-                    |> Option.map (fun request ->
-                        JsonSerializer.SerializeToElement
-                            {| included_inputs = request.inputs |> List.map EntryId.toText |})
+                    match record.approval with
+                    | Some approval ->
+                        Some(JsonSerializer.SerializeToElement {| approval = approvalSnapshot approval |})
+                    | None ->
+                        observation.request
+                        |> Option.map (fun request ->
+                            JsonSerializer.SerializeToElement
+                                {| included_inputs = request.inputs |> List.map EntryId.toText |})
                 availability =
                     if kind = ItemKind.Assistant || body.IsSome then
                         ContentAvailability.Exact
@@ -266,8 +277,11 @@ module ClientProjection =
             | _ -> [ entry ]
         | _ -> [ entry ]
 
-    let conversationEntries session detail record =
-        conversation session record |> projectEntries detail record
+    let conversationEntries session detail (record: ConversationRecord) =
+        if not detail && (record.purpose = Some "host_review") then
+            []
+        else
+            conversation session record |> projectEntries detail record
 
     let conversationEntry session identity record =
         let entry = conversation session record
@@ -437,7 +451,13 @@ module ClientProjection =
                 Some(ExactText.value tool.arguments |> ContentPreview.text limits.maxPreviewUtf8Bytes)
             | _ -> None
           result = result
-          problem = problem }
+          problem = problem
+          approval = None }
+
+    let withApproval (approval: ToolApproval option) (snapshot: CallSnapshot) =
+        { snapshot with
+            approval = approval |> Option.map approvalSnapshot
+            sequence = max snapshot.sequence (approval |> Option.map _.position |> Option.defaultValue 0L) }
 
     let session limits window (status: SessionStatus) =
         let session = status.session
@@ -471,7 +491,9 @@ module ClientProjection =
           revision = 0L
           active_calls =
             status.activeCalls
-            |> List.map (fun (operation, observation, state) -> call limits operation observation state)
+            |> List.map (fun (operation, observation, state) ->
+                call limits operation observation state
+                |> withApproval (status.approvals.TryFind operation.id))
           history_position = status.historyPosition
           tokens_charged = status.tokensCharged
           blocked_calls = status.blockedCalls |> List.map CallId.toText

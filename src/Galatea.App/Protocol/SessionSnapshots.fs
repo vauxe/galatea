@@ -29,6 +29,12 @@ type ContextSnapshot =
     { estimated_tokens: int64 option
       window_tokens: int64 }
 
+/// Review status belongs to the command; it does not describe process completion.
+type ApprovalSnapshot =
+    { reviewer: string
+      status: string
+      rationale: string }
+
 [<JsonConverter(typeof<CallSnapshotConverter>)>]
 type CallSnapshot =
     { session: string
@@ -39,7 +45,8 @@ type CallSnapshot =
 
       arguments: string option
       result: string option
-      problem: string option }
+      problem: string option
+      approval: ApprovalSnapshot option }
 
 and CallSnapshotConverter() =
     inherit JsonConverter<CallSnapshot>()
@@ -65,7 +72,28 @@ and CallSnapshotConverter() =
           sequence = root.GetProperty("sequence").GetInt64()
           arguments = WireJson.optionalText root "arguments"
           result = WireJson.optionalText root "result"
-          problem = WireJson.optionalText root "problem" }
+          problem = WireJson.optionalText root "problem"
+          approval =
+            match root.TryGetProperty "approval" with
+            | true, value when value.ValueKind <> JsonValueKind.Null ->
+                let reviewer = WireJson.text value "reviewer"
+                let status = WireJson.text value "status"
+
+                if
+                    not (List.contains reviewer [ "model"; "user" ])
+                    || not (
+                        List.contains
+                            status
+                            [ "reviewing"; "awaiting_user"; "approved"; "denied"; "failed"; "cancelled" ]
+                    )
+                then
+                    raise (JsonException "Invalid approval status.")
+
+                Some
+                    { reviewer = reviewer
+                      status = status
+                      rationale = WireJson.text value "rationale" }
+            | _ -> None }
 
     override _.Write(writer, value, options) =
         let kind =
@@ -85,7 +113,8 @@ and CallSnapshotConverter() =
                sequence = value.sequence
                arguments = value.arguments
                result = value.result
-               problem = value.problem |},
+               problem = value.problem
+               approval = value.approval |},
             options
         )
 
@@ -181,7 +210,7 @@ module SessionSnapshot =
 
                 if
                     not (valid 256 question.id)
-                    || not (valid 4096 question.text)
+                    || not (valid Galatea.Runtime.HostExecutionAction.maximumQuestionBytes question.text)
                     || isNull (box question.options)
                     || question.options.Length > 6
                     || List.distinct question.options <> question.options

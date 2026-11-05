@@ -76,6 +76,7 @@ let private run argv =
               McpTests.tests
               DockerSandboxTests.tests
               ShellTests.tests
+              HostExecutionTests.tests
               SkillsTests.tests
               AgentPluginsTests.tests
               McpHttpTests.tests ])

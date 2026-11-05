@@ -26,15 +26,16 @@ module Shell =
     let private operations: ToolContracts.Operation list =
         [ { name = "run"
             required = [ "command" ]
-            optional = [ "cwd"; "wait_ms" ] }
+            optional = [ "cwd"; "wait_ms"; "target"; "reason"; "permissions" ] }
           { name = "interact"
             required = [ "session" ]
-            optional = [ "input"; "eof"; "wait_ms" ] }
+            optional = [ "input"; "eof"; "wait_ms"; "reason" ] }
           { name = "terminate"
             required = [ "session" ]
             optional = [ "wait_ms" ] } ]
 
     type private Request =
+        | RunHost of HostExecutionRequest * waitMilliseconds: int
         | Run of command: string * workingDirectory: string option * waitMilliseconds: int
         | Interact of session: string * input: byte[] option * eof: bool * waitMilliseconds: int
         | Terminate of session: string * waitMilliseconds: int
@@ -150,10 +151,27 @@ module Shell =
         ToolContracts.parseOperation "shell" operations input
         |> Result.bind (fun root ->
             match required "operation" root |> Result.bind (nonBlank "operation") with
-            | Ok "run" -> parseRun root
+            | Ok "run" ->
+                match optional "target" stringValue root with
+                | Ok(Some "host") ->
+                    match HostExecutionRequest.decodeForExecution input, optional "wait_ms" integer32 root with
+                    | Ok request, Ok wait -> Ok(RunHost(request, defaultArg wait 0))
+                    | Error error, _
+                    | _, Error error -> Error error
+                | Ok None
+                | Ok(Some "sandbox") ->
+                    if
+                        (root.TryGetProperty("reason") |> fst)
+                        || (root.TryGetProperty("permissions") |> fst)
+                    then
+                        Error "reason and permissions require target host."
+                    else
+                        parseRun root
+                | Ok _ -> Error "target must be sandbox or host."
+                | Error error -> Error error
             | Ok "interact" -> parseInteract root
             | Ok "terminate" -> parseTerminate root
-            | Ok _ -> Error "field 'operation' must be run, interact, or terminate"
+            | Ok _ -> Error "Unsupported shell operation"
             | Error failure -> Error failure)
 
     let private commandState =
@@ -163,12 +181,35 @@ module Shell =
         | ShellCommandState.Terminated _ -> "terminated"
         | ShellCommandState.Lost _ -> "lost"
 
-    let private metadata (snapshot: ShellSnapshot) (delivery: string) =
+    let private metadata
+        target
+        (approval: ToolApproval option)
+        (scope: HostExecutionAction option)
+        (snapshot: ShellSnapshot)
+        (delivery: string)
+        =
         let root = JsonObject()
         let state = ShellSnapshot.commandState snapshot
         root["status"] <- JsonValue.Create "ok"
         root["transport"] <- JsonValue.Create "pipe"
         root["session"] <- JsonValue.Create(ShellSnapshot.session snapshot)
+        root["execution_target"] <- JsonValue.Create(target: string)
+
+        approval
+        |> Option.iter (fun review ->
+            root["approval"] <-
+                JsonSerializer.SerializeToNode
+                    {| reviewer = review.reviewer
+                       status = review.status
+                       rationale = review.rationale |})
+
+        scope
+        |> Option.iter (fun action ->
+            root["execution_scope"] <-
+                JsonSerializer.SerializeToNode
+                    {| workspace = action.workspace
+                       permissions = action.request.permissions |})
+
         root["command_state"] <- JsonValue.Create(commandState state)
 
         match state with
@@ -203,16 +244,18 @@ module Shell =
         root["output_delivery"] <- JsonValue.Create delivery
         root.ToJsonString()
 
-    let private resultContent (limits: ContentLimits) (store: Store) (snapshot: ShellSnapshot) =
+    let private resultContent target approval scope (limits: ContentLimits) (store: Store) (snapshot: ShellSnapshot) =
         let output = ShellSnapshot.output snapshot
 
         if output.Length = 0 then
-            metadata snapshot "none" |> Content.text limits
+            metadata target approval scope snapshot "none" |> Content.text limits
         else
             let inlineResult =
                 try
                     match
-                        ExactText.tryCreate limits.maxInlineUtf8Bytes (metadata snapshot "inline_text"),
+                        ExactText.tryCreate
+                            limits.maxInlineUtf8Bytes
+                            (metadata target approval scope snapshot "inline_text"),
                         ExactText.tryCreate limits.maxInlineUtf8Bytes (Utf8.decode output)
                     with
                     | Ok header, Ok body ->
@@ -228,7 +271,7 @@ module Shell =
             | _ ->
                 let reference = store.CaptureContent(limits, "application/octet-stream", output)
 
-                ExactText.tryCreate limits.maxInlineUtf8Bytes (metadata snapshot "content_ref")
+                ExactText.tryCreate limits.maxInlineUtf8Bytes (metadata target approval scope snapshot "content_ref")
                 |> Result.mapError _.Message
                 |> Result.bind (fun header ->
                     AgentContent.tryCreate limits [ ContentPart.Text header; ContentPart.Reference reference ]
@@ -236,92 +279,242 @@ module Shell =
 
     let private handler
         (contentLimits: ContentLimits)
-        (environment: ExecutionEnvironment)
+        (environment: ExecutionEnvironment option)
         (store: Store)
-        (backend: ShellWorker.Backend)
+        (backend: ShellWorker.Backend option)
+        (hostBackend: ShellWorker.Backend option)
+        (reviewer: ToolApprovalReviewer option)
+        (approvalChanged: CallId -> unit)
         =
-        let complete result =
+        let authorization = ToolAuthorizationCoordinator(store, reviewer, approvalChanged)
+
+        let refuse reason =
+            CallOutcome.Refused(diagnostic contentLimits "refused" reason)
+
+        let complete target action result =
             match result with
-            | Error(CommandFailure.Refused failure) -> CallOutcome.Refused(diagnostic contentLimits "refused" failure)
+            | Error(CommandFailure.Refused failure) -> refuse failure
             | Error(CommandFailure.Indeterminate failure) ->
                 CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" failure)
             | Ok snapshot ->
-                match resultContent contentLimits store snapshot with
+                let approval = store.ToolApproval action |> Result.defaultWith invalidOp
+
+                match
+                    resultContent
+                        target
+                        approval
+                        (approval
+                         |> Option.map (fun _ -> store.HostAction action |> Result.defaultWith invalidOp))
+                        contentLimits
+                        store
+                        snapshot
+                with
                 | Ok content -> CallOutcome.Returned(Some content)
                 | Error failure -> CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" failure)
 
-        let invoke (context: OperationContext) action input cancellation =
+        let findBackend session =
+            [ backend |> Option.map (fun value -> "sandbox", value)
+              hostBackend |> Option.map (fun value -> "host", value) ]
+            |> List.choose id
+            |> List.tryPick (fun (target, value) ->
+                value.LaunchCall session |> Option.map (fun call -> target, value, call))
+
+        let approve (context: OperationContext) action launch cancellation =
             task {
                 let! result =
-                    match input with
-                    | Run(command, requested, wait) ->
-                        match ExecutionEnvironment.workingDirectory context.binding.workingDirectory requested with
-                        | Ok directory -> backend.StartAsync(action, directory, command, wait, cancellation)
-                        | Error failure -> System.Threading.Tasks.Task.FromResult(Error(CommandFailure.Refused failure))
-                    | Interact(session, bytes, eof, wait) ->
-                        backend.InteractAsync(action, session, bytes, eof, wait, cancellation)
-                    | Terminate(session, wait) -> backend.TerminateAsync(action, session, wait, cancellation)
+                    authorization.Authorize(
+                        context,
+                        (fun instance mode ->
+                            store.RegisterHostExecution(context.session, action, instance, mode, ?launch = launch)
+                            |> Result.map (fun () -> true)),
+                        cancellation
+                    )
 
-                return complete result
+                return
+                    result
+                    |> Result.bind (function
+                        | AuthorizationAction.Host action -> Ok action
+                        | _ -> Error "Expected host action authorization.")
             }
+
+        let invoke (context: OperationContext) action input (cancellation: CancellationToken) =
+            task {
+                match input with
+                | RunHost(_, wait) ->
+                    match hostBackend with
+                    | None -> return refuse "Host execution is disabled by backend configuration."
+                    | Some worker ->
+                        let! authorization = approve context action None cancellation
+
+                        match authorization with
+                        | Error reason -> return refuse reason
+                        | Ok approved ->
+                            let request = approved.request
+
+                            let! result =
+                                worker.StartAsync(action, request.workingDirectory, request.command, wait, cancellation)
+
+                            return complete "host" action result
+                | Run(command, requested, wait) ->
+                    match backend with
+                    | None ->
+                        return
+                            refuse
+                                "Docker Sandbox is unavailable. Host execution requires run with target host and approval."
+                    | Some worker ->
+                        match ExecutionEnvironment.workingDirectory context.binding.workingDirectory requested with
+                        | Error reason -> return refuse reason
+                        | Ok directory ->
+                            let! result = worker.StartAsync(action, directory, command, wait, cancellation)
+                            return complete "sandbox" action result
+                | Interact(session, _, _, _)
+                | Terminate(session, _) ->
+                    match findBackend session with
+                    | None -> return refuse "Shell session is unavailable."
+                    | Some(target, worker, launch) ->
+                        match store.Call launch with
+                        | Ok call when call.session = context.session ->
+                            match input with
+                            | Interact(_, bytes, eof, wait) when target = "host" && (bytes.IsSome || eof) ->
+                                let! authorization = approve context action (Some launch) cancellation
+
+                                match authorization with
+                                | Error reason -> return refuse reason
+                                | Ok approved ->
+                                    match approved.input with
+                                    | Some input when input.session = session ->
+                                        let! result =
+                                            worker.InteractAsync(
+                                                action,
+                                                session,
+                                                Some(Utf8.encode input.text),
+                                                input.eof,
+                                                wait,
+                                                cancellation
+                                            )
+
+                                        return complete target action result
+                                    | _ -> return refuse "The approved input does not match this process."
+                            | _ ->
+                                let! result =
+                                    match input with
+                                    | Interact(_, bytes, eof, wait) ->
+                                        worker.InteractAsync(action, session, bytes, eof, wait, cancellation)
+                                    | Terminate(_, wait) -> worker.TerminateAsync(action, session, wait, cancellation)
+                                    | _ -> invalidOp "Expected a shell session operation."
+
+                                return complete target action result
+                        | _ -> return refuse "The shell session belongs to another Session."
+            }
+
+        let availableOperations =
+            operations
+            |> List.map (fun operation ->
+                if hostBackend.IsSome then
+                    operation
+                else
+                    { operation with
+                        optional =
+                            operation.optional
+                            |> List.filter (fun field ->
+                                field <> "target" && field <> "reason" && field <> "permissions") })
+
+        let schema =
+            JsonNode.Parse
+                """{"type":"object","properties":{"operation":{"type":"string"},"command":{"type":"string"},"cwd":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000},"session":{"type":"string"},"input":{"type":"string"},"eof":{"type":"boolean"}},"required":["operation"],"additionalProperties":false}"""
+            |> nonNull
+
+        let properties = schema["properties"] |> nonNull
+        let operationSchema = properties["operation"] |> nonNull
+        operationSchema["enum"] <- JsonSerializer.SerializeToNode(availableOperations |> List.map _.name)
+
+        if hostBackend.IsSome then
+            properties["target"] <-
+                JsonNode.Parse
+                    """{"type":"string","enum":["sandbox","host"],"description":"run defaults to sandbox. host reviews and executes the exact command in one call."}"""
+
+            properties["reason"] <-
+                JsonNode.Parse """{"type":"string","description":"Why this host command or stdin action is needed."}"""
+
+            properties["permissions"] <-
+                JsonNode.Parse
+                    """{"type":"object","properties":{"unrestricted":{"type":"boolean","enum":[true]}},"required":["unrestricted"],"additionalProperties":false,"description":"Required for target host: explicitly request backend account permissions and inherited environment. Resource-limited commands use the configured Docker Sandbox."}"""
 
         let declaration =
             ToolContracts.operationDeclaration
                 "shell"
-                ("Run, interact with, or terminate a durable command session through "
-                 + ExecutionEnvironment.description environment
-                 + ". run requires command; interact and terminate require the returned session handle. Empty interact polls output. Commands use pipes, not a terminal. Commands remain addressable across turns while the host runs. After host exit, inspect retained state without replay.")
-                """{"type":"object","properties":{"operation":{"type":"string","enum":["run","interact","terminate"]},"command":{"type":"string"},"cwd":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000},"session":{"type":"string"},"input":{"type":"string"},"eof":{"type":"boolean"}},"required":["operation"],"additionalProperties":false}"""
-                operations
-
-        let validate (context: OperationContext) input =
-            // Runtime checks current and admitted tool authority through tool selection before dispatch.
-            match input with
-            | Run _ -> Ok()
-            | Interact(session, _, _, _)
-            | Terminate(session, _) ->
-                match backend.LaunchCall session with
-                | None -> Error "Shell session is unavailable."
-                | Some launch ->
-                    match store.Call launch with
-                    | Ok call when call.session = context.session -> Ok()
-                    | _ -> Error "The shell session belongs to another Session."
-
-        let dispatch context call cancellation =
-            task {
-                match parse call.arguments with
-                | Error reason ->
-                    return CallOutcome.Refused(ToolContracts.refusal contentLimits "shell" "invalid_arguments" reason)
-                | Ok input ->
-                    match validate context input with
-                    | Error reason -> return CallOutcome.Refused(diagnostic contentLimits "refused" reason)
-                    | Ok() -> return! invoke context context.callId input cancellation
-            }
+                ("Run, interact with, or terminate durable command sessions. run uses "
+                 + (environment
+                    |> Option.map ExecutionEnvironment.description
+                    |> Option.defaultValue "an unavailable Docker Sandbox")
+                 + ". Commands use pipes. Empty interact polls output. Never replay an unknown outcome."
+                 + (if hostBackend.IsSome then
+                        " For backend host access, run with target host requires command, absolute cwd, reason, and permissions:{unrestricted:true}. The backend reviews and executes that exact command in this call with its account permissions and inherited environment, outside Docker. Model review is the default; user review waits for an explicit answer. Refusal or review failure never runs the command. Cancel, Close, or backend restart invalidates pending authorization. Model review rechecks guidance before execution. Docker grants are fixed by backend configuration, not command arguments. Host stdin and EOF require reason and a separate review. Polling and termination need no additional approval."
+                    else
+                        ""))
+                (schema.ToJsonString())
+                availableOperations
 
         { declaration = declaration
           resources =
-            (fun callId call ->
+            fun callId call ->
                 parse call.arguments
                 |> Result.mapError (ToolContracts.diagnosticText "shell" "invalid_arguments")
                 |> Result.map (function
-                    | Run _ -> ShellWorker.deriveSession callId
+                    | Run _
+                    | RunHost _ -> CallResources.execution (Some("shell:" + ShellWorker.deriveSession callId))
                     | Interact(session, _, _, _)
-                    | Terminate(session, _) -> session)
-                |> Result.map (fun session -> CallResources.execution (Some("shell:" + session))))
+                    | Terminate(session, _) -> CallResources.execution (Some("shell:" + session)))
+          execute =
+            fun context call cancellation ->
+                task {
+                    cancellation.ThrowIfCancellationRequested()
 
-          execute = dispatch }
+                    match parse call.arguments with
+                    | Error reason ->
+                        return
+                            CallOutcome.Refused(ToolContracts.refusal contentLimits "shell" "invalid_arguments" reason)
+                    | Ok input -> return! invoke context context.callId input cancellation
+                } }
+
+    let internal evidenceRoots directory =
+        [ "shell-sessions"; "host-shell-sessions" ]
+        |> List.map (fun name -> name, Path.Combine(directory, name))
+
+    let internal closeChild (store: Store) session cancellation =
+        task {
+            let! results =
+                evidenceRoots store.Directory
+                |> List.map (fun (_, root) -> ShellWorker.closeChild store root session cancellation)
+                |> System.Threading.Tasks.Task.WhenAll
+
+            let failures =
+                results
+                |> Array.choose (function
+                    | Error reason -> Some reason
+                    | Ok() -> None)
+
+            return
+                if Array.isEmpty failures then
+                    Ok()
+                else
+                    Error(String.concat "\n" failures)
+        }
 
     type Mount =
         { adapter: ToolAdapter
+          approvalChanged: IEvent<CallId>
           close: unit -> unit }
 
         interface IDisposable with
             member this.Dispose() = this.close ()
 
-    let create
+    let createWithHost
         (workerLimits: ShellWorkerLimits)
         (contentLimits: ContentLimits)
-        (environment: ExecutionEnvironment)
+        (environment: ExecutionEnvironment option)
+        (hostEnabled: bool)
+        (reviewer: ToolApprovalReviewer option)
         (store: Store)
         =
         if
@@ -334,16 +527,38 @@ module Shell =
         elif int64 (ShellWorkerLimits.maximumObservationBytes workerLimits) > contentLimits.maxReferencedBytes then
             Error ShellFailure.InvalidObservationLimit
         else
-            let root = Path.Combine(store.Directory, "shell-sessions")
-
-            let backend =
+            let make root environment =
                 ShellWorker.Backend(
-                    root,
+                    Path.Combine(store.Directory, root),
                     (fun workingDirectory command -> ExecutionEnvironment.plan workingDirectory command environment),
                     workerLimits,
                     store
                 )
 
+            let backend = environment |> Option.map (make "shell-sessions")
+
+            let hostBackend =
+                if hostEnabled then
+                    Some(make "host-shell-sessions" (ExecutionEnvironment.createHost "/bin/sh" [ "-c" ]))
+                else
+                    None
+
+            let approvalChanged = Event<CallId>()
+
             Ok
-                { adapter = handler contentLimits environment store backend
-                  close = backend.Close }
+                { adapter = handler contentLimits environment store backend hostBackend reviewer approvalChanged.Trigger
+                  approvalChanged = approvalChanged.Publish
+                  close =
+                    fun () ->
+                        let failures =
+                            [ backend; hostBackend ]
+                            |> List.choose id
+                            |> List.mapi (fun index worker -> "shell backend " + string index, worker.Close)
+                            |> ResourceCleanup.close ResourceCleanup.timeout
+                            |> fun work -> work.GetAwaiter().GetResult()
+
+                        if not failures.IsEmpty then
+                            invalidOp (String.concat "\n" failures) }
+
+    let create workerLimits contentLimits environment store =
+        createWithHost workerLimits contentLimits (Some environment) false None store

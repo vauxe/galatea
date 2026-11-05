@@ -3016,6 +3016,7 @@ let tests =
 
                                   arguments = Some "inspection argument marker"
                                   result = None
+                                  approval = None
                                   problem = None }
 
                             send writer (Notification.Call call) cancellation.Token

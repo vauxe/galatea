@@ -33,6 +33,7 @@
     <Compile Include="McpTests.fs" />
     <Compile Include="DockerSandboxTests.fs" />
     <Compile Include="ShellTests.fs" />
+    <Compile Include="HostExecutionTests.fs" />
     <Compile Include="SkillsTests.fs" />
     <Compile Include="AgentPluginsTests.fs" />
     <Compile Include="McpHttpTests.fs" />

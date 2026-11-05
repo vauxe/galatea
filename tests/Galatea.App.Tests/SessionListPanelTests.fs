@@ -454,6 +454,7 @@ let tests =
 
                           arguments = None
                           result = None
+                          approval = None
                           problem = None }
 
                     let live =

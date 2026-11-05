@@ -443,7 +443,10 @@ type Execution
             try
                 let! outcome, physicalWork =
                     executeWithDeadline context cancellation (fun token ->
-                        (modelFor request).turn context request token)
+                        task {
+                            use _provider = store.OwnProviderCall call.id
+                            return! (modelFor request).turn context request token
+                        })
 
                 let summary =
                     lock streamGate (fun () ->
@@ -777,10 +780,7 @@ type Execution
 
         (not (resources.consumesSlot)
          || occupied.Length < settings.limits.maxRunningCalls)
-        && (target <> CallTarget.Model
-            || (occupied
-                |> Array.filter (fun call -> call.target = CallTarget.Model)
-                |> Array.length) < settings.limits.maxProviderTurns)
+        && (target <> CallTarget.Model || (store.ProviderCapacityAvailable() |> require))
 
     let reportDispatch session error =
         if error = DispatchError.BudgetInsufficient then

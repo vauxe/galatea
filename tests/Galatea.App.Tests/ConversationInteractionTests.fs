@@ -188,7 +188,99 @@ let tests =
         "conversation interaction"
         [ testList
               "integration"
-              [ testCase "a stationary link click opens its target only on release and drag still copies"
+              [ testCase "host review frames update without suggesting execution or requiring color"
+                <| fun _ ->
+                    let preferences =
+                        { ClientPreferences.defaults with
+                            colorEnabled = false }
+
+                    let palette = TerminalTheme.createForPreferences preferences Palette16 None
+
+                    let arguments =
+                        Some
+                            """{"operation":"run","target":"host","command":"pwd","cwd":"/tmp","reason":"Inspect host directory."}"""
+
+                    let reviewing =
+                        { entry "review" Tool "" "Checking the host command." false with
+                            state = Galatea.Protocol.ItemState.Running
+                            summary =
+                                TranscriptPresentation.toolLabel
+                                    "shell"
+                                    arguments
+                                    None
+                                    None
+                                    Galatea.Protocol.ItemState.Running
+                                |> TranscriptPresentation.withApproval (
+                                    Some
+                                        { reviewer = "model"
+                                          status = "reviewing"
+                                          rationale = "" }
+                                ) }
+
+                    let approved =
+                        { reviewing with
+                            complete = true
+                            state = Galatea.Protocol.ItemState.Returned
+                            summary =
+                                TranscriptPresentation.toolLabel
+                                    "shell"
+                                    arguments
+                                    None
+                                    None
+                                    Galatea.Protocol.ItemState.Returned
+                                |> TranscriptPresentation.withApproval (
+                                    Some
+                                        { reviewer = "model"
+                                          status = "approved"
+                                          rationale = "Within scope." }
+                                )
+                            text = "Within scope." }
+
+                    for width, height in [ 120, 40; 80, 24; 60, 40; 160, 16; 40, 12 ] do
+                        withConversationActionsWithPalette
+                            palette
+                            width
+                            height
+                            [ reviewing ]
+                            "Reviewing"
+                            false
+                            true
+                            ignore
+                            ignore
+                            (fun _ presentation copies expansions clicks setEntries _ cancellation ->
+                                setEntries [ approved ]
+                                presentation.WaitFor("Approved", cancellation).GetAwaiter().GetResult()
+                                presentation.WaitFor("Within scope.", cancellation).GetAwaiter().GetResult()
+
+                                Expect.isFalse
+                                    (presentation.Screen.Contains "exit 0")
+                                    "approval is not execution success"
+
+                                let denied =
+                                    { reviewing with
+                                        complete = true
+                                        state = Galatea.Protocol.ItemState.Failed
+                                        summary =
+                                            TranscriptPresentation.toolLabel
+                                                "shell"
+                                                arguments
+                                                None
+                                                (Some "Host review denied: outside scope")
+                                                Galatea.Protocol.ItemState.Failed
+                                            |> TranscriptPresentation.withApproval (
+                                                Some
+                                                    { reviewer = "model"
+                                                      status = "denied"
+                                                      rationale = "outside scope" }
+                                            )
+                                        text = "Host review denied: outside scope" }
+
+                                setEntries [ denied ]
+                                presentation.WaitFor("Approval denied", cancellation).GetAwaiter().GetResult()
+                                Expect.equal copies.Count 0 "redraw does not copy"
+                                Expect.equal expansions.Count 0 "redraw does not change disclosure"
+                                Expect.equal clicks.Count 0 "redraw does not activate controls")
+                testCase "a stationary link click opens its target only on release and drag still copies"
                 <| fun _ ->
                     let links = ConcurrentQueue<string>()
 

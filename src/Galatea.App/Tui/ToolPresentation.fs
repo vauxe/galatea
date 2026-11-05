@@ -340,6 +340,15 @@ module ToolPresentation =
         extras builder value [ "confirmed"; "unresolved"; "intended"; "problem" ]
 
     let private appendShell (builder: StringBuilder) (value: JsonElement) =
+        match str "execution_target" value with
+        | Some "host" -> line builder "Execution target: backend host."
+        | Some "sandbox" -> line builder "Execution target: Docker Sandbox."
+        | Some other -> labelled builder "Execution target" other
+        | None -> ()
+
+        field "execution_scope" value
+        |> Option.iter (fun scope -> optionalLabel builder "Workspace" "workspace" scope)
+
         match str "status" value, str "command_state" value, num "exit_code" value with
         | Some "ok", Some state, Some code -> line builder (sprintf "Command %s (exit %d)." (inlineCode state) code)
         | Some "ok", Some state, None -> line builder (sprintf "Command %s." (inlineCode state))
@@ -374,6 +383,9 @@ module ToolPresentation =
             builder
             value
             [ "status"
+              "execution_target"
+              "execution_scope"
+              "approval"
               "transport"
               "session"
               "command_state"
@@ -423,7 +435,10 @@ module ToolPresentation =
             num "wait_ms" value
             |> Option.iter (fun number -> line builder (sprintf "Wait: %d ms" number))
 
-            if flag "eof" value = Some true then
+            if
+                field "eof" value
+                |> Option.exists (fun item -> item.ValueKind = JsonValueKind.True)
+            then
                 line builder "End of input requested."
 
             if flag "terminal" value = Some true then
@@ -491,6 +506,86 @@ module ToolPresentation =
             prefix + literal raw
 
     let arguments (tool: string) (raw: string) : string = format tool raw appendArguments
+
+    /// Show the reviewed command without exposing protocol identifiers in the reading path.
+    let hostRequest (raw: string) =
+        try
+            use document = JsonDocument.Parse raw
+            let value = document.RootElement
+
+            match str "operation" value, str "command" value, str "cwd" value, str "reason" value with
+            | Some operation, Some command, Some directory, Some reason when
+                operation = "run" && str "target" value = Some "host"
+                ->
+                let builder = StringBuilder()
+
+                // Backend paths are presentation data, including when the client uses a different OS.
+                let permissions = field "permissions" value
+
+                let permissionFlag name =
+                    permissions
+                    |> Option.bind (field name)
+                    |> Option.map (fun item -> item.GetBoolean())
+                    |> Option.defaultValue false
+
+                let permissionPaths name =
+                    permissions
+                    |> Option.bind (field name)
+                    |> Option.map (fun item ->
+                        item.EnumerateArray()
+                        |> Seq.map (fun path -> path.GetString() |> nonNull)
+                        |> Seq.toList)
+                    |> Option.defaultValue []
+
+                let unrestricted = permissionFlag "unrestricted"
+
+                line
+                    builder
+                    (if unrestricted then
+                         "Backend host · unrestricted account access · outside Docker."
+                     else
+                         "Backend host · native resource sandbox · outside Docker.")
+
+                if not unrestricted then
+                    line builder "Workspace: read/write. Runtime: read-only."
+
+                    line
+                        builder
+                        (if permissionFlag "network" then
+                             "Network: enabled."
+                         else
+                             "Network: disabled.")
+
+                    for path in permissionPaths "read" do
+                        labelled builder "Extra read" path
+
+                    for path in permissionPaths "write" do
+                        labelled builder "Extra write" path
+
+                labelled builder "Directory" directory
+                labelled builder "Request reason" reason
+                line builder "Command:"
+                body builder command
+                Some(builder.ToString().TrimEnd())
+            | Some "interact", _, _, Some reason ->
+                let builder = StringBuilder()
+                line builder "Backend host · separately reviewed input · existing process scope."
+                optionalLabel builder "Process" "session" value
+                labelled builder "Request reason" reason
+                optionalLabel builder "Input" "input" value
+
+                if
+                    field "eof" value
+                    |> Option.exists (fun item -> item.ValueKind = JsonValueKind.True)
+                then
+                    line builder "Close stdin after input."
+
+                Some(builder.ToString().TrimEnd())
+            | _ -> None
+        with
+        | :? JsonException
+        | :? InvalidOperationException
+        | :? ArgumentException -> None
 
     let output (tool: string) (raw: string) : string =
         format tool raw (fun selected builder value ->

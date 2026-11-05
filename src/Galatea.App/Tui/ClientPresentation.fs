@@ -99,6 +99,29 @@ module ClientPresentation =
         )
         |> Option.defaultValue []
 
+    let private callArguments (calls: Map<string, CallSnapshot>) (item: ClientItem) =
+        item.fullText.TryFind RecordField.Arguments
+        |> Option.orElse item.arguments
+        |> Option.orElseWith (fun () -> item.call |> Option.bind calls.TryFind |> Option.bind _.arguments)
+
+    let private toolApproval (calls: Map<string, CallSnapshot>) (item: ClientItem) =
+        item.call
+        |> Option.bind calls.TryFind
+        |> Option.bind _.approval
+        |> Option.orElseWith (fun () ->
+            item.metadata
+            |> Option.bind (fun metadata ->
+                match metadata.TryGetProperty "approval" with
+                | true, value ->
+                    try
+                        value.Deserialize<ApprovalSnapshot>() |> Option.ofObj
+                    with :? JsonException ->
+                        None
+                | _ -> None))
+
+    let private hostRequestText calls item =
+        callArguments calls item |> Option.bind ToolPresentation.hostRequest
+
     let private toolText calls conversation item itemText target problem =
         let projection =
             ToolPresentation.detailProjection target item (toolRecords calls conversation item)
@@ -168,7 +191,26 @@ module ClientPresentation =
             |> Option.map (fun text -> "**Failure**\n\n" + ToolPresentation.literal text)
             |> Option.toList
 
-        (failure @ result)
+        let request =
+            if target = "shell" then
+                hostRequestText calls item |> Option.toList
+            else
+                []
+
+        let approval =
+            toolApproval calls item
+            |> Option.map (fun approval ->
+                TranscriptPresentation.approvalLabel approval
+                + " ("
+                + approval.reviewer
+                + ")"
+                + (if approval.rationale = "" then
+                       ""
+                   else
+                       "\n" + ToolPresentation.literal approval.rationale))
+            |> Option.toList
+
+        (request @ approval @ failure @ result)
         |> List.filter (String.IsNullOrEmpty >> not)
         |> String.concat "\n\n"
 
@@ -195,20 +237,23 @@ module ClientPresentation =
                 |> Option.bind firstText
                 |> Option.orElseWith (fun () -> firstText item)
 
-            match item.call |> Option.bind calls.TryFind with
-            | Some call ->
-                TranscriptPresentation.toolLabel
-                    call.target.name
-                    call.arguments
-                    (retainedResult |> Option.orElse call.result)
-                    call.problem
-                    item.state,
-                Some call.target.name
-            | None ->
-                match item.tool with
-                | Some tool ->
-                    TranscriptPresentation.toolLabel tool item.arguments retainedResult None item.state, Some tool
-                | None -> TranscriptPresentation.label item.label item.state, None
+            let label, target =
+                match item.call |> Option.bind calls.TryFind with
+                | Some call ->
+                    TranscriptPresentation.toolLabel
+                        call.target.name
+                        call.arguments
+                        (retainedResult |> Option.orElse call.result)
+                        call.problem
+                        item.state,
+                    Some call.target.name
+                | None ->
+                    match item.tool with
+                    | Some tool ->
+                        TranscriptPresentation.toolLabel tool item.arguments retainedResult None item.state, Some tool
+                    | None -> TranscriptPresentation.label item.label item.state, None
+
+            TranscriptPresentation.withApproval (toolApproval calls item) label, target
         elif kind = TranscriptKind.Shell then
             let command = item.metadata |> Option.bind (ClientJson.optionalText "command")
 

@@ -1,6 +1,7 @@
 # Durable shell
 
-The `shell` tool runs commands in a configured Docker Sandbox.
+The `shell` tool normally runs commands in a configured Docker Sandbox.
+Optional host execution runs approved commands on the backend machine.
 It saves command identities, pipe state, and output to disk.
 After host restart, execution stays paused. A new authorized query can inspect saved command state and output.
 It does not restart the command.
@@ -31,7 +32,7 @@ Host file exclusions do not restrict commands.
 
 ## Tool operations
 
-The JSON tool supports three operations:
+The JSON tool always describes these operations:
 
 - `run` starts one command with optional `cwd` and `wait_ms`.
 - `interact` sends exact UTF-8 `input`, closes stdin with `eof`, polls, or waits.
@@ -87,11 +88,98 @@ If `cwd` is omitted, the command uses the Session's working directory.
 The adapter provides pipes, not a terminal.
 A REPL, debugger, server, or other long-running pipe process remains addressable through the returned session handle.
 
+## Host execution
+
+Backend configuration must enable `tools.host_execution` before host requests are available.
+This also exposes shell without Docker; `run` defaults to the Docker target.
+No sandbox failure automatically changes the execution target.
+
+Call `run` with `target: "host"`, `command`, absolute backend `cwd`, `reason`, and `permissions: {"unrestricted": true}`.
+`wait_ms` remains optional and controls process observation after approval.
+The backend reviews and executes the retained command within this invocation.
+The model does not receive or forward an approval token.
+
+```json
+{"operation":"run","target":"host","command":"uname -a","cwd":"/tmp","reason":"Inspect the backend operating system.","permissions":{"unrestricted":true},"wait_ms":1000}
+```
+
+Host actions use [shared tool review](tool-interface.md#shared-review), including its evidence, budgets, inspections, and failure behavior.
+
+Set `tools.approval` to `user` for manual approval.
+The running action presents a question with the backend hostname, exact action, launch command, workspace, directory, reason, and permission scope.
+Manual questions permit 32,768 UTF-8 bytes, including the complete command, scope, and stdin.
+Model review does not depend on question rendering.
+Workspace paths permit 4,096 UTF-8 bytes.
+Launch arguments must fit within 8,192 UTF-8 bytes.
+`Deny` is the first choice; free text remains available.
+Only the exact linked `Approve once` answer authorizes execution.
+Ordinary chat messages and `ask_user` answers cannot substitute for that answer.
+The original invocation resumes after approval, without another model turn.
+The invocation deadline also bounds the approval wait.
+A model-reviewed command cannot receive a manual answer.
+Ordinary messages and Goal edits do not invalidate an explicit manual answer for the retained action.
+While paused, approved actions wait without consuming authorization; resume rechecks authority before execution.
+Cancel and Close invalidate pending actions, including answered approvals.
+
+Approval covers command execution, not immutable snapshots of scripts or other referenced files.
+Host commands require `permissions: {"unrestricted": true}` and run through `/bin/sh -c` with backend account permissions and inherited environment.
+The command's `cwd` and Session workspace do not restrict its filesystem or network access.
+Docker policy, local browsing roots, and local exclusions do not restrict host commands.
+The reviewer sees this account scope before deciding.
+
+Per-command `read`, `write`, and `network` grants are no longer executable.
+Requests without explicit unrestricted access are refused before review; they never fall back to account-level execution.
+Retained historical requests remain readable with their original scopes. The store format remains unchanged.
+For bounded resource access, use the task's configured Docker mounts and network policy.
+[Task resource scope](layout-and-config.md#task-resource-scope) defines configuration and change procedures.
+
+```json
+{"operation":"run","target":"host","command":"ps -ef","cwd":"/work/project","reason":"Inspect the user's host processes.","permissions":{"unrestricted":true}}
+```
+
+Runtime consumes authorization transactionally before process launch.
+The grant belongs to this invocation, Session, and backend instance.
+Launch failure or cancellation does not restore consumed authorization.
+
+Command and stdin bodies remain in retained Call arguments; metadata stores only workspace or launch references.
+History cleanup removes those bodies according to the [retention contract](memory.md#retention).
+Issued host launch arguments remain protected while their Session is open, because subsequent stdin must retain the launch scope.
+Closing the Session releases this protection.
+Legacy duplicated action metadata counts toward the history budget and is removed with eligible arguments.
+
+Session stop, Session closure, and backend restart invalidate pending reviews.
+A pending host question closes when its invocation ends; recovery cannot restart it automatically.
+
+The backend records review status separately from execution status.
+Review status is `reviewing`, `awaiting_user`, `approved`, `denied`, `failed`, or `cancelled`.
+Clients receive the status, reviewer, and rationale during execution and in retained history.
+The successful tool result includes this decision alongside command output.
+An approved review does not imply successful process launch or command completion.
+
+Host results identify `execution_target: "host"`; ordinary results identify `execution_target: "sandbox"`.
+Reviewed host results also include `execution_scope` with the workspace and permission profile.
+Both return durable session handles and use the same output, cancellation, and ownership lifecycle.
+Host `interact` with `input` or `eof: true` requires a nonblank `reason` and a separate review.
+The review includes exact input bytes, EOF, original launch command, and retained account scope.
+Input is limited to 4,096 UTF-8 bytes; its reason is limited to 1,024 UTF-8 bytes.
+Approved input uses the existing process; it cannot add permissions or change environment.
+Denied input or EOF is never delivered.
+Output-only polling needs no new approval.
+Older launches without retained resource scope cannot accept additional input.
+Commands use pipes; PTY interaction is not implemented.
+
+```json
+{"operation":"interact","session":"<returned session>","input":"yes\n","reason":"Confirm the user-requested operation.","wait_ms":1000}
+```
+
+`terminate` remains available to stop an approved command.
+
 ## Identity and ordering
 
 The launch Call deterministically derives its session handle.
 Each interact or terminate Call has its own stable identity.
-Durable state below `store/shell-sessions/` records:
+Docker state uses `store/shell-sessions/`; host state uses `store/host-shell-sessions/`.
+Both directories record:
 
 - The worker saves the exact launch plan and worker identity.
 - The worker saves the current command and capture state.

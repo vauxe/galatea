@@ -366,8 +366,16 @@ Protect the following data while it remains necessary:
 - Active operations, unknown outcomes awaiting inspection, and their recorded arguments.
 - Pending child messages and their destination, identity, and content.
 - Unanswered user questions in open Sessions after their latest stop boundary.
+- Active task-authorization sources until root Stop or Close, preserving grants across compaction.
+- Issued host launch arguments while their Session is open, preserving the scope for later stdin approval.
 - The current Goal definition, authorizing source, and latest recorded decision.
 - Content referenced by protected records or admitted uploads.
+
+Keep command and stdin bodies in Call payloads, under the same retention policy.
+Host action metadata stores workspace and launch references, without duplicating those bodies.
+Legacy duplicated action bodies count toward retained bytes and are removed when their Call payloads become eligible.
+Approval reasons also count toward retained bytes and become empty when their Call payloads are eligible for removal.
+Their reviewer, decision, and position remain available after cleanup.
 
 Retain identity, order, source, observed outcome, and digests after eligible payload removal.
 History reads report removed detail as unavailable.

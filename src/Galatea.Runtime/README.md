@@ -22,6 +22,9 @@ CompleteTool → saved result → next model step
 A model step enters its Session's running slot directly. Only tool invocations enter the capacity queue.
 Before adapter execution, Runtime records the start. It commits the observed result after the adapter returns.
 External execution occurs outside the database transaction.
+[ToolApprovalStore.fs](ToolApprovalStore.fs) owns shared review, linked answers, task-grant validation, and atomic permission consumption.
+[ToolAuthorization.fs](ToolAuthorization.fs) represents backend-defined scopes; [HostExecutionRequest.fs](HostExecutionRequest.fs) retains shell-specific action validation.
+App's authorization coordinator waits for these operations before dispatching effects.
 
 Before normal child closure, `Execution` awaits App cleanup outside storage transactions.
 It checks current guidance before committing the report.
@@ -66,6 +69,8 @@ Candidate selection includes pending database work and unfinished in-memory work
 
 The shared operation pool visits Sessions in round-robin order, starting at most one operation per visit.
 It makes further rounds to fill available capacity and preserves the provider concurrency ceiling.
+Store admission counts the union of running model Calls and unfinished provider tasks, including reviewer calls.
+Both invocation paths retain their provider occupancy until the actual task ends, even after logical timeout or cancellation.
 Blocked operations consume no slot; running operations retain their existing release rules.
 
 Idle Sessions without pending work skip per-Session dispatch checks.

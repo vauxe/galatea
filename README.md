@@ -24,7 +24,10 @@ The default echo model needs no credentials.
 The model replies with the same text. This checks communication between the client and backend.
 The echo model does not use tools.
 [Use a real model provider](docs/operations.md#use-a-real-model-provider) explains how to configure a model for tasks.
-Workspace tasks also require a configured [Docker Sandbox](docs/layout-and-config.md#docker-sandbox-and-local-tools).
+Workspace tasks normally use a configured [Docker Sandbox](docs/layout-and-config.md#docker-sandbox-and-local-tools).
+Optional [host execution](docs/shell.md#host-execution) reviews each command and stdin action.
+Docker Sandbox enforces the configured task scope. Approved host commands use the backend account permissions and inherited environment.
+Keep backend programs and application data outside writable sandbox mounts.
 
 Enter `/` to find actions. Use `/quit` to exit.
 Default launch owns the backend; exiting stops its execution.

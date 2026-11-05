@@ -16,7 +16,7 @@ module RetentionStore =
     let private retainedBytes transaction =
         scalar
             transaction
-            "SELECT COALESCE(SUM(size), 0) FROM (SELECT length(payload) AS size FROM entries UNION ALL SELECT length(payload) FROM calls UNION ALL SELECT length(payload) FROM observations);"
+            "SELECT COALESCE(SUM(size), 0) FROM (SELECT length(payload) AS size FROM entries UNION ALL SELECT COALESCE(length(payload), 0) + COALESCE(length(CAST(json_extract(metadata, '$.host_action') AS BLOB)), 0) + COALESCE(length(CAST(json_extract(metadata, '$.approval.rationale') AS BLOB)), 0) + COALESCE(length(CAST(json_extract(metadata, '$.tool_authority') AS BLOB)), 0) FROM calls UNION ALL SELECT length(payload) FROM observations);"
             []
         |> unbox<int64>
 
@@ -62,6 +62,17 @@ module RetentionStore =
                                         ), protected(id) AS (
                                             SELECT id FROM calls WHERE state <> 'settled'
                                             UNION
+                                            SELECT c.id FROM calls c JOIN sessions s ON s.id = c.session_id
+                                            WHERE s.ended = 0 AND json_extract(c.metadata, '$.execution_call') = c.id
+                                            AND (json_extract(c.metadata, '$.host_workspace') IS NOT NULL
+                                            OR (json_extract(c.metadata, '$.host_action.workspace') IS NOT NULL AND json_extract(c.metadata, '$.host_action.launch') IS NULL))
+                                            UNION
+                                            SELECT c.id FROM calls c JOIN sessions s ON s.id = c.session_id
+                                            WHERE s.ended = 0 AND c.cancelled = 0 AND c.position > COALESCE(json_extract(s.controls, '$.cancelPosition'), 0)
+                                            AND json_extract(c.metadata, '$.tool_authority.taskScope') = 1
+                                            AND json_extract(c.metadata, '$.authorization_source') IS NULL
+                                            AND json_extract(c.metadata, '$.execution_call') = c.id
+                                            UNION
                                             SELECT c.id FROM calls c JOIN sessions s ON s.id = c.session_id JOIN observations a ON a.id = c.id
                                             WHERE s.ended = 0 AND c.position > COALESCE(json_extract(s.controls, '$.cancelPosition'), 0)
                                             AND json_extract(c.metadata, '$.name') = @questionTool AND json_extract(c.metadata, '$.answer_entry') IS NULL
@@ -90,6 +101,9 @@ module RetentionStore =
                                             SELECT json_extract(metadata, '$.parent') FROM entries WHERE consumed_by IS NULL AND retired = 0
                                             UNION
                                             SELECT c.parent_id FROM calls c JOIN protected p ON c.id = p.id WHERE c.parent_id IS NOT NULL
+                                            UNION
+                                            SELECT COALESCE(json_extract(c.metadata, '$.host_launch'), json_extract(c.metadata, '$.host_action.launch')) FROM calls c JOIN protected p ON p.id = c.id
+                                            WHERE COALESCE(json_extract(c.metadata, '$.host_launch'), json_extract(c.metadata, '$.host_action.launch')) IS NOT NULL
                                         ), candidates AS (
                                             SELECT 'input' AS kind, i.id, i.position, length(i.payload) AS size FROM entries i JOIN boundaries b ON b.session_id = i.session_id
                                             WHERE i.payload IS NOT NULL AND i.position <= b.cut AND (b.summary IS NULL OR i.id <> b.summary)
@@ -98,8 +112,8 @@ module RetentionStore =
                                             AND NOT EXISTS (SELECT 1 FROM goals g WHERE g.source_entry = i.id AND g.state IN ('active', 'waiting'))
                                             AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id = i.consumed_by OR p.id = json_extract(i.metadata, '$.parent'))
                                             UNION ALL
-                                            SELECT 'call', c.id, c.position, length(c.payload) FROM calls c JOIN boundaries b ON b.session_id = c.session_id
-                                            WHERE c.payload IS NOT NULL AND c.position <= b.cut AND c.state = 'settled'
+                                            SELECT 'call', c.id, c.position, COALESCE(length(c.payload), 0) + COALESCE(length(CAST(json_extract(c.metadata, '$.host_action') AS BLOB)), 0) + COALESCE(length(CAST(json_extract(c.metadata, '$.approval.rationale') AS BLOB)), 0) + COALESCE(length(CAST(json_extract(c.metadata, '$.tool_authority') AS BLOB)), 0) FROM calls c JOIN boundaries b ON b.session_id = c.session_id
+                                            WHERE (c.payload IS NOT NULL OR json_extract(c.metadata, '$.host_action') IS NOT NULL OR length(CAST(json_extract(c.metadata, '$.approval.rationale') AS BLOB)) > 0 OR json_extract(c.metadata, '$.tool_authority') IS NOT NULL) AND c.position <= b.cut AND c.state = 'settled'
                                             AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id = c.id)
                                             UNION ALL
                                             SELECT 'observation', a.id, a.position, length(a.payload) FROM observations a JOIN calls c ON c.id = a.id JOIN boundaries b ON b.session_id = c.session_id
@@ -117,7 +131,8 @@ module RetentionStore =
                                     let sql =
                                         match kind with
                                         | "input" -> "UPDATE entries SET payload = NULL WHERE id = @id;"
-                                        | "call" -> "UPDATE calls SET payload = NULL WHERE id = @id;"
+                                        | "call" ->
+                                            "UPDATE calls SET payload = NULL, metadata = CAST(CASE WHEN json_type(metadata, '$.approval') = 'object' THEN json_set(json_remove(metadata, '$.host_action', '$.tool_authority', '$.authorization_source'), '$.approval.rationale', '') ELSE json_remove(metadata, '$.host_action', '$.tool_authority', '$.authorization_source') END AS BLOB) WHERE id = @id;"
                                         | "observation" ->
                                             "UPDATE observations SET payload = NULL, purpose = NULL, context_committed = 0 WHERE id = @id;"
                                         | _ -> invalidOp "Unknown retained record kind."

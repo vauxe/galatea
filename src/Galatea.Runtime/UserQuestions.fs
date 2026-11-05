@@ -59,3 +59,10 @@ module UserQuestions =
         | :? InvalidOperationException
         | :? KeyNotFoundException
         | :? ArgumentException as error -> Error error.Message
+
+    /// Only recognized, validated tool requests can become user questions.
+    let decodeTool id (tool: ToolRequest) =
+        if tool.name = toolName then
+            decode id tool.arguments
+        else
+            Error "This tool does not request user input."

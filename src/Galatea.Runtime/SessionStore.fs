@@ -20,7 +20,8 @@ type SessionStatus =
       tokensCharged: int64
       blockedCalls: CallId list
       runningCalls: int
-      activeCalls: (Call * CallObservation option * CallState) list }
+      activeCalls: (Call * CallObservation option * CallState) list
+      approvals: Map<CallId, ToolApproval> }
 
 type SessionListEntry =
     { session: Session
@@ -333,7 +334,13 @@ module SessionStore =
                             tool.name = UserQuestions.toolName && state = CallState.Settled
                             ->
                             ()
-                        | _ -> Dispatch.reject "The selected invocation is not a completed user question."
+                        | CallTarget.Tool _, _ when
+                            state = CallState.Running
+                            && (toolApprovalIn transaction id
+                                |> Option.exists (fun approval -> approval.status = "awaiting_user"))
+                            ->
+                            ()
+                        | _ -> Dispatch.reject "The selected invocation is not awaiting a user answer."
 
                         let answered =
                             scalar
@@ -520,7 +527,7 @@ module SessionStore =
                     let active =
                         query
                             transaction
-                            "SELECT c.payload, c.state, (SELECT a.payload FROM observations a WHERE a.id = c.id ORDER BY a.position DESC LIMIT 1) FROM calls c WHERE c.session_id = @session AND c.state <> 'settled' ORDER BY c.position;"
+                            "SELECT c.payload, c.state, (SELECT a.payload FROM observations a WHERE a.id = c.id ORDER BY a.position DESC LIMIT 1) FROM calls c WHERE c.session_id = @session AND c.state <> 'settled' AND COALESCE(json_extract(c.metadata, '$.purpose'), '') <> 'host_review' ORDER BY c.position;"
                             [ "@session", box (SessionId.toText id) ]
                             (fun reader ->
                                 let call = Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)
@@ -537,6 +544,12 @@ module SessionStore =
 
                     { session = session
                       activeCalls = active
+                      approvals =
+                        active
+                        |> List.choose (fun (call, _, _) ->
+                            toolApprovalIn transaction call.id
+                            |> Option.map (fun approval -> call.id, approval))
+                        |> Map.ofList
                       preview = sessionPreviewIn session |> Option.defaultValue ""
                       historyPosition =
                         scalar transaction "SELECT next_position - 1 FROM metadata WHERE id = 1;" []

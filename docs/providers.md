@@ -1,7 +1,13 @@
 # Provider boundary
 
 The model adapter sends a request and returns a response.
-Runtime records the exchange as a turn.
+Runtime records the exchange as a model invocation.
+Ordinary responses enter the conversation as turns.
+Host approval reviews are isolated model invocations beneath their shell command.
+Explicit `host_review` metadata keeps reviewer turns and inspections out of task replies; diagnostics retain their evidence and decisions.
+The reviewer exposes only bounded `review_files` inspection; each model turn uses ordinary provider concurrency and budget accounting.
+Ordinary turns and reviewer turns share capacity for admitted calls and unfinished provider tasks.
+Timeout or cancellation does not release capacity until the underlying task finishes.
 It applies admission rules to the requested actions.
 This document defines the adapter and conversation formats.
 [Layout and configuration](layout-and-config.md#model-providers) defines configuration.

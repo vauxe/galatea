@@ -14,6 +14,12 @@ commands and CI gates belong to [AGENTS.md](../AGENTS.md#build-test-and-run).
 Workspace browser and capture acceptance applies only when those optional features are enabled.
 Existing feature tests remain useful regression coverage.
 Question tests cover keyboard choices, free text, draft preservation, reconnect, stale questions, and duplicate submissions.
+Host review tests distinguish approval decisions from execution results and preserve literal commands and decision reasons.
+Check reviewing, awaiting user approval, approval, denial, review failure, cancellation, and separate execution outcomes.
+Verify one command card and readable states without color at the required viewport sizes.
+Distinguish Docker execution, unrestricted host account access, and separately reviewed stdin or EOF.
+Preserve the original scope when displaying historical native resource requests.
+Verify that redraw and inspection never execute a command or submit an answer.
 Include lost answer receipts followed by panel closure and a resolved or replaced shared question.
 Verify the Question panel at 120×40, 80×24, and 40×12, including long question text.
 Read the full question and distinguish choices whose only differences occur beyond the first visible line.

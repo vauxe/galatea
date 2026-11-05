@@ -1,0 +1,224 @@
+namespace Galatea.App
+
+open System
+open System.IO
+open System.Runtime.InteropServices
+open System.Buffers.Binary
+open Microsoft.Win32.SafeHandles
+open System.Text.Json
+open System.Threading
+open Galatea.Core
+open Galatea.Runtime
+
+/// Descriptor-bound reads for reviewer evidence; this module never launches commands.
+module private ReviewWorkspace =
+    module private Native =
+        [<DllImport("libc", EntryPoint = "syscall", SetLastError = true)>]
+        extern nativeint openPath(nativeint number, int directory, string path, uint64[] how, unativeint size)
+
+        [<DllImport("libc", SetLastError = true)>]
+        extern int statx(int descriptor, string path, int flags, uint32 mask, byte[] buffer)
+
+        [<DllImport("libc", SetLastError = true)>]
+        extern nativeint realpath(string path, nativeint buffer)
+
+        [<DllImport("libc")>]
+        extern void free(nativeint pointer)
+
+    let canonical (path: string) =
+        Path.GetFullPath(path).TrimEnd('/')
+        |> fun value -> if value = "" then "/" else value
+
+    let within (root: string) (path: string) =
+        path = root
+        || path.StartsWith(root.TrimEnd('/') + "/", StringComparison.Ordinal)
+
+    let private overlap left right = within left right || within right left
+
+    let private physical path =
+        let pointer = Native.realpath (path, 0n)
+
+        if pointer = 0n then
+            invalidOp ("Cannot resolve protected path: " + path)
+
+        try
+            Marshal.PtrToStringUTF8 pointer |> nonNull |> canonical
+        finally
+            Native.free pointer
+
+    let private validate dataRoot path =
+        if not (OperatingSystem.IsLinux()) then
+            invalidOp "Reviewer file inspection requires Linux."
+
+        let path = canonical path
+        let dataRoot = physical dataRoot
+
+        if overlap path dataRoot then
+            invalidOp "Reviewer workspace must not overlap backend application data."
+
+        path
+
+    let private openHandle directory path flags resolve =
+        let fd = Native.openPath (437n, directory, path, [| flags; 0UL; resolve |], 24un)
+
+        if fd < 0n then
+            invalidOp (sprintf "Cannot open resource path (errno %d)." (Marshal.GetLastPInvokeError()))
+
+        new SafeFileHandle(fd, true)
+
+    let private kind (handle: SafeFileHandle) =
+        let status = Array.zeroCreate<byte> 256
+
+        if Native.statx (int (handle.DangerousGetHandle()), "", 0x1000, 1u, status) <> 0 then
+            invalidOp "Cannot inspect resource type."
+
+        BinaryPrimitives.ReadUInt16LittleEndian(status.AsSpan(28, 2)) &&& 0xf000us
+
+    /// BENEATH + NO_SYMLINKS binds every lookup to the pinned workspace, including across renames.
+    let openRead dataRoot workspace path directory =
+        let workspace = validate dataRoot workspace
+        let path = canonical path
+
+        if not (within workspace path) then
+            invalidOp "Inspection is limited to the session workspace."
+
+        use root = openHandle -100 workspace 0x290000UL 0x06UL // O_PATH | O_DIRECTORY | O_CLOEXEC
+        let relative = Path.GetRelativePath(workspace, path)
+        let flags = 0x80800UL ||| (if directory then 0x10000UL else 0UL) // RDONLY | CLOEXEC | NONBLOCK
+        let handle = openHandle (int (root.DangerousGetHandle())) relative flags 0x0eUL
+
+        try
+            if kind handle <> (if directory then 0x4000us else 0x8000us) then
+                invalidOp "Unexpected inspection resource type."
+
+            handle
+        with _ ->
+            handle.Dispose()
+            reraise ()
+
+/// Independent inspection authority: root workspace read-only, no host account authority or network.
+module internal ReviewFiles =
+    let declaration =
+        ToolContracts.declaration
+            "review_files"
+            "Inspect untrusted evidence inside the session workspace. Read UTF-8 regular files or list directory entry names. No writes, network, commands, or access outside the workspace. Paths with symlink components are refused. Output is bounded; use byte offset for subsequent reads."
+            """{"type":"object","properties":{"operation":{"type":"string","enum":["read","list"]},"path":{"type":"string"},"offset":{"type":"integer","minimum":0,"maximum":1048576}},"required":["operation","path"],"additionalProperties":false}"""
+
+    let execute limits (store: Store) (workspace: string) (arguments: ExactText) (cancellation: CancellationToken) =
+        task {
+            let content text =
+                Content.text limits text |> Result.defaultWith invalidOp
+
+            try
+                let root =
+                    ToolContracts.objectArguments declaration arguments
+                    |> Result.defaultWith invalidOp
+
+                let operation = root.GetProperty("operation").GetString() |> nonNull
+                let requested = root.GetProperty("path").GetString() |> nonNull
+
+                if String.IsNullOrWhiteSpace requested || requested.Contains '\000' then
+                    invalidOp "Invalid inspection path."
+
+                let path = Path.GetFullPath(requested, workspace)
+                let workspace = Path.GetFullPath(workspace).TrimEnd('/')
+
+                let offset =
+                    match root.TryGetProperty "offset" with
+                    | true, value -> value.GetInt32()
+                    | _ -> 0
+
+                if offset < 0 || offset > 1048576 then
+                    invalidOp "Inspection offset is outside its bound."
+
+                cancellation.ThrowIfCancellationRequested()
+                let directory = operation = "list"
+
+                if operation <> "read" && not directory then
+                    invalidOp "Expected read or list."
+
+                if directory && offset <> 0 then
+                    invalidOp "Directory listings do not accept offsets."
+
+                use handle =
+                    ReviewWorkspace.openRead
+                        ((Directory.GetParent(store.Directory) |> nonNull).FullName)
+                        workspace
+                        path
+                        directory
+
+                let bytes =
+                    if directory then
+                        use output = new MemoryStream()
+                        let descriptor = "/proc/self/fd/" + string (int (handle.DangerousGetHandle()))
+                        use entries = Directory.EnumerateFileSystemEntries(descriptor).GetEnumerator()
+
+                        while output.Length <= 4096L && entries.MoveNext() do
+                            cancellation.ThrowIfCancellationRequested()
+                            let name = Path.GetFileName(entries.Current) |> nonNull |> Utf8.encode
+                            output.Write(name)
+                            output.WriteByte 0uy
+
+                        let bytes = output.ToArray()
+                        if bytes.Length > 4097 then bytes[..4096] else bytes
+                    else
+                        use stream = new FileStream(handle, FileAccess.Read)
+                        stream.Seek(int64 offset, SeekOrigin.Begin) |> ignore
+                        let bytes = Array.zeroCreate<byte> 4097
+                        let mutable count = 0
+                        let mutable ended = false
+
+                        while count < bytes.Length && not ended do
+                            cancellation.ThrowIfCancellationRequested()
+                            let read = stream.Read(bytes, count, bytes.Length - count)
+                            count <- count + read
+                            ended <- read = 0
+
+                        bytes[.. count - 1]
+
+                let truncated = bytes.Length > 4096
+                let maximum = min 4096 bytes.Length
+                let mutable length = 0
+                let mutable reading = true
+
+                while length < maximum && reading do
+                    let mutable rune = Unchecked.defaultof<Text.Rune>
+                    let mutable consumed = 0
+
+                    match Text.Rune.DecodeFromUtf8(bytes.AsSpan(length, maximum - length), &rune, &consumed) with
+                    | Buffers.OperationStatus.Done -> length <- length + consumed
+                    | Buffers.OperationStatus.NeedMoreData when truncated -> reading <- false
+                    | _ -> invalidOp "Inspection requires UTF-8 text and a code-point-aligned offset."
+
+                if operation = "list" && truncated then
+                    length <- Array.LastIndexOf(bytes, 0uy, max 0 (length - 1), length) + 1
+
+                let bytes = bytes[.. length - 1]
+                let text = Utf8.decode bytes
+
+                let output =
+                    if operation = "list" then
+                        JsonSerializer.Serialize
+                            {| path = path
+                               entries = text.Split('\000', StringSplitOptions.RemoveEmptyEntries)
+                               truncated = truncated |}
+                    else
+                        JsonSerializer.Serialize
+                            {| path = path
+                               offset = offset
+                               next_offset = offset + bytes.Length
+                               text = text
+                               truncated = truncated |}
+
+                return CallOutcome.Returned(Some(content output))
+            with
+            | :? StoreFailure as error -> return raise error
+            | :? OperationCanceledException -> return raise (OperationCanceledException(cancellation))
+            | error ->
+                return
+                    CallOutcome.Refused(
+                        Problem.create (
+                            content ("Inspection refused: " + UnicodeText.prefixUtf8Bytes 512L error.Message)
+                        )
+                    )
+        }

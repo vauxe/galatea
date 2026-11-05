@@ -1,0 +1,859 @@
+namespace Galatea.Runtime
+
+open System
+open System.Text.Json
+open System.Threading
+open System.Threading.Channels
+open Galatea.Core
+open StoreRecords
+
+[<AutoOpen>]
+module ToolApprovalStore =
+    // Original guidance is retained separately from the working transcript. Missing evidence fails closed.
+    let private evidence transaction session approval =
+        let rec ancestry seen id =
+            if Set.contains id seen || Set.count seen >= 32 then
+                Dispatch.reject "Review ancestry exceeds its bound."
+
+            let current =
+                effectiveSessionIn transaction id
+                |> Option.defaultWith (fun () -> Dispatch.reject "Review Session is unavailable.")
+
+            current
+            :: (current.assignment
+                |> Option.map (fun assignment -> ancestry (Set.add id seen) assignment.parent)
+                |> Option.defaultValue [])
+
+        let sessions = ancestry Set.empty session
+
+        // Definition sources change on explicit replacement, not on waiting or completion.
+        let goals =
+            sessions
+            |> List.choose (fun current ->
+                GoalRecords.read transaction current.id
+                |> Option.map (fun goal ->
+                    let source =
+                        scalar
+                            transaction
+                            "SELECT json_extract(metadata, '$.source') FROM entries WHERE id = @id;"
+                            [ "@id", box (EntryId.toText goal.source) ]
+                        |> function
+                            | :? string as source -> source
+                            | _ -> Dispatch.reject "Goal authorization source is unavailable."
+
+                    {| session = current.id
+                       source_entry = goal.source
+                       source = source
+                       state = Goal.stateName goal.state
+                       definition = goal.definition |}))
+
+        let guidance =
+            query
+                transaction
+                "SELECT payload FROM entries WHERE session_id IN (SELECT value FROM json_each(@sessions)) AND retired = 0 AND (json_extract(metadata, '$.source') = 'user' OR json_extract(metadata, '$.source') LIKE 'session:%') AND id NOT IN (SELECT json_extract(metadata, '$.answer_entry') FROM calls WHERE id = @approval AND json_extract(metadata, '$.answer_entry') IS NOT NULL) ORDER BY position;"
+                [ "@approval", box (CallId.toText approval)
+                  "@sessions",
+                  box (
+                      sessions
+                      |> List.map (fun item -> SessionId.toText item.id)
+                      |> JsonSerializer.Serialize
+                  ) ]
+                (fun reader ->
+                    if reader.IsDBNull 0 then
+                        Dispatch.reject "Original review guidance is no longer retained."
+
+                    Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
+
+        let revision =
+            Serialization.encode (
+                sessions |> List.map (fun value -> value.id, value.binding, value.assignment),
+                guidance,
+                goals
+                |> List.map (fun goal -> goal.session, goal.source_entry, goal.source, goal.definition)
+            )
+            |> ContentDigest.compute
+            |> ContentDigest.toText
+
+        revision, (guidance, goals)
+
+    let private executionBlocked transaction session =
+        let controls = dispatchControlsIn transaction session
+        controls.paused || controls.stopped || controls.budgetPaused
+
+    let private awaitReady (store: Store) (cancellation: CancellationToken) sample =
+        task {
+            let signals =
+                Channel.CreateBounded<unit>(BoundedChannelOptions(1, FullMode = BoundedChannelFullMode.DropWrite))
+
+            use _subscription =
+                store.Changed.Subscribe(fun () -> signals.Writer.TryWrite() |> ignore)
+
+            let mutable result = None
+
+            while result.IsNone do
+                cancellation.ThrowIfCancellationRequested()
+
+                match sample () with
+                | Error reason -> result <- Some(Error reason)
+                | Ok(Some ready) -> result <- Some(Ok ready)
+                | Ok None ->
+                    let! _ = signals.Reader.ReadAsync(cancellation).AsTask()
+                    ()
+
+            return result.Value
+        }
+
+    let private registerApproval transaction session request hostInstance mode needsReview =
+        requireAdmission transaction
+        let call, state = callIn transaction request
+        validateBinding transaction session call.binding
+
+        if
+            call.session <> session
+            || state <> CallState.Running
+            || callCancelled transaction call
+        then
+            Dispatch.reject "Approval requires a running, uncancelled request in this Session."
+
+        if toolApprovalIn transaction request |> Option.isSome then
+            Dispatch.reject "This action has already entered authorization."
+
+        if
+            mode = ApprovalMode.User
+            && needsReview
+            && (pendingQuestionDataIn transaction session UserQuestions.maximumPending).Length
+               >= UserQuestions.maximumPending
+        then
+            Dispatch.reject "There are already 32 unanswered questions."
+
+        execute
+            transaction
+            "UPDATE calls SET metadata = CAST(json_set(metadata, '$.approval_host', @host) AS BLOB) WHERE id = @id;"
+            [ "@id", box (CallId.toText request); "@host", box hostInstance ]
+        |> ignore
+
+        setToolApprovalIn
+            transaction
+            request
+            { reviewer = if mode = ApprovalMode.Model then "model" else "user"
+              status =
+                if mode = ApprovalMode.Model then
+                    "reviewing"
+                else
+                    "awaiting_user"
+              rationale = ""
+              position = nextPosition transaction }
+
+        call
+
+    let private taskGrant transaction session hostInstance (authority: ToolAuthority) =
+        let root = rootSessionIn transaction session
+        let controls = dispatchControlsIn transaction root
+
+        if controls.ended then
+            None
+        else
+            query
+                transaction
+                "SELECT id FROM calls WHERE session_id = @root AND position > @cancel AND payload IS NOT NULL AND cancelled = 0 AND json_extract(metadata, '$.tool_authority.taskScope') = 1 AND json_extract(metadata, '$.tool_authority.authority.identity') = @identity AND json_extract(metadata, '$.tool_authority.authority.declaration.name') = @tool AND json_extract(metadata, '$.authorization_source') IS NULL AND json_extract(metadata, '$.execution_call') = id AND json_extract(metadata, '$.approval_host') = @host AND json_extract(metadata, '$.approval.status') = 'approved' ORDER BY position DESC LIMIT 1;"
+                [ "@root", box (SessionId.toText root)
+                  "@cancel", box controls.cancelPosition
+                  "@identity", box authority.identity
+                  "@tool", box authority.declaration.name
+                  "@host", box hostInstance ]
+                (fun reader ->
+                    CallId.tryParse (reader.GetString 0)
+                    |> Result.mapError _.Message
+                    |> Dispatch.require)
+            |> List.tryHead
+            |> Option.filter (fun id ->
+                let source, _ = callIn transaction id
+
+                match authorizationActionIn transaction id with
+                | AuthorizationAction.Tool(scope, _) ->
+                    scope.authority = authority
+                    && not (callCancelled transaction source)
+                    && source.binding = (effectiveSessionIn transaction root |> Option.get).binding
+                | _ -> false)
+
+    type Store with
+        member this.RegisterHostExecution(session, request, hostInstance: string, mode: ApprovalMode, ?launch: CallId) =
+            this.Transact(fun transaction ->
+                let call = registerApproval transaction session request hostInstance mode true
+
+                let action =
+                    match call.target, launch with
+                    | CallTarget.Tool(tool, _), None when tool.name = "shell" ->
+                        let command =
+                            HostExecutionRequest.decodeForExecution tool.arguments |> Dispatch.require
+
+                        let root =
+                            rootSessionIn transaction session
+                            |> effectiveSessionIn transaction
+                            |> Option.get
+
+                        if Utf8.byteCount root.binding.workingDirectory > 4096 then
+                            Dispatch.reject "Host workspace path exceeds 4096 UTF-8 bytes."
+
+                        HostExecutionAction.Run(command, root.binding.workingDirectory)
+                    | CallTarget.Tool(tool, _), Some launch when tool.name = "shell" ->
+                        let owner, _ = callIn transaction launch
+
+                        if owner.session <> session || callCancelled transaction owner then
+                            Dispatch.reject "Host process is unavailable or belongs to another Session."
+
+                        let issued =
+                            scalar
+                                transaction
+                                "SELECT json_extract(metadata, '$.approval_host') FROM calls WHERE id = @id AND json_extract(metadata, '$.execution_call') = @id;"
+                                [ "@id", box (CallId.toText launch) ]
+
+                        if issued <> box hostInstance then
+                            Dispatch.reject "Host process approval belongs to a different backend."
+
+                        let origin = hostActionIn transaction launch
+
+                        origin.request
+                        |> HostExecutionRequest.requireAccountAccess
+                        |> Dispatch.require
+                        |> ignore
+
+                        if origin.input.IsSome then
+                            Dispatch.reject "Expected a process launch."
+
+                        let input, reason =
+                            HostExecutionRequest.decodeInput tool.arguments |> Dispatch.require
+
+                        HostExecutionAction.Input(
+                            launch,
+                            { origin.request with reason = reason },
+                            origin.workspace,
+                            input
+                        )
+                    | _ -> Dispatch.reject "Expected a host execution request."
+
+                // Model authorization is independent of question rendering.
+                if mode = ApprovalMode.User then
+                    HostExecutionAction.question request action |> ignore
+
+                let field, value =
+                    match action with
+                    | HostExecutionAction.Run(_, workspace) -> "$.host_workspace", workspace
+                    | HostExecutionAction.Input(launch, _, _, _) -> "$.host_launch", CallId.toText launch
+
+                execute
+                    transaction
+                    "UPDATE calls SET metadata = CAST(json_set(metadata, @field, @value) AS BLOB) WHERE id = @id;"
+                    [ "@id", box (CallId.toText request); "@field", box field; "@value", box value ]
+                |> ignore
+
+                ())
+
+        member this.RegisterToolAuthorization
+            (session, request, hostInstance: string, mode, authority: ToolAuthority, taskScope)
+            =
+            this.Transact(fun transaction ->
+                let source =
+                    if taskScope then
+                        taskGrant transaction session hostInstance authority
+                    else
+                        None
+
+                let call =
+                    registerApproval transaction session request hostInstance mode source.IsNone
+
+                let tool =
+                    match call.target with
+                    | CallTarget.Tool(tool, _) when tool.name = authority.declaration.name -> tool
+                    | _ -> Dispatch.reject "Tool authority does not match the retained invocation."
+
+                if
+                    String.IsNullOrWhiteSpace authority.identity
+                    || String.IsNullOrWhiteSpace authority.boundary
+                    || Utf8.byteCount authority.boundary > 8192
+                    || (Serialization.encode authority.declaration).Length > 16384
+                    || Utf8.byteCount (ExactText.value tool.arguments) > 16384
+                then
+                    Dispatch.reject "Tool authority or arguments exceed the review contract."
+
+                let root = rootSessionIn transaction session
+
+                let scope =
+                    { authority = authority
+                      taskScope = taskScope
+                      workspace = (effectiveSessionIn transaction root |> Option.get).binding.workingDirectory }
+
+                if mode = ApprovalMode.User && source.IsNone then
+                    AuthorizationAction.question request (AuthorizationAction.Tool(scope, tool))
+                    |> ignore
+
+                if taskScope && root <> session && source.IsNone then
+                    Dispatch.reject
+                        "A child cannot expand task authority. Ask the root Session to authorize this scope first."
+
+                execute
+                    transaction
+                    "UPDATE calls SET metadata = CAST(json_set(metadata, '$.tool_authority', json(@scope)) AS BLOB) WHERE id = @id;"
+                    [ "@id", box (CallId.toText request)
+                      "@scope", box (Serialization.encode scope |> Utf8.decode) ]
+                |> ignore
+
+                match source with
+                | None -> true
+                | Some source ->
+                    let original = toolApprovalIn transaction source |> Option.get
+
+                    execute
+                        transaction
+                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.authorization_source', @source) AS BLOB) WHERE id = @id;"
+                        [ "@id", box (CallId.toText request); "@source", box (CallId.toText source) ]
+                    |> ignore
+
+                    setToolApprovalIn
+                        transaction
+                        request
+                        { original with
+                            rationale = "Using existing task authorization for " + authority.declaration.name + "."
+                            position = nextPosition transaction }
+
+                    false)
+
+        member private this.TryBeginToolReview
+            (
+                approval,
+                hostInstance: string,
+                limits: ContentLimits,
+                policy: string,
+                windowTokens: int64,
+                tools: ToolDeclaration list,
+                history: TranscriptItem list,
+                round: int,
+                remainingAttempts: int,
+                remainingTokens: int64,
+                now
+            ) =
+            this.Transact(fun transaction ->
+                requireAdmission transaction
+                let parent, state = callIn transaction approval
+
+                if state <> CallState.Running || callCancelled transaction parent then
+                    Dispatch.reject "Host request is no longer active."
+
+                if
+                    executionBlocked transaction parent.session
+                    || modelInFlightIn transaction parent.session
+                    || not (providerCapacityIn transaction)
+                then
+                    None
+                else
+                    let command = authorizationActionIn transaction approval
+
+                    let issued =
+                        scalar
+                            transaction
+                            "SELECT json_extract(metadata, '$.approval_host') FROM calls WHERE id = @id AND json_extract(metadata, '$.approval.reviewer') = 'model';"
+                            [ "@id", box (CallId.toText approval) ]
+
+                    if issued <> box hostInstance then
+                        Dispatch.reject "Tool review belongs to a different backend."
+
+                    validateBinding transaction parent.session parent.binding
+                    let revision, (guidance, goals) = evidence transaction parent.session approval
+
+                    let registered =
+                        scalar
+                            transaction
+                            "SELECT json_extract(metadata, '$.review_revision') FROM calls WHERE id = @id;"
+                            [ "@id", box (CallId.toText approval) ]
+
+                    let refreshed = registered <> box revision
+
+                    if refreshed && remainingAttempts <= 0 then
+                        Dispatch.reject "Review incomplete: attempt limit reached after evidence changed."
+
+                    let history = if refreshed then [] else history
+
+                    execute
+                        transaction
+                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.review_revision', @revision) AS BLOB) WHERE id = @id;"
+                        [ "@id", box (CallId.toText approval); "@revision", box revision ]
+                    |> ignore
+
+                    let transcript, _ = SessionContext.read transaction parent.session
+
+                    let operating =
+                        parent.parent
+                        |> Option.bind (fun id -> (observationIn transaction id).request)
+                        |> Option.map _.prefix
+
+                    // Preserve original authorization. Use remaining capacity for recent working evidence.
+                    let payload items =
+                        Serialization.encode
+                            {| original_guidance = guidance
+                               goal_guidance = goals
+                               operating_context = operating
+                               working_transcript = items
+                               omitted_transcript_items = transcript.Length - List.length items
+                               planned_command = AuthorizationAction.evidence command |}
+                        |> Utf8.decode
+
+                    let binding =
+                        { parent.binding with
+                            tools = tools |> List.map _.name |> Set.ofList }
+
+                    let makeRequest items =
+                        { session = parent.session
+                          purpose = ModelPurpose.Respond
+                          binding = binding
+                          imageDetailPolicy = ImageDetailPolicy.PerImage
+                          prefix = content limits policy
+                          prefixDigest = ContentDigest.compute (Utf8.encode policy) |> ContentDigest.toText
+                          tools = tools
+                          conversation =
+                            [ TranscriptItem.Input(
+                                  InputSource.Runtime "host-review-evidence",
+                                  content limits (payload items)
+                              ) ]
+                            @ history
+                          envelopes = []
+                          inputs = [] }
+
+                    let fits items =
+                        int64 (Utf8.byteCount (payload items)) <= limits.maxInlineUtf8Bytes
+                        && Context.estimate (makeRequest items) + transaction.limits.maxOutputTokens
+                           <= windowTokens
+
+                    if not (fits []) then
+                        Dispatch.reject
+                            "Original authorization exceeds the configured review context capacity. Use user approval."
+
+                    let rec recent selected remaining =
+                        match remaining with
+                        | item :: rest when fits (item :: selected) -> recent (item :: selected) rest
+                        | _ -> selected
+
+                    let request = makeRequest (recent [] (List.rev transcript))
+                    let tokenReservation = Context.estimate request + transaction.limits.maxOutputTokens
+
+                    if tokenReservation > remainingTokens then
+                        Dispatch.reject "Review incomplete: token reservation budget exhausted."
+
+                    let call =
+                        { id =
+                            if round = 0 then
+                                ToolApprovalReview.callId approval
+                            else
+                                CallId.derive [ "host-review"; CallId.toText approval; string (round: int) ]
+                                |> Result.mapError _.Message
+                                |> Dispatch.require
+                          session = parent.session
+                          position = nextPosition transaction
+                          parent = Some approval
+                          target = CallTarget.Model
+                          binding = binding
+                          resources = CallResources.subscription }
+
+                    beginModelIn transaction call request now |> ignore
+
+                    execute
+                        transaction
+                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.purpose', 'host_review') AS BLOB) WHERE id = @id;"
+                        [ "@id", box (CallId.toText call.id) ]
+                    |> ignore
+
+                    execute
+                        transaction
+                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.review_call', @review) AS BLOB) WHERE id = @id;"
+                        [ "@id", box (CallId.toText approval); "@review", box (CallId.toText call.id) ]
+                    |> ignore
+
+                    Some
+                        { call = call
+                          request = request
+                          tokenReservation = tokenReservation
+                          refreshed = refreshed })
+
+
+        member this.BeginToolReview
+            (
+                approval,
+                hostInstance,
+                limits,
+                policy,
+                windowTokens,
+                tools,
+                history,
+                round,
+                remainingAttempts,
+                remainingTokens,
+                now,
+                cancellation
+            ) =
+            awaitReady this cancellation (fun () ->
+                this.TryBeginToolReview(
+                    approval,
+                    hostInstance,
+                    limits,
+                    policy,
+                    windowTokens,
+                    tools,
+                    history,
+                    round,
+                    remainingAttempts,
+                    remainingTokens,
+                    now ()
+                ))
+
+        member this.CompleteToolReview
+            (review, outcome: CallOutcome<TurnResponse>, now, cancelled: bool, ?continueReview: bool)
+            =
+            this.Transact(fun transaction ->
+                let call, _ = callIn transaction review
+
+                let parent =
+                    call.parent
+                    |> Option.defaultWith (fun () -> Dispatch.reject "Review has no parent request.")
+
+                let request, requestState = callIn transaction parent
+
+                let expected =
+                    scalar
+                        transaction
+                        "SELECT json_extract(metadata, '$.review_call') FROM calls WHERE id = @id;"
+                        [ "@id", box (CallId.toText parent) ]
+
+                if expected <> box (CallId.toText review) then
+                    Dispatch.reject "Review does not match the request."
+
+                let decision =
+                    match outcome with
+                    | CallOutcome.Returned response when
+                        defaultArg continueReview false && response.stopReason = StopReason.ToolUse
+                        ->
+                        { status = "reviewing"; rationale = "" }
+                    | CallOutcome.Returned response -> ApprovalDecision.parse response
+                    | CallOutcome.Failed problem ->
+                        match AgentContent.parts problem.detail with
+                        | [ ContentPart.Text text ] ->
+                            ApprovalDecision.failed (ExactText.value text |> ContentPreview.text 4096L)
+                        | _ -> ApprovalDecision.failed "Tool review failed without a text diagnostic."
+                    | _ ->
+                        ApprovalDecision.failed
+                            "The review provider failed or was cancelled; no execution was authorized."
+
+                let decision =
+                    if
+                        cancelled
+                        || requestState <> CallState.Running
+                        || callCancelled transaction request
+                    then
+                        ApprovalDecision.cancelled "Tool action was cancelled during review."
+                    else
+                        decision
+
+                let progress =
+                    if decision.status = "cancelled" || decision.status = "failed" then
+                        ApprovalProgress.Finished decision
+                    else
+                        let unchanged =
+                            try
+                                let revision, _ = evidence transaction request.session parent
+
+                                let recorded =
+                                    scalar
+                                        transaction
+                                        "SELECT json_extract(metadata, '$.review_revision') FROM calls WHERE id = @id;"
+                                        [ "@id", box (CallId.toText parent) ]
+
+                                Some(recorded = box revision)
+                            with :? DispatchException ->
+                                None
+
+                        match unchanged with
+                        | None -> ApprovalProgress.Finished(ApprovalDecision.failed "Review evidence is unavailable.")
+                        | Some false -> ApprovalProgress.Refresh
+                        | Some true when decision.status = "reviewing" -> ApprovalProgress.Continue
+                        | Some true -> ApprovalProgress.Finished decision
+
+                completeIn transaction review (CallOutcome.map InvocationOutput.Model outcome) CallState.Settled now
+                |> ignore
+
+                let decision =
+                    match progress with
+                    | ApprovalProgress.Finished decision -> decision
+                    | ApprovalProgress.Continue
+                    | ApprovalProgress.Refresh -> { status = "reviewing"; rationale = "" }
+
+                setToolApprovalIn
+                    transaction
+                    parent
+                    { reviewer = "model"
+                      status = decision.status
+                      rationale = decision.rationale
+                      position = nextPosition transaction }
+
+                progress)
+
+        member this.BeginReviewInspection(review, tool: NativeToolCall, index, now) =
+            this.Transact(fun tx ->
+                requireAdmission tx
+                let reviewer, state = callIn tx review
+
+                let parent =
+                    reviewer.parent
+                    |> Option.defaultWith (fun () -> Dispatch.reject "Inspection needs a reviewer.")
+
+                let action, actionState = callIn tx parent
+
+                if
+                    state <> CallState.Settled
+                    || actionState <> CallState.Running
+                    || callCancelled tx action
+                then
+                    Dispatch.reject "Review is no longer active."
+
+                let revision, _ = evidence tx action.session parent
+
+                let expected =
+                    scalar
+                        tx
+                        "SELECT json_extract(metadata, '$.review_revision') FROM calls WHERE id = @id;"
+                        [ "@id", box (CallId.toText parent) ]
+
+                if expected <> box revision then
+                    Dispatch.reject "Review guidance changed."
+
+                let recorded = observationIn tx review
+
+                match recorded.outcome with
+                | Some(CallOutcome.Returned(InvocationOutput.Model response)) when
+                    tool.name = "review_files"
+                    && response.items |> List.exists (fun item -> item = ModelItem.ToolCall tool)
+                    ->
+                    ()
+                | _ -> Dispatch.reject "Inspection was not requested by this reviewer."
+
+                let call =
+                    { id =
+                        CallId.derive [ "host-review-inspect"; CallId.toText review; string (index: int) ]
+                        |> Result.mapError _.Message
+                        |> Dispatch.require
+                      session = action.session
+                      parent = Some review
+                      position = nextPosition tx
+                      target = CallTarget.Tool(ToolRequest.ofNative tool, None)
+                      binding = reviewer.binding
+                      resources = CallResources.subscription }
+
+                enqueueTool tx call
+                let observation = startToolIn tx call now
+
+                execute
+                    tx
+                    "UPDATE calls SET metadata = CAST(json_set(metadata, '$.purpose', 'host_review') AS BLOB) WHERE id = @id;"
+                    [ "@id", box (CallId.toText call.id) ]
+                |> ignore
+
+                call, observation)
+
+        member this.CompleteReviewInspection(call, outcome, now) =
+            this.Transact(fun tx ->
+                completeIn tx call (CallOutcome.map InvocationOutput.Tool outcome) CallState.Settled now
+                |> ignore)
+
+        member this.AuthorizationAction(call) =
+            this.Transact(fun tx -> authorizationActionIn tx call)
+
+        member this.HostAction(call) =
+            this.Transact(fun tx -> hostActionIn tx call)
+
+        member this.ToolApproval(call) =
+            this.Transact(fun tx -> toolApprovalIn tx call)
+
+        member this.ToolExecutionStatus(id) =
+            this.Transact(fun tx ->
+                let call, state = callIn tx id
+                call, observationIn tx id, state, toolApprovalIn tx id)
+
+        member this.FinishToolApproval(call, decision: ApprovalDecision) =
+            this.Transact(fun tx ->
+                let unconsumed =
+                    scalar
+                        tx
+                        "SELECT json_extract(metadata, '$.execution_call') IS NULL FROM calls WHERE id = @id;"
+                        [ "@id", box (CallId.toText call) ]
+                    |> fun value -> value = box 1L
+
+                match toolApprovalIn tx call with
+                | Some approval when
+                    approval.status = "reviewing"
+                    || approval.status = "awaiting_user"
+                    || (approval.status = "approved" && not decision.allowed && unconsumed)
+                    ->
+                    setToolApprovalIn
+                        tx
+                        call
+                        { approval with
+                            status = decision.status
+                            rationale = decision.rationale
+                            position = nextPosition tx }
+                | _ -> ())
+
+        /// Subscribe before sampling so an answer cannot be lost between the query and the wait.
+        member this.WaitForApprovalAnswer(call, cancellation: CancellationToken) =
+            task {
+                let! result =
+                    awaitReady this cancellation (fun () ->
+                        this.Transact(fun tx ->
+                            let request, state = callIn tx call
+
+                            if state <> CallState.Running || callCancelled tx request then
+                                Dispatch.reject "Tool action is no longer active."
+
+                            let answer =
+                                scalar
+                                    tx
+                                    "SELECT json_extract(metadata, '$.answer_entry') FROM calls WHERE id = @id;"
+                                    [ "@id", box (CallId.toText call) ]
+
+                            if answer <> null && answer <> box DBNull.Value then
+                                Some()
+                            else
+                                None))
+
+                return result |> Result.defaultWith invalidOp
+            }
+
+        /// Consume action-specific authorization before any tool effect can start. Failures never restore the grant.
+        member private this.TryClaimToolExecution(session, action, hostInstance: string) =
+            this.Transact(fun transaction ->
+                requireAdmission transaction
+                let request, state = callIn transaction action
+                validateBinding transaction session request.binding
+                let controls = dispatchControlsIn transaction session
+
+                if
+                    request.session <> session
+                    || state <> CallState.Running
+                    || controls.ended
+                    || request.position <= controls.cancelPosition
+                    || callCancelled transaction request
+                then
+                    Dispatch.reject "Tool action is unavailable or cancelled."
+
+                let command = authorizationActionIn transaction action
+
+                command.launch
+                |> Option.iter (fun id ->
+                    let launch, _ = callIn transaction id
+
+                    if launch.session <> session || callCancelled transaction launch then
+                        Dispatch.reject "Host process was cancelled.")
+
+                let used, answer, issuedBy, revision =
+                    query
+                        transaction
+                        "SELECT json_extract(metadata, '$.execution_call'), json_extract(metadata, '$.answer_entry'), json_extract(metadata, '$.approval_host'), json_extract(metadata, '$.review_revision') FROM calls WHERE id = @id;"
+                        [ "@id", box (CallId.toText action) ]
+                        (fun reader ->
+                            not (reader.IsDBNull 0),
+                            (if reader.IsDBNull 1 then None else Some(reader.GetString 1)),
+                            (if reader.IsDBNull 2 then "" else reader.GetString 2),
+                            (if reader.IsDBNull 3 then "" else reader.GetString 3))
+                    |> List.exactlyOne
+
+                if issuedBy <> hostInstance then
+                    Dispatch.reject "Tool action belongs to a different backend."
+
+                if used then
+                    Dispatch.reject "Tool authorization has already been consumed."
+
+                let approval =
+                    toolApprovalIn transaction action
+                    |> Option.defaultWith (fun () -> Dispatch.reject "Tool action has not been reviewed.")
+
+                let inherited =
+                    scalar
+                        transaction
+                        "SELECT json_extract(metadata, '$.authorization_source') FROM calls WHERE id = @id;"
+                        [ "@id", box (CallId.toText action) ]
+
+                match inherited, command with
+                | (:? string as source), AuthorizationAction.Tool(scope, _) ->
+                    if
+                        approval.status <> "approved"
+                        || (taskGrant transaction session hostInstance scope.authority
+                            |> Option.map CallId.toText)
+                           <> Some source
+                    then
+                        Dispatch.reject "Task authorization was revoked or its boundary changed."
+                | (:? string), _ -> Dispatch.reject "Task authorization cannot authorize host execution."
+                | _ ->
+                    match approval.reviewer, approval.status with
+                    | "model", "approved" ->
+                        let current, _ = evidence transaction session action
+
+                        if current <> revision then
+                            Dispatch.reject "User guidance or Session authority changed after review."
+                    | "user", "awaiting_user" ->
+                        let answer =
+                            answer
+                            |> Option.defaultWith (fun () -> Dispatch.reject "An explicit user answer is required.")
+
+                        let input =
+                            query
+                                transaction
+                                "SELECT payload FROM entries WHERE id = @id AND session_id = @session AND retired = 0 AND payload IS NOT NULL;"
+                                [ "@id", box answer; "@session", box (SessionId.toText session) ]
+                                (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
+                            |> List.tryHead
+                            |> Option.defaultWith (fun () -> Dispatch.reject "Approval answer is unavailable.")
+
+                        let approved =
+                            match input.source, input.kind, AgentContent.parts input.content with
+                            | InputSource.User, InputKind.Message, [ ContentPart.Text text ] ->
+                                try
+                                    use doc = JsonDocument.Parse(ExactText.value text)
+
+                                    doc.RootElement.GetProperty("question_id").GetString() = CallId.toText action
+                                    && doc.RootElement.GetProperty("answer").GetString() = AuthorizationAction.answer
+                                        command
+                                with
+                                | :? JsonException
+                                | :? InvalidOperationException
+                                | :? Collections.Generic.KeyNotFoundException -> false
+                            | _ -> false
+
+                        if not approved then
+                            Dispatch.reject "The user did not approve this action."
+
+                    | _ -> Dispatch.reject "Tool action was not approved."
+
+                if executionBlocked transaction session then
+                    None
+                else
+                    if approval.reviewer = "user" && (inherited = null || inherited = box DBNull.Value) then
+                        setToolApprovalIn
+                            transaction
+                            action
+                            { approval with
+                                status = "approved"
+                                rationale = "The user approved this action and its stated scope."
+                                position = nextPosition transaction }
+
+                    execute
+                        transaction
+                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.execution_call', @id) AS BLOB) WHERE id = @id;"
+                        [ "@id", box (CallId.toText action) ]
+                    |> ignore
+
+                    Some command)
+
+        member this.ClaimToolExecution(session, action, hostInstance) =
+            this.TryClaimToolExecution(session, action, hostInstance)
+            |> Result.bind (function
+                | Some command -> Ok command
+                | None -> Error "Session does not permit execution until resumed.")
+
+        member this.WaitForToolExecution(session, action, hostInstance, cancellation) =
+            awaitReady this cancellation (fun () -> this.TryClaimToolExecution(session, action, hostInstance))

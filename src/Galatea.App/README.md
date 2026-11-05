@@ -49,7 +49,9 @@ Runtime receives confirmed completion or a reason containing unresolved handles.
 | [ViewImageTool.fs](ViewImageTool.fs) | Validate sandbox images and return retained bytes with image detail. |
 | [ExecutionEnvironment.fs](ExecutionEnvironment.fs) | Read files in the selected environment, check its policy, and run bounded commands with owned processes. |
 | [HostFileAccess.fs](HostFileAccess.fs), `HostFile*.fs` | Bound host reads for clients and workspace instructions. |
-| [Shell.fs](Shell.fs), other `Shell*.fs` files | Run the shell adapter and durable worker. |
+| [ToolAuthorizationCoordinator.fs](ToolAuthorizationCoordinator.fs) | Apply backend tool policy and coordinate shared authorization before adapter execution. |
+| [ReviewFiles.fs](ReviewFiles.fs), [ToolApprovalReviewer.fs](ToolApprovalReviewer.fs) | Run bounded independent review with descriptor-bound read-only workspace inspections. |
+| [Shell.fs](Shell.fs), other `Shell*.fs` files | Run sandbox commands and explicitly approved host commands through the durable worker. |
 | [DockerSandbox.fs](DockerSandbox.fs) | Activate a Docker Sandbox binding and verify its identity and policy. |
 | [LinuxChildProcesses.fs](LinuxChildProcesses.fs) | Check Linux helper ownership, signal stable process handles, and reap adopted child exits. |
 | [HelperProcess.fs](HelperProcess.fs) | Start the application helper from the current executable or assembly. |

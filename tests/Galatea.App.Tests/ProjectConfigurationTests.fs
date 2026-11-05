@@ -112,6 +112,7 @@ let tests =
                         """{"model":"first","model":"second"}"""
                         """{"base_url":"https://example.test"}"""
                         """{"tools":{}}"""
+                        """{"tools":{"host_execution":true}}"""
                         "{" ] do
                       writeProject root raw |> ignore
                       Expect.isError (Config.projectModel (Path.Combine(root, "home")) root fallback) raw

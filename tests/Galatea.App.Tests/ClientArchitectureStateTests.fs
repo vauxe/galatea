@@ -585,6 +585,7 @@ let tests =
 
                           arguments = Some "{}"
                           result = None
+                          approval = None
                           problem = None }
 
                     let running =

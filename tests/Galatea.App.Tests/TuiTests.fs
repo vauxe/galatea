@@ -99,6 +99,7 @@ let private call state _observation sequence =
 
       arguments = None
       result = None
+      approval = None
       problem = None }
 
 let private act action state =
@@ -1335,6 +1336,112 @@ let tests =
                         settled.conversations["main"].items["stream:turn"].state
                         ItemState.Streaming
                         "successful completion is not an interruption"
+                testCase "one host command card separates approval from execution through updates and resizing"
+                <| fun _ ->
+                    let update notification state =
+                        ClientTransition.update 120 40 (ClientEvent.Received notification) state |> fst
+
+                    let review status =
+                        Some
+                            { reviewer = "model"
+                              status = status
+                              rationale = "Within scope." }
+
+                    let request =
+                        { call CallRunState.Running "" 1L with
+                            call = "host-command"
+                            target = CallTargetView.Tool "shell"
+                            approval = review "reviewing"
+                            arguments =
+                                Some
+                                    """{"operation":"run","target":"host","command":"printf 'approved task'","cwd":"/tmp/中文","reason":"Complete the requested task."}""" }
+
+                    let initial =
+                        ClientState.create "/tmp" "main" |> update (Notification.Session session)
+
+                    let reviewing = initial |> update (Notification.Call request)
+
+                    let entry width height snapshot =
+                        let projected =
+                            ClientPresentation.reconcileInteraction ClientPreferences.defaults width height snapshot
+
+                        let entries =
+                            projected.interaction.readers[ReaderKey.Conversation "main"].Entries
+                            |> List.filter (fun value -> value.id = "call:host-command")
+
+                        entries |> List.exactlyOne
+
+                    let pending = entry 120 40 reviewing
+                    Expect.stringContains pending.summary.text "Reviewing" "explicit review state"
+                    Expect.stringContains pending.text "printf 'approved task'" "command shown before decision"
+                    Expect.stringContains pending.text "native resource sandbox" "scope shown before decision"
+                    Expect.stringContains pending.text "Network: disabled" "offline default visible"
+
+                    let approved =
+                        { request with
+                            sequence = 2L
+                            approval = review "approved" }
+
+                    let running = reviewing |> update (Notification.Call approved)
+
+                    let finished =
+                        running
+                        |> update (
+                            Notification.Call
+                                { approved with
+                                    state = CallRunState.Settled
+                                    sequence = 3L
+                                    result =
+                                        Some
+                                            """{"status":"ok","execution_target":"host","command_state":"exited","exit_code":0}""" }
+                        )
+
+                    for width, height in [ 120, 40; 80, 24; 60, 40; 160, 16; 40, 12 ] do
+                        let executed = entry width height finished
+                        Expect.stringContains executed.summary.text "Approved" "review retained"
+                        Expect.stringContains executed.summary.text "Run on host" "target explicit"
+                        Expect.stringContains executed.summary.text "exit 0" "execution outcome separate"
+                        Expect.stringContains executed.text "Within scope." "rationale shown"
+                        Expect.stringContains executed.text "printf 'approved task'" "same command retained"
+                        Expect.stringContains executed.text "Execution target: backend host." "scope shown"
+                        Expect.stringContains executed.text "native resource sandbox" "restricted scope retained"
+
+                    let retained = entry 80 24 { finished with calls = Map.empty }
+                    Expect.stringContains retained.summary.text "Approved" "no dependency on live call map"
+                    Expect.stringContains retained.text "printf 'approved task'" "no cross-record lookup"
+                    let stale = finished |> update (Notification.Call request) |> entry 80 24
+
+                    Expect.stringContains stale.summary.text "Approved" "older review event cannot overwrite execution"
+
+                    for status, label in
+                        [ "denied", "Approval denied"
+                          "failed", "Review failed"
+                          "cancelled", "Review cancelled"
+                          "awaiting_user", "Awaiting approval" ] do
+                        let projected =
+                            initial
+                            |> update (
+                                Notification.Call
+                                    { request with
+                                        approval = review status }
+                            )
+                            |> entry 40 12
+
+                        Expect.stringContains projected.summary.text label "review outcomes stay distinct"
+
+                    let launchFailed =
+                        running
+                        |> update (
+                            Notification.Call
+                                { approved with
+                                    state = CallRunState.Settled
+                                    sequence = 3L
+                                    problem = Some "Launch failed" }
+                        )
+                        |> entry 80 24
+
+                    Expect.stringContains launchFailed.summary.text "Approved" "approval is not launch success"
+                    Expect.stringContains launchFailed.text "Launch failed" "execution failure retained"
                 testCase "tool expansion shows latest outcome and diagnostic records remain loadable"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"

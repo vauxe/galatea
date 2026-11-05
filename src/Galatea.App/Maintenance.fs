@@ -18,7 +18,7 @@ module internal Maintenance =
                 Store.openDirectory (Path.Combine(directory, "store"))
                 |> Result.defaultWith invalidOp
 
-            let shells = Path.Combine(store.Directory, "shell-sessions")
+            let evidence = Shell.evidenceRoots store.Directory
 
             // A stopped local writer permits evidence capture even when its external effect is unknown.
             let held = ResizeArray<FileStream>()
@@ -29,38 +29,39 @@ module internal Maintenance =
                         for handle in held do
                             handle.Dispose() }
 
-            if Directory.Exists shells then
-                if File.GetAttributes(shells).HasFlag FileAttributes.ReparsePoint then
-                    invalidOp "Shell evidence directory cannot be a link."
-
-                for path in Directory.EnumerateDirectories shells do
-                    if File.GetAttributes(path).HasFlag FileAttributes.ReparsePoint then
+            for _, shells in evidence do
+                if Directory.Exists shells then
+                    if File.GetAttributes(shells).HasFlag FileAttributes.ReparsePoint then
                         invalidOp "Shell evidence directory cannot be a link."
 
-                    try
-                        held.Add(
-                            new FileStream(
-                                Path.Combine(path, "worker.lock"),
-                                FileMode.OpenOrCreate,
-                                FileAccess.ReadWrite,
-                                FileShare.None
+                    for path in Directory.EnumerateDirectories shells do
+                        if File.GetAttributes(path).HasFlag FileAttributes.ReparsePoint then
+                            invalidOp "Shell evidence directory cannot be a link."
+
+                        try
+                            held.Add(
+                                new FileStream(
+                                    Path.Combine(path, "worker.lock"),
+                                    FileMode.OpenOrCreate,
+                                    FileAccess.ReadWrite,
+                                    FileShare.None
+                                )
                             )
-                        )
-                    with :? IOException ->
-                        invalidOp ("A local shell worker still owns evidence: " + Path.GetFileName path)
-                    // Refuse older workers without the lifetime lock while their stable process identity is live.
-                    let statePath = Path.Combine(path, ShellWorkerStore.stateFileName)
+                        with :? IOException ->
+                            invalidOp ("A local shell worker still owns evidence: " + Path.GetFileName path)
+                        // Refuse older workers without the lifetime lock while their stable process identity is live.
+                        let statePath = Path.Combine(path, ShellWorkerStore.stateFileName)
 
-                    if File.Exists statePath then
-                        let state = ShellWorkerStore.readState path
+                        if File.Exists statePath then
+                            let state = ShellWorkerStore.readState path
 
-                        if ShellWorkerProcess.workerAlive state then
-                            invalidOp ("A local shell worker is still running: " + Path.GetFileName path)
+                            if ShellWorkerProcess.workerAlive state then
+                                invalidOp ("A local shell worker is still running: " + Path.GetFileName path)
 
             let notes =
                 config.notesRoot |> Option.defaultValue (Path.Combine(directory, "notes"))
 
-            Backup.createWithEvidence store notes (Path.GetFullPath destination) [ "shell-sessions", shells ]
+            Backup.createWithEvidence store notes (Path.GetFullPath destination) evidence
         with failure ->
             Error failure.Message
 

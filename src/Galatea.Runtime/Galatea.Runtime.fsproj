@@ -17,6 +17,9 @@
     <Compile Include="ContentPreview.fs" />
     <Compile Include="Context.fs" />
     <Compile Include="ChildBinding.fs" />
+    <Compile Include="Approval.fs" />
+    <Compile Include="HostExecutionRequest.fs" />
+    <Compile Include="ToolAuthorization.fs" />
     <Compile Include="UserQuestions.fs" />
     <Compile Include="StoreRecords.fs" />
     <Compile Include="SessionContext.fs" />
@@ -27,6 +30,7 @@
     <Compile Include="SessionStore.fs" />
     <Compile Include="GoalStore.fs" />
     <Compile Include="CallStore.fs" />
+    <Compile Include="ToolApprovalStore.fs" />
     <Compile Include="RecoveryStore.fs" />
     <Compile Include="HistoryStore.fs" />
     <Compile Include="CompactionStore.fs" />

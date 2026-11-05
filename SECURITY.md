@@ -77,11 +77,19 @@ Use the [backup procedure](docs/layout-and-config.md#store-and-backup) to preser
 ## Deployment checklist
 
 - Apply least privilege to the host account.
+- Enable `tools.host_execution` only when the configured reviewer may authorize host actions.
+  Every approved host command uses backend account permissions and inherited environment, outside Docker.
+  Keep backend programs and application data outside writable sandbox mounts.
+  Model review is the default; use `tools.approval: "user"` for manual review.
+  Model review can make mistakes and does not create an operating-system isolation boundary.
+  Local browsing exclusions do not restrict shell commands. Secrets in mounted directories remain visible according to mount permissions.
+- MCP tool calls default to individual review. Review does not isolate MCP transports or remote services.
+  Use task authorization only when the complete configured tool boundary is appropriate for the root task and its children.
 - Protect the application data directory, backups, and authentication files.
 - Pass only the credentials that the selected provider needs.
 - Select local roots, exclusions, packages, MCP servers, and child tool lists
   for the intended task authority.
-- Set Docker Sandbox filesystem and network policy for all model workspace operations.
+- Set Docker Sandbox filesystem and network policy for ordinary model workspace operations.
   Host file exclusions apply to client reads and instructions; they do not restrict sandbox commands.
 - The shell can write the whole workspace, including `.git`. Git hooks and
   configuration written there run on the host. Review them, or mount `.git`

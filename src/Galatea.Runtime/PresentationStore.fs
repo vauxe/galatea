@@ -11,7 +11,7 @@ module private Presentation =
 
         let calls =
             rows
-                "SELECT id, kind, state FROM calls WHERE session_id = @session AND kind <> 'model' AND state <> 'settled' ORDER BY position LIMIT 33;"
+                "SELECT id, kind, state FROM calls WHERE session_id = @session AND kind <> 'model' AND state <> 'settled' AND COALESCE(json_extract(metadata, '$.purpose'), '') <> 'host_review' ORDER BY position LIMIT 33;"
                 (fun reader ->
                     {| call = reader.GetString 0
                        kind = reader.GetString 1
@@ -40,7 +40,7 @@ module private Presentation =
         let hadQuestions =
             scalar
                 transaction
-                "SELECT EXISTS(SELECT 1 FROM calls WHERE session_id = @session AND json_extract(metadata, '$.name') = @questionTool);"
+                "SELECT EXISTS(SELECT 1 FROM calls WHERE session_id = @session AND (json_extract(metadata, '$.name') = @questionTool OR json_extract(metadata, '$.approval.reviewer') = 'user'));"
                 [ "@session", box (SessionId.toText session)
                   "@questionTool", box UserQuestions.toolName ]
             |> unbox<int64>

@@ -267,7 +267,15 @@ module internal AgentHost =
                                     )
                                 )
                             | RuntimeEvent.CallChanged(call, observation, state) ->
-                                publish (Notification.Call(ClientProjection.call limits call observation state))
+                                publish (
+                                    Notification.Call(
+                                        ClientProjection.call limits call observation state
+                                        |> ClientProjection.withApproval (
+                                            store.ToolApproval call.id |> Result.defaultWith invalidOp
+                                        )
+                                    )
+                                )
+
                                 publishSession call.session
                             | RuntimeEvent.Reply(call, observation, bodies) ->
                                 ClientProjection.replies call.session observation bodies |> List.iter publish
@@ -354,10 +362,37 @@ module internal AgentHost =
                                 invalidOp ("Required MCP " + options.prefix + ": " + reason)
                             | Error reason -> unavailableMounts.Add(options, reason)
 
+                        let reviewer =
+                            if config.approvalMode = ApprovalMode.Model then
+                                Some(
+                                    ToolApprovalReviewer.createWithLimits
+                                        config.reviewLimits
+                                        limits
+                                        config.model.contextWindow
+                                        model
+                                        store
+                                )
+                            else
+                                None
+
+                        let approvalChanged id =
+                            let call, observation, state, approval =
+                                store.ToolExecutionStatus id |> Result.defaultWith invalidOp
+
+                            publish (
+                                Notification.Call(
+                                    ClientProjection.call limits call (Some observation) state
+                                    |> ClientProjection.withApproval approval
+                                )
+                            )
+
+                            publishSession call.session
+
+                        let authorization = ToolAuthorizationCoordinator(store, reviewer, approvalChanged)
+
                         let workspaceTools =
-                            sandbox
-                            |> Option.map (fun binding ->
-                                let environment = ExecutionEnvironment.createDocker binding
+                            if sandbox.IsSome || config.hostExecution then
+                                let environment = sandbox |> Option.map ExecutionEnvironment.createDocker
 
                                 let bounds =
                                     ShellWorkerLimits.tryCreate
@@ -371,13 +406,23 @@ module internal AgentHost =
                                     |> Result.defaultWith invalidOp
 
                                 let mount =
-                                    Shell.create bounds limits environment store
+                                    Shell.createWithHost bounds limits environment config.hostExecution reviewer store
                                     |> Result.mapError _.Message
                                     |> Result.defaultWith invalidOp
 
+                                mount.approvalChanged.Add approvalChanged
+
                                 resources.Add("shell", mount.close)
 
-                                [ mount.adapter; ViewImageTool.create limits store environment config.model ])
+                                Some(
+                                    mount.adapter
+                                    :: (environment
+                                        |> Option.map (fun value ->
+                                            ViewImageTool.create limits store value config.model)
+                                        |> Option.toList)
+                                )
+                            else
+                                None
                             |> Option.defaultValue []
 
                         let tools =
@@ -390,6 +435,79 @@ module internal AgentHost =
                             tools
                             @ [ DelegateTool.create limits store config.presets
                                 QuestionTool.create limits store ]
+
+                        let externalAuthorities =
+                            activatedMounts
+                            |> Seq.collect (fun (options, mounted) ->
+                                mounted.registrations
+                                |> Seq.map (fun adapter ->
+                                    let boundary =
+                                        match options.transport with
+                                        | McpMountTransport.Http(_, url) ->
+                                            let endpoint =
+                                                UriBuilder(
+                                                    url,
+                                                    UserName = "",
+                                                    Password = "",
+                                                    Query = "",
+                                                    Fragment = ""
+                                                )
+
+                                            "HTTP MCP mount "
+                                            + options.prefix
+                                            + " at "
+                                            + endpoint.Uri.GetLeftPart(UriPartial.Path)
+                                        | McpMountTransport.Stdio(_, command, _) ->
+                                            "Local MCP mount "
+                                            + options.prefix
+                                            + " running "
+                                            + command
+                                            + " with the backend account permissions."
+
+                                    adapter.declaration.name, (boundary, sprintf "%A" options)))
+                            |> Map.ofSeq
+
+                        for KeyValue(name, _) in config.toolAccess do
+                            if not (tools |> List.exists (fun tool -> tool.declaration.name = name)) then
+                                invalidOp ("Authorization policy names an unavailable tool: " + name)
+
+                        let tools =
+                            tools
+                            |> List.map (fun adapter ->
+                                let name = adapter.declaration.name
+                                let external = Map.tryFind name externalAuthorities
+
+                                let access =
+                                    config.toolAccess
+                                    |> Map.tryFind name
+                                    |> Option.defaultValue (
+                                        if external.IsSome then
+                                            ToolAccess.ReviewCall
+                                        else
+                                            ToolAccess.Allow
+                                    )
+
+                                let boundary, binding =
+                                    external
+                                    |> Option.defaultValue (
+                                        "Configured built-in tool "
+                                        + name
+                                        + "; its adapter and selected execution environment enforce resource access.",
+                                        "builtin"
+                                    )
+
+                                let authority =
+                                    { declaration = adapter.declaration
+                                      boundary =
+                                        boundary
+                                        + " Task authorization covers all valid arguments to this tool, not a narrower path or object inferred from arguments."
+                                      identity =
+                                        ContentDigest.compute (
+                                            Utf8.encode (binding + "\n" + sprintf "%A" adapter.declaration)
+                                        )
+                                        |> ContentDigest.toText }
+
+                                ToolAuthorizationPolicy.protect limits store authorization access authority adapter)
 
                         let capabilities =
                             ClientCapabilities.catalog
@@ -418,8 +536,7 @@ module internal AgentHost =
 
                                   limits = config.limits },
                                 ?historyBytes = config.historyBytes,
-                                closeChild =
-                                    ShellWorker.closeChild store (Path.Combine(store.Directory, "shell-sessions"))
+                                closeChild = Shell.closeChild store
                             )
 
                         let publicationGate = transport.PublicationGate

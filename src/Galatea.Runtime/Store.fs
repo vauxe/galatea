@@ -51,6 +51,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
     let gate = obj ()
     let changed = Event<unit>()
     let mutable stopping = false
+    let mutable providerCalls = Set.empty<CallId>
 
     let contentGate = obj ()
     let mutable contentCaptures = 0
@@ -81,6 +82,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
             { connection = connection
               transaction = snapshot
               limits = executionLimits
+              providerCalls = providerCalls
               stopping = false }
 
     /// Close admission for this host. Observation and cleanup writes remain available.
@@ -209,6 +211,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
                         { connection = connection
                           transaction = transaction
                           limits = executionLimits
+                          providerCalls = providerCalls
                           stopping = stopping }
 
                 transaction.Commit()
@@ -230,6 +233,38 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
 
     member internal this.TransactWithContent(body) =
         this.WithContentLock(fun () -> this.Transact body)
+
+    member internal this.ProviderCapacityAvailable() =
+        this.Transact StoreRecords.providerCapacityIn
+
+    /// Hold until the actual provider task ends, including after logical cancellation or timeout.
+    member this.OwnProviderCall(id) =
+        lock gate (fun () ->
+            this.Transact(fun transaction ->
+                StoreRecords.requireAdmission transaction
+                let call, state = StoreRecords.callIn transaction id
+
+                if
+                    call.target <> CallTarget.Model
+                    || state <> CallState.Running
+                    || StoreRecords.callCancelled transaction call
+                then
+                    Dispatch.reject "Provider invocation requires an active model Call."
+
+                if Set.contains id providerCalls then
+                    Dispatch.reject "This model Call already owns a provider invocation.")
+            |> Result.defaultWith invalidOp
+
+            providerCalls <- Set.add id providerCalls
+            let mutable released = false
+
+            { new IDisposable with
+                member _.Dispose() =
+                    lock gate (fun () ->
+                        if not released then
+                            released <- true
+                            providerCalls <- Set.remove id providerCalls
+                            changed.Trigger()) })
 
     member _.Configure(value) =
         if
@@ -278,6 +313,7 @@ module Store =
                 { connection = connection
                   transaction = snapshot
                   limits = ExecutionLimits.defaults
+                  providerCalls = Set.empty
                   stopping = false }
 
             let owner, position, cancelled =

@@ -1607,6 +1607,7 @@ let private runKeyboardWorkflow () =
 
               arguments = Some "inspection argument marker"
               result = None
+              approval = None
               problem = None }
 
         send (Notification.Call call)
@@ -1706,7 +1707,10 @@ let private runKeyboardWorkflow () =
             + "; fi\r"
         )
 
-        until (fun () -> File.Exists commandFile) "noninteractive local command"
+        until
+            (fun () -> File.Exists commandFile && File.ReadAllText commandFile = "LOCAL_COMMAND")
+            "noninteractive local command completion"
+
         Expect.equal (File.ReadAllText commandFile) "LOCAL_COMMAND" "local command ran in the displayed directory"
         until (fun () -> screen.Contains "Shell · local") "Shell composer stays visible"
 

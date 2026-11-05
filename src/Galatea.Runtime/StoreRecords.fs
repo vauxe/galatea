@@ -64,6 +64,7 @@ type internal StoreTransaction =
     { connection: SqliteConnection
       transaction: SqliteTransaction
       limits: ExecutionLimits
+      providerCalls: Set<CallId>
       stopping: bool }
 
 module internal StoreRecords =
@@ -468,12 +469,127 @@ module internal StoreRecords =
               "@payload", Database.blob call ]
         |> ignore
 
+    let toolApprovalIn transaction call =
+        query
+            transaction
+            "SELECT json_extract(metadata, '$.approval') FROM calls WHERE id = @id;"
+            [ "@id", box (CallId.toText call) ]
+            (fun reader ->
+                if reader.IsDBNull 0 then
+                    None
+                else
+                    Some(Serialization.decode<ToolApproval> (Utf8.encode (reader.GetString 0))))
+        |> List.tryHead
+        |> Option.flatten
+
+    let setToolApprovalIn transaction call (approval: ToolApproval) =
+        execute
+            transaction
+            "UPDATE calls SET metadata = CAST(json_set(metadata, '$.approval', json(@approval)) AS BLOB) WHERE id = @id;"
+            [ "@id", box (CallId.toText call)
+              "@approval", box (Serialization.encode approval |> Utf8.decode) ]
+        |> ignore
+
+    /// Reconstruct authority from retained arguments; legacy metadata is readable but never written again.
+    let private hostReferencesIn transaction id =
+        let workspace, launch =
+            query
+                transaction
+                "SELECT metadata FROM calls WHERE id = @id;"
+                [ "@id", box (CallId.toText id) ]
+                (fun reader ->
+                    use document = System.Text.Json.JsonDocument.Parse(reader.GetFieldValue<byte[]> 0)
+                    let root = document.RootElement
+
+                    let legacy =
+                        match root.TryGetProperty "host_action" with
+                        | true, value -> Some value
+                        | _ -> None
+
+                    let workspace =
+                        match root.TryGetProperty "host_workspace" with
+                        | true, value -> Some(value.GetString() |> nonNull)
+                        | _ ->
+                            legacy
+                            |> Option.map (fun value -> value.GetProperty("workspace").GetString() |> nonNull)
+
+                    let launch =
+                        match root.TryGetProperty "host_launch" with
+                        | true, value ->
+                            Some(
+                                CallId.tryParse (value.GetString() |> nonNull)
+                                |> Result.mapError _.Message
+                                |> Dispatch.require
+                            )
+                        | _ ->
+                            legacy
+                            |> Option.bind (fun value ->
+                                let launch = value.GetProperty("launch")
+
+                                if launch.ValueKind = System.Text.Json.JsonValueKind.Null then
+                                    None
+                                else
+                                    Serialization.decode<CallId option> (Utf8.encode (launch.GetRawText())))
+
+                    workspace, launch)
+            |> List.tryHead
+            |> Option.defaultWith (fun () -> Dispatch.reject "Call not found.")
+
+        workspace, launch
+
+    /// Reconstruct authority from retained arguments, with exactly one launch reference.
+    let hostActionIn transaction id =
+        let launchIn id =
+            let call, _ = callIn transaction id
+            let workspace, launch = hostReferencesIn transaction id
+
+            match call.target, workspace, launch with
+            | CallTarget.Tool(tool, _), Some workspace, None when tool.name = "shell" ->
+                call, HostExecutionRequest.decode tool.arguments |> Dispatch.require, workspace
+            | _ -> Dispatch.reject "Expected a retained host launch."
+
+        let _, launch = hostReferencesIn transaction id
+
+        match launch with
+        | None ->
+            let _, request, workspace = launchIn id
+            HostExecutionAction.Run(request, workspace)
+        | Some launch ->
+            let call, _ = callIn transaction id
+            let origin, request, workspace = launchIn launch
+
+            match call.target with
+            | CallTarget.Tool(tool, _) when tool.name = "shell" && origin.session = call.session ->
+                let input, reason =
+                    HostExecutionRequest.decodeInput tool.arguments |> Dispatch.require
+
+                HostExecutionAction.Input(launch, { request with reason = reason }, workspace, input)
+            | _ -> Dispatch.reject "Expected input for a retained host launch in this Session."
+
+    let authorizationActionIn transaction id =
+        let scope =
+            scalar
+                transaction
+                "SELECT json_extract(metadata, '$.tool_authority') FROM calls WHERE id = @id;"
+                [ "@id", box (CallId.toText id) ]
+
+        match scope with
+        | :? string as encoded ->
+            let authorization = Serialization.decode<ToolAuthorization> (Utf8.encode encoded)
+            let call, _ = callIn transaction id
+
+            match call.target with
+            | CallTarget.Tool(request, _) when request.name = authorization.authority.declaration.name ->
+                AuthorizationAction.Tool(authorization, request)
+            | _ -> Dispatch.reject "Authorization does not match the retained tool."
+        | _ -> AuthorizationAction.Host(hostActionIn transaction id)
+
     let pendingQuestionDataIn transaction session maximum =
         let controls = dispatchControlsIn transaction session
 
         query
             transaction
-            "SELECT c.payload FROM calls c JOIN observations a ON a.id = c.id WHERE c.session_id = @session AND c.position > @stopped AND c.state = 'settled' AND json_extract(c.metadata, '$.name') = @questionTool AND json_extract(c.metadata, '$.answer_entry') IS NULL AND json_extract(a.metadata, '$.outcome') = 'returned' AND c.payload IS NOT NULL ORDER BY c.position LIMIT @limit;"
+            "SELECT c.payload FROM calls c JOIN observations a ON a.id = c.id WHERE c.session_id = @session AND c.position > @stopped AND ((c.state = 'settled' AND json_extract(c.metadata, '$.name') = @questionTool AND json_extract(a.metadata, '$.outcome') = 'returned') OR (c.state = 'running' AND json_extract(c.metadata, '$.approval.status') = 'awaiting_user')) AND json_extract(c.metadata, '$.answer_entry') IS NULL AND c.payload IS NOT NULL ORDER BY c.position LIMIT @limit;"
             [ "@questionTool", box UserQuestions.toolName
               "@limit", box maximum
               "@session", box (SessionId.toText session)
@@ -484,12 +600,13 @@ module internal StoreRecords =
                   else
                       controls.cancelPosition
               ) ]
-            (fun reader ->
-                let call = Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)
-
-                match call.target with
-                | CallTarget.Tool(tool, _) -> UserQuestions.decode call.id tool.arguments |> Database.require
-                | _ -> invalidOp "Invalid retained question.")
+            (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0))
+        |> List.map (fun call ->
+            match call.target with
+            | CallTarget.Tool _ when toolApprovalIn transaction call.id |> Option.isSome ->
+                AuthorizationAction.question call.id (authorizationActionIn transaction call.id)
+            | CallTarget.Tool(tool, _) -> UserQuestions.decodeTool call.id tool |> Database.require
+            | _ -> invalidOp "Invalid retained question.")
 
     let pendingQuestionsIn transaction session =
         pendingQuestionDataIn transaction session UserQuestions.maximumPending
@@ -708,6 +825,17 @@ module internal StoreRecords =
             [ "@session", box (SessionId.toText session) ]
         |> unbox<int64> > 0L
 
+    /// Logical reservations and unfinished adapter tasks share one provider limit.
+    let providerCapacityIn transaction =
+        let reserved =
+            query transaction "SELECT id FROM calls WHERE kind = 'model' AND state = 'running';" [] (fun reader ->
+                CallId.tryParse (reader.GetString 0)
+                |> Result.mapError _.Message
+                |> Database.require)
+            |> Set.ofList
+
+        Set.union reserved transaction.providerCalls |> Set.count < transaction.limits.maxProviderTurns
+
     let beginModelIn transaction (call: Call) (request: TurnRequest) now =
         if call.target <> CallTarget.Model then
             Dispatch.reject "Expected a model step."
@@ -722,11 +850,7 @@ module internal StoreRecords =
 
         checkOperationCapacity transaction call.resources
 
-        let providerRunning =
-            scalar transaction "SELECT COUNT(*) FROM calls WHERE kind = 'model' AND state = 'running';" []
-            |> unbox<int64>
-
-        if providerRunning >= int64 transaction.limits.maxProviderTurns then
+        if not (providerCapacityIn transaction) then
             Dispatch.reject "Provider capacity is full."
 
         let estimate = Context.estimate request + transaction.limits.maxOutputTokens
@@ -893,6 +1017,21 @@ module internal StoreRecords =
             "UPDATE calls SET state = @state WHERE id = @id;"
             [ "@state", box (CallState.name state); "@id", box (CallId.toText call.id) ]
         |> ignore
+
+        match toolApprovalIn transaction call.id with
+        | Some approval when approval.status = "reviewing" || approval.status = "awaiting_user" ->
+            setToolApprovalIn
+                transaction
+                call.id
+                { approval with
+                    status =
+                        if callCancelled transaction call then
+                            "cancelled"
+                        else
+                            "failed"
+                    rationale = "The invocation ended before approval completed."
+                    position = completed.position }
+        | _ -> ()
 
         recordObservationEvidence transaction completed
         call, completed

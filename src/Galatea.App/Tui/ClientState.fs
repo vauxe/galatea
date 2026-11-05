@@ -3634,7 +3634,11 @@ module ClientState =
                             tool = Some call.target.name
                             record = Some(RecordId.create call.call)
 
-                            arguments = call.arguments }
+                            arguments = call.arguments
+                            metadata =
+                                call.approval
+                                |> Option.map (fun approval ->
+                                    JsonSerializer.SerializeToElement {| approval = approval |}) }
 
                     let next = if call.target.isModel then next else add target entry next
 

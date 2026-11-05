@@ -645,6 +645,45 @@ let tests =
                             .text
                         "Edit · src/Auth.fs · 1 changed"
                         "edit header reports confirmed changes"
+                testCase "host command headers use structured approval states at narrow widths"
+                <| fun _ ->
+                    let arguments =
+                        Some
+                            """{"operation":"run","target":"host","command":"pwd","cwd":"/tmp","reason":"Inspect host."}"""
+
+                    for status, badge in
+                        [ "reviewing", "Reviewing"
+                          "awaiting_user", "Awaiting approval"
+                          "approved", "Approved"
+                          "denied", "Approval denied"
+                          "failed", "Review failed"
+                          "cancelled", "Review cancelled" ] do
+                        let summary =
+                            TranscriptPresentation.toolLabel
+                                "shell"
+                                arguments
+                                None
+                                None
+                                Galatea.Protocol.ItemState.Running
+                            |> TranscriptPresentation.withApproval (
+                                Some
+                                    { reviewer = "model"
+                                      status = status
+                                      rationale = "reason" }
+                            )
+
+                        Expect.equal (List.head summary.parts) (StatusPart, badge) "review leads"
+
+                        for width in [ 40; 80; 120 ] do
+                            let item =
+                                { entry "host" "Review details" with
+                                    kind = Tool
+                                    summary = summary
+                                    state = Galatea.Protocol.ItemState.Running
+                                    expanded = false }
+
+                            let view = state width 4 [ item ]
+                            Expect.stringContains view.Rows[0].text badge "status survives resizing"
                 testCase "tool headers keep failure and uncertainty visible with inline output"
                 <| fun _ ->
                     let failed =

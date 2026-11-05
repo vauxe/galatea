@@ -200,14 +200,49 @@ module TranscriptPresentation =
             with :? JsonException ->
                 None)
 
+    let approvalLabel (approval: ApprovalSnapshot) =
+        match approval.status with
+        | "reviewing" -> "Reviewing"
+        | "awaiting_user" -> "Awaiting approval"
+        | "approved" -> "Approved"
+        | "denied" -> "Approval denied"
+        | "failed" -> "Review failed"
+        | "cancelled" -> "Review cancelled"
+        | _ -> approval.status
+
+    let withApproval (approval: ApprovalSnapshot option) (summary: TranscriptSummary) =
+        match approval with
+        | None -> summary
+        | Some approval ->
+            let parts =
+                if approval.status = "reviewing" || approval.status = "awaiting_user" then
+                    summary.parts |> List.filter (fun (role, _) -> role <> StatusPart)
+                else
+                    summary.parts
+
+            { parts = (StatusPart, approvalLabel approval) :: parts }
+
     /// Use only the call's recorded arguments and result preview for its header.
     /// The full result remains in the entry's source text for expansion and copy.
     let toolLabel target arguments result problem state =
+        let operation =
+            if target = "shell" then
+                objectPreview arguments (stringField "operation")
+            else
+                None
+
         let action =
             match target with
             | "open" -> "Read"
             | "search" -> "Search"
             | "apply_patch" -> "Edit"
+            | "shell" when
+                operation = Some "run"
+                && objectPreview arguments (stringField "target") = Some "host"
+                ->
+                "Run on host"
+            | "shell" when operation = Some "interact" -> "Interact"
+            | "shell" when operation = Some "terminate" -> "Terminate"
             | "shell" -> "Run"
             | "check" -> "Check"
             | "delegate" -> "Delegate"
@@ -285,8 +320,10 @@ module TranscriptPresentation =
                     |> Option.map (excerpt 100)))
             |> Option.filter (String.IsNullOrWhiteSpace >> not)
 
+        let badge = summaryBadge state
+
         { parts =
-            [ match summaryBadge state with
+            [ match badge with
               | Some badge -> yield StatusPart, badge
               | None -> ()
               yield ActionPart, action

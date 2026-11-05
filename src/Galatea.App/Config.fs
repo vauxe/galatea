@@ -28,6 +28,10 @@ type HostConfiguration =
       localExcluded: string list
       mcp: McpMountOptions list
       sandbox: DockerSandboxConfig option
+      toolAccess: Map<string, ToolAccess>
+      hostExecution: bool
+      approvalMode: ApprovalMode
+      reviewLimits: ApprovalLimits
       plugins: string list }
 
 module Config =
@@ -276,7 +280,65 @@ module Config =
                 invalidOp
                     "tools.result_window_ms is no longer supported. Tools return an initial result before the next model request; long operations need an adapter handle."
 
-            fields [ "inline_result_bytes"; "local" ] tools
+            fields
+                [ "inline_result_bytes"
+                  "local"
+                  "host_execution"
+                  "host_approval"
+                  "host_review"
+                  "approval"
+                  "review"
+                  "authorization" ]
+                tools
+
+            let approvalSetting current legacy =
+                match optional tools current, optional tools legacy with
+                | Some _, Some _ -> invalidOp ("Specify tools." + current + " or its legacy alias, not both.")
+                | Some value, _
+                | _, Some value -> Some value
+                | _ -> None
+
+            let access =
+                optional tools "authorization"
+                |> Option.map (fun value ->
+                    value.EnumerateObject()
+                    |> Seq.map (fun entry ->
+                        let mode =
+                            match entry.Value.GetString() with
+                            | "allow" -> ToolAccess.Allow
+                            | "deny" -> ToolAccess.Deny
+                            | "call" -> ToolAccess.ReviewCall
+                            | "task" -> ToolAccess.ReviewTask
+                            | _ -> invalidOp "Tool authorization must be allow, deny, call, or task."
+
+                        if String.IsNullOrWhiteSpace entry.Name then
+                            invalidOp "Tool authorization needs a tool name."
+
+                        if
+                            List.contains entry.Name [ "shell"; UserQuestions.toolName ]
+                            && mode <> ToolAccess.Allow
+                            && mode <> ToolAccess.Deny
+                        then
+                            invalidOp
+                                "Shell and user questions use their own control contracts; configure allow or deny."
+
+                        entry.Name, mode)
+                    |> Map.ofSeq)
+                |> Option.defaultValue Map.empty
+
+            let review =
+                approvalSetting "review" "host_review"
+                |> Option.defaultValue emptyDocument.RootElement
+
+            fields [ "max_attempts"; "timeout_ms"; "max_tokens" ] review
+
+            let reviewLimits =
+                { maxAttempts = integer review "max_attempts" ApprovalLimits.defaults.maxAttempts
+                  timeout =
+                    TimeSpan.FromMilliseconds(
+                        float (integer review "timeout_ms" (int ApprovalLimits.defaults.timeout.TotalMilliseconds))
+                    )
+                  maxTokens = number review "max_tokens" ApprovalLimits.defaults.maxTokens }
 
             let local = optional tools "local" |> Option.defaultValue emptyDocument.RootElement
             fields [ "enabled"; "root"; "excluded"; "notes" ] local
@@ -513,6 +575,18 @@ module Config =
                   limits = execution
                   plugins = plugins
                   sandbox = sandbox
+                  toolAccess = access
+                  hostExecution = flag tools "host_execution" false
+                  reviewLimits = reviewLimits
+                  approvalMode =
+                    match
+                        approvalSetting "approval" "host_approval"
+                        |> Option.map _.GetString()
+                        |> Option.defaultValue "model"
+                    with
+                    | "model" -> ApprovalMode.Model
+                    | "user" -> ApprovalMode.User
+                    | _ -> invalidOp "tools.approval must be model or user."
                   mcp = mounts
                   notesRoot = notesRoot
                   localRoot = localRoot

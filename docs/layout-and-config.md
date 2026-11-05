@@ -29,6 +29,7 @@ store/agent.sqlite
 store/agent.lock
 store/content/<sha256>
 store/shell-sessions/
+store/host-shell-sessions/
 ```
 
 First launch installs missing bundled configuration and creates a fresh store.
@@ -335,8 +336,8 @@ See [Context and memory](memory.md#compaction) for the lifecycle.
 
 ## Docker Sandbox and local tools
 
-Model workspace operations require a configured sandbox.
-Without `sandbox`, the built-in catalog provides no workspace file reads, searches, or edits.
+Ordinary model workspace commands require a configured sandbox.
+Without `sandbox`, these commands remain unavailable unless explicitly approved through optional host execution.
 Retained content remains readable through `open`.
 An activated sandbox provides `shell` and `view_image`.
 Install `head` for the Docker filesystem reader.
@@ -390,7 +391,7 @@ That row must identify the `shell` agent and a nonblank status.
 Its mounted workspace must match the configured workspace.
 The activated binding retains the CLI path, sandbox name, workspace, and canonical policy digest.
 
-Before a new shell launch, App checks the policy digest again.
+Before a new Docker shell launch, App checks the policy digest again.
 If the digest differs from the activated binding, App refuses the launch.
 
 Production requires Linux or Android with `/usr/bin/setsid`.
@@ -399,6 +400,108 @@ Workspace paths remain Linux paths.
 
 Runtime checks shell selection against both admitted and current Session settings.
 See [Durable shell](shell.md).
+
+### Task resource scope
+
+Use a fixed Docker Sandbox scope for each task's commands.
+Docker's microVM boundary enforces directory mounts and network rules; Galatea does not implement a second command sandbox.
+The backend binds one pre-created sandbox. All Sessions using that backend share its resource scope.
+Different Session directories do not create separate permission boundaries.
+For tasks requiring different authority, use separate backend instances, application data directories, and sandboxes.
+
+Before starting the backend, configure the required host directory mounts and network destinations.
+Additional directories can be writable or read-only; they need not belong to the primary project.
+For example, create a sandbox with a writable project and read-only reference material:
+
+```sh
+sbx create --name task-sandbox shell /work/project /srv/reference:ro
+```
+
+Configure destination access through Docker's sandbox-scoped policy controls.
+See Docker's [workspace options](https://docs.docker.com/ai/sandboxes/usage/#multiple-workspaces) and [policy reference](https://docs.docker.com/reference/cli/sbx/policy/).
+Keep backend programs and application data outside writable mounts. Do not expose credentials through mounted directories unless authorized.
+
+When a task needs different resources, stop its work and verify that commands inside Docker have ended.
+Stopping the local command client does not establish that condition.
+Reconfigure the sandbox outside the model's command channel, then restart the backend with that binding.
+Mount changes require sandbox recreation; preserve required VM files before removing the old sandbox.
+See Docker's [environment update contract](https://docs.docker.com/ai/sandboxes/configuration/environment-files/#update-an-environment).
+Galatea refuses new launches when the activated policy digest changes; this check does not revoke already-running commands.
+
+### Tool authorization
+
+`tools.approval` selects `model` or `user`; the default is `model`.
+Model mode reviews actions with the Session's selected model and consumes additional provider tokens.
+User mode waits for a linked answer through the Question panel or `answer` client operation.
+The stub provider cannot approve model reviews; use a real provider or user mode.
+Reviewer failure never grants execution or silently switches modes.
+
+`tools.authorization` maps activated tool names to these policies:
+
+| value | behavior |
+|---|---|
+| `allow` | Use the adapter's configured authority without an additional general review. |
+| `deny` | Refuse calls before adapter execution. |
+| `call` | Review every invocation and its exact arguments. |
+| `task` | Request reusable root-task authority for the complete configured tool boundary. |
+
+Built-in tools default to `allow`; MCP tools default to `call`.
+Unknown or unavailable tool names prevent backend activation. Duplicate keys and unsupported policy values are rejected.
+Shell permits only `allow` and `deny`; `allow` retains its separate host-action approval.
+`ask_user` also permits only `allow` and `deny`; its own answer must remain separate from authorization.
+Task authority covers all valid calls to that configured tool, including child calls, until root Stop, root Close, or backend restart.
+It grants no additional Docker resources or narrower service restrictions.
+See [tool authority](tool-interface.md#tool-authorization) for scope, inheritance, and reuse checks.
+
+```json
+{
+  "model": {"kind":"stub"},
+  "tools": {
+    "approval":"user",
+    "authorization":{"shell":"allow"}
+  }
+}
+```
+
+`tools.host_approval` and `tools.host_review` remain aliases for `tools.approval` and `tools.review`.
+Specifying an alias together with its current setting is rejected.
+These settings are backend-only; workspace configuration cannot grant authority.
+
+`tools.review` configures model-review budgets; manual approval does not use these settings.
+All fields require positive integers. Unknown fields are rejected.
+
+| field | default | meaning |
+|---|---|---|
+| `max_attempts` | `3` | Initial review plus evidence refreshes; ordinary inspections do not consume attempts. |
+| `timeout_ms` | `90000` | Shared review duration, also bounded by the invocation deadline. |
+| `max_tokens` | `262144` | Sum of estimated input tokens plus maximum output allowances reserved before provider requests. |
+
+Time and token budgets do not reset on retries.
+Budget exhaustion reports an incomplete review and prevents execution.
+
+### Optional host execution
+
+`tools.host_execution` defaults to `false`.
+When enabled, `shell.run` accepts `target: "host"` for approval and execution in one invocation.
+This backend setting exposes host operations subject to [shared review](tool-interface.md#shared-review).
+User mode requires an explicit `Approve once` answer; host authority is never reusable across commands.
+
+```json
+{
+  "model": {"kind":"stub"},
+  "tools": {"host_execution":true}
+}
+```
+
+Host commands require explicit `permissions: {"unrestricted": true}` and run through `/bin/sh -c`.
+They use backend account permissions and inherited environment. Docker and `tools.local` restrictions do not apply.
+The backend machine can differ from the terminal client's machine.
+In WSL, host execution means the Linux backend environment, not an automatic Windows desktop execution target.
+
+Host execution uses the same Linux process-owner requirements as the durable shell.
+Without Docker, only approved host commands can start; ordinary `run` remains unavailable and `view_image` is not offered.
+A Docker error never triggers automatic host execution.
+See [host execution](shell.md#host-execution) for request fields, approval expiration, and control restrictions.
 
 Remove `tools.result_window_ms` from configuration.
 Loading rejects this obsolete field.
@@ -526,7 +629,8 @@ For duplicate names, Galatea keeps the first Skill.
 
 Skills stay in their installed directories.
 Loading instructions and reading resources requires no local workspace access.
-Shell execution requires the configured sandbox to expose the script and its dependencies.
+Ordinary shell execution requires the configured sandbox to expose the script and its dependencies.
+Explicitly approved host execution can instead use dependencies available to the backend account.
 Loading a Skill grants no filesystem or execution permissions.
 See [Packages](tool-interface.md#packages).
 

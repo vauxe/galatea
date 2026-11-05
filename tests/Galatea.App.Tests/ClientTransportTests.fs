@@ -380,6 +380,7 @@ let tests =
                               sequence = 1L
                               arguments = None
                               result = None
+                              approval = None
                               problem = None }
 
                         let json = JsonSerializer.SerializeToElement call
@@ -440,6 +441,7 @@ let tests =
                                         sequence = 0L
                                         arguments = None
                                         result = None
+                                        approval = None
                                         problem = None } ] }
 
                         let json = JsonSerializer.SerializeToElement snapshot
@@ -740,6 +742,8 @@ let tests =
                               id = EntryId.toText identity
                               position = 4L
                               recordedAt = 4L
+                              purpose = None
+                              approval = None
                               inputState = None
                               includedInputs = []
                               call = None
@@ -829,6 +833,8 @@ let tests =
                               id = EntryId.toText notice.id
                               position = notice.position
                               recordedAt = 1L
+                              purpose = None
+                              approval = None
                               inputState = None
                               includedInputs = []
                               call = None
@@ -974,6 +980,8 @@ let tests =
                           id = CallId.toText observation.id
                           position = 2L
                           recordedAt = 1L
+                          purpose = None
+                          approval = None
                           inputState = None
                           includedInputs = []
                           call = Some call
@@ -1333,10 +1341,11 @@ let tests =
 
                     for raw in
                         [ """{"kind":"host","instance":"a","mode":"shared","protocol_version":1}"""
+                          """{"kind":"host","instance":"a","mode":"shared","protocol_version":2}"""
                           """{"kind":"host","instance":"a","mode":"shared","protocol_version":99}"""
                           """{"kind":"host","instance":"a"}"""
-                          """{"kind":"host","instance":"a","mode":"other","protocol_version":2}"""
-                          """{"kind":"host","instance":" ","mode":"shared","protocol_version":2}"""
+                          """{"kind":"host","instance":"a","mode":"other","protocol_version":3}"""
+                          """{"kind":"host","instance":" ","mode":"shared","protocol_version":3}"""
                           """{"kind":"host","instance":"a","mode":"shared","mode":"standalone","protocol_version":1}"""
                           """{"kind":"host","instance":"a","mode":"shared","extra":true,"protocol_version":1}""" ] do
                         Expect.isError (ClientProtocol.decode 4096 raw) "invalid mode metadata is not guessed"

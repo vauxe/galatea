@@ -28,8 +28,10 @@ type ExecutionEnvironment =
     | DockerSandbox of DockerSandboxBinding
 
 module ExecutionEnvironment =
-    let internal createHostForTests program arguments =
+    let internal createHost program arguments =
         ExecutionEnvironment.Host(program, arguments)
+
+    let internal createHostForTests program arguments = createHost program arguments
 
     let createDocker binding =
         ExecutionEnvironment.DockerSandbox binding
@@ -91,13 +93,12 @@ module ExecutionEnvironment =
 
     /// Run a bounded command with EOF input and separate output channels.
     /// A failed command after launch may have effects even when local cleanup succeeds.
-    let internal run environment directory command maximumOutput (cancellation: CancellationToken) =
+    let internal runPlan (launch: CommandPlan) maximumOutput (cancellation: CancellationToken) =
         task {
             let mutable started = false
 
             try
                 cancellation.ThrowIfCancellationRequested()
-                let launch = plan directory command environment |> Result.defaultWith invalidOp
                 use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
                 deadline.CancelAfter(TimeSpan.FromSeconds 30.)
 
@@ -158,6 +159,11 @@ module ExecutionEnvironment =
                     )
         }
 
+
+    let internal run environment directory command maximumOutput cancellation =
+        match plan directory command environment with
+        | Ok launch -> runPlan launch maximumOutput cancellation
+        | Error error -> Task.FromResult(Error(CommandFailure.Refused error))
 
     /// Read a regular file through the selected environment, never through a host path fallback.
     let readFile environment directory requested maximumBytes (cancellation: CancellationToken) =

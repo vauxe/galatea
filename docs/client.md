@@ -325,8 +325,15 @@ Standalone Tui calls in-process operations; attached clients receive serialized 
 | problem | A correlated refusal, execution problem, or application failure. |
 | query result | Requested history, content, workspace, settings, or Session data. |
 
+Host command snapshots can include `approval` with `reviewer`, `status`, and `rationale`.
+The optional field defaults to absent for older snapshots and unrelated Calls.
+Approval changes advance the Call sequence and appear in reconnect snapshots.
+Review states are defined by [Host execution](shell.md#host-execution), separately from process outcomes.
+Retained tool items carry the same decision in their metadata.
+
 Send host metadata before initial Session snapshots, even when the store has no Sessions.
-Host metadata includes `protocol_version: 2`; clients reject missing or incompatible versions.
+Host metadata includes `protocol_version: 3`; clients reject missing or incompatible versions.
+Host approval questions permit 32,768 UTF-8 bytes; ordinary `ask_user` text remains limited to 4,096 bytes.
 One invocation ID associates its operation, saved result, and stream; no separate Attempt ID crosses this interface.
 
 Session-list replies carry complete snapshots and explicit activity and ordering fields.

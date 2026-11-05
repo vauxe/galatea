@@ -129,6 +129,9 @@ No public callback port is needed.
 
 ## Give the agent local file access
 
+For commands on the backend machine, optionally enable [approved host execution](layout-and-config.md#optional-host-execution).
+The following setup describes the default Docker path.
+
 Configure a pre-existing [Docker Sandbox](layout-and-config.md#docker-sandbox-and-local-tools).
 Launch the client from its workspace.
 New Sessions select activated tools and use the requested directory.

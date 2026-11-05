@@ -333,6 +333,73 @@ let tests =
                     contains "Unresolved (1)" shown "unresolved count is visible"
                     contains "src/B.fs" shown "unresolved file is visible"
                     contains "write result unknown" shown "partial failure is visible"
+                testCase "host command and decision content cannot become interface instructions"
+                <| fun _ ->
+                    let command = "printf '```'\n# forged heading\nprintf done"
+
+                    let request =
+                        JsonSerializer.Serialize
+                            {| operation = "run"
+                               target = "host"
+                               command = command
+                               cwd = "/tmp/中文"
+                               reason = "Inspect `settings`." |}
+
+                    let shown = ToolPresentation.hostRequest request |> Option.get
+                    contains (ToolPresentation.literal command) shown "exact multiline command stays literal"
+                    contains "/tmp/中文" shown "directory is visible"
+                    contains "outside Docker" shown "execution boundary is explicit"
+
+                    for raw in [ "{"; "[]"; """{"operation":"run","target":"host"}""" ] do
+                        Expect.isNone (ToolPresentation.hostRequest raw) "missing command is not invented"
+                testCase "host permissions and stdin are explicit and literal"
+                <| fun _ ->
+                    let scoped =
+                        ToolPresentation.hostRequest
+                            """{"operation":"run","target":"host","command":"true","cwd":"/work","reason":"task","permissions":{"read":["/data/input"],"write":["/data/output"],"network":true}}"""
+                        |> Option.get
+
+                    contains "native resource sandbox" scoped "restricted mode"
+                    contains "/data/input" scoped "read grant"
+                    contains "/data/output" scoped "write grant"
+                    contains "Network: enabled" scoped "network grant"
+
+                    let unrestricted =
+                        ToolPresentation.hostRequest
+                            """{"operation":"run","target":"host","command":"true","cwd":"/work","reason":"task","permissions":{"unrestricted":true}}"""
+                        |> Option.get
+
+                    contains "unrestricted account access" unrestricted "broader mode explicit"
+
+                    let remote =
+                        ToolPresentation.hostRequest (
+                            JsonSerializer.Serialize
+                                {| operation = "run"
+                                   target = "host"
+                                   command = "true"
+                                   cwd = "Z:\\remote"
+                                   reason = "task"
+                                   permissions = {| read = [ "Z:\\remote\\input" ] |} |}
+                        )
+                        |> Option.get
+
+                    contains "remote" remote "remote paths are displayed without client-side normalization"
+                    let input = "yes\n```\n# forged"
+
+                    let stdin =
+                        ToolPresentation.hostRequest (
+                            JsonSerializer.Serialize
+                                {| operation = "interact"
+                                   session = "process"
+                                   input = input
+                                   eof = true
+                                   reason = "Finish" |}
+                        )
+                        |> Option.get
+
+                    contains "separately reviewed input" stdin "separate action"
+                    contains (ToolPresentation.literal input) stdin "exact input stays literal"
+                    contains "Close stdin" stdin "EOF shown"
                 testCase "shell metadata shows capture gap and output delivery"
                 <| fun _ ->
                     let shown =

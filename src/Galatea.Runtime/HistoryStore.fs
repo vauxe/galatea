@@ -20,6 +20,8 @@ type ConversationRecord =
       inputState: string option
       includedInputs: EntryId list
       call: Call option
+      purpose: string option
+      approval: ToolApproval option
       payload: ConversationPayload }
 
 type internal ConversationCursor =
@@ -96,6 +98,12 @@ module HistoryStore =
             | ConversationPayload.Call(call, _) -> Some call
             | _ when reader.IsDBNull 6 -> None
             | _ -> Some(Serialization.decode<Call> (reader.GetFieldValue<byte[]> 6))
+          purpose = if reader.IsDBNull 7 then None else Some(reader.GetString 7)
+          approval =
+            if reader.IsDBNull 8 then
+                None
+            else
+                Some(Serialization.decode<ToolApproval> (Utf8.encode (reader.GetString 8)))
           payload = payload }
 
     let private withInputs transaction records =
@@ -141,12 +149,12 @@ module HistoryStore =
                 query
                     transaction
                     """
-                    SELECT kind, id, position, recorded_at, payload, state, call_payload FROM (
-                        SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, i.recorded_at, i.payload, CASE WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END AS state, NULL AS call_payload FROM entries i WHERE (@session IS NULL OR i.session_id = @session)
+                    SELECT kind, id, position, recorded_at, payload, state, call_payload, purpose, approval FROM (
+                        SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, i.recorded_at, i.payload, CASE WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END AS state, NULL AS call_payload, NULL AS purpose, NULL AS approval FROM entries i WHERE (@session IS NULL OR i.session_id = @session)
                         UNION ALL
-                        SELECT 'call', c.id, c.position, c.recorded_at, c.payload, c.state, c.payload FROM calls c WHERE (@session IS NULL OR c.session_id = @session)
+                        SELECT 'call', c.id, c.position, c.recorded_at, c.payload, c.state, c.payload, json_extract(c.metadata, '$.purpose'), json_extract(c.metadata, '$.approval') FROM calls c WHERE (@session IS NULL OR c.session_id = @session)
                         UNION ALL
-                        SELECT 'observation', a.id, a.position, a.recorded_at, a.payload, '', c.payload FROM observations a JOIN calls c ON c.id = a.id WHERE (@session IS NULL OR c.session_id = @session) AND a.completed = 1
+                        SELECT 'observation', a.id, a.position, a.recorded_at, a.payload, '', c.payload, json_extract(c.metadata, '$.purpose'), json_extract(c.metadata, '$.approval') FROM observations a JOIN calls c ON c.id = a.id WHERE (@session IS NULL OR c.session_id = @session) AND a.completed = 1
                     ) WHERE id = @id AND (@kind = '' OR kind = @kind) ORDER BY position DESC LIMIT 1;
                     """
                     [ "@session", session |> Option.map SessionId.toText |> Database.optionalText
@@ -302,7 +310,7 @@ module HistoryStore =
                     SELECT p.kind, p.id, p.position, COALESCE(i.recorded_at, a.recorded_at, c.recorded_at),
                            CASE WHEN p.kind IN ('input', 'control') THEN i.payload WHEN p.kind = 'call' THEN c.payload ELSE a.payload END,
                            CASE WHEN p.kind = 'call' THEN c.state WHEN p.kind = 'observation' THEN '' WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END,
-                           c.payload
+                           c.payload, json_extract(c.metadata, '$.purpose'), json_extract(c.metadata, '$.approval')
                     FROM page p
                     LEFT JOIN entries i ON p.kind IN ('input', 'control') AND i.id = p.id
                     LEFT JOIN observations a ON p.kind = 'observation' AND a.id = p.id

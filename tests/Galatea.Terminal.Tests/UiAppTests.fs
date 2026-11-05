@@ -174,7 +174,13 @@ let private startBlocked (app: UiApp) token =
         .Unwrap()
 
 type private BlockingFrameDevice
-    (inner: TestTerminalDevice, writing: ManualResetEventSlim, release: ManualResetEventSlim, ?failFrame: bool) =
+    (
+        inner: TestTerminalDevice,
+        writing: ManualResetEventSlim,
+        release: ManualResetEventSlim,
+        ?failFrame: bool,
+        ?frameMarker: string
+    ) =
     let threads = Collections.Concurrent.ConcurrentDictionary<int, byte>()
     let mutable active = 0
     let mutable stopped = false
@@ -203,7 +209,7 @@ type private BlockingFrameDevice
                 overlap <- true
 
             try
-                if text.Contains("BLOCK", StringComparison.Ordinal) then
+                if text.Contains(defaultArg frameMarker "BLOCK", StringComparison.Ordinal) then
                     writing.Set()
                     release.Wait(cancellation)
 
@@ -1259,24 +1265,40 @@ let tests =
                     Expect.isFalse app.Running "run state is cleared"
                     Expect.isFalse (device.Read _.AlternateScreen) "terminal modes are restored"
 
-                testCase "startup input, resize, and actions use the first frame before updating it"
+                testCase "startup actions follow frame preparation while first output can remain pending"
                 <| fun () ->
-                    let device = TestTerminalDevice(40, 10, modeReports = false)
+                    let inner = TestTerminalDevice(40, 10, modeReports = false)
+                    use writing = new ManualResetEventSlim(false)
+                    use release = new ManualResetEventSlim(false)
+                    let device = BlockingFrameDevice(inner, writing, release, frameMarker = "Type here")
                     let sample = Sample()
                     let app = UiApp(device, view sample)
+                    let mutable prepared = false
+                    app.BeforeFrame <- fun () -> prepared <- true
+
+                    let sawPrepared =
+                        TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+
                     use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                     let running = app.RunAsync cancellation.Token
-                    let mutable sawFirstFrame = false
 
                     try
-                        app.Post(fun () -> sawFirstFrame <- device.Contains "Type here")
-                        device.Resize(30, 6)
-                        device.Push "x"
-                        waitUntil "startup action" (fun () -> sawFirstFrame)
+                        app.Post(fun () -> sawPrepared.SetResult prepared)
+                        inner.Resize(30, 6)
+                        inner.Push "x"
+
+                        Expect.isTrue
+                            (sawPrepared.Task.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult())
+                            "first frame is prepared before actions"
+
+                        Expect.isTrue (writing.Wait(TimeSpan.FromSeconds 2.)) "first frame write is held"
+                        Expect.isFalse (inner.Contains "Type here") "preparation is not output completion"
                         waitUntil "startup input" (fun () -> sample.Editor.Text = "x")
-                        waitScreen device "> x"
-                        Expect.equal (device.Read _.Width) 30 "the queued resize is drawn"
+                        release.Set()
+                        waitScreen inner "> x"
+                        Expect.equal (inner.Read _.Width) 30 "the queued resize is drawn"
                     finally
+                        release.Set()
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 

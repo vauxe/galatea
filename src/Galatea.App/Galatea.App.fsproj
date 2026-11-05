@@ -139,6 +139,9 @@
     <Compile Include="ShellWorkerStore.fs" />
     <Compile Include="ShellWorkerProcess.fs" />
     <Compile Include="ShellWorker.fs" />
+    <Compile Include="ReviewFiles.fs" />
+    <Compile Include="ToolApprovalReviewer.fs" />
+    <Compile Include="ToolAuthorizationCoordinator.fs" />
     <Compile Include="Shell.fs" />
     <Compile Include="ViewImageTool.fs" />
     <Compile Include="Config.fs" />

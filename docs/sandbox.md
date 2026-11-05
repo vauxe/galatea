@@ -56,7 +56,8 @@ The client bounds response and cleanup waits; an independent child reader detect
 
 ## Docker Sandbox shell
 
-All built-in model workspace reads, searches, edits, and commands use a pre-created Docker Sandbox.
+Ordinary built-in model workspace reads, searches, edits, and commands use a pre-created Docker Sandbox.
+Optional approved host execution is a separate authority path.
 The binding, workspace, and policy checks are specified in [configuration](layout-and-config.md#docker-sandbox-and-local-tools).
 
 Docker supplies filesystem, process, and network isolation.
@@ -72,10 +73,25 @@ Runtime withholds a call when its admitted or current tool selection excludes th
 Its bounded commands use the existing host process owner.
 Local file exclusions do not themselves establish a process sandbox policy.
 
+## Approved host commands
+
+`tools.host_execution` enables explicit host command requests; it does not authorize their execution.
+Runtime requires the configured reviewer's approval and consumes the matching request before launch.
+Model review is the default; user mode requires a linked explicit answer.
+Every host request explicitly selects backend account permissions and inherited environment.
+Approval does not provide filesystem or network isolation; restricted work remains inside Docker Sandbox.
+Additional stdin and EOF require separate approval within the original process scope.
+Reviewer file inspections have an independent read-only workspace scope.
+The existing process owner handles descendants, cancellation, and cleanup.
+[Durable shell](shell.md#host-execution) owns the request and approval contract.
+
 ## Host-side adapters
 
 | adapter | effective boundary |
 |---|---|
+| MCP tool invocation | Shared authorization before invocation; configured process or remote service supplies the actual resource boundary. |
+| approved host shell | Single-use approval; backend account permissions and inherited environment, outside Docker. |
+| reviewer file inspection | Fixed read-only operations bound to the workspace directory; no extra grants, network, or arbitrary commands. |
 | client browsing, attachments, and workspace instructions | configured host root ceiling, exclusions, link checks, and OS permissions |
 | retained content tool | shared saved evidence in this store; no filesystem path argument |
 | model provider | selected endpoint, credential principal, TLS, and host egress policy |
