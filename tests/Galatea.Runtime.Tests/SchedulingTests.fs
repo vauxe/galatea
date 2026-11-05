@@ -2065,8 +2065,11 @@ let tests =
 
                             Expect.equal (Volatile.Read(&entered)) 1 "the second provider has not been called"
                             physical.SetResult(CallOutcome.Returned(response []))
+
+                            pump execution second.session (fun () -> Volatile.Read(&entered) = 2)
+                            |> fun task -> task.GetAwaiter().GetResult()
+
                             execution.RunUntilIdle(second.session, CancellationToken.None).GetAwaiter().GetResult()
-                            Expect.equal entered 2 "physical completion releases the provider slot"
                         finally
                             physical.TrySetResult(CallOutcome.Returned(response [])) |> ignore
                             execution.Drain().GetAwaiter().GetResult())
