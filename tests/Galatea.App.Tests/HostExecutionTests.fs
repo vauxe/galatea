@@ -145,7 +145,7 @@ let private prepareMany fixture mount session arguments =
 let private prepare fixture mount session arguments =
     prepareMany fixture mount session [ arguments ] |> List.exactlyOne
 
-let private execute fixture (mount: Shell.Mount) (call: Call) =
+let private executeAsync fixture (mount: Shell.Mount) (call: Call) cancellation =
     let _, observation = fixture.store.StartTool(call.id, now ()) |> ok
 
     let tool =
@@ -161,15 +161,24 @@ let private execute fixture (mount: Shell.Mount) (call: Call) =
           stream = ignore
           observeUsage = ignore }
 
-    let result =
-        mount.adapter.execute context tool CancellationToken.None
-        |> fun work -> work.GetAwaiter().GetResult()
+    task {
+        let! result = mount.adapter.execute context tool cancellation
 
-    fixture.store.CompleteTool(limits, observation.id, result, now ())
-    |> ok
-    |> ignore
+        fixture.store.CompleteTool(limits, observation.id, result, now ())
+        |> ok
+        |> ignore
 
-    result
+        return result
+    }
+
+let private wait (work: Task<'a>) =
+    work.WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
+
+let private execute fixture mount call =
+    executeAsync fixture mount call CancellationToken.None |> wait
+
+let private start fixture call cancellation =
+    executeAsync fixture fixture.mount call cancellation
 
 let private invoke fixture mount session arguments =
     let call = prepare fixture mount session arguments
@@ -185,12 +194,37 @@ let private returned result =
         | _ -> failtest "Expected metadata."
     | other -> failtestf "Expected returned output: %A" other
 
+// A returned shell snapshot can precede command completion, even for a short command.
+let private completed fixture result =
+    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+    let mutable snapshot = returned result
+
+    while snapshot.GetProperty("command_state").GetString() = "running" do
+        if timeout.IsCancellationRequested then
+            failtestf "Command did not finish: %O" snapshot
+
+        let call =
+            prepare
+                fixture
+                fixture.mount
+                fixture.session
+                (json
+                    {| operation = "interact"
+                       session = snapshot.GetProperty("session").GetString()
+                       wait_ms = 100 |})
+
+        snapshot <- start fixture call timeout.Token |> wait |> returned
+
+    Expect.equal (snapshot.GetProperty("command_state").GetString()) "exited" (string snapshot)
+    Expect.equal (snapshot.GetProperty("exit_code").GetInt32()) 0 (string snapshot)
+    snapshot
+
 let private refused result =
     match result with
     | CallOutcome.Refused _ -> ()
     | other -> failtestf "Expected refusal: %A" other
 
-let private hostCommand fixture command =
+let private hostCommandWithWait waitMs fixture command =
     json
         {| operation = "run"
            target = "host"
@@ -198,7 +232,10 @@ let private hostCommand fixture command =
            cwd = fixture.root
            reason = "Manage a backend host file."
            permissions = {| unrestricted = true |}
-           wait_ms = 1000 |}
+           wait_ms = waitMs |}
+
+let private hostCommand fixture command =
+    hostCommandWithWait 1000 fixture command
 
 let private request fixture command =
     invoke fixture fixture.mount fixture.session (hostCommand fixture command)
@@ -269,35 +306,6 @@ let private reviewEvidence (request: TurnRequest) =
     match request.conversation.Head with
     | TranscriptItem.Input(_, content) -> Content.preview content
     | _ -> failtest "Expected review evidence."
-
-let private start fixture (call: Call) cancellation =
-    let _, observation = fixture.store.StartTool(call.id, now ()) |> ok
-
-    let tool =
-        match call.target with
-        | CallTarget.Tool(tool, _) -> tool
-        | _ -> failtest "expected tool"
-
-    let context =
-        { session = call.session
-          binding = call.binding
-          callId = call.id
-          deadline = Instant(DateTimeOffset.UtcNow.AddSeconds(20.).ToUnixTimeMilliseconds())
-          stream = ignore
-          observeUsage = ignore }
-
-    task {
-        let! result = fixture.mount.adapter.execute context tool cancellation
-
-        fixture.store.CompleteTool(limits, observation.id, result, now ())
-        |> ok
-        |> ignore
-
-        return result
-    }
-
-let private wait (work: Task<'a>) =
-    work.WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
 
 let private withDatabase fixture action =
     use connection =
@@ -613,10 +621,7 @@ let tests =
                             (fun fixture ->
                                 let call, result = request fixture "printf x >> marker"
 
-                                Expect.equal
-                                    ((returned result).GetProperty("exit_code").GetInt32())
-                                    0
-                                    (sprintf "%A" result)
+                                completed fixture result |> ignore
 
                                 Expect.equal
                                     ((returned result).GetProperty("execution_target").GetString())
@@ -794,7 +799,7 @@ let tests =
                                 allowed ())
                             (fun fixture ->
                                 let _, result = request fixture "touch marker"
-                                returned result |> ignore
+                                completed fixture result |> ignore
                                 Expect.equal reviews 2 "refreshed once"
 
                                 Expect.isTrue
@@ -854,7 +859,7 @@ let tests =
                                             (File.Exists(Path.Combine(fixture.root, "marker")))
                                             "stale approval refused"
                                     else
-                                        wait work |> returned |> ignore
+                                        wait work |> completed fixture |> ignore
 
                                         Expect.isTrue
                                             (File.Exists(Path.Combine(fixture.root, "marker")))
@@ -905,7 +910,8 @@ let tests =
                                         fixture
                                         fixture.mount
                                         fixture.session
-                                        [ hostCommand fixture "touch first"; hostCommand fixture "touch second" ]
+                                        [ hostCommandWithWait 0 fixture "touch first"
+                                          hostCommandWithWait 0 fixture "touch second" ]
 
                                 let first = start fixture calls[0] CancellationToken.None
                                 let second = start fixture calls[1] CancellationToken.None
@@ -916,7 +922,10 @@ let tests =
                                 finally
                                     release.TrySetResult() |> ignore
 
-                                Task.WhenAll [| first; second |] |> wait |> Array.iter (returned >> ignore)
+                                Task.WhenAll [| first; second |]
+                                |> wait
+                                |> Array.iter (completed fixture >> ignore)
+
                                 Expect.equal reviews 2 "each command independently reviewed"
                                 Expect.isTrue (File.Exists(Path.Combine(fixture.root, "first"))) "first command"
                                 Expect.isTrue (File.Exists(Path.Combine(fixture.root, "second"))) "second command"))
@@ -1059,7 +1068,7 @@ let tests =
                             "other session cannot answer"
 
                         answer fixture call.id HostExecutionRequest.approvalAnswer
-                        wait work |> returned |> ignore
+                        wait work |> completed fixture |> ignore
                         Expect.equal (File.ReadAllText(Path.Combine(fixture.root, "marker"))) "x" "same call executed"
                         Expect.equal (approval fixture call.id).status "approved" "decision retained"
                         Expect.isTrue (states.Contains "approved") "approval notification"
@@ -1092,7 +1101,7 @@ let tests =
                             "explicit approval still required"
 
                         answer fixture call.id HostExecutionRequest.approvalAnswer
-                        wait work |> returned |> ignore
+                        wait work |> completed fixture |> ignore
                         Expect.equal (approval fixture call.id).status "approved" "user approved the exact operation"
                         Expect.isEmpty (fixture.store.PendingQuestions fixture.session |> ok) "question closed"
                         Expect.isTrue (File.Exists(Path.Combine(fixture.root, "marker"))) "approved process executed")
@@ -1120,7 +1129,7 @@ let tests =
                                      SessionControl.Cancel)
 
                             if resume then
-                                wait work |> returned |> ignore
+                                wait work |> completed fixture |> ignore
 
                                 Expect.isTrue
                                     (File.Exists(Path.Combine(fixture.root, "marker")))
@@ -1300,7 +1309,7 @@ let tests =
                                     Expect.equal decoded notification "client preserves the full question"
                                     answer fixture call.id HostExecutionRequest.approvalAnswer
 
-                                wait writing |> returned |> ignore
+                                wait writing |> completed fixture |> ignore
 
                                 Expect.equal
                                     (File.ReadAllText(Path.Combine(fixture.root, "marker")))
@@ -1534,7 +1543,7 @@ let tests =
                                     "denied bytes never delivered"
 
                                 let accepted, result = send "approved-input\n"
-                                returned result |> ignore
+                                completed fixture result |> ignore
 
                                 Expect.equal
                                     (File.ReadAllText(Path.Combine(fixture.root, "marker")))
@@ -1595,13 +1604,11 @@ let tests =
                                     ((returned poll).GetProperty("input_closed").GetBoolean())
                                     "rejected EOF has no effect"
 
-                                let closed = close () |> returned
+                                let closed = close () |> completed fixture
 
                                 Expect.isTrue
                                     (closed.GetProperty("input_closed").GetBoolean())
-                                    "approved EOF delivered"
-
-                                Expect.equal (closed.GetProperty("exit_code").GetInt32()) 0 "cat completed"))
+                                    "approved EOF delivered"))
                 testCase "reviewer inspections are bounded read-only evidence and are charged across turns"
                 <| fun () ->
                     withFixture true (fun fixture ->
@@ -1657,10 +1664,7 @@ let tests =
                             (fun fixture ->
                                 let call, result = request fixture "/bin/sh script.sh"
 
-                                Expect.equal
-                                    ((returned result).GetProperty("exit_code").GetInt32())
-                                    0
-                                    (sprintf "%A" result)
+                                completed fixture result |> ignore
 
                                 Expect.equal turns 2 "inspection then verdict"
 
@@ -1786,13 +1790,10 @@ let tests =
                                                    cwd = fixture.root
                                                    command = sprintf "cat '%s' > marker" outside
                                                    reason = "Explicit fixture account access"
-                                                   wait_ms = 1000
+                                                   wait_ms = 0
                                                    permissions = {| unrestricted = true |} |})
 
-                                    Expect.equal
-                                        ((returned result).GetProperty("exit_code").GetInt32())
-                                        0
-                                        (sprintf "%A" result)
+                                    completed fixture result |> ignore
 
                                     Expect.equal
                                         (File.ReadAllText(Path.Combine(fixture.root, "marker")))
@@ -1842,12 +1843,13 @@ let tests =
                         Expect.stringContains question.text "Unrestricted backend account access" "scope shown"
 
                         Expect.equal
-                            (File.ReadAllText(Path.Combine(fixture.root, "marker")))
+                            (let marker = Path.Combine(fixture.root, "marker")
+                             if File.Exists marker then File.ReadAllText marker else "")
                             ""
                             "awaiting approval has no input effect"
 
                         answer fixture input.id HostExecutionRequest.approvalAnswer
-                        wait writing |> returned |> ignore
+                        wait writing |> completed fixture |> ignore
 
                         Expect.equal
                             (File.ReadAllText(Path.Combine(fixture.root, "marker")))
@@ -1876,7 +1878,7 @@ let tests =
                                     allowed ())
                             (fun fixture ->
                                 let _, result = request fixture "touch marker"
-                                returned result |> ignore
+                                completed fixture result |> ignore
                                 Expect.equal turns 10 "nine inspections and one verdict are one attempt"
 
                                 Expect.isTrue
@@ -2566,28 +2568,44 @@ let tests =
                                 let model _ =
                                     { imageDetailPolicy = ImageDetailPolicy.PerImage
                                       turn =
-                                        fun _ _ _ ->
+                                        fun _ request _ ->
                                             turns <- turns + 1
 
+                                            let shellCall arguments =
+                                                [ ModelItem.ToolCall
+                                                      { name = "shell"
+                                                        providerCallId = "request-" + string turns
+                                                        arguments = exact arguments } ]
+
                                             let items =
-                                                match turns with
-                                                | 1 ->
-                                                    [ ModelItem.ToolCall
-                                                          { name = "shell"
-                                                            providerCallId = "request"
-                                                            arguments =
-                                                              exact (
-                                                                  json
-                                                                      {| operation = "run"
-                                                                         target = "host"
-                                                                         permissions = {| unrestricted = true |}
-                                                                         wait_ms = 1000
-                                                                         command = "printf x > marker"
-                                                                         cwd = fixture.root
-                                                                         reason = "Complete the requested task." |}
-                                                              ) } ]
-                                                | 2 -> [ ModelItem.Text(body "Done.") ]
-                                                | _ -> failtest "Unexpected task turn."
+                                                if turns = 1 then
+                                                    shellCall (hostCommandWithWait 0 fixture "printf x > marker")
+                                                else
+                                                    let snapshot =
+                                                        request.conversation
+                                                        |> List.rev
+                                                        |> List.pick (function
+                                                            | TranscriptItem.ToolResult(_, content) ->
+                                                                Some(returned (CallOutcome.Returned(Some content)))
+                                                            | _ -> None)
+
+                                                    if
+                                                        snapshot.GetProperty("command_state").GetString() = "running"
+                                                    then
+                                                        shellCall (
+                                                            json
+                                                                {| operation = "interact"
+                                                                   session =
+                                                                    snapshot.GetProperty("session").GetString()
+                                                                   wait_ms = 100 |}
+                                                        )
+                                                    else
+                                                        Expect.equal
+                                                            (snapshot.GetProperty("exit_code").GetInt32())
+                                                            0
+                                                            (string snapshot)
+
+                                                        [ ModelItem.Text(body "Done.") ]
 
                                             Task.FromResult(
                                                 CallOutcome.Returned
@@ -2595,7 +2613,9 @@ let tests =
                                                       envelope = None
                                                       visibleReasoning = None
                                                       stopReason =
-                                                        if turns < 2 then StopReason.ToolUse else StopReason.Natural
+                                                        match items with
+                                                        | [ ModelItem.Text _ ] -> StopReason.Natural
+                                                        | _ -> StopReason.ToolUse
                                                       usage = ModelUsage.unknown }
                                             ) }
 
@@ -2616,7 +2636,7 @@ let tests =
 
                                 use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
                                 execution.RunUntilIdle(fixture.session, timeout.Token).GetAwaiter().GetResult()
-                                Expect.equal turns 2 "execute, finish"
+                                Expect.isGreaterThanOrEqual turns 2 "execute, observe completion, finish"
                                 Expect.equal reviews 1 "one independent review"
 
                                 Expect.equal
