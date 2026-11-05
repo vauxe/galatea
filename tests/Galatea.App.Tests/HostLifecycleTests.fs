@@ -35,19 +35,38 @@ let tests =
 
                     Expect.isEmpty failures "adopted mount closes successfully"
                     Expect.equal closed 1 "successful acquisition has exactly one cleanup owner"
-                testCase "resource cleanup observations all owners and keeps primary failures"
+                testCase "resource cleanup observes all owners and keeps primary failures"
                 <| fun () ->
-                    use release = new ManualResetEventSlim(false)
-                    use ended = new ManualResetEventSlim(false)
-                    use good = new ManualResetEventSlim(false)
                     let mutable failedObservations = 0
+                    let mutable goodObservations = 0
 
                     let resources =
                         [ "failed",
                           (fun () ->
                               Interlocked.Increment(&failedObservations) |> ignore
                               invalidOp "close failed")
-                          "waiting",
+                          "good", (fun () -> Interlocked.Increment(&goodObservations) |> ignore) ]
+
+                    let failures =
+                        ResourceCleanup.close ResourceCleanup.timeout resources
+                        |> fun work -> work.WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
+
+                    Expect.equal failedObservations 1 "failed owner is observed once"
+                    Expect.equal goodObservations 1 "failure does not skip another owner"
+                    Expect.equal failures [ "failed: close failed" ] "cleanup failure retains its source"
+
+                    Expect.equal
+                        (ResourceCleanup.combine (Error "startup failed") failures)
+                        (Error "startup failed\nfailed: close failed")
+                        "cleanup preserves the primary failure"
+                testCase "resource cleanup reports unfinished owners without blocking independent cleanup"
+                <| fun () ->
+                    use release = new ManualResetEventSlim(false)
+                    use ended = new ManualResetEventSlim(false)
+                    use good = new ManualResetEventSlim(false)
+
+                    let resources =
+                        [ "waiting",
                           (fun () ->
                               try
                                   release.Wait()
@@ -57,38 +76,19 @@ let tests =
 
                     try
                         let failures =
-                            ResourceCleanup.close (TimeSpan.FromMilliseconds 300.) resources
-                            |> fun work -> work.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+                            ResourceCleanup.close (TimeSpan.FromMilliseconds 50.) resources
+                            |> fun work -> work.WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
 
-                        Expect.isTrue
-                            (good.Wait(TimeSpan.FromSeconds 2.))
-                            "one failed or blocked closer does not skip another owner"
-
-                        Expect.equal failedObservations 1 "each owner is observationed once"
-
-                        Expect.isTrue
-                            (failures |> List.exists (fun text -> text.Contains("failed: close failed")))
-                            "cleanup failure retains its source"
+                        Expect.isTrue (good.Wait(TimeSpan.FromSeconds 5.)) "blocked cleanup does not skip another owner"
 
                         Expect.isTrue
                             (failures
                              |> List.exists (fun text -> text.Contains("waiting: cleanup did not finish")))
                             "unfinished ownership remains explicit"
 
-                        let result = ResourceCleanup.combine (Error "startup failed") failures
-
-                        match result with
-                        | Error text ->
-                            Expect.isTrue (text.StartsWith("startup failed")) "primary failure stays first"
-
-                            Expect.stringContains
-                                text
-                                "failed: close failed"
-                                "cleanup does not replace the primary failure"
-                        | Ok() -> failtest "cleanup failure cannot become success"
                     finally
                         release.Set()
-                        Expect.isTrue (ended.Wait(TimeSpan.FromSeconds 3.)) "controlled closer exits"
+                        Expect.isTrue (ended.Wait(TimeSpan.FromSeconds 5.)) "controlled closer exits"
                 testCase "failed or prematurely stopped startup never accepts clients"
                 <| fun () ->
                     for start in

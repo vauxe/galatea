@@ -2279,7 +2279,8 @@ let tests =
                             let directory = Path.Combine(root, "galatea")
                             let path = Path.Combine(directory, "backend.json")
                             use hostStop = new CancellationTokenSource()
-                            let host = AgentHost.start directory ignore hostStop.Token
+                            let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                            let host = AgentHost.start directory (fun () -> ready.SetResult()) hostStop.Token
 
                             use cleanup =
                                 { new IDisposable with
@@ -2287,10 +2288,11 @@ let tests =
                                         hostStop.Cancel()
                                         host.GetAwaiter().GetResult() |> ignore }
 
-                            let ready = DateTime.UtcNow.AddSeconds 5.
+                            Task.WhenAny(ready.Task, host :> Task).WaitAsync(timeout.Token).GetAwaiter().GetResult()
+                            |> ignore
 
-                            while not (File.Exists path) && DateTime.UtcNow < ready do
-                                Thread.Sleep 10
+                            if host.IsCompleted then
+                                failtestf "Host exited before clients connected: %A" (host.GetAwaiter().GetResult())
 
                             let firstConnection =
                                 Task.Run<IClientConnection>(fun () ->
@@ -2412,34 +2414,48 @@ let tests =
                             | other -> failtestf "Remaining client lost the shared host: %A" other
 
                             otherClient.Close().WaitAsync(timeout.Token).GetAwaiter().GetResult()
-                            // Let admitted echo replies complete, then stop the explicit owner.
-                            Thread.Sleep 300
                             Expect.isFalse host.IsCompleted "last client exit keeps the shared host running"
+
+                            // Reconnection observes admitted work without submitting or resuming it.
+                            let observer =
+                                HttpClientConnection.Attach(directory, timeout.Token).GetAwaiter().GetResult()
+
+                            try
+                                let mutable idle = false
+
+                                while not idle do
+                                    match observer.Read(timeout.Token).GetAwaiter().GetResult() with
+                                    | Some(Ok(Notification.Session snapshot)) when snapshot.session = admittedSession ->
+                                        idle <- snapshot.state = SessionRunState.Idle
+                                    | Some(Ok(Notification.Problem problem)) -> failtestf "%A" problem
+                                    | Some(Ok _) -> ()
+                                    | Some(Error detail) -> failtest detail
+                                    | None -> failtest "Host disconnected before admitted work completed."
+                            finally
+                                observer.Close().GetAwaiter().GetResult()
+
                             hostStop.Cancel()
                             Expect.equal (host.GetAwaiter().GetResult()) (Ok true) "explicit shutdown"
-                            let until = DateTime.UtcNow.AddSeconds 5.
-
-                            let mutable released = None
-
-                            while released.IsNone && DateTime.UtcNow < until do
-                                released <-
-                                    Galatea.Runtime.Store.tryOpenDirectory (Path.Combine(root, "galatea", "store"))
-                                    |> ok
-
-                                if released.IsNone then
-                                    Thread.Sleep 10
 
                             use store =
-                                released
+                                Galatea.Runtime.Store.tryOpenDirectory (Path.Combine(directory, "store"))
+                                |> ok
                                 |> Option.defaultWith (fun () -> failtest "stopped host did not release its store")
 
                             Expect.isFalse
                                 (File.Exists path)
                                 "stopped host removed discovery before releasing ownership"
 
-                            Expect.isGreaterThan ((store.Sessions() |> ok).Length) 0 "store survives client exit"
+                            Expect.equal
+                                (store.Sessions()
+                                 |> ok
+                                 |> List.exactlyOne
+                                 |> _.id
+                                 |> Galatea.Core.SessionId.toText)
+                                admittedSession
+                                "admitted Session survives client exit"
+
                             File.Delete(Path.Combine(root, "attachment.txt"))
-                            store.Sessions() |> ok |> List.exactlyOne |> ignore
 
                             let digest =
                                 Galatea.Core.ContentDigest.compute (Galatea.Core.Utf8.encode "original attachment")
@@ -2466,7 +2482,7 @@ let tests =
                             Expect.isGreaterThan
                                 replies.Length
                                 0
-                                "admitted messages reached durable replies before child exited"
+                                "admitted messages reached durable replies before host shutdown"
                         finally
                             Directory.Delete(root, true)
                 testCase "shared HTTP clients refuse oversized input and remain usable"

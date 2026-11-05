@@ -145,7 +145,7 @@ let private prepareMany fixture mount session arguments =
 let private prepare fixture mount session arguments =
     prepareMany fixture mount session [ arguments ] |> List.exactlyOne
 
-let private executeAsync fixture (mount: Shell.Mount) (call: Call) cancellation =
+let private executeBefore deadline fixture (mount: Shell.Mount) (call: Call) cancellation =
     let _, observation = fixture.store.StartTool(call.id, now ()) |> ok
 
     let tool =
@@ -157,7 +157,7 @@ let private executeAsync fixture (mount: Shell.Mount) (call: Call) cancellation 
         { session = call.session
           binding = call.binding
           callId = call.id
-          deadline = Instant(DateTimeOffset.UtcNow.AddSeconds(20.).ToUnixTimeMilliseconds())
+          deadline = deadline
           stream = ignore
           observeUsage = ignore }
 
@@ -170,6 +170,14 @@ let private executeAsync fixture (mount: Shell.Mount) (call: Call) cancellation 
 
         return result
     }
+
+let private executeAsync fixture mount call cancellation =
+    executeBefore
+        (Instant(DateTimeOffset.UtcNow.AddSeconds(20.).ToUnixTimeMilliseconds()))
+        fixture
+        mount
+        call
+        cancellation
 
 let private wait (work: Task<'a>) =
     work.WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
@@ -256,18 +264,21 @@ let private reviewResponse text =
                 inputTokens = Some 17L
                 outputTokens = Some 9L } }
 
-let private withModelReviewLimits reviewLimits fixture respond test =
+let private withModelReviewClock clock reviewLimits fixture respond test =
     let model _ =
         { imageDetailPolicy = ImageDetailPolicy.PerImage
           turn = fun context request cancellation -> respond context request cancellation }
 
     let reviewer =
-        ToolApprovalReviewer.createWithLimits reviewLimits limits 128_000L model fixture.store
+        ToolApprovalReviewer.createWithClock clock reviewLimits limits 128_000L model fixture.store
 
     use mount =
         Shell.createWithHost bounds limits None true (Some reviewer) fixture.store |> ok
 
     test { fixture with mount = mount }
+
+let private withModelReviewLimits reviewLimits fixture respond test =
+    withModelReviewClock now reviewLimits fixture respond test
 
 let private withModelReview fixture respond test =
     withModelReviewLimits ApprovalLimits.defaults fixture respond test
@@ -1942,34 +1953,42 @@ let tests =
                 <| fun () ->
                     withFixture true (fun fixture ->
                         let deadlines = ResizeArray<Instant>()
+                        let mutable current = now ()
 
-                        withModelReviewLimits
-                            { ApprovalLimits.defaults with
-                                timeout = TimeSpan.FromSeconds 1. }
+                        withModelReviewClock
+                            (fun () -> current)
+                            ApprovalLimits.defaults
                             fixture
-                            (fun context _ cancellation ->
-                                task {
-                                    deadlines.Add context.deadline
+                            (fun context _ _ ->
+                                deadlines.Add context.deadline
 
-                                    if deadlines.Count = 1 then
-                                        createSession fixture.store fixture.root "main" |> ignore
-                                    else
-                                        try
-                                            do! Task.Delay(Timeout.Infinite, cancellation)
-                                        with :? OperationCanceledException ->
-                                            ()
+                                if deadlines.Count = 1 then
+                                    createSession fixture.store fixture.root "main" |> ignore
+                                    let (Instant timestamp) = current
+                                    current <- Instant(timestamp + 1000L)
+                                else
+                                    current <- context.deadline
 
-                                    return! allowed ()
-                                })
+                                allowed ())
                             (fun fixture ->
-                                let call, result = request fixture "touch marker"
-                                refused result
+                                let call =
+                                    prepare fixture fixture.mount fixture.session (hostCommand fixture "touch marker")
+                                // Keep the operation deadline beyond the review budget to detect a reset on retry.
+                                executeBefore
+                                    (Instant(DateTimeOffset.UtcNow.AddMinutes(5.).ToUnixTimeMilliseconds()))
+                                    fixture
+                                    fixture.mount
+                                    call
+                                    CancellationToken.None
+                                |> wait
+                                |> refused
+
                                 Expect.equal deadlines.Count 2 "review retried once"
                                 Expect.equal deadlines[0] deadlines[1] "deadline never resets"
-                                Expect.equal (approval fixture call).status "failed" "timeout is not a denial"
+                                Expect.equal (approval fixture call.id).status "failed" "timeout is not a denial"
 
                                 Expect.stringContains
-                                    (approval fixture call).rationale
+                                    (approval fixture call.id).rationale
                                     "time budget"
                                     "timeout diagnostic"
 
@@ -1986,27 +2005,32 @@ let tests =
                 testCase "deadline expiry during approval publication revokes unconsumed authorization"
                 <| fun () ->
                     withFixture true (fun fixture ->
-                        withModelReviewLimits
-                            { ApprovalLimits.defaults with
-                                timeout = TimeSpan.FromMilliseconds 300. }
+                        let mutable current = now ()
+                        let mutable deadline = None
+
+                        withModelReviewClock
+                            (fun () -> current)
+                            ApprovalLimits.defaults
                             fixture
-                            (fun _ _ _ -> allowed ())
+                            (fun context _ _ ->
+                                deadline <- Some context.deadline
+                                allowed ())
                             (fun fixture ->
                                 let call =
                                     prepare fixture fixture.mount fixture.session (hostCommand fixture "touch marker")
 
-                                let mutable delayed = false
+                                let mutable expired = false
 
                                 use subscription =
                                     fixture.store.Changed.Subscribe(fun () ->
                                         match fixture.store.ToolApproval(call.id) |> ok with
-                                        | Some approval when approval.status = "approved" && not delayed ->
-                                            delayed <- true
-                                            Thread.Sleep 600
+                                        | Some approval when approval.status = "approved" && not expired ->
+                                            expired <- true
+                                            current <- deadline |> Option.get
                                         | _ -> ())
 
                                 start fixture call CancellationToken.None |> wait |> refused
-                                Expect.isTrue delayed "deadline crossed after recording approval"
+                                Expect.isTrue expired "deadline reached after recording approval"
                                 Expect.equal (approval fixture call.id).status "failed" "unconsumed approval revoked"
 
                                 Expect.stringContains
