@@ -50,6 +50,7 @@ type MessageAdmission =
 type Store internal (connection: SqliteConnection, ownership: FileStream) =
     let gate = obj ()
     let changed = Event<unit>()
+    let mutable changeVersion = 0L
     let mutable stopping = false
     let mutable providerCalls = Set.empty<CallId>
 
@@ -98,6 +99,9 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
         lock gate (fun () -> startupRoots <- [])
 
     member internal _.Changed = changed.Publish
+
+    /// Process-local notification version; durable records remain authoritative.
+    member internal _.ChangeVersion = System.Threading.Volatile.Read(&changeVersion)
 
     member internal _.WithContentLock(action) = lock contentGate action
 
@@ -217,6 +221,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
                 transaction.Commit()
 
                 if Database.scalar connection null "SELECT total_changes();" [] <> before then
+                    System.Threading.Interlocked.Increment(&changeVersion) |> ignore
                     changed.Trigger()
 
                 Ok result

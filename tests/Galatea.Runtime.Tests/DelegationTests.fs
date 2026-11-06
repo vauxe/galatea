@@ -244,13 +244,20 @@ let tests =
 
                             let mutable current: Execution option = None
                             let mutable busyAtCommit = None
+                            let mutable reportedAtNotification = None
+
+                            use _changes =
+                                store.Changed.Subscribe(fun () ->
+                                    if store.PendingChildren parent |> ok |> List.isEmpty then
+                                        busyAtCommit <- current |> Option.map _.IsBusy)
 
                             let settings =
                                 { settings with
                                     notify =
                                         function
                                         | RuntimeEvent.SessionChanged selected when selected = child ->
-                                            busyAtCommit <- current |> Option.map _.IsBusy
+                                            reportedAtNotification <-
+                                                Some(store.PendingChildren parent |> ok |> List.isEmpty)
                                         | _ -> () }
 
                             let execution =
@@ -293,10 +300,16 @@ let tests =
                                 release.SetResult(Ok())
                                 stepUntil execution parent (fun () -> not execution.IsBusy)
 
+                                if not guidance then
+                                    Expect.equal
+                                        busyAtCommit
+                                        (Some true)
+                                        "script drain stays busy through the report commit"
+
                                 Expect.equal
-                                    busyAtCommit
-                                    (Some true)
-                                    "script drain stays busy between cleanup and report commit"
+                                    reportedAtNotification
+                                    (Some(not guidance))
+                                    "the Session notification observes the completed report scan"
 
                                 Expect.equal
                                     (store.PendingChildren parent |> ok |> List.isEmpty)

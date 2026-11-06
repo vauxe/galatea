@@ -67,6 +67,13 @@ module internal GoalQueries =
         |> unbox<int64>
         <> 0L
 
+    let hasPendingContinuation transaction session =
+        match GoalRecords.read transaction session with
+        | Some goal when goal.state = GoalState.Active ->
+            stoppingObservation transaction session goal
+            |> Option.exists (fun observation -> not (hasContinuation transaction observation))
+        | _ -> false
+
 module internal GoalTransitions =
     let pauseIfNeeded transaction session (goal: Goal) =
         if goal.continuations >= transaction.limits.maxGoalContinuations then
@@ -307,12 +314,7 @@ module GoalStore =
             this.Transact(fun transaction -> GoalTransitions.retireEnded transaction limits session now)
 
         member this.HasContinuation(session) =
-            this.Transact(fun transaction ->
-                match GoalRecords.read transaction session with
-                | Some goal when goal.state = GoalState.Active ->
-                    GoalQueries.stoppingObservation transaction session goal
-                    |> Option.exists (fun observation -> not (GoalQueries.hasContinuation transaction observation))
-                | _ -> false)
+            this.Transact(fun transaction -> GoalQueries.hasPendingContinuation transaction session)
 
         member this.PrepareContinuation(session, limits) =
             this.Transact(fun transaction ->

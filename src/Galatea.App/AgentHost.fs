@@ -276,7 +276,6 @@ module internal AgentHost =
                                     )
                                 )
 
-                                publishSession call.session
                             | RuntimeEvent.Reply(call, observation, bodies) ->
                                 ClientProjection.replies call.session observation bodies |> List.iter publish
 
@@ -543,12 +542,11 @@ module internal AgentHost =
                         let instance = transport.Instance
                         let mutable snapshotRevision = 0L
 
-                        let snapshot (session: Session) =
+                        let snapshotById id =
                             lock publicationGate (fun () ->
                                 // List queries may have sampled this Session before another
                                 // client changed it. Read the current projection before stamping it.
-                                let status =
-                                    store.SessionStatus session.id |> Result.defaultWith invalidOp |> Option.get
+                                let status = store.SessionStatus id |> Result.defaultWith invalidOp |> Option.get
 
                                 let basic = ClientProjection.session limits config.context.windowTokens status
                                 let estimate = execution.EstimateContext status.session.id
@@ -561,19 +559,18 @@ module internal AgentHost =
                                         { basic.context with
                                             estimated_tokens = estimate } })
 
+                        let snapshot (session: Session) = snapshotById session.id
+
                         publishSession <-
                             sessionPublisher
                                 publicationGate
                                 (fun id ->
-                                    store.Session id
-                                    |> Result.defaultWith invalidOp
-                                    |> Option.map (fun session ->
-                                        let current = snapshot session
+                                    let current = snapshotById id
 
-                                        if current.state = SessionRunState.Ended then
-                                            providers.ForgetSession id
+                                    if current.state = SessionRunState.Ended then
+                                        providers.ForgetSession id
 
-                                        current))
+                                    Some current)
                                 (Notification.Session >> publish)
 
                         let cleanHistory () =

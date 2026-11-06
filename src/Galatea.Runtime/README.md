@@ -74,11 +74,22 @@ Both invocation paths retain their provider occupancy until the actual task ends
 Blocked operations consume no slot; running operations retain their existing release rules.
 
 Idle Sessions without pending work skip per-Session dispatch checks.
-Read-only work queries use the same candidate filter and read committed state under one store lock.
+Scheduler visits and work queries share the same candidate filter.
+Dispatch snapshots and work queries read committed execution facts in one transaction, without deriving display labels.
+Work queries check in-memory work before and after the storage read.
 
-They check in-memory work before and after that read.
 Tool selection and transactional start use the same readiness rules.
 These distinguish ready, running, blocked, and settled tool invocations.
+
+Request preparation owns instruction reads, preparation keys, and cached estimates.
+It reads pending inputs, active history, and Goal availability in one transaction.
+Dispatch still validates the composed request inside its admission transaction.
+Owned operations share worker launch, cancellation, wakeup, and resource-release handling.
+Their physical tasks remain tracked after logical completion when necessary.
+
+Runtime coalesces Session notifications at each scheduler boundary.
+Unchanged visits skip snapshot construction using a process-local Store change version.
+Call and text events remain immediate; App publishes Session snapshots from the coalesced notifications.
 
 Model start checks the Session slot, operation capacity, provider capacity, and budget.
 Tool start checks current authority, operation capacity, and its resource key.
@@ -110,6 +121,7 @@ Context helpers use the same records.
 | [Serialization.fs](Serialization.fs) | Encodes and decodes stored F# values as JSON bytes. |
 | [StoreRecords.fs](StoreRecords.fs) | Provides shared SQL for records, history positions, request validation, invocation observations, budgets, and cancellation. |
 | [Execution.fs](Execution.fs) | Defines adapter interfaces and settings. Coordinates request composition, scheduling, asynchronous execution, cancellation, and notifications. Models and tools share deadline handling. |
+| [SchedulingStore.fs](SchedulingStore.fs) | Reads dispatch snapshots and pending execution facts in single transactions. Keeps scheduling independent of display state. |
 | [SessionStore.fs](SessionStore.fs) | Admits and deduplicates messages. Creates Sessions and applies their controls. |
 | [CallStore.fs](CallStore.fs) | Starts model steps and queued tools through separate operations. Commits model output, tool results, replies, and usage. |
 | [RecoveryStore.fs](RecoveryStore.fs) | Saves interrupted outcomes and suspends unfinished Sessions. Requires explicit resume without external replay. |

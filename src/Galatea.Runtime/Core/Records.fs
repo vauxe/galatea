@@ -520,6 +520,9 @@ type ControlState =
       outputRepairs: int }
 
 module ControlState =
+    let permitsDispatch controls =
+        not (controls.ended || controls.paused || controls.stopped || controls.budgetPaused)
+
     let initial =
         { compactRequested = false
           budgetPaused = false

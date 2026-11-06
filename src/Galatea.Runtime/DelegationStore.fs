@@ -201,28 +201,26 @@ module internal Delegation =
             | None when ordinaryFinished state -> Some("returned", None)
             | _ -> None
 
+    let hasPendingReport transaction includeSuspended =
+        query
+            transaction
+            "SELECT s.payload, c.state, c.initial_result FROM sessions s JOIN calls c ON c.id = s.execution_call WHERE s.report_input IS NULL;"
+            []
+            (fun reader ->
+                Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0), reader.GetString 1, reader.GetInt64 2)
+        |> List.exists (fun (child, sourceState, initial) ->
+            let state = reportState transaction child
+
+            let ready = reportOutcome includeSuspended state |> Option.isSome
+
+            (state.cancelled
+             || ((sourceState = "settled" || sourceState = "blocked") && initial = 1L && ready)))
+
 [<AutoOpen>]
 module DelegationStore =
     type Store with
         member this.HasPendingChildReport(?includeSuspended: bool) =
-            let includeSuspended = defaultArg includeSuspended true
-
-            this.Transact(fun transaction ->
-                query
-                    transaction
-                    "SELECT s.payload, c.state, c.initial_result FROM sessions s JOIN calls c ON c.id = s.execution_call WHERE s.report_input IS NULL;"
-                    []
-                    (fun reader ->
-                        Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0),
-                        reader.GetString 1,
-                        reader.GetInt64 2)
-                |> List.exists (fun (child, sourceState, initial) ->
-                    let state = Delegation.reportState transaction child
-
-                    let ready = Delegation.reportOutcome includeSuspended state |> Option.isSome
-
-                    (state.cancelled
-                     || ((sourceState = "settled" || sourceState = "blocked") && initial = 1L && ready))))
+            this.Transact(fun transaction -> Delegation.hasPendingReport transaction (defaultArg includeSuspended true))
 
         member internal this.ChildClosures() =
             this.Transact(fun transaction ->

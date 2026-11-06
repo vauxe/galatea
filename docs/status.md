@@ -31,6 +31,10 @@ See [layout and configuration](layout-and-config.md) for supported settings and 
 
 ## Runtime and storage
 
+- Dispatch and work queries read execution facts in single transactions, independently of display labels.
+  Session notifications are coalesced before snapshot construction; unchanged scheduler visits emit no update.
+  Context-estimation fixtures compare native replay costs with an independent pairwise span oracle.
+  End-to-end latency and allocation improvements remain unmeasured.
 - Operations can outlive their deadlines. Runtime tracks occupied capacity but cannot guarantee that external work stops.
   Bounded shutdown waits report unfinished work; they do not prove cancellation completed.
 - Real Docker command termination is unqualified.

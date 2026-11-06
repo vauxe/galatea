@@ -558,6 +558,64 @@ let tests =
                             | outcome -> failtestf "Expected an unknown external outcome, got %A" outcome
                         finally
                             physical.TrySetResult(CallOutcome.Returned None) |> ignore)
+                testCase "unchanged running work does not rebuild Session snapshots"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+                        let session, _ = prepare store directory [ toolCall "pending" ] None
+                        let entered, release = gates (), gates ()
+
+                        let adapter =
+                            tool (fun _ _ -> Ok(CallResources.execution None)) (fun _ _ _ ->
+                                task {
+                                    entered.TrySetResult() |> ignore
+                                    do! release.Task
+                                    return CallOutcome.Returned None
+                                })
+
+                        let updates = ResizeArray<SessionId>()
+
+                        let configuration =
+                            { settings [ adapter ] emptyModel with
+                                notify =
+                                    function
+                                    | RuntimeEvent.SessionChanged id -> updates.Add id
+                                    | _ -> () }
+
+                        let execution = Execution(store, configuration)
+
+                        let step () =
+                            execution.Step(session, CancellationToken.None).GetAwaiter().GetResult()
+                            |> ignore
+
+                        try
+                            step ()
+                            entered.Task.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
+                            Expect.sequenceEqual updates [ session ] "start and visit publish one committed snapshot"
+                            updates.Clear()
+
+                            for _ in 1..4 do
+                                step ()
+
+                            Expect.isEmpty updates "visiting unchanged work requires no snapshot"
+
+                            store.ApplyControl(contentLimits, session, "pause", source, SessionControl.Pause, now ())
+                            |> ok
+                            |> ignore
+
+                            step ()
+
+                            Expect.sequenceEqual
+                                updates
+                                [ session ]
+                                "changed controls still publish during a running call"
+
+                            updates.Clear()
+                            step ()
+                            Expect.isEmpty updates "a stable pause is not published again"
+                        finally
+                            release.TrySetResult() |> ignore
+                            execution.Drain().GetAwaiter().GetResult())
                 testCase "scheduler candidates omit idle history and retain new and cancelled running work"
                 <| fun () ->
                     temporary (fun directory ->

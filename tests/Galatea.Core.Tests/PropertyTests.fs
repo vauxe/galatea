@@ -3,6 +3,7 @@ module Galatea.Core.PropertyTests
 open Expecto
 open FsCheck
 open Galatea.Core
+open Galatea.Runtime
 
 let private ok =
     function
@@ -55,7 +56,109 @@ let tests =
         "properties"
         [ testList
               "unit"
-              [ testCase "identity framing distinguishes field boundaries and empty fields"
+              [ testCase "native replay estimates agree with pairwise span validity"
+                <| fun () ->
+                    Check.One(
+                        config,
+                        fun (size: byte) (specs: (int16 * int16 * bool * byte) list) ->
+                            let body = Content.text limits "text" |> ok
+
+                            let items =
+                                [ for index in 0 .. int size % 24 ->
+                                      if index % 5 = 0 then
+                                          TranscriptItem.Input(InputSource.User, body)
+                                      else
+                                          TranscriptItem.AssistantText body ]
+
+                            let envelopes =
+                                specs
+                                |> List.truncate 40
+                                |> List.map (fun (start, count, sameModel, usage) ->
+                                    { startIndex = int start % 32
+                                      itemCount = int count % 32
+                                      outputTokens =
+                                        if usage % 3uy = 0uy then
+                                            None
+                                        else
+                                            Some(int64 (usage % 3uy) * 7L)
+                                      dialect = "test"
+                                      model = if sameModel then "test" else "other"
+                                      prefixDigest = "prefix"
+                                      predecessorsRemoved = false
+                                      content = exact "native" })
+
+                            let valid (span: NativeEnvelope) =
+                                span.startIndex >= 0
+                                && span.itemCount >= 0
+                                && int64 span.startIndex + int64 span.itemCount <= int64 items.Length
+
+                            let indexed = List.indexed envelopes
+
+                            let measured index span =
+                                valid span
+                                && span.model = "test"
+                                && (span.outputTokens |> Option.exists (fun tokens -> tokens > 0L))
+                                && (indexed
+                                    |> List.forall (fun (other, candidate) ->
+                                        other = index
+                                        || not (
+                                            valid candidate
+                                            && candidate.itemCount > 0
+                                            && span.itemCount > 0
+                                            && span.startIndex < candidate.startIndex + candidate.itemCount
+                                            && candidate.startIndex < span.startIndex + span.itemCount
+                                        )))
+                                && (items
+                                    |> List.skip span.startIndex
+                                    |> List.truncate span.itemCount
+                                    |> List.forall (function
+                                        | TranscriptItem.AssistantText _ -> true
+                                        | _ -> false))
+
+                            let reusable = indexed |> List.filter (fun (index, span) -> measured index span)
+
+                            let nativeCost =
+                                indexed
+                                |> List.sumBy (fun (index, span) ->
+                                    if measured index span then
+                                        span.outputTokens.Value + 128L * (1L + int64 span.itemCount)
+                                    else
+                                        ExactText.utf8ByteLength span.content)
+
+                            let neutralCost =
+                                items
+                                |> List.mapi (fun index item ->
+                                    if
+                                        reusable
+                                        |> List.exists (fun (_, span) ->
+                                            index >= span.startIndex && index < span.startIndex + span.itemCount)
+                                    then
+                                        0L
+                                    else
+                                        Context.estimateItem ImageDetailPolicy.PerImage item)
+                                |> List.sum
+
+                            let request =
+                                { session = SessionId.derive [ "estimate" ] |> ok
+                                  purpose = ModelPurpose.Respond
+                                  binding =
+                                    { model = "test"
+                                      dialect = "test"
+                                      reasoningEffort = None
+                                      workingDirectory = "/"
+                                      tools = Set.empty }
+                                  imageDetailPolicy = ImageDetailPolicy.PerImage
+                                  prefix = body
+                                  prefixDigest = "prefix"
+                                  tools = []
+                                  conversation = items
+                                  envelopes = envelopes
+                                  inputs = [] }
+
+                            let actual = Context.breakdown request
+                            actual.nativeContinuity = nativeCost && actual.conversation = neutralCost
+                    )
+                testCase "identity framing distinguishes field boundaries and empty fields"
                 <| fun () ->
                     Check.One(
                         config,

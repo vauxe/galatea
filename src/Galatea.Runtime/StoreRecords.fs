@@ -750,6 +750,20 @@ module internal StoreRecords =
         | CallTarget.Tool _ -> recordCall transaction call
         | _ -> Dispatch.reject "Only tool invocations can be queued."
 
+    let private toolPermitted transaction controls (call: Call) =
+        ControlState.permitsDispatch controls && not (callCancelled transaction call)
+
+    let readyToolsIn transaction session controls =
+        if ControlState.permitsDispatch controls then
+            query
+                transaction
+                "SELECT payload FROM calls WHERE session_id = @session AND kind = 'tool' AND state = 'admitted' ORDER BY position;"
+                [ "@session", box (SessionId.toText session) ]
+                (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0))
+            |> List.filter (toolPermitted transaction controls)
+        else
+            []
+
     let toolReadinessIn transaction (call: Call) =
         match call.target with
         | CallTarget.Model -> ToolReadiness.Blocked "Model requests do not use the tool queue."
@@ -762,12 +776,7 @@ module internal StoreRecords =
             | CallState.Admitted ->
                 let controls = dispatchControlsIn transaction call.session
 
-                if
-                    callCancelled transaction call
-                    || controls.paused
-                    || controls.stopped
-                    || controls.budgetPaused
-                then
+                if not (toolPermitted transaction controls call) then
                     ToolReadiness.Blocked "Session does not permit dispatch."
                 else
                     ToolReadiness.Ready
@@ -853,7 +862,8 @@ module internal StoreRecords =
         if not (providerCapacityIn transaction) then
             Dispatch.reject "Provider capacity is full."
 
-        let estimate = Context.estimate request + transaction.limits.maxOutputTokens
+        let breakdown = Context.breakdown request
+        let estimate = breakdown.total + transaction.limits.maxOutputTokens
         let charged = budgetUsageIn transaction call.session
 
         if
@@ -877,7 +887,7 @@ module internal StoreRecords =
         let details =
             System.Text.Json.JsonSerializer.Serialize
                 {| estimator = "utf8-conservative-v1"
-                   input = Context.breakdown request
+                   input = breakdown
                    output_allowance = transaction.limits.maxOutputTokens
                    conversation_items = request.conversation.Length
                    native_envelopes = request.envelopes.Length |}

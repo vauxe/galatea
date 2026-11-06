@@ -266,13 +266,7 @@ module CallStore =
             this.Transact(fun transaction -> toolReadinessIn transaction call)
 
         member this.ReadyTools(session) =
-            this.Transact(fun transaction ->
-                query
-                    transaction
-                    "SELECT payload FROM calls WHERE session_id = @session AND kind = 'tool' AND state = 'admitted' ORDER BY position;"
-                    [ "@session", box (SessionId.toText session) ]
-                    (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0))
-                |> List.filter (fun call -> toolReadinessIn transaction call = ToolReadiness.Ready))
+            this.Transact(fun transaction -> readyToolsIn transaction session (dispatchControlsIn transaction session))
 
         member internal this.StartToolForDispatch(id, now) =
             this.TransactDispatch(fun transaction ->

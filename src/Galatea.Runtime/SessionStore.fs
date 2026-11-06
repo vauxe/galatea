@@ -204,6 +204,29 @@ module SessionStore =
         | Some target -> state, 0, description + "; unknown outcome: " + target
         | None -> state, priority, description
 
+    let internal schedulingSessionsIn transaction =
+        // Keep this a conservative candidate query. Dispatch owns readiness,
+        // authority, cancellation, and capacity checks.
+        query transaction """
+            SELECT s.id FROM sessions s
+            WHERE EXISTS(SELECT 1 FROM calls c WHERE c.session_id = s.id
+                         AND (c.state IN ('admitted', 'running', 'blocked')
+                              OR (c.kind = 'tool' AND c.initial_result = 0)))
+               OR (s.ended = 0 AND (
+                   EXISTS(SELECT 1 FROM entries i WHERE i.session_id = s.id
+                          AND i.consumed_by IS NULL AND i.retired = 0 AND i.useful = 1)
+                   OR json_extract(s.controls, '$.compactRequested') = 1
+                   OR EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id
+                             AND g.state IN ('active', 'waiting'))
+                   OR EXISTS(SELECT 1 FROM sessions child JOIN calls source ON source.id = child.execution_call
+                             WHERE source.session_id = s.id AND source.cancelled <> @revoked AND child.report_input IS NULL)
+               ))
+            ORDER BY s.id;
+            """ [ "@revoked", box CallCancellation.AuthorityRevoked ] (fun reader ->
+            SessionId.tryParse (reader.GetString 0)
+            |> Result.mapError _.Message
+            |> Database.require)
+
     let private messageIdentity
         (admission: MessageAdmission)
         attachments
@@ -609,29 +632,7 @@ module SessionStore =
                     |> Database.require)
                 |> List.choose (effectiveSessionIn transaction))
 
-        member internal this.SchedulingSessions() =
-            this.Transact(fun transaction ->
-                // Keep this a conservative candidate query. Dispatch owns readiness,
-                // authority, cancellation, and capacity checks.
-                query transaction """
-                    SELECT s.id FROM sessions s
-                    WHERE EXISTS(SELECT 1 FROM calls c WHERE c.session_id = s.id
-                                 AND (c.state IN ('admitted', 'running', 'blocked')
-                                      OR (c.kind = 'tool' AND c.initial_result = 0)))
-                       OR (s.ended = 0 AND (
-                           EXISTS(SELECT 1 FROM entries i WHERE i.session_id = s.id
-                                  AND i.consumed_by IS NULL AND i.retired = 0 AND i.useful = 1)
-                           OR json_extract(s.controls, '$.compactRequested') = 1
-                           OR EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id
-                                     AND g.state IN ('active', 'waiting'))
-                           OR EXISTS(SELECT 1 FROM sessions child JOIN calls source ON source.id = child.execution_call
-                                     WHERE source.session_id = s.id AND source.cancelled <> @revoked AND child.report_input IS NULL)
-                       ))
-                    ORDER BY s.id;
-                    """ [ "@revoked", box CallCancellation.AuthorityRevoked ] (fun reader ->
-                    SessionId.tryParse (reader.GetString 0)
-                    |> Result.mapError _.Message
-                    |> Database.require))
+        member internal this.SchedulingSessions() = this.Transact schedulingSessionsIn
 
         member this.ListSessions
             (

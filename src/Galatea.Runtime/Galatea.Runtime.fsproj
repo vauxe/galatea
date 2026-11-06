@@ -37,6 +37,7 @@
     <Compile Include="ContentStore.fs" />
     <Compile Include="DelegationStore.fs" />
     <Compile Include="PresentationStore.fs" />
+    <Compile Include="SchedulingStore.fs" />
     <Compile Include="RetentionStore.fs" />
     <Compile Include="Execution.fs" />
     <Compile Include="Backup.fs" />

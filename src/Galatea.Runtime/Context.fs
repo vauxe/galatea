@@ -83,14 +83,30 @@ module Context =
             && envelope.itemCount >= 0
             && envelope.itemCount <= items.Length - envelope.startIndex
 
-        let overlaps (left: NativeEnvelope) (right: NativeEnvelope) =
-            bounded right
-            && left.itemCount > 0
-            && right.itemCount > 0
-            && left.startIndex < right.startIndex + right.itemCount
-            && right.startIndex < left.startIndex + left.itemCount
-
         let envelopes = List.indexed request.envelopes
+        let overlapping = Array.create envelopes.Length false
+
+        // Every positive, bounded span participates, even when its model cannot replay.
+        let spans =
+            envelopes
+            |> List.choose (fun (index, envelope) ->
+                if bounded envelope && envelope.itemCount > 0 then
+                    Some(envelope.startIndex, envelope.startIndex + envelope.itemCount, index)
+                else
+                    None)
+            |> List.sort
+
+        let mutable furthestEnd = -1
+        let mutable furthestIndex = -1
+
+        for start, finish, index in spans do
+            if start < furthestEnd then
+                overlapping[index] <- true
+                overlapping[furthestIndex] <- true
+
+            if finish > furthestEnd then
+                furthestEnd <- finish
+                furthestIndex <- index
 
         let replay =
             envelopes
@@ -99,8 +115,7 @@ module Context =
                     envelope.model = request.binding.model
                     && envelope.dialect = request.binding.dialect
                     && bounded envelope
-                    && (envelopes
-                        |> List.forall (fun (other, value) -> index = other || not (overlaps envelope value)))
+                    && not overlapping[index]
                     && (seq { envelope.startIndex .. envelope.startIndex + envelope.itemCount - 1 }
                         |> Seq.forall (fun position ->
                             match items[position] with

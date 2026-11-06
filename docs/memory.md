@@ -85,6 +85,9 @@ Missing bytes remain unavailable; a current workspace file cannot replace a reta
 
 Estimate the complete request, including instructions, tools, native continuity data, and output allowance.
 Request fitting and compaction use the same context estimator for token costs.
+Model admission reuses one estimate breakdown for budget reservation and request diagnostics.
+Native replay estimation checks span overlaps with a sorted scan, including spans from other models.
+
 Measure summary growth by comparing the complete summary item with its header-only item.
 UTF-8 byte counts bound content size; they do not enter token arithmetic outside the estimator.
 Provider-reported token usage remains separate from these estimates.
