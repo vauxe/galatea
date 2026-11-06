@@ -276,17 +276,20 @@ Observed usage above the reservation still counts against the root budget.
 | `parallel_tool_calls` | Enable parallel tool generation where supported. |
 | `strict_schema` | Enable strict tool schemas under the [provider eligibility rules](providers.md#dialects). |
 | `reasoning_replay` | Accepts `none`, `same_model`, or `always` for optional replay. Current tool loops follow the [dialect replay rules](providers.md#envelope-validity). |
-| `reasoning_field` | Accepts `reasoning` or `reasoning_content`. |
-| `reasoning_summary` | Selects the displayable reasoning field; `none` disables it. |
+| `reasoning_field` | Chat replay field: `reasoning` or `reasoning_content`. |
+| `reasoning_summary` | OpenAI Responses: `auto`, `concise`, `detailed`, or `none`. Messages: `summarized` or `none`. Chat: a displayable field name or `none`. |
 
-Chat Completions sends developer instructions and explicitly sets `parallel_tool_calls` when tools exist.
+OpenAI Chat Completions sends developer instructions and explicitly sets `parallel_tool_calls` when tools exist.
 It omits empty tool catalogs.
-Chat Completions defaults to conservative capabilities.
+OpenAI Chat Completions defaults to conservative capabilities.
 Its reasoning replay requires a field name.
 Messages reasoning replay controls retained thinking, independently of `adaptive_thinking` generation.
 Responses and Messages enable parallel tools by default.
-Responses and Messages adapters enable strict schemas by default, with reasoning replay restricted to the same model.
+OpenAI Responses and Messages enable strict schemas by default, with optional reasoning replay restricted to the same model.
 If strict mode preserves the tool's original schema, the adapter can use it.
+
+OpenAI Responses defaults to `auto`; Messages defaults to `summarized`.
+The legacy `summary` value remains an alias for those defaults.
 
 ## Context and compaction
 

@@ -476,6 +476,75 @@ let tests =
                             |> fun pending -> pending.GetAwaiter().GetResult()
 
                             Expect.sequenceEqual received [ "first"; "\uFEFFsecond" ] "stream BOM is not event data"
+                testCase "reasoning summary settings retain provider semantics and reject unsupported values"
+                <| fun () ->
+                    let configured kind summary =
+                        Config.parse (
+                            sprintf
+                                """{"model":{"kind":"%s","model":"fixture","key_env":"UNUSED","capabilities":{"reasoning_summary":"%s"}}}"""
+                                kind
+                                summary
+                        )
+
+                    for value, expected in
+                        [ "auto", Some "auto"
+                          "concise", Some "concise"
+                          "detailed", Some "detailed"
+                          "summary", Some "auto"
+                          "none", None ] do
+                        let config = configured "openai-responses" value |> ok |> _.model
+                        let wire = ResponsesCodec.render config noMedia (request "responses") |> json
+
+                        let actual =
+                            JsonValue.field wire "reasoning"
+                            |> Option.bind (fun reasoning -> JsonValue.optionalString reasoning "summary")
+
+                        Expect.equal actual expected "the requested summary selection reaches the API"
+
+                    for value in [ "summary"; "summarized"; "none" ] do
+                        configured "anthropic" value |> ok |> ignore
+
+                    for kind, value in
+                        [ "openai-responses", "verbose"
+                          "anthropic", "detailed"
+                          "stub", "auto"
+                          "openai-chat", " " ] do
+                        Expect.isError (configured kind value) "invalid options fail before inference"
+
+                testCase "Messages strict optional budgets preserve schemas and OpenAI eligibility"
+                <| fun () ->
+                    let schema =
+                        """{"type":"object","properties":{"required":{"type":"string"},"nested":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"additionalProperties":false}},"required":["required"],"additionalProperties":false}"""
+
+                    let input =
+                        { request "messages" with
+                            tools =
+                                [ for i in 1..9 ->
+                                      ToolContracts.declaration ("tool_" + string i) "Optional fields" schema ] }
+
+                    let wire = MessagesCodec.render (configuration "anthropic") noMedia input |> json
+
+                    let strict =
+                        wire.GetProperty("tools").EnumerateArray()
+                        |> Seq.map (fun tool -> tool.TryGetProperty "strict" |> fst)
+                        |> Seq.toList
+
+                    Expect.equal
+                        strict
+                        ([ for _ in 1..8 -> true ] @ [ false ])
+                        "24 optional fields across nested objects exhaust the shared budget"
+
+                    for tool in wire.GetProperty("tools").EnumerateArray() do
+                        Expect.equal
+                            (tool.GetProperty("input_schema").GetRawText())
+                            schema
+                            "optional fields are not rewritten"
+
+                    for dialect in [ "responses"; "chat" ] do
+                        Expect.isFalse
+                            (ProviderJson.supportsStrict dialect (System.Text.Json.Nodes.JsonNode.Parse schema))
+                            "OpenAI still requires every property"
+
                 testCase "Messages strict limits apply across the complete tool request"
                 <| fun () ->
                     let config = configuration "anthropic"
@@ -1109,7 +1178,11 @@ let tests =
 
                         Expect.equal
                             configured.capabilities.reasoningSummary
-                            (if reasoning then Some "summary" else None)
+                            (match expectedKind with
+                             | ProviderKind.Anthropic -> ReasoningSummary.Summarized
+                             | ProviderKind.Responses
+                             | ProviderKind.ChatGpt -> ReasoningSummary.Auto
+                             | _ -> ReasoningSummary.Disabled)
                             (name + " reasoning summary")
 
                 testCase "unknown provider names and incompatible credential bindings are rejected"
@@ -1163,7 +1236,7 @@ let tests =
                                 capabilities =
                                     { config.capabilities with
                                         reasoningField = Some "reasoning_content"
-                                        reasoningSummary = Some "display_reasoning" } }
+                                        reasoningSummary = ReasoningSummary.ChatField "display_reasoning" } }
 
                         let response = decode limits config (request dialect) (json raw)
                         Expect.equal response.visibleReasoning (Some "firstsecond") (kind + " visible summary")
@@ -1194,7 +1267,7 @@ let tests =
                                 capabilities =
                                     { config.capabilities with
                                         reasoningField = Some "reasoning_content"
-                                        reasoningSummary = Some "reasoning_content" } }
+                                        reasoningSummary = ReasoningSummary.ChatField "reasoning_content" } }
 
                         let response = decode limits config (request dialect) (json raw)
                         let admitted = Admission.items limits [ declaration ] response
@@ -1233,7 +1306,7 @@ let tests =
                         { config with
                             capabilities =
                                 { config.capabilities with
-                                    reasoningSummary = Some "reasoning_content" } }
+                                    reasoningSummary = ReasoningSummary.ChatField "reasoning_content" } }
 
                     let response = ChatCodec.decode limits config (request "chat") (json chat)
                     Expect.equal response.items.Length 3 "a display-only Chat field also isolates malformed metadata"
@@ -1313,7 +1386,7 @@ let tests =
                         { config with
                             capabilities =
                                 { config.capabilities with
-                                    reasoningSummary = Some "display_reasoning" } }
+                                    reasoningSummary = ReasoningSummary.ChatField "display_reasoning" } }
 
                     let chatStream =
                         ChatCodec.Stream(limits, config, request "chat", context ignore ignore)
@@ -2609,7 +2682,7 @@ let tests =
                                 { configuration.capabilities with
                                     reasoningReplay = ReasoningReplay.SameModel
                                     reasoningField = Some "reasoning_content"
-                                    reasoningSummary = Some "reasoning_content" } }
+                                    reasoningSummary = ReasoningSummary.ChatField "reasoning_content" } }
 
                     let request = request "chat"
                     let deltas = ResizeArray<TextDelta>()

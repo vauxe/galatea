@@ -14,6 +14,27 @@ type ReasoningReplay =
     | SameModel
     | Always
 
+[<RequireQualifiedAccess>]
+type ReasoningSummary =
+    | Disabled
+    | Auto
+    | Concise
+    | Detailed
+    | Summarized
+    | ChatField of string
+
+    member this.chatField =
+        match this with
+        | ReasoningSummary.ChatField name -> Some name
+        | _ -> None
+
+    member this.responseValue =
+        match this with
+        | ReasoningSummary.Auto -> Some "auto"
+        | ReasoningSummary.Concise -> Some "concise"
+        | ReasoningSummary.Detailed -> Some "detailed"
+        | _ -> None
+
 type ProviderCapabilities =
     { imageInput: bool option
       imageDetailOriginal: bool option
@@ -24,7 +45,7 @@ type ProviderCapabilities =
       strictSchema: bool
       reasoningReplay: ReasoningReplay
       reasoningField: string option
-      reasoningSummary: string option }
+      reasoningSummary: ReasoningSummary }
 
 module internal ProviderKind =
     let name (kind: ProviderKind) = kind.key
@@ -70,7 +91,12 @@ module internal ProviderKind =
             else
                 ReasoningReplay.None
           reasoningField = None
-          reasoningSummary = if reasoning then Some "summary" else None }
+          reasoningSummary =
+            match kind with
+            | ProviderKind.Responses
+            | ProviderKind.ChatGpt -> ReasoningSummary.Auto
+            | ProviderKind.Anthropic -> ReasoningSummary.Summarized
+            | _ -> ReasoningSummary.Disabled }
 
 type ProviderConfiguration =
     { kind: ProviderKind
@@ -196,10 +222,17 @@ module internal ProviderJson =
                         | :? JsonValue as flag -> flag.ToJsonString() = "false"
                         | _ -> false
 
+                    let names =
+                        properties
+                        |> Seq.map (fun property -> JsonSerializer.Serialize property.Key)
+                        |> Set.ofSeq
+
                     closed
-                    && required = (properties
-                                   |> Seq.map (fun property -> JsonSerializer.Serialize property.Key)
-                                   |> Set.ofSeq)
+                    && (isNull value["required"] || value["required"] :? JsonArray)
+                    && (if dialect = "messages" then
+                            Set.isSubset required names
+                        else
+                            required = names)
                     && properties |> Seq.forall (fun property -> strictNode dialect property.Value)
                 | _ ->
                     match value["type"] with
@@ -345,15 +378,18 @@ module internal ProviderJson =
                         @ [ ModelItem.Invalid
                                 "Provider continuity exceeds max_model_envelope_bytes; native replay data was not retained." ] }
 
-    let reusable (configuration: ProviderConfiguration) (request: TurnRequest) (envelope: NativeEnvelope) =
-        envelope.dialect = dialect configuration
-        && envelope.prefixDigest = request.prefixDigest
-        && not envelope.predecessorsRemoved
-        && envelope.startIndex <= request.conversation.Length
-        && (match configuration.capabilities.reasoningReplay with
-            | ReasoningReplay.None -> false
-            | ReasoningReplay.SameModel -> envelope.model = configuration.model
-            | ReasoningReplay.Always -> true)
+    let reusable (configuration: ProviderConfiguration) (request: TurnRequest) =
+        let length = request.conversation.Length
+
+        fun (envelope: NativeEnvelope) ->
+            envelope.dialect = dialect configuration
+            && envelope.prefixDigest = request.prefixDigest
+            && not envelope.predecessorsRemoved
+            && envelope.startIndex <= length
+            && (match configuration.capabilities.reasoningReplay with
+                | ReasoningReplay.None -> false
+                | ReasoningReplay.SameModel -> envelope.model = configuration.model
+                | ReasoningReplay.Always -> true)
 
     // A client-tool loop can span several assistant messages. Its reasoning is
     // protocol state until an assistant message without tool calls ends the loop.
@@ -379,9 +415,10 @@ module internal ProviderJson =
                 indices
 
         let required = toolLoop (request.conversation |> List.indexed |> List.rev) Set.empty
+        let optional = reusable configuration request
 
         fun (envelope: NativeEnvelope) ->
-            reusable configuration request envelope
+            optional envelope
             || (envelope.dialect = dialect configuration
                 && envelope.model = configuration.model
                 && Set.contains envelope.startIndex required)

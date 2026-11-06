@@ -307,7 +307,7 @@ For optional reasoning in the next request, the adapter applies its declared rep
 - If the prefix digest changes, the adapter drops reasoning bound to that prefix.
 - If compaction removes predecessor items, the adapter drops optional dependent reasoning.
 
-Responses preserves reasoning throughout an unfinished client-tool loop on the same model, including after prefix changes or context removal.
+OpenAI Responses preserves reasoning throughout an unfinished client-tool loop on the same model, including after prefix changes or context removal.
 A later assistant message without tool calls ends the loop. Ordinary replay rules then apply again.
 See the [Responses reasoning guide](https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context).
 
@@ -355,7 +355,7 @@ App configures each adapter's native capabilities.
 Runtime consumes the common turn contract.
 It does not branch on provider names.
 
-| capability | Responses | ChatGPT plan | Messages | Chat Completions |
+| capability | OpenAI Responses | ChatGPT plan | Messages | OpenAI Chat Completions |
 |---|---|---|---|---|
 | reasoning replay | Requests use `store=false`. They request encrypted reasoning when tools or optional replay need it. Current tool loops preserve reasoning. | The same replay rules apply. The adapter preserves replayable native item identities. | Current client-tool exchanges retain thinking while its bound prefix remains unchanged. Earlier thinking follows the optional replay rule. | Replay uses `none` or the endpoint's configured field and declared replay rule. |
 | reasoning summary | Requests select `reasoning.summary`. The adapter streams summary deltas to the sink. | The same rules apply. | Explicit adaptive thinking requests select `thinking.display: summarized`. The adapter streams returned thinking deltas. | The adapter reads the configured displayable field from complete responses or streaming deltas. The default is `none`. |
@@ -366,9 +366,16 @@ It does not branch on provider names.
 OpenAI strict eligibility also checks total properties, nesting depth, enum counts, and string budgets.
 An oversized schema keeps its declared contract and uses non-strict generation.
 These OpenAI limits do not constrain Messages schemas.
-Messages enables strict mode in declaration order, within request limits of 20 strict tools and 16 union parameters.
-A tool that exceeds either remaining limit stays non-strict with its original schema.
+Messages strict schemas permit optional properties without converting them to required nullable properties.
+Messages enables strict mode in declaration order, within request limits of 20 strict tools, 24 optional parameters, and 16 union parameters.
+Counts include nested schemas and accumulate only for strict tools.
+A tool that exceeds a remaining limit stays non-strict with its original schema.
 See the [Messages schema limits](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#schema-complexity-limits).
+
+OpenAI Responses accepts `auto`, `concise`, and `detailed` summary selections; availability depends on the model.
+Messages accepts `summarized` for adaptive thinking display.
+Chat selects a returned field name independently of native replay.
+Configuration validates these choices before sending requests.
 
 Provider-managed state and compaction can optimize an adapter.
 History must retain the inputs, outputs, and continuity data needed for conversation continuity.
@@ -436,7 +443,7 @@ The HTTP header takes precedence over the error body's `request_id`.
 Stream errors retain their event's `request_id`, with the HTTP header as a fallback.
 Malformed or absent request IDs do not change error classification.
 
-Chat Completions uses developer instructions and `max_completion_tokens`.
+OpenAI Chat Completions uses developer instructions and `max_completion_tokens`.
 The [Chat Completions reference](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) defines the modern fields.
 Model-specific tool support still applies. GPT-6 Astra and GPT-6.1 Sol require Responses for function calling, as the [function-calling guide](https://developers.openai.com/api/docs/guides/function-calling) specifies.
 

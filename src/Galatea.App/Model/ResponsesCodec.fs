@@ -40,13 +40,15 @@ module internal ResponsesCodec =
     let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let transcript = JsonArray()
         let replayReasoning = reasoningReplay configuration request
+        let replayOptional = reusable configuration request
+        let length = request.conversation.Length
 
         let envelopes =
             request.envelopes
             |> List.filter (fun saved ->
                 saved.dialect = dialect configuration
-                && saved.startIndex <= request.conversation.Length
-                && (saved.model = configuration.model || reusable configuration request saved))
+                && saved.startIndex <= length
+                && (saved.model = configuration.model || replayOptional saved))
 
         let native =
             envelopes
@@ -208,8 +210,8 @@ module internal ResponsesCodec =
         configuration.reasoningEffort
         |> Option.iter (fun effort -> reasoning["effort"] <- text effort)
 
-        configuration.capabilities.reasoningSummary
-        |> Option.iter (fun _ -> reasoning["summary"] <- text "auto")
+        configuration.capabilities.reasoningSummary.responseValue
+        |> Option.iter (fun value -> reasoning["summary"] <- text value)
 
         if reasoning.Count > 0 then
             root["reasoning"] <- reasoning

@@ -185,16 +185,29 @@ module Config =
 
                     let summary =
                         match text value "reasoning_summary" with
-                        | Some "none" -> None
-                        | Some value -> Some value
                         | None -> defaults.reasoningSummary
+                        | Some "none" -> ReasoningSummary.Disabled
+                        | Some name when chat && not (String.IsNullOrWhiteSpace name) -> ReasoningSummary.ChatField name
+                        | Some("summary" | "summarized") when kind = ProviderKind.Anthropic ->
+                            ReasoningSummary.Summarized
+                        | Some name when kind = ProviderKind.Responses || kind = ProviderKind.ChatGpt ->
+                            match name with
+                            | "summary"
+                            | "auto" -> ReasoningSummary.Auto
+                            | "concise" -> ReasoningSummary.Concise
+                            | "detailed" -> ReasoningSummary.Detailed
+                            | _ -> invalidOp "Responses reasoning_summary must be auto, concise, detailed, or none."
+                        | _ -> invalidOp "Unsupported reasoning_summary for this provider."
 
-                    let field = text value "reasoning_field"
+                    let field = text value "reasoning_field" |> Option.orElse defaults.reasoningField
 
                     field
                     |> Option.iter (fun value ->
                         if not (List.contains value [ "reasoning"; "reasoning_content" ]) then
                             invalidOp "Unsupported Chat reasoning field.")
+
+                    if not chat && field.IsSome then
+                        invalidOp "reasoning_field is only supported by Chat providers."
 
                     if chat && replay <> ReasoningReplay.None && field.IsNone then
                         invalidOp "Chat reasoning replay requires its field name."

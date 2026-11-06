@@ -13,46 +13,64 @@ module internal MessagesCodec =
     let private digest value =
         value |> Utf8.encode |> ContentDigest.compute |> ContentDigest.toText
 
-    // Count union parameters across schema nodes, including array items and variants.
-    let rec private unions (schema: JsonNode | null) =
-        match schema with
-        | :? JsonObject as value ->
-            let own =
+    // Request limits count optional properties and unions, including nested schemas.
+    let private schemaCosts schema =
+        let mutable optional = 0
+        let mutable unions = 0
+
+        let rec visit (schema: JsonNode | null) =
+            match schema with
+            | :? JsonObject as value ->
                 if value["type"] :? JsonArray || value["anyOf"] :? JsonArray then
-                    1
-                else
-                    0
+                    unions <- unions + 1
 
-            let properties =
                 match value["properties"] with
-                | :? JsonObject as fields -> fields |> Seq.sumBy (fun field -> unions field.Value)
-                | _ -> 0
+                | :? JsonObject as fields ->
+                    let required =
+                        match value["required"] with
+                        | :? JsonArray as names ->
+                            names |> Seq.map (fun name -> (nonNull name).GetValue<string>()) |> Set.ofSeq
+                        | _ -> Set.empty
 
-            let variants =
+                    for field in fields do
+                        if not (Set.contains field.Key required) then
+                            optional <- optional + 1
+
+                        visit field.Value
+                | _ -> ()
+
                 match value["anyOf"] with
-                | :? JsonArray as choices -> choices |> Seq.sumBy unions
-                | _ -> 0
+                | :? JsonArray as choices -> choices |> Seq.iter visit
+                | _ -> ()
 
-            own + properties + variants + unions value["items"]
-        | _ -> 0
+                visit value["items"]
+            | _ -> ()
+
+        visit schema
+        optional, unions
 
     // Rendering and continuity validation share the same wire prefix, including
     // strict decisions that can change across configuration edits and restarts.
     let private requestPrefix (configuration: ProviderConfiguration) (request: TurnRequest) =
         let mutable strictTools = 0
         let mutable strictUnions = 0
+        let mutable strictOptional = 0
 
         let tools =
             request.tools
             |> List.map (fun declaration ->
                 let schema = JsonNode.Parse(ExactText.value declaration.inputSchema)
-                let count = unions schema
+
+                let eligible =
+                    configuration.capabilities.strictSchema && supportsStrict "messages" schema
+
+                let optional, unions = if eligible then schemaCosts schema else 0, 0
 
                 let strict =
-                    configuration.capabilities.strictSchema
-                    && supportsStrict "messages" schema
+                    eligible
                     && strictTools < 20
-                    && strictUnions + count <= 16
+                    && strictUnions + unions <= 16
+                    && strictOptional + optional <= 24
 
                 let tool =
                     node
@@ -62,7 +80,8 @@ module internal MessagesCodec =
 
                 if strict then
                     strictTools <- strictTools + 1
-                    strictUnions <- strictUnions + count
+                    strictUnions <- strictUnions + unions
+                    strictOptional <- strictOptional + optional
                     tool["strict"] <- boolean true
 
                 tool :> JsonNode)
@@ -84,7 +103,7 @@ module internal MessagesCodec =
     // silently invalidate later signatures, including on a subsequent turn.
     let private thinkingHistory configuration (request: TurnRequest) prefixDigest =
         let wanted = reasoningReplay configuration request
-        let retained = ResizeArray<NativeEnvelope>()
+        let retained = ResizeArray<int * JsonElement>()
         let mutable chain = ""
 
         for envelope in request.envelopes |> List.sortBy _.startIndex do
@@ -93,22 +112,25 @@ module internal MessagesCodec =
                 && envelope.prefixDigest = request.prefixDigest
                 && not envelope.predecessorsRemoved
 
-            let bound =
-                if eligible then
-                    use document = JsonDocument.Parse(ExactText.value envelope.content)
+            if eligible then
+                use document = JsonDocument.Parse(ExactText.value envelope.content)
+                let entries = document.RootElement.EnumerateArray() |> Seq.toList
 
-                    document.RootElement.EnumerateArray()
-                    |> Seq.tryHead
+                let bound =
+                    entries
+                    |> List.tryHead
                     |> Option.exists (fun entry ->
                         optionalString entry "prefix" = Some prefixDigest
                         && optionalString entry "prior" = Some chain)
-                else
-                    false
 
-            if bound then
-                retained.Add envelope
+                if bound then
+                    for entry in entries do
+                        retained.Add(
+                            envelope.startIndex + entry.GetProperty("offset").GetInt32(),
+                            entry.GetProperty("item").Clone()
+                        )
 
-                chain <- digest (chain + ExactText.value envelope.content)
+                    chain <- digest (chain + ExactText.value envelope.content)
 
         List.ofSeq retained, chain
 
@@ -119,7 +141,13 @@ module internal MessagesCodec =
 
         let prefix = requestPrefix configuration request
         let prefixDigest = digest (prefix.ToJsonString())
-        let envelopes = thinkingHistory configuration request prefixDigest |> fst
+
+        let native =
+            thinkingHistory configuration request prefixDigest
+            |> fst
+            |> List.groupBy fst
+            |> List.map (fun (index, entries) -> index, List.map snd entries)
+            |> Map.ofList
 
         let add role block =
             if role <> previousRole then
@@ -130,12 +158,10 @@ module internal MessagesCodec =
             blocks.Add(block: JsonNode)
 
         let continuity index =
-            for envelope in envelopes do
-                use document = JsonDocument.Parse(ExactText.value envelope.content)
-
-                for entry in document.RootElement.EnumerateArray() do
-                    if envelope.startIndex + entry.GetProperty("offset").GetInt32() = index then
-                        add "assistant" (JsonSerializer.SerializeToNode(entry.GetProperty("item")) |> nonNull)
+            native
+            |> Map.tryFind index
+            |> Option.defaultValue []
+            |> List.iter (fun item -> add "assistant" (JsonSerializer.SerializeToNode item |> nonNull))
 
         request.conversation
         |> List.iteri (fun index item ->
@@ -204,8 +230,8 @@ module internal MessagesCodec =
         if configuration.capabilities.adaptiveThinking then
             let thinking = node [ "type", text "adaptive" ]
 
-            configuration.capabilities.reasoningSummary
-            |> Option.iter (fun _ -> thinking["display"] <- text "summarized")
+            if configuration.capabilities.reasoningSummary = ReasoningSummary.Summarized then
+                thinking["display"] <- text "summarized"
 
             root["thinking"] <- thinking
 

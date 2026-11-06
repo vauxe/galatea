@@ -19,6 +19,23 @@ module internal ChatCodec =
     let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let messages = JsonArray()
         messages.Add(node [ "role", text "developer"; "content", text (Content.preview request.prefix) ])
+        let replay = reusable configuration request
+
+        let reasoning =
+            request.envelopes
+            |> List.filter replay
+            |> List.choose (fun envelope ->
+                let saved = parse (ExactText.value envelope.content)
+                let name = stringField saved "field"
+
+                if configuration.capabilities.reasoningField = Some name then
+                    Some(envelope.startIndex, (name, stringField saved "value"))
+                else
+                    None)
+            |> List.groupBy fst
+            |> List.map (fun (index, entries) -> index, List.map snd entries)
+            |> Map.ofList
+
         let mutable assistant: JsonObject option = None
         let images = ResizeArray<JsonObject>()
 
@@ -28,23 +45,24 @@ module internal ChatCodec =
 
             images.Clear()
 
-        let beginAssistant index =
+        let beginAssistant () =
             match assistant with
             | Some value -> value
             | None ->
                 let value = node [ "role", text "assistant"; "content", text "" ]
 
-                for envelope in request.envelopes |> List.filter (reusable configuration request) do
-                    if envelope.startIndex = index then
-                        let saved = parse (ExactText.value envelope.content)
-                        let field = stringField saved "field"
-
-                        if configuration.capabilities.reasoningField = Some field then
-                            value[field] <- text (stringField saved "value")
-
                 messages.Add value
                 assistant <- Some value
                 value
+
+        let continuity index =
+            reasoning
+            |> Map.tryFind index
+            |> Option.defaultValue []
+            |> List.iter (fun (name, saved) ->
+                assistant <- None
+                let message = beginAssistant ()
+                message[name] <- text saved)
 
         request.conversation
         |> List.iteri (fun index item ->
@@ -52,13 +70,15 @@ module internal ChatCodec =
             | TranscriptItem.ToolResult _ -> ()
             | _ -> flushImages ()
 
+            continuity index
+
             match item with
             | TranscriptItem.AssistantText body ->
-                let message = beginAssistant index
+                let message = beginAssistant ()
                 let previous = (nonNull message["content"]).GetValue<string>()
                 message["content"] <- text (previous + Content.preview body)
             | TranscriptItem.ToolCall call ->
-                let message = beginAssistant index
+                let message = beginAssistant ()
 
                 let calls =
                     match message["tool_calls"] with
@@ -108,6 +128,7 @@ module internal ChatCodec =
                 ))
 
         flushImages ()
+        continuity request.conversation.Length
 
         let tools =
             request.tools
@@ -224,7 +245,7 @@ module internal ChatCodec =
             |> Option.bind (fun name -> reasoningValue name |> Option.map (fun value -> name, value))
 
         let summary =
-            match configuration.capabilities.reasoningSummary with
+            match configuration.capabilities.reasoningSummary.chatField with
             | Some name when configuration.capabilities.reasoningField = Some name -> replay |> Option.map snd
             | Some name -> reasoningValue name
             | None -> None
@@ -310,7 +331,7 @@ module internal ChatCodec =
                                 refusal.Append value |> ignore
                                 emit false value)
 
-                            configuration.capabilities.reasoningSummary
+                            configuration.capabilities.reasoningSummary.chatField
                             |> Option.bind (optionalString delta)
                             |> Option.iter (fun value ->
                                 summary.Append value |> ignore
@@ -388,7 +409,7 @@ module internal ChatCodec =
             configuration.capabilities.reasoningField
             |> Option.iter (fun field -> message[field] <- text (reasoning.ToString()))
 
-            configuration.capabilities.reasoningSummary
+            configuration.capabilities.reasoningSummary.chatField
             |> Option.iter (fun field -> message[field] <- text (summary.ToString()))
 
             let root =
