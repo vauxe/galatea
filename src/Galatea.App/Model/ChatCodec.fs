@@ -18,8 +18,19 @@ module internal ChatCodec =
 
     let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let messages = JsonArray()
-        messages.Add(node [ "role", text "developer"; "content", text (Content.preview request.prefix) ])
-        let replay = reusable configuration request
+        let deepSeek = configuration.kind = ProviderKind.DeepSeekChat
+
+        messages.Add(
+            node
+                [ "role", text (if deepSeek then "system" else "developer")
+                  "content", text (Content.preview request.prefix) ]
+        )
+
+        let replay =
+            if deepSeek then
+                reasoningReplay configuration request
+            else
+                reusable configuration request
 
         let reasoning =
             request.envelopes
@@ -152,17 +163,20 @@ module internal ChatCodec =
             node
                 [ "model", text configuration.model
                   "messages", messages
-                  "max_completion_tokens", number configuration.maxOutputTokens
+                  (if deepSeek then "max_tokens" else "max_completion_tokens"), number configuration.maxOutputTokens
                   "stream", boolean true
                   "stream_options", node [ "include_usage", boolean true ] ]
 
         if tools.Count > 0 then
             root["tools"] <- tools
 
-            root["parallel_tool_calls"] <- boolean configuration.capabilities.parallelTools
+            if not deepSeek then
+                root["parallel_tool_calls"] <- boolean configuration.capabilities.parallelTools
 
-        configuration.reasoningEffort
-        |> Option.iter (fun effort -> root["reasoning_effort"] <- text effort)
+        match configuration.reasoningEffort with
+        | Some "none" when deepSeek -> root["thinking"] <- node [ "type", text "disabled" ]
+        | Some effort -> root["reasoning_effort"] <- text effort
+        | None -> ()
 
         root.ToJsonString()
 

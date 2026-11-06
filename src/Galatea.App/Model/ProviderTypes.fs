@@ -56,19 +56,28 @@ module internal ProviderKind =
         | ProviderKind.Stub
         | ProviderKind.Responses
         | ProviderKind.Chat
-        | ProviderKind.Anthropic -> false
+        | ProviderKind.Anthropic
+        | ProviderKind.DeepSeekChat
+        | ProviderKind.DeepSeekResponses -> false
 
     let dialect =
         function
         | ProviderKind.Stub -> "stub"
         | ProviderKind.Responses
-        | ProviderKind.ChatGpt -> "responses"
+        | ProviderKind.ChatGpt
+        | ProviderKind.DeepSeekResponses -> "responses"
         | ProviderKind.Anthropic -> "messages"
-        | ProviderKind.Chat -> "chat"
+        | ProviderKind.Chat
+        | ProviderKind.DeepSeekChat -> "chat"
+
+    let isDeepSeek kind =
+        kind = ProviderKind.DeepSeekChat || kind = ProviderKind.DeepSeekResponses
 
     let defaultBaseUrl =
         function
         | ProviderKind.Anthropic -> "https://api.anthropic.com/v1"
+        | ProviderKind.DeepSeekChat
+        | ProviderKind.DeepSeekResponses -> "https://api.deepseek.com"
         | ProviderKind.Stub
         | ProviderKind.Responses
         | ProviderKind.ChatGpt
@@ -84,18 +93,23 @@ module internal ProviderKind =
           websockets = kind = ProviderKind.Responses
           adaptiveThinking = false
           parallelTools = not chat
-          strictSchema = not chat
+          strictSchema = not chat && not (isDeepSeek kind)
           reasoningReplay =
             if reasoning then
                 ReasoningReplay.SameModel
             else
                 ReasoningReplay.None
-          reasoningField = None
+          reasoningField =
+            if kind = ProviderKind.DeepSeekChat then
+                Some "reasoning_content"
+            else
+                None
           reasoningSummary =
             match kind with
             | ProviderKind.Responses
             | ProviderKind.ChatGpt -> ReasoningSummary.Auto
             | ProviderKind.Anthropic -> ReasoningSummary.Summarized
+            | ProviderKind.DeepSeekChat -> ReasoningSummary.ChatField "reasoning_content"
             | _ -> ReasoningSummary.Disabled }
 
 type ProviderConfiguration =
@@ -415,10 +429,18 @@ module internal ProviderJson =
                 indices
 
         let required = toolLoop (request.conversation |> List.indexed |> List.rev) Set.empty
+        let length = request.conversation.Length
         let optional = reusable configuration request
 
         fun (envelope: NativeEnvelope) ->
-            optional envelope
+            // DeepSeek plaintext thinking is required across completed turns when
+            // tools are present. It is not bound to an immutable signed prefix.
+            (ProviderKind.isDeepSeek configuration.kind
+             && not request.tools.IsEmpty
+             && envelope.dialect = dialect configuration
+             && envelope.model = configuration.model
+             && envelope.startIndex <= length)
+            || optional envelope
             || (envelope.dialect = dialect configuration
                 && envelope.model = configuration.model
                 && Set.contains envelope.startIndex required)

@@ -38,6 +38,7 @@ module internal ResponsesCodec =
             None
 
     let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
+        let deepSeek = configuration.kind = ProviderKind.DeepSeekResponses
         let transcript = JsonArray()
         let replayReasoning = reasoningReplay configuration request
         let replayOptional = reusable configuration request
@@ -150,10 +151,12 @@ module internal ResponsesCodec =
                 [ "model", text configuration.model
                   "input", transcript
                   "stream", boolean true
-                  "store", boolean false
-                  "tool_choice", text "auto"
-                  "parallel_tool_calls", boolean (configuration.capabilities.parallelTools)
-                  "prompt_cache_key", text cacheKey ]
+                  "tool_choice", text "auto" ]
+
+        if not deepSeek then
+            root["store"] <- boolean false
+            root["parallel_tool_calls"] <- boolean configuration.capabilities.parallelTools
+            root["prompt_cache_key"] <- text cacheKey
 
         let instructions = Content.preview request.prefix
 
@@ -186,7 +189,9 @@ module internal ResponsesCodec =
         else
             root["tools"] <- tools
 
-        if not (String.IsNullOrEmpty instructions) then
+        if deepSeek then
+            root["instructions"] <- text instructions
+        elif not (String.IsNullOrEmpty instructions) then
             transcript.Insert(
                 prefixLength,
                 node
@@ -196,12 +201,13 @@ module internal ResponsesCodec =
                       "content", array [ node [ "type", text "input_text"; "text", text instructions ] ] ]
             )
 
-        if configuration.kind = ProviderKind.Responses then
+        if configuration.kind = ProviderKind.Responses || deepSeek then
             root["max_output_tokens"] <- number configuration.maxOutputTokens
 
         if
-            configuration.capabilities.reasoningReplay <> ReasoningReplay.None
-            || not request.tools.IsEmpty
+            not deepSeek
+            && (configuration.capabilities.reasoningReplay <> ReasoningReplay.None
+                || not request.tools.IsEmpty)
         then
             root["include"] <- array [ text "reasoning.encrypted_content" ]
 
@@ -291,12 +297,19 @@ module internal ResponsesCodec =
                     hasTools <- true
                 | "reasoning" ->
                     let summary =
-                        field item "summary"
+                        field
+                            item
+                            (if configuration.kind = ProviderKind.DeepSeekResponses then
+                                 "content"
+                             else
+                                 "summary")
                         |> Option.map items
                         |> Option.defaultValue []
                         |> List.choose (fun part ->
                             match stringField part "type" with
                             | "summary_text" -> Some(stringField part "text")
+                            | "reasoning_text" when configuration.kind = ProviderKind.DeepSeekResponses ->
+                                Some(stringField part "text")
                             | _ -> None)
 
                     summaries.AddRange summary
@@ -370,6 +383,15 @@ module internal ResponsesCodec =
                       turn = context.callId
 
                       reasoning = kind = "response.reasoning_summary_text.delta"
+                      text = delta }
+            | "response.reasoning_text.delta" when configuration.kind = ProviderKind.DeepSeekResponses ->
+                let delta = stringField event "delta"
+                summary.Append delta |> ignore
+
+                context.stream
+                    { session = context.session
+                      turn = context.callId
+                      reasoning = true
                       text = delta }
             | "response.output_item.done" ->
                 let index = requiredField event "output_index" |> asInt32

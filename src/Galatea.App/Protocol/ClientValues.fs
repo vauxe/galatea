@@ -478,6 +478,8 @@ type ProviderKind =
     | Chat
     | Anthropic
     | ChatGpt
+    | DeepSeekChat
+    | DeepSeekResponses
 
     member this.key =
         match this with
@@ -486,6 +488,8 @@ type ProviderKind =
         | ProviderKind.Chat -> "openai-chat"
         | ProviderKind.Anthropic -> "anthropic"
         | ProviderKind.ChatGpt -> "openai-chatgpt"
+        | ProviderKind.DeepSeekChat -> "deepseek-chat"
+        | ProviderKind.DeepSeekResponses -> "deepseek-responses"
 
     static member tryParse =
         function
@@ -494,6 +498,8 @@ type ProviderKind =
         | "openai-chat" -> Ok ProviderKind.Chat
         | "anthropic" -> Ok ProviderKind.Anthropic
         | "openai-chatgpt" -> Ok ProviderKind.ChatGpt
+        | "deepseek-chat" -> Ok ProviderKind.DeepSeekChat
+        | "deepseek-responses" -> Ok ProviderKind.DeepSeekResponses
         | _ -> Error "Unknown model dialect."
 
     static member ofKey value =

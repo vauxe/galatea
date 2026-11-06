@@ -231,6 +231,8 @@ User-level `~/.galatea` also contains the runtime state listed above.
 | `stub` | none | no network request |
 | `openai-responses` | `key_env` | `https://api.openai.com/v1` |
 | `openai-chat` | `key_env` | `https://api.openai.com/v1` |
+| `deepseek-chat` | `key_env` | `https://api.deepseek.com` |
+| `deepseek-responses` | `key_env` | `https://api.deepseek.com` |
 | `anthropic` | `key_env` | `https://api.anthropic.com/v1` |
 | `openai-chatgpt` | `auth_file` | `https://api.openai.com/v1` |
 
@@ -258,7 +260,7 @@ Token and turn limits must be positive integers.
 
 Runtime uses it to reserve output tokens before each model request.
 API adapters send the configured limit in the dialect's output-token field.
-Responses uses `max_output_tokens`; Chat Completions uses `max_completion_tokens`; Messages uses `max_tokens`.
+Responses uses `max_output_tokens`; OpenAI Chat uses `max_completion_tokens`; Messages and DeepSeek Chat use `max_tokens`.
 `openai-chatgpt` does not send an output limit.
 
 For this adapter, this setting reserves budget and context space but does not cap the response.
@@ -271,12 +273,12 @@ Observed usage above the reservation still counts against the root budget.
 | `image_input` | Optional override of [automatic image capabilities](providers.md#images). Unknown models permit image input; the stub does not. |
 | `image_detail_original` | Optional override of model metadata. Unknown models use `high`; original detail requires image input and Responses. |
 | `unified_image_budget` | Defaults to `true`. Models with original-detail support use its larger budget for all images; otherwise, high detail applies. |
-| `websockets` | API-key Responses defaults to `true`; ChatGPT plan requests default to `false`. Other dialects reject this field. |
+| `websockets` | `openai-responses` defaults to `true`; `openai-chatgpt` defaults to `false`. `deepseek-responses` requires `false`; non-Responses dialects reject this field. |
 | `adaptive_thinking` | Messages defaults to `false`, which omits `thinking`. Set `true` only for models supporting adaptive thinking. Other dialects reject this field. |
 | `parallel_tool_calls` | Enable parallel tool generation where supported. |
 | `strict_schema` | Enable strict tool schemas under the [provider eligibility rules](providers.md#dialects). |
 | `reasoning_replay` | Accepts `none`, `same_model`, or `always` for optional replay. Current tool loops follow the [dialect replay rules](providers.md#envelope-validity). |
-| `reasoning_field` | Chat replay field: `reasoning` or `reasoning_content`. |
+| `reasoning_field` | Chat replay field: `reasoning` or `reasoning_content`. DeepSeek Chat requires and defaults to `reasoning_content`. |
 | `reasoning_summary` | OpenAI Responses: `auto`, `concise`, `detailed`, or `none`. Messages: `summarized` or `none`. Chat: a displayable field name or `none`. |
 
 OpenAI Chat Completions sends developer instructions and explicitly sets `parallel_tool_calls` when tools exist.
@@ -290,6 +292,13 @@ If strict mode preserves the tool's original schema, the adapter can use it.
 
 OpenAI Responses defaults to `auto`; Messages defaults to `summarized`.
 The legacy `summary` value remains an alias for those defaults.
+DeepSeek Responses accepts only `none` for `reasoning_summary`; returned plaintext thinking still reaches the display.
+DeepSeek Chat defaults to `reasoning_content` for display.
+
+The [DeepSeek replay rules](providers.md#envelope-validity) retain thinking required for tool use even when optional replay is disabled.
+DeepSeek kinds reject `strict_schema: true` and `parallel_tool_calls: false`.
+For DeepSeek Chat, `reasoning_effort: none` sends `thinking.type: disabled`.
+Select a DeepSeek kind explicitly when replacing an OpenAI endpoint; changing only `base_url` preserves OpenAI semantics.
 
 ## Context and compaction
 

@@ -3144,7 +3144,13 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             rows.Add(
                 buttons (
-                    [ "stub"; "openai-responses"; "openai-chat"; "openai-chatgpt"; "anthropic" ]
+                    [ "stub"
+                      "openai-responses"
+                      "openai-chat"
+                      "openai-chatgpt"
+                      "anthropic"
+                      "deepseek-chat"
+                      "deepseek-responses" ]
                     |> List.map (fun kind -> button kind (fun () -> editDefault SettingField.Kind kind))
                 )
             )

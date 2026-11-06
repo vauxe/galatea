@@ -155,7 +155,7 @@ module Config =
                 invalidOp
                     "openai-chatgpt requires https://api.openai.com/v1; private Codex and custom endpoints are not supported."
 
-            let chat = kind = ProviderKind.Chat
+            let chat = ProviderKind.dialect kind = "chat"
             let defaults = ProviderKind.defaultCapabilities kind
 
             let capabilities =
@@ -228,6 +228,22 @@ module Config =
                       reasoningReplay = replay
                       reasoningField = field
                       reasoningSummary = summary }
+
+            if ProviderKind.isDeepSeek kind then
+                if capabilities.websockets then
+                    invalidOp "DeepSeek providers use HTTP streaming; websockets is not supported."
+
+                if capabilities.strictSchema then
+                    invalidOp "DeepSeek beta strict schemas are not supported by these adapters."
+
+                if not capabilities.parallelTools then
+                    invalidOp "DeepSeek does not support disabling parallel tool calls."
+
+                if
+                    kind = ProviderKind.DeepSeekChat
+                    && capabilities.reasoningField <> Some "reasoning_content"
+                then
+                    invalidOp "deepseek-chat requires reasoning_field reasoning_content."
 
             if
                 capabilities.imageDetailOriginal = Some true

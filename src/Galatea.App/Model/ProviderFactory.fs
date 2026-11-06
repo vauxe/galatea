@@ -110,7 +110,8 @@ module internal ProviderFactory =
                                     MessagesCodec.isComplete,
                                     MessagesCodec.decode limits configuration request,
                                     (fun () -> None)
-                                | ProviderKind.Chat ->
+                                | ProviderKind.Chat
+                                | ProviderKind.DeepSeekChat ->
                                     let stream = ChatCodec.Stream(limits, configuration, request, context)
 
                                     ChatCodec.render configuration media request,
@@ -121,7 +122,8 @@ module internal ProviderFactory =
                                     ChatCodec.decode limits configuration request,
                                     (fun () -> None)
                                 | ProviderKind.Responses
-                                | ProviderKind.ChatGpt ->
+                                | ProviderKind.ChatGpt
+                                | ProviderKind.DeepSeekResponses ->
                                     let stream = ResponsesCodec.Stream(limits, configuration, request, context)
 
                                     ResponsesCodec.render configuration media request,
@@ -150,7 +152,8 @@ module internal ProviderFactory =
                                         let usage =
                                             match configuration.kind with
                                             | ProviderKind.Anthropic -> MessagesCodec.usage value
-                                            | ProviderKind.Chat -> ChatCodec.usage value
+                                            | ProviderKind.Chat
+                                            | ProviderKind.DeepSeekChat -> ChatCodec.usage value
                                             | _ -> ResponsesCodec.usage value
 
                                         context.observeUsage usage

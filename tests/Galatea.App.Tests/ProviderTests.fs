@@ -507,6 +507,7 @@ let tests =
                     for kind, value in
                         [ "openai-responses", "verbose"
                           "anthropic", "detailed"
+                          "deepseek-responses", "auto"
                           "stub", "auto"
                           "openai-chat", " " ] do
                         Expect.isError (configured kind value) "invalid options fail before inference"
@@ -544,6 +545,174 @@ let tests =
                         Expect.isFalse
                             (ProviderJson.supportsStrict dialect (System.Text.Json.Nodes.JsonNode.Parse schema))
                             "OpenAI still requires every property"
+
+                testCase "DeepSeek Chat uses system instructions and retains reasoning across completed turns"
+                <| fun () ->
+                    let config = configuration "deepseek-chat"
+                    Expect.equal config.baseUrl "https://api.deepseek.com" "explicit provider selects its endpoint"
+                    let first = request "chat"
+                    let mutable input = first
+
+                    for i in 1..3 do
+                        let raw =
+                            sprintf
+                                """{"choices":[{"message":{"content":"answer-%d","reasoning_content":"thinking-%d"},"finish_reason":"stop"}]}"""
+                                i
+                                i
+
+                        let response = ChatCodec.decode limits config input (json raw)
+
+                        input <-
+                            { input with
+                                conversation =
+                                    input.conversation
+                                    @ (Admission.items limits input.tools response |> Transcript.response)
+                                    @ (if i = 2 then
+                                           []
+                                       else
+                                           [ TranscriptItem.Input(source, body "continue") ])
+                                envelopes = input.envelopes @ Option.toList response.envelope }
+
+                    let reasoningOnly =
+                        ChatCodec.decode
+                            limits
+                            config
+                            input
+                            (json
+                                """{"choices":[{"message":{"content":"","reasoning_content":"thinking-only"},"finish_reason":"length"}]}""")
+
+                    input <-
+                        { input with
+                            envelopes = input.envelopes @ Option.toList reasoningOnly.envelope }
+
+                    let config =
+                        { config with
+                            capabilities =
+                                { config.capabilities with
+                                    reasoningReplay = ReasoningReplay.None } }
+
+                    input <-
+                        { input with
+                            prefixDigest = "changed"
+                            prefix = body "new instructions"
+                            envelopes = List.rev input.envelopes }
+
+                    let wire = ChatCodec.render config noMedia input |> json
+
+                    Expect.equal
+                        (wire.GetProperty("messages").[0].GetProperty("role").GetString())
+                        "system"
+                        "system authority is preserved"
+
+                    Expect.equal
+                        (wire.GetProperty("max_tokens").GetInt64())
+                        config.maxOutputTokens
+                        "DeepSeek token limit"
+
+                    Expect.isFalse (wire.TryGetProperty "max_completion_tokens" |> fst) "no OpenAI token field"
+                    Expect.isFalse (wire.TryGetProperty "parallel_tool_calls" |> fst) "no unsupported tool flag"
+
+                    let reasoning =
+                        wire.GetProperty("messages").EnumerateArray()
+                        |> Seq.choose (fun item -> JsonValue.optionalString item "reasoning_content")
+                        |> Seq.toList
+
+                    Expect.equal
+                        reasoning
+                        [ "thinking-1"; "thinking-2"; "thinking-3"; "thinking-only" ]
+                        "all completed assistant turns retain required thinking in transcript order"
+
+                    let wire =
+                        ChatCodec.render
+                            { config with
+                                reasoningEffort = Some "none" }
+                            noMedia
+                            first
+                        |> json
+
+                    Expect.equal
+                        (wire.GetProperty("thinking").GetProperty("type").GetString())
+                        "disabled"
+                        "none disables Chat thinking explicitly"
+
+                testCase "DeepSeek Responses preserves instructions and streams replayable plaintext thinking"
+                <| fun () ->
+                    let config = configuration "deepseek-responses"
+                    Expect.isFalse config.capabilities.websockets "stateless HTTP transport"
+                    let input = request "responses"
+                    let deltas = ResizeArray<_>()
+                    let stream = ResponsesCodec.Stream(limits, config, input, context deltas.Add ignore)
+
+                    stream.Receive """{"type":"response.reasoning_text.delta","delta":"thinking"}"""
+                    |> ignore
+
+                    stream.Receive
+                        """{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","content":[{"type":"reasoning_text","text":"thinking"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]}]}}"""
+                    |> ignore
+
+                    let response = stream.Finish()
+                    Expect.equal response.visibleReasoning (Some "thinking") "plaintext reasoning is displayable"
+
+                    Expect.equal
+                        (deltas |> Seq.map (fun item -> item.reasoning, item.text) |> Seq.toList)
+                        [ true, "thinking" ]
+                        "DeepSeek delta reaches the sink"
+
+                    let following =
+                        { input with
+                            prefixDigest = "changed"
+                            conversation =
+                                input.conversation
+                                @ (Admission.items limits input.tools response |> Transcript.response)
+                                @ [ TranscriptItem.Input(source, body "continue") ]
+                            envelopes = Option.toList response.envelope }
+
+                    let wire = ResponsesCodec.render config noMedia following |> json
+
+                    Expect.equal
+                        (wire.GetProperty("instructions").GetString())
+                        "instructions"
+                        "top-level instructions keep system authority"
+
+                    Expect.equal
+                        (wire.GetProperty("max_output_tokens").GetInt64())
+                        config.maxOutputTokens
+                        "output token limit"
+
+                    for name in [ "store"; "include"; "prompt_cache_key"; "parallel_tool_calls"; "reasoning" ] do
+                        Expect.isFalse (wire.TryGetProperty name |> fst) (name + " is omitted")
+
+                    let items = wire.GetProperty("input").EnumerateArray() |> Seq.toList
+
+                    Expect.isFalse
+                        (items
+                         |> List.exists (fun item -> JsonValue.optionalString item "role" = Some "developer"))
+                        "no instruction downgrade to user"
+
+                    Expect.isTrue
+                        (items
+                         |> List.exists (fun item -> JsonValue.optionalString item "type" = Some "reasoning"))
+                        "completed-turn thinking survives a prefix change"
+
+                testCase "DeepSeek rejects capabilities the adapter cannot honor"
+                <| fun () ->
+                    for kind in [ "deepseek-chat"; "deepseek-responses" ] do
+                        for setting in
+                            [ "\"websockets\":true"
+                              "\"strict_schema\":true"
+                              "\"parallel_tool_calls\":false" ] do
+                            let source =
+                                sprintf
+                                    """{"model":{"kind":"%s","model":"fixture","key_env":"UNUSED","capabilities":{%s}}}"""
+                                    kind
+                                    setting
+
+                            Expect.isError (Config.parse source) "unsupported behavior must not be silently ignored"
+
+                    Expect.isError
+                        (Config.parse
+                            """{"model":{"kind":"deepseek-chat","model":"fixture","key_env":"UNUSED","capabilities":{"reasoning_field":"reasoning"}}}""")
+                        "required continuity field cannot be overridden"
 
                 testCase "Messages strict limits apply across the complete tool request"
                 <| fun () ->
@@ -1125,6 +1294,12 @@ let tests =
                         [ "stub", ProviderKind.Stub, "stub", "https://api.openai.com/v1", false
                           "openai-responses", ProviderKind.Responses, "responses", "https://api.openai.com/v1", true
                           "openai-chat", ProviderKind.Chat, "chat", "https://api.openai.com/v1", true
+                          "deepseek-chat", ProviderKind.DeepSeekChat, "chat", "https://api.deepseek.com", true
+                          "deepseek-responses",
+                          ProviderKind.DeepSeekResponses,
+                          "responses",
+                          "https://api.deepseek.com",
+                          true
                           "anthropic", ProviderKind.Anthropic, "messages", "https://api.anthropic.com/v1", true
                           "openai-chatgpt", ProviderKind.ChatGpt, "responses", "https://api.openai.com/v1", false ] do
                         let source =
@@ -1166,7 +1341,10 @@ let tests =
 
                         Expect.equal configured.capabilities.parallelTools (not chat) (name + " parallel tools")
 
-                        Expect.equal configured.capabilities.strictSchema (not chat) (name + " strict schema")
+                        Expect.equal
+                            configured.capabilities.strictSchema
+                            (not chat && not (ProviderKind.isDeepSeek expectedKind))
+                            (name + " strict schema")
 
                         Expect.equal
                             configured.capabilities.reasoningReplay
@@ -1180,6 +1358,7 @@ let tests =
                             configured.capabilities.reasoningSummary
                             (match expectedKind with
                              | ProviderKind.Anthropic -> ReasoningSummary.Summarized
+                             | ProviderKind.DeepSeekChat -> ReasoningSummary.ChatField "reasoning_content"
                              | ProviderKind.Responses
                              | ProviderKind.ChatGpt -> ReasoningSummary.Auto
                              | _ -> ReasoningSummary.Disabled)
@@ -3091,7 +3270,56 @@ let tests =
                     | _ -> failtest "Expected one native tool call" ]
           testList
               "integration"
-              [ testCase "WebSocket handshake failures prove inference was not submitted"
+              [ testCase "DeepSeek adapters complete native tool exchanges through the HTTP factory"
+                <| fun () ->
+                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                    try
+                        for kind, dialect, payload, endpoint, marker in
+                            [ "deepseek-chat",
+                              "chat",
+                              (conformanceCases |> List.last |> (fun (_, _, _, raw) -> raw)),
+                              "/chat/completions",
+                              "continuity-marker"
+                              "deepseek-responses",
+                              "responses",
+                              (conformanceCases |> List.head |> (fun (_, _, _, raw) -> raw))
+                                  .Replace(
+                                      "\"encrypted_content\":\"cipher\",\"summary\":[]",
+                                      "\"content\":[{\"type\":\"reasoning_text\",\"text\":\"thinking\"}]"
+                                  ),
+                              "/responses",
+                              "thinking" ] do
+                            let config = configuration kind
+                            let first = request dialect
+                            let outcome, _, path, observed = invoke config first payload
+                            let response = returned outcome
+                            Expect.stringContains path endpoint "provider selects the correct endpoint"
+                            Expect.equal observed [ response.usage ] "complete replies retain observed usage"
+                            let second, sent, _, _ = invoke config (pairedTurn first response) payload
+                            returned second |> ignore
+                            Expect.stringContains sent marker "required thinking reaches the next HTTP request"
+
+                            let calls =
+                                response.items
+                                |> List.choose (function
+                                    | ModelItem.ToolCall call -> Some call.providerCallId
+                                    | _ -> None)
+
+                            let protocolKind =
+                                if dialect = "responses" then
+                                    "openai-responses"
+                                else
+                                    "openai-chat"
+
+                            Expect.equal
+                                (nativePairs protocolKind sent)
+                                ((calls |> List.map ((+) "call:")) @ (calls |> List.map ((+) "result:")))
+                                "every native tool call is paired"
+                    finally
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                testCase "WebSocket handshake failures prove inference was not submitted"
                 <| fun () ->
                     let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
                     Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")

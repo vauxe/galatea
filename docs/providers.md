@@ -311,6 +311,11 @@ OpenAI Responses preserves reasoning throughout an unfinished client-tool loop o
 A later assistant message without tool calls ends the loop. Ordinary replay rules then apply again.
 See the [Responses reasoning guide](https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context).
 
+DeepSeek requests with tools retain available same-model thinking from every retained assistant turn, including completed turns without tool calls.
+This required replay overrides `reasoning_replay: none` and survives prefix changes or removed predecessors.
+DeepSeek thinking is plaintext and does not carry Anthropic's signed-prefix dependency.
+The [DeepSeek thinking contract](https://api-docs.deepseek.com/guides/thinking_mode/) defines this requirement.
+
 Messages preserves current tool-loop thinking only while its bound prefix remains unchanged.
 A prefix change or removed predecessor invalidates that thinking and later signatures that depend on it.
 Envelopes bind thinking to the rendered system/tools prefix, including strict decisions, and a digest of preceding retained thinking.
@@ -340,9 +345,13 @@ Additional adapters implement the same turn contract.
 | `openai-chatgpt` | OpenAI Responses | Galatea SIWC registration | Eligible requests using the user's ChatGPT plan |
 | `anthropic` | Anthropic Messages | API key | Anthropic models and Messages-compatible endpoints |
 | `openai-chat` | OpenAI Chat Completions | API key | OpenAI and compatible Chat Completions endpoints |
+| `deepseek-chat` | Chat Completions | API key | DeepSeek Chat with system instructions and plaintext thinking |
+| `deepseek-responses` | Responses | API key | DeepSeek Responses with system instructions and plaintext thinking |
 | `stub` | none | none | Deterministic tests |
 
-`base_url` selects a compatible endpoint.
+`model.kind` selects provider semantics; `base_url` selects the endpoint.
+Changing the URL alone does not adapt instruction roles, token fields, or thinking rules.
+Use the explicit DeepSeek kinds for DeepSeek endpoints; both reuse the existing protocol codecs.
 Responses is the default OpenAI adapter for reasoning continuity.
 An explicitly selected compatible dialect is also valid.
 
@@ -371,6 +380,14 @@ Messages enables strict mode in declaration order, within request limits of 20 s
 Counts include nested schemas and accumulate only for strict tools.
 A tool that exceeds a remaining limit stays non-strict with its original schema.
 See the [Messages schema limits](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#schema-complexity-limits).
+
+DeepSeek Chat uses `system` instructions, `max_tokens`, and the `reasoning_content` field.
+DeepSeek Responses uses top-level `instructions` because that API treats `developer` messages as user input.
+It retains plaintext reasoning content and streams `response.reasoning_text.delta`.
+It omits OpenAI storage, encrypted-content, and cache-key controls.
+Both DeepSeek adapters use HTTP streaming and automatic prompt caching.
+They reject WebSocket transport, disabled parallel tool generation, and beta strict schemas.
+See the [DeepSeek Responses compatibility table](https://api-docs.deepseek.com/guides/responses_api/).
 
 OpenAI Responses accepts `auto`, `concise`, and `detailed` summary selections; availability depends on the model.
 Messages accepts `summarized` for adaptive thinking display.

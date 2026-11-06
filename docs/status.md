@@ -51,9 +51,13 @@ See [layout and configuration](layout-and-config.md) for supported settings and 
   It does not bound database metadata, notes, or unavailable files awaiting deletion.
 
 The provider name `openai-chatgpt-lite` and capability `legacy_chat` are rejected.
-Use `openai-chatgpt` for subscription access. Chat Completions endpoints must accept developer instructions and `max_completion_tokens`.
+Use `openai-chatgpt` for subscription access. `openai-chat` endpoints must accept developer instructions and `max_completion_tokens`.
 
 ## Tools and providers
+
+- Explicit DeepSeek Chat and Responses kinds share the existing codecs with provider-specific instruction, token, and thinking rules.
+  Local protocol fixtures cover request rendering, streaming, and retained thinking; live-provider behavior remains unqualified.
+  DeepSeek beta strict mode and server tools are not implemented.
 
 - Shared authorization wraps all activated tools. Backend policy selects allow, deny, review per invocation, or explicit task authority.
   MCP tools default to individual review; built-ins retain their configured authority.
