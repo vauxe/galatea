@@ -65,6 +65,13 @@ module ClientState =
         | ClientAction.SendControl(ControlRequest.Bind _)
         | ClientAction.SetBinding _
         | ClientAction.ClearEffort -> Some ClientOperation.Binding
+        | ClientAction.PauseAgent
+        | ClientAction.ResumeAgent
+        | ClientAction.StopAgent
+        | ClientAction.CompactContext
+        | ClientAction.ForkConversation
+        | ClientAction.RewindPrompt _
+        | ClientAction.SendControl _ -> Some ClientOperation.Control
         | ClientAction.RunShell _ -> Some ClientOperation.Shell
         | ClientAction.RefreshSelectedSessionMetadata -> Some ClientOperation.SessionMetadata
         | ClientAction.RefreshCapabilities _ -> Some(ClientOperation.Settings SettingsOperation.Capabilities)
@@ -207,6 +214,25 @@ module ClientState =
             |> Map.toSeq
             |> Seq.map snd
             |> Seq.tryFind (fun s -> s.selector = state.selected)
+
+    let pendingRewind (state: ClientSnapshot) =
+        state.pending
+        |> Map.toSeq
+        |> Seq.tryPick (fun (_, pending) ->
+            match pending.request, pending.context with
+            | Request.Control(_, ControlRequest.Rewind _), RequestContext.RestorePrompt draft when
+                pending.target = state.selected
+                ->
+                Some(pending, draft)
+            | _ -> None)
+
+    let private pendingFork session (state: ClientSnapshot) =
+        state.pending
+        |> Map.toSeq
+        |> Seq.tryPick (fun (_, pending) ->
+            match pending.request with
+            | Request.Control(_, ControlRequest.Fork(source, _, _)) when source = session -> Some pending
+            | _ -> None)
 
     let rewindCandidates (state: ClientSnapshot) =
         let view = conversation state
@@ -1279,43 +1305,59 @@ module ClientState =
                 match (conversation state).session with
                 | None -> apply (ClientEvent.Act(ClientAction.Notice "Send a message before creating a fork.")) state
                 | Some session ->
-                    apply
-                        (ClientEvent.Act(
-                            control
-                                (fun _ -> ControlRequest.Fork(session, "fork-" + Guid.NewGuid().ToString("N"), None))
-                                state
-                        ))
-                        state
+                    match pendingFork session state with
+                    | Some pending -> sendAs pending.target None pending.context pending.request state
+                    | None ->
+                        apply
+                            (ClientEvent.Act(
+                                control
+                                    (fun _ ->
+                                        ControlRequest.Fork(session, "fork-" + Guid.NewGuid().ToString("N"), None))
+                                    state
+                            ))
+                            state
             | ClientAction.RewindPrompt input ->
-                let pending =
-                    state.pending
-                    |> Map.exists (fun _ request ->
-                        request.target = state.selected
-                        && match request.request with
-                           | Request.ReadHistory(_, { view = HistoryReadView.InputDraft _ })
-                           | Request.Control(_, ControlRequest.Rewind _) -> true
-                           | _ -> false)
+                match pendingRewind state with
+                | Some(pending, draft) when draft.input = input ->
+                    sendAs pending.target state.activePanel pending.context pending.request state
+                | Some _ ->
+                    { state with
+                        feedback =
+                            localFeedback
+                                ClientOperation.Control
+                                "Finish the current prompt edit before selecting another turn."
+                                state },
+                    []
+                | None ->
+                    let pending =
+                        state.pending
+                        |> Map.exists (fun _ request ->
+                            request.target = state.selected
+                            && match request.request with
+                               | Request.ReadHistory(_, { view = HistoryReadView.InputDraft _ })
+                               | Request.Control(_, ControlRequest.Rewind _) -> true
+                               | _ -> false)
 
-                match (conversation state).session with
-                | Some session when not pending ->
-                    let id, next = requestId state
+                    match (conversation state).session with
+                    | Some session when not pending ->
+                        let id, next = requestId state
 
-                    let version =
-                        state.interaction.editors.TryFind(EditorKey.composer state.selected false)
-                        |> Option.map (fun editor -> editor.Version, editor.Text)
-                        |> Option.defaultValue (0L, "")
+                        let version =
+                            state.interaction.editors.TryFind(EditorKey.composer state.selected false)
+                            |> Option.map (fun editor -> editor.Version, editor.Text)
+                            |> Option.defaultValue (0L, "")
 
-                    sendAs
-                        state.selected
-                        state.activePanel
-                        (RequestContext.PrepareRewind version)
-                        (Request.ReadHistory(
-                            id,
-                            { session = session
-                              view = HistoryReadView.InputDraft(RecordId.create input) }
-                        ))
-                        next
-                | _ -> state, []
+                        sendAs
+                            state.selected
+                            state.activePanel
+                            (RequestContext.PrepareRewind version)
+                            (Request.ReadHistory(
+                                id,
+                                { session = session
+                                  view = HistoryReadView.InputDraft(RecordId.create input) }
+                            ))
+                            next
+                    | _ -> state, []
             | ClientAction.BrowseInput direction ->
                 match inputNavigation direction state with
                 | None -> state, []
@@ -1763,15 +1805,9 @@ module ClientState =
             | ClientAction.RetryPending id ->
                 match state.pending.TryFind id with
                 | Some pending when state.connected ->
-                    match pending.request, pending.context with
-                    | Request.Message _, _
-                    | Request.Answer _, _
-                    | Request.Control(_, ControlRequest.Rewind _), RequestContext.RestorePrompt _ ->
-                        state, [ ClientEffect.Send pending.request ]
-                    | Request.Control(_, ControlRequest.Fork _), _ ->
-                        { state with
-                            pending = state.pending.Add(id, { pending with current = true }) },
-                        [ ClientEffect.Send pending.request ]
+                    match pending.request with
+                    | Request.Message _
+                    | Request.Answer _ -> state, [ ClientEffect.Send pending.request ]
                     | _ -> state, []
                 | _ ->
                     { state with
@@ -2174,23 +2210,30 @@ module ClientState =
                     let id, next = requestId state
                     sendRequest RequestContext.Default (Request.Answer(id, session, question, text)) next
             | ClientAction.SendRequest request -> sendRequest (requestContext request state) request state
-            | ClientAction.SendControl(ControlRequest.Fork(session, _, _)) when
-                state.pending
-                |> Map.exists (fun _ pending ->
-                    match pending.request with
-                    | Request.Control(_, ControlRequest.Fork(source, _, _)) -> source = session
-                    | _ -> false)
-                ->
-                { state with
-                    feedback =
-                        localFeedback
-                            ClientOperation.Control
-                            "A fork is awaiting confirmation. Use /retry fork to confirm the original request."
-                            state },
-                []
             | ClientAction.SendControl control ->
-                let id, next = requestId state
-                sendRequest RequestContext.Default (Request.Control(id, control)) next
+                let existing =
+                    match control with
+                    | ControlRequest.Fork(session, _, _) -> pendingFork session state
+                    | _ -> None
+
+                match existing with
+                | Some pending ->
+                    match pending.request, control with
+                    | Request.Control(_, ControlRequest.Fork(_, _, original)), ControlRequest.Fork(_, _, before) when
+                        original = before
+                        ->
+                        sendAs pending.target state.activePanel pending.context pending.request state
+                    | _ ->
+                        { state with
+                            feedback =
+                                localFeedback
+                                    ClientOperation.Control
+                                    "A fork is awaiting confirmation. Use /fork before choosing another turn."
+                                    state },
+                        []
+                | None ->
+                    let id, next = requestId state
+                    sendRequest RequestContext.Default (Request.Control(id, control)) next
             | ClientAction.RenameSession title -> rename title state
             | ClientAction.LoadHistory(cursor, around) ->
                 let view = conversation state
@@ -2389,7 +2432,21 @@ module ClientState =
                         change state.selected (fun v -> { v with shellPending = true }) state,
                         [ ClientEffect.InterruptShell id ]
                     | _ -> state, []
-                elif hasPendingCancel state.selected state then
+                else
+                    apply (ClientEvent.Act ClientAction.StopAgent) state
+            | ClientAction.PauseAgent
+            | ClientAction.ResumeAgent
+            | ClientAction.StopAgent
+            | ClientAction.CompactContext when (conversation state).session.IsNone ->
+                { state with
+                    feedback =
+                        localFeedback ClientOperation.Control "Send the first message to create this Session." state },
+                []
+            | ClientAction.PauseAgent -> apply (ClientEvent.Act(control ControlRequest.Pause state)) state
+            | ClientAction.ResumeAgent -> apply (ClientEvent.Act(control ControlRequest.Resume state)) state
+            | ClientAction.CompactContext -> apply (ClientEvent.Act(control ControlRequest.Compact state)) state
+            | ClientAction.StopAgent ->
+                if hasPendingCancel state.selected state then
                     state, []
                 else
                     apply (ClientEvent.Act(control ControlRequest.Cancel state)) state

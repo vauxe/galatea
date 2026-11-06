@@ -856,7 +856,7 @@ let tests =
                         presentation.WaitFor("edited.fs", cancellation) |> waitUnit
                         Expect.stringContains presentation.Screen "Diff: index → working tree" "Changes is open"
                         expectNoUserRequest reader writer cancellation)
-                testCase "compact and goal keep input before Session creation and open their panels afterward"
+                testCase "compact executes directly while goal keeps its explicit editor"
                 <| fun _ ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         for command in [ "/compact"; "/goal" ] do
@@ -894,10 +894,11 @@ let tests =
                         presentation.WaitFor("Created task", cancellation) |> waitUnit
                         presentation.Push("/compact\r")
 
-                        presentation.WaitFor("This applies to the selected Session.", cancellation)
-                        |> waitUnit
+                        match nextUserRequest reader writer cancellation with
+                        | Request.Control(_, ControlRequest.Compact target) ->
+                            Expect.equal target "created-session" "compact targets the current Session directly"
+                        | other -> failtestf "Expected compact, got %A" other
 
-                        presentation.Push("\u001b")
                         presentation.WaitForFocusedRegion("composer", cancellation) |> waitUnit
                         presentation.Push("/goal\r")
                         presentation.WaitFor("Set goal", cancellation) |> waitUnit

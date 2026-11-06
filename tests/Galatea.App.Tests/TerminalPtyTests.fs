@@ -833,6 +833,16 @@ let private run () =
         )
 
         write "\u001b"
+        let interrupted = nextWorkRequest ()
+        Expect.equal (requireText interrupted "kind") "control" "Escape stops active work"
+        Expect.equal (requireText interrupted "control") "cancel" "Escape requests Session cancellation"
+        Expect.equal (requireText interrupted "session") "s" "Escape targets the current Session"
+
+        emit (
+            "{\"kind\":\"accepted\",\"id\":"
+            + JsonSerializer.Serialize(requireText interrupted "id")
+            + ",\"session\":\"s\",\"input\":\"escape-stop\",\"sequence\":6}"
+        )
 
         let shortWait () =
             let deadline = DateTime.UtcNow.AddMilliseconds 150.
@@ -840,12 +850,6 @@ let private run () =
             while DateTime.UtcNow < deadline do
                 pump false
 
-        shortWait ()
-
-        Expect.isFalse
-            (requests.ToArray()
-             |> Array.exists (fun request -> requireText request "kind" = "control"))
-            "Escape dismisses selection or mode without cancelling work"
 
         write "/files\r"
         let browser = nextWorkRequest ()

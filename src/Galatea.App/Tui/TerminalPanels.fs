@@ -63,7 +63,7 @@ module TerminalHelp =
         + configured KeyActionId.PanelPreviousControl
         + ". Dismiss a panel or selection: "
         + configured KeyActionId.PanelDismiss
-        + ".\n\n"
+        + ". With no active interaction, this interrupts running work and preserves the draft. When idle with an empty composer, press it twice to edit a previous prompt.\n\n"
         + "Type / at the start of the message editor to find actions above it. Keep typing to filter; Up/Down select and Tab completes without running. "
         + configured KeyActionId.ComposerSend
         + " runs the selected action; "
@@ -1978,9 +1978,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         rows.Add(
                             text (
                                 sprintf
-                                    "Admission: %s · Request: %s · References: %d"
+                                    "Delivery: %s · References: %d"
                                     recovered.admission.label
-                                    id
                                     recovered.references.Length
                             )
                         )
@@ -2015,7 +2014,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                     |> Ui.key ("admission.retry:" + id)
                                 )
                             else
-                                rows.Add(text ("Retry admission unavailable: reconnect first. Request: " + id))
+                                rows.Add(text "Reconnect before sending this message again.")
                                 rows.Add(button "Reconnect" actions.reconnect)
                         | _ -> ()
 
@@ -2026,7 +2025,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                           button "Budget" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Budget))
                           button "Tools and access" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Tools))
                           button "Model" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Model))
-                          button "Compact context" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Compact))
+                          button "Compact context" (fun () -> dispatch (ClientAction.CompactContext))
                           button "Sessions needing attention" (fun () -> dispatch ClientAction.OpenAttention) ]
                 )
 
@@ -3182,24 +3181,38 @@ type TerminalPanels(actions: TerminalPanelActions) =
             if not savingDefaults then
                 rows.Add(button "Save defaults" (fun () -> dispatch ClientAction.ApplyDefaults))
         | PanelKind.Rewind ->
-            rows.Add(text "Select a prompt to edit. Enter rewinds before that turn; Esc cancels.")
+            let pending = ClientState.pendingRewind state
+
+            rows.Add(
+                text (
+                    if pending.IsSome then
+                        "Confirm the pending prompt edit. Enter continues; Esc leaves it pending."
+                    else
+                        "Select a prompt to edit. Enter rewinds before that turn; Esc cancels."
+                )
+            )
+
             rows.Add(text "Files and external resources are not reverted.")
-            let candidates = ClientState.rewindCandidates state
+
+            let candidates =
+                match pending with
+                | Some(_, draft) -> [ draft.input, draft.text ]
+                | None ->
+                    ClientState.rewindCandidates state
+                    |> List.map (fun item -> item.record.Value.value, item.text)
 
             rows.Add(
                 list (
                     candidates
-                    |> List.map (fun item ->
-                        item.id,
-                        item.text.Replace("\n", " "),
-                        fun () -> dispatch (ClientAction.RewindPrompt item.record.Value.value))
+                    |> List.map (fun (input, text) ->
+                        input, text.Replace("\n", " "), fun () -> dispatch (ClientAction.RewindPrompt input))
                 )
             )
 
             match view.cursor with
-            | Some cursor ->
+            | Some cursor when pending.IsNone ->
                 rows.Add(button "Load older turns" (fun () -> dispatch (ClientAction.LoadHistory(Some cursor, None))))
-            | None -> ()
+            | _ -> ()
 
             let selected =
                 panel.view.listSelections.TryFind
@@ -3207,26 +3220,13 @@ type TerminalPanels(actions: TerminalPanelActions) =
                       slot = PanelListSlot.Main }
 
             candidates
-            |> List.tryFind (fun item -> Some item.id = selected || (selected.IsNone && item.id = candidates.Head.id))
-            |> Option.iter (fun item -> rows.Add(display ReaderSlot.Help "Selected prompt" item.text))
-        | PanelKind.Pause
-        | PanelKind.Resume
-        | PanelKind.Cancel
-        | PanelKind.Close
-        | PanelKind.Compact ->
-            rows.Add(text (sprintf "%s · %s" panel.name.key state.selected))
-            rows.Add(text "This applies to the selected Session. Parent controls may also affect its descendants.")
-
-            let operation =
-                match panel.name with
-                | PanelKind.Pause -> ControlRequest.Pause
-                | PanelKind.Resume -> ControlRequest.Resume
-                | PanelKind.Cancel -> ControlRequest.Cancel
-                | PanelKind.Close -> ControlRequest.Close
-                | PanelKind.Compact -> ControlRequest.Compact
-                | _ -> invalidOp "Unexpected control panel."
-
-            rows.Add(button "Apply" (fun () -> control operation))
+            |> List.tryFind (fun (input, _) ->
+                Some input = selected || (selected.IsNone && input = fst candidates.Head))
+            |> Option.iter (fun (_, text) -> rows.Add(display ReaderSlot.Help "Selected prompt" text))
+        | PanelKind.Close ->
+            rows.Add(text (sprintf "Close Session · %s" state.selected))
+            rows.Add(text "This ends the selected Session and stops its work and descendants.")
+            rows.Add(button "Close Session" (fun () -> control ControlRequest.Close))
         | PanelKind.Call ->
             let call = state.calls.TryFind selectedCall
 
@@ -3359,7 +3359,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     )
 
                     rows.Add(text "Stop work cancels this Session and its descendants; effects may be uncertain.")
-                    rows.Add(button "Stop work" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Cancel)))
+                    rows.Add(button "Stop work" (fun () -> dispatch (ClientAction.StopAgent)))
             elif snapshot |> Option.exists (fun selected -> selected.parent.IsSome) then
                 rows.Add(
                     text

@@ -577,6 +577,51 @@ let tests =
                             )
 
                             wait "latest prompt"
+
+                            notify (
+                                Notification.Session
+                                    { session with
+                                        revision = 1L
+                                        state = SessionRunState.Running
+                                        running_calls = 1 }
+                            )
+
+                            wait "Interrupt"
+                            presentation.Push "keep this draft"
+                            presentation.WaitForEditorCursor("keep this draft".Length, cancellation.Token)
+                            presentation.TabToRegion("conversation", cancellation.Token)
+                            presentation.Push "\u001b"
+                            presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push "\u001b"
+
+                            let stop =
+                                expectRequest
+                                    peer
+                                    peer
+                                    presentation
+                                    cancellation.Token
+                                    "Escape stops running work"
+                                    (function
+                                     | Request.Control(_, ControlRequest.Cancel _) -> true
+                                     | _ -> false)
+
+                            Expect.equal
+                                (presentation.FocusedEditor |> Option.map fst)
+                                (Some "keep this draft")
+                                "stopping preserves newer typing"
+
+                            notify (Notification.Accepted(Request.id stop, "session-id", "stop-record", 2L))
+
+                            notify (
+                                Notification.Session
+                                    { session with
+                                        revision = 2L
+                                        state = SessionRunState.Stopped }
+                            )
+
+                            presentation.WaitForAbsent("Interrupt", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push "\u0015"
+                            presentation.WaitForEditorCursor(0, cancellation.Token)
                             presentation.Push "\u001b"
                             wait "again"
                             presentation.Push "\u001b"
@@ -605,7 +650,8 @@ let tests =
                                     HistoryReply.InputDraft
                                         { input = "1"
                                           text = "restored exact prompt"
-                                          references = [] }
+                                          references =
+                                            [ WorkspaceResponseFixtures.captured "original" "notes.txt" "source" ] }
                                 )
                             )
 
@@ -614,8 +660,31 @@ let tests =
                                     | Request.Control(_, ControlRequest.Rewind(_, "1")) -> true
                                     | _ -> false)
 
+                            notify (
+                                Notification.Session
+                                    { session with
+                                        history_position = 3L
+                                        path_position = 3L
+                                        revision = 3L }
+                            )
+
+                            let refresh =
+                                expectRequest peer peer presentation cancellation.Token "changed history" (function
+                                    | Request.ReadHistory(_, { view = HistoryReadView.Conversation _ }) -> true
+                                    | _ -> false)
+
+                            notify (
+                                Notification.History(
+                                    Request.id refresh,
+                                    HistoryReply.Conversation
+                                        { snapshot = Some 3L
+                                          entries = []
+                                          cursor = None }
+                                )
+                            )
+
                             presentation.Push "\u001b"
-                            presentation.WaitForAbsent("Select a prompt", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.WaitForNoBounds("rewind:list", cancellation.Token).GetAwaiter().GetResult()
                             presentation.TabToRegion("composer", cancellation.Token)
                             presentation.Push "\u0004"
                             wait "Unconfirmed"
@@ -628,17 +697,33 @@ let tests =
                                 .GetResult()
 
                             presentation.TabToRegion("composer", cancellation.Token)
-                            presentation.Push "/retry rewind\r"
+                            presentation.Push "\u001b"
+                            wait "again"
+                            presentation.Push "\u001b"
+                            wait "Confirm the pending"
+
+                            presentation
+                                .WaitForFocusedMetric("rewind:list", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            presentation.Push "\r"
 
                             let retried =
-                                expectRequest peer peer presentation cancellation.Token "retry rewind" (function
-                                    | Request.Control(_, ControlRequest.Rewind _) -> true
-                                    | _ -> false)
+                                expectRequest
+                                    peer
+                                    peer
+                                    presentation
+                                    cancellation.Token
+                                    "confirm pending rewind"
+                                    (function
+                                     | Request.Control(_, ControlRequest.Rewind _) -> true
+                                     | _ -> false)
 
                             Expect.equal
                                 retried
                                 rewind
-                                "keyboard retry preserves the pending request identity and payload"
+                                "normal prompt confirmation preserves the pending request identity and payload"
 
                             notify (Notification.Accepted(Request.id rewind, "session-id", "rewind-record", 3L))
                             presentation.WaitForEditorCursor("restored exact prompt".Length, cancellation.Token)
@@ -647,6 +732,25 @@ let tests =
                                 (presentation.FocusedEditor |> Option.map fst)
                                 (Some "restored exact prompt")
                                 "confirmation returns an editable draft"
+
+                            notify (
+                                Notification.Session
+                                    { session with
+                                        revision = 4L
+                                        history_position = 3L
+                                        path_position = 3L
+                                        state = SessionRunState.Running
+                                        running_calls = 1 }
+                            )
+
+                            presentation.TabToMetric("composer.references", cancellation.Token)
+                            presentation.Push "\u001b"
+                            presentation.WaitForFocusedMetric("composer", cancellation.Token).GetAwaiter().GetResult()
+
+                            Expect.equal
+                                (presentation.FocusedEditor |> Option.map fst)
+                                (Some "restored exact prompt")
+                                "leaving an attachment control preserves the draft"
                         finally
                             cancellation.Cancel()
                             running.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
@@ -1980,7 +2084,7 @@ let tests =
                             clickLabel "Hide notice"
                             clickLabel "Back"
                             presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
-                            presentation.WaitFor("Ctrl+C Interrupt", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.WaitFor("Esc Interrupt", cancellation.Token).GetAwaiter().GetResult()
 
                             let supportingRow () =
                                 let bounds = presentation.Bounds "footer.supporting" |> Option.get
@@ -1989,7 +2093,7 @@ let tests =
 
                             Expect.equal
                                 (supportingRow ())
-                                "Ctrl+C Interrupt · ← Sessions"
+                                "Esc Interrupt · ← Sessions"
                                 "empty draft keeps the session-management shortcut discoverable"
 
                             presentation.Push("followup")
@@ -1997,7 +2101,7 @@ let tests =
 
                             Expect.equal
                                 (supportingRow ())
-                                "Ctrl+C Interrupt · Enter Send to next request"
+                                "Esc Interrupt · Enter Send to next request"
                                 "draft adds one relevant action without a clock or routine editor hints"
 
                             presentation.Push(String.replicate 8 "\u007f")

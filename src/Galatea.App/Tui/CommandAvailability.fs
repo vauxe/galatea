@@ -10,6 +10,23 @@ module CommandAvailability =
     let reason (state: ClientSnapshot) action =
         let view = ClientState.conversation state
 
+        let controlsSession =
+            List.contains
+                action
+                [ ClientAction.PauseAgent
+                  ClientAction.ResumeAgent
+                  ClientAction.StopAgent
+                  ClientAction.CompactContext
+                  ClientAction.OpenPanel PanelKind.Close ]
+
+        let needsSession =
+            controlsSession
+            || List.contains
+                action
+                [ ClientAction.OpenPanel PanelKind.Goal
+                  ClientAction.OpenPanel PanelKind.Budget
+                  ClientAction.OpenPanel PanelKind.Rewind ]
+
         match action with
         | ClientAction.Quit
         | ClientAction.NewSession _
@@ -32,34 +49,15 @@ module CommandAvailability =
                 None
             else
                 Some "There is no unanswered question or unconfirmed answer in this Session."
-        | ClientAction.OpenPanel name when
-            List.contains
-                name
-                [ PanelKind.Pause
-                  PanelKind.Resume
-                  PanelKind.Cancel
-                  PanelKind.Close
-                  PanelKind.Goal
-                  PanelKind.Budget
-                  PanelKind.Rewind
-                  PanelKind.Compact ]
-            && view.session.IsNone
-            ->
-            Some "Send the first message to create this Session."
-        | ClientAction.OpenPanel name when
-            List.contains
-                name
-                [ PanelKind.Pause
-                  PanelKind.Resume
-                  PanelKind.Cancel
-                  PanelKind.Close
-                  PanelKind.Compact ]
+        | _ when needsSession && view.session.IsNone -> Some "Send the first message to create this Session."
+        | _ when
+            controlsSession
             && (ClientState.selectedSession state
                 |> Option.exists (fun session -> session.state = SessionRunState.Ended))
             ->
             Some "This Session has ended."
         | _ when not state.connected -> Some "Reconnect to the backend first."
-        | ClientAction.OpenPanel PanelKind.Resume when
+        | ClientAction.ResumeAgent when
             ClientState.selectedSession state
             |> Option.exists (fun session ->
                 session.state <> SessionRunState.Paused

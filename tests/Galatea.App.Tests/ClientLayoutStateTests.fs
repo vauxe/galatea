@@ -394,31 +394,26 @@ let tests =
                     let draft = ClientState.create (absolutePath "/project") "first"
                     let ended = withSession SessionRunState.Ended 0 []
 
-                    for name in
-                        [ PanelKind.Pause
-                          PanelKind.Resume
-                          PanelKind.Cancel
-                          PanelKind.Close
-                          PanelKind.Goal
-                          PanelKind.Budget
-                          PanelKind.Compact ] do
-                        let action = ClientAction.OpenPanel name
-
+                    for action, inspection in
+                        [ ClientAction.PauseAgent, false
+                          ClientAction.ResumeAgent, false
+                          ClientAction.StopAgent, false
+                          ClientAction.CompactContext, false
+                          ClientAction.OpenPanel PanelKind.Close, false
+                          ClientAction.OpenPanel PanelKind.Goal, true
+                          ClientAction.OpenPanel PanelKind.Budget, true ] do
                         Expect.equal
                             (CommandAvailability.reason draft action)
                             (Some "Send the first message to create this Session.")
-                            (name.key + " needs a Session")
+                            "controls need a Session"
 
                         Expect.equal
                             (CommandAvailability.reason ended action)
-                            (if name = PanelKind.Goal || name = PanelKind.Budget then
-                                 None
-                             else
-                                 Some "This Session has ended.")
-                            (name.key + " distinguishes inspection from mutation on an ended Session")
+                            (if inspection then None else Some "This Session has ended.")
+                            "inspection remains available after a Session ends"
                 testCase "resume requires a paused or blocked Session"
                 <| fun _ ->
-                    let resume = ClientAction.OpenPanel PanelKind.Resume
+                    let resume = ClientAction.ResumeAgent
 
                     for sessionState in [ "idle"; "runnable"; "running" ] do
                         Expect.equal
@@ -439,7 +434,7 @@ let tests =
                         let state =
                             withSession (SessionRunState.ofKey sessionState) runningCalls blockedCalls
 
-                        for name in [ PanelKind.Pause; PanelKind.Cancel ] do
+                        for action in [ ClientAction.PauseAgent; ClientAction.StopAgent ] do
                             Expect.isNone
-                                (CommandAvailability.reason state (ClientAction.OpenPanel name))
-                                (name.key + " remains meaningful for " + sessionState) ] ]
+                                (CommandAvailability.reason state action)
+                                ("control remains meaningful for " + sessionState) ] ]

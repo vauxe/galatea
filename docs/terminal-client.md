@@ -241,7 +241,7 @@ needed. Known-color code/menus may use subtle fills.
 > █ Message Galatea
 
 ~/project · git:main · Fix login · gpt-6-luna · medium · Context ~62%
-Ctrl+C Interrupt · ← Sessions
+Esc Interrupt · ← Sessions
 
 ```
 
@@ -702,8 +702,7 @@ authority or an interactive approval control.
 Make backend-supported recovery reachable from the work view, Status, or the action menu.
 Name the target and effect, such as retrying a read or inspecting an unknown operation. Closing details,
 hiding a notice, declining a proposed action in a reply, and stopping work are
-different operations. Esc returns under the common navigation rules. It never
-submits a refusal, clears a waiting state, or cancels execution. Do not offer
+different operations. Esc returns from these views without submitting a refusal, clearing a waiting state, or cancelling execution. Do not offer
 Skip or Resolve unless the corresponding operation has a defined backend effect.
 
 For an unknown outcome, show the operation's arguments, observations, and available inspection handle.
@@ -990,13 +989,15 @@ while it runs. Do not classify commands by name, add a terminal handoff, or
 rerun a command as an interactive fallback. Show the execution host, directory,
 and sharing choice, for example `Shell · local · ~/project · Share with agent`.
 
-The mode remains active after a command finishes or is interrupted. Esc follows
-the [dismissal rules](#keys-and-commands) before returning to message mode.
+The mode remains active after a command finishes or is interrupted.
+Esc dismisses active interactions first, then interrupts a running local command.
+When the local command is idle, Esc returns to message mode.
 Preserve both modes' drafts. Backspace in an empty Shell composer also returns
 to message mode. With text present, it keeps its normal editing behavior.
 
-Show a `Message` button beside the sharing choice with the configured dismissal
-key. Activating it returns focus to the message composer without sending or
+Show a `Message` button beside the sharing choice.
+Show the configured dismissal key beside it only when no local command is running.
+Activating it returns focus to the message composer without sending or
 discarding either draft. Users can send literal text beginning with `!` in
 message mode. Bracketed paste never executes a command. Each Session keeps its own mode
 and current command.
@@ -1301,14 +1302,17 @@ Unavailable original content causes refusal without changing history.
 Rewind keeps the current Session.
 
 Disconnection preserves an unconfirmed rewind with its original text and attachments.
-After reconnecting, use `/retry rewind` to resend the same request identity and confirm its outcome.
+After reconnecting, reopen the turn picker and confirm the retained prompt to continue the same operation.
+The picker preserves that prompt even if refreshed history excludes it.
 Reconnection does not automatically resend the rewind.
 
 Use `/fork` to continue from the current context in a new Session.
 User-message actions also offer Rewind before this turn and Fork before this turn.
 Fork selects the new Session after admission succeeds.
-An unconfirmed fork survives disconnection and prevents another fork from the same source.
-Use `/retry fork` to confirm the original request after reconnecting.
+An unconfirmed fork survives disconnection.
+Repeat `/fork` to confirm the original operation instead of creating another branch.
+Confirming the same Fork before this turn action also preserves its original request identity.
+Finish an unconfirmed fork before choosing a different turn.
 Both actions preserve external files and resources.
 All connected views reload after the selected path changes.
 See [Conversation selection](client.md#conversation-selection) for the shared contract.
@@ -1709,7 +1713,7 @@ Right-click only copies an existing text selection. Without a selection, it leav
 |---|---|
 | Enter | run the selected command suggestion, otherwise send a message or execute in Shell mode; apply the focused panel action |
 | Alt+Enter | newline inside the editor |
-| Esc | Dismiss the active menu or local edit first, then local selection or detail, then return from the active view. In the conversation, leave Shell mode or restore composer focus. Never cancel execution. |
+| Esc | Dismiss the active interaction first, or return focus to the composer. From the composer, interrupt running work without clearing the draft. Leave idle Shell mode. From an empty, idle message composer, press twice to edit a previous prompt. |
 | Ctrl+C | Dismiss command suggestions, a menu, browser, or utility view first. Otherwise, interrupt execution, clear composer text, or exit an empty composer under the rules below. |
 | Ctrl+D | Exit from an empty, focused conversation composer with no unsent references or open picker. Otherwise, delete the character at the cursor in a focused editor. |
 | Tab, Shift+Tab | move between visible controls and reading areas; stay inside an open menu; Tab completes a visible command suggestion |
@@ -1881,7 +1885,7 @@ Common actions have these direct commands:
 | `/copy` | copy the latest completed agent reply in the current Session |
 | `/rewind` | choose a previous prompt, rewind before its turn, and restore it for editing |
 | `/fork` | create and select a new Session from the current conversation |
-| `/compact` | open the context-compaction controls |
+| `/compact` | request context compaction directly |
 | `/goal` | inspect the objective, decision, and observations; explicitly edit, resume, or clear continued work |
 | `/settings` | edit current-Session settings, defaults, and interface preferences with explicit scope |
 | `/help` | show effective shortcuts and basic interaction guidance |
@@ -1890,6 +1894,8 @@ Common actions have these direct commands:
 Other actions remain searchable through the action menu or available in Status.
 Entries can also offer shortcuts to their relevant actions.
 Session actions offer Pause, Resume, Stop, and Close according to state.
+Pause, Resume, Stop, and Compact execute when selected, without an additional confirmation page.
+Close retains confirmation because it ends the Session.
 Goal reactivation has its own action; explain that Session resume preserves a terminal Goal decision.
 Explain that Close ends the selected Session and Quit agent stops the connected host.
 Client exit follows the selected launch mode.
@@ -1912,9 +1918,9 @@ execution. The backend remains authoritative when a control is applied.
 does not delete history, erase terminal scrollback, cancel execution, or send a
 model request. Previous Sessions remain available through `/sessions`. `/status`
 and `/warnings` read the local snapshot and remain available while disconnected.
-Connection status distinguishes stale execution information. `/compact` and
-`/goal` require an established Session and open their existing controls without
-applying a change until the user chooses the panel action.
+Connection status distinguishes stale execution information.
+`/compact` requires an established Session and requests compaction directly.
+`/goal` opens its editor; changes require explicit submission.
 
 `/copy` copies the retained Markdown source of the most recent committed agent
 reply, excluding reasoning, tool output, and UI decorations. It does not copy an

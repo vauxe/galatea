@@ -305,7 +305,7 @@ let tests =
 
                     Expect.isEmpty effects "editing during preparation cancels mutation"
                     Expect.equal (ClientComposer.editor unchanged).Text "keep" "newer draft stays exact"
-                testCase "rewind retains exact recovery across disconnect and explicit retry"
+                testCase "rewind confirmation retains exact recovery across disconnect"
                 <| fun () ->
                     let step event state =
                         ClientTransition.update 120 40 event state
@@ -352,7 +352,7 @@ let tests =
                         (RequestContext.RestorePrompt draft)
                         "original is retained"
 
-                    let _, effects = apply (ClientAction.RetryPending id) disconnected
+                    let _, effects = apply (ClientAction.RewindPrompt draft.input) disconnected
                     Expect.isEmpty effects "disconnected retry sends nothing"
                     let connected, effects = step ClientEvent.Reconnected disconnected
 
@@ -378,12 +378,31 @@ let tests =
                         apply (ClientAction.SetEditor(EditorKey.Message "main", TextEditor("new draft"))) refreshed
 
                     let superseded, _ = apply (ClientAction.SendControl(ControlRequest.Pause "s")) typed
-                    let retrying, effects = apply (ClientAction.RetryPending id) superseded
+                    let closed, _ = apply ClientAction.ClosePanel superseded
+                    let reopened, _ = apply (ClientAction.OpenPanel PanelKind.Rewind) closed
+
+                    Expect.isEmpty
+                        (ClientState.rewindCandidates reopened)
+                        "refreshed history can omit the original prompt"
+
+                    Expect.equal
+                        (ClientState.pendingRewind reopened |> Option.map snd)
+                        (Some draft)
+                        "the pending prompt remains available"
+
+                    let _, effects = apply (ClientAction.RewindPrompt "different-input") reopened
+                    Expect.isEmpty effects "another turn cannot replace an unconfirmed edit"
+                    let retrying, effects = apply (ClientAction.RewindPrompt draft.input) reopened
 
                     Expect.equal
                         effects
                         [ ClientEffect.Send request ]
                         "retry preserves identity and payload despite intervening operations"
+
+                    let confirmedHere, _ =
+                        step (ClientEvent.Received(Notification.Accepted(id, "s", "control-record", 19L))) retrying
+
+                    Expect.isNone confirmedHere.panel "confirmation closes the reopened picker"
 
                     let switched, _ = apply (ClientAction.NewSession "other") retrying
 
@@ -458,20 +477,25 @@ let tests =
 
                     for action in
                         [ ClientAction.ForkConversation
-                          ClientAction.SendControl(ControlRequest.Fork("s", "another-fork", Some "turn-input")) ] do
+                          ClientAction.SendControl(ControlRequest.Fork("s", "another-fork", None)) ] do
                         let _, effects = apply action connected
 
-                        Expect.isFalse
-                            (effects
-                             |> List.exists (function
-                                 | ClientEffect.Send(Request.Control(_, ControlRequest.Fork _)) -> true
-                                 | _ -> false))
-                            "unknown fork admission must be confirmed before creating another branch"
+                        Expect.equal
+                            effects
+                            [ ClientEffect.Send pending.pending[id].request ]
+                            "repeating the original action confirms the same fork"
+
+                    let _, effects =
+                        apply
+                            (ClientAction.SendControl(ControlRequest.Fork("s", "different-fork", Some "turn-input")))
+                            connected
+
+                    Expect.isEmpty effects "choosing another turn cannot replace an unconfirmed fork"
 
                     let superseded, _ =
                         apply (ClientAction.SendControl(ControlRequest.Pause "s")) connected
 
-                    let retrying, effects = apply (ClientAction.RetryPending id) superseded
+                    let retrying, effects = apply ClientAction.ForkConversation superseded
 
                     Expect.contains
                         effects
@@ -1277,6 +1301,106 @@ let tests =
 
                     Expect.isEmpty backgroundEffects "background binding does not refresh the selected directory"
 
+                testCase "direct Session controls preserve drafts across modes connection loss and late receipts"
+                <| fun () ->
+                    let step event state =
+                        ClientTransition.update 120 40 event state
+
+                    for action, operation in
+                        [ ClientAction.PauseAgent, ControlRequest.Pause "s"
+                          ClientAction.ResumeAgent, ControlRequest.Resume "s"
+                          ClientAction.StopAgent, ControlRequest.Cancel "s"
+                          ClientAction.CompactContext, ControlRequest.Compact "s" ] do
+                        for shellMode in [ false; true ] do
+                            for connected in [ false; true ] do
+                                let initial, _ =
+                                    step
+                                        (ClientEvent.Received(Notification.Session session))
+                                        (ClientState.create (absolutePath "/project") "main")
+
+                                let initial, _ = apply (ClientAction.SetShellMode shellMode) initial
+                                let key = EditorKey.composer "main" shellMode
+                                let reference = WorkspaceResponseFixtures.captured "kept" "notes.txt" "source"
+                                let view = initial.conversations["main"]
+
+                                let initial =
+                                    { initial with
+                                        connected = connected
+                                        conversations =
+                                            initial.conversations.Add(
+                                                "main",
+                                                { view with
+                                                    references = [ reference ]
+                                                    shellRunning = if shellMode then Some "local-shell" else None }
+                                            ) }
+                                    |> withEditor key (TextEditor("unsent text"))
+
+                                let next, effects = apply action initial
+                                Expect.isNone next.panel "a control does not create a confirmation page"
+
+                                Expect.equal
+                                    next.interaction.editors[key].Text
+                                    "unsent text"
+                                    "control preserves the draft"
+
+                                Expect.equal
+                                    next.conversations["main"].references
+                                    [ reference ]
+                                    "control preserves attachments"
+
+                                if shellMode then
+                                    Expect.equal
+                                        next.conversations["main"].shellRunning
+                                        (Some "local-shell")
+                                        "agent controls leave the local command running"
+
+                                    let _, interrupted = apply ClientAction.Interrupt initial
+
+                                    Expect.equal
+                                        interrupted
+                                        [ ClientEffect.InterruptShell "local-shell" ]
+                                        "mode-aware interruption targets the local command even while disconnected"
+
+                                if connected then
+                                    let request =
+                                        effects
+                                        |> List.pick (function
+                                            | ClientEffect.Send request -> Some request
+                                            | _ -> None)
+
+                                    match request with
+                                    | Request.Control(_, actual) ->
+                                        Expect.equal
+                                            actual
+                                            operation
+                                            "explicit agent controls never interrupt a local shell"
+                                    | _ -> failtest "expected a Session control"
+
+                                    let switched, _ = apply (ClientAction.NewSession "other") next
+
+                                    let completed, _ =
+                                        step
+                                            (ClientEvent.Received(
+                                                Notification.Accepted(Request.id request, "s", "control", 1L)
+                                            ))
+                                            switched
+
+                                    Expect.equal
+                                        completed.selected
+                                        "other"
+                                        "a late receipt does not switch conversations"
+
+                                    Expect.equal
+                                        completed.interaction.editors[key].Text
+                                        "unsent text"
+                                        "origin draft survives a late receipt"
+                                else
+                                    Expect.isEmpty effects "disconnected actions do not send"
+
+                        let draft = ClientState.create (absolutePath "/project") "new"
+                        let refused, effects = apply action { draft with connected = true }
+                        Expect.isEmpty effects "controls cannot create a Session"
+                        Expect.isNone refused.panel "refusal needs no empty page"
                 testCase "cancellation admission follows pending requests across receipts and reconnect"
                 <| fun _ ->
                     let running =

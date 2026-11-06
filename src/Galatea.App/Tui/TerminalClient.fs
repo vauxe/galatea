@@ -726,9 +726,13 @@ module TerminalClient =
                             |> Option.exists (fun (target, _, _, _) -> target = state.selected)
                         then
                             returnToSearch ()
+                        elif not (ClientComposer.focused state) then
+                            focus FocusRegion.Composer
+                        elif executionActive () then
+                            act ClientAction.Interrupt
                         elif (ClientState.conversation state).shellMode then
                             exitShell ()
-                        elif ClientComposer.focused state && ClientState.canBacktrack state then
+                        elif ClientState.canBacktrack state then
                             act ClientAction.BacktrackEscape
                         else
                             focus FocusRegion.Composer
@@ -1126,18 +1130,6 @@ module TerminalClient =
                                     "",
                                     fun () -> act (ClientAction.RetryPending id)
                                 )
-                            | Request.Control(_, ControlRequest.Rewind _) when request.target = snapshot.selected ->
-                                Some(
-                                    "Retry rewind",
-                                    "Confirm the pending rewind using its original request identity",
-                                    fun () -> act (ClientAction.RetryPending id)
-                                )
-                            | Request.Control(_, ControlRequest.Fork _) when request.target = snapshot.selected ->
-                                Some(
-                                    "Retry fork",
-                                    "Confirm the pending fork using its original request identity",
-                                    fun () -> act (ClientAction.RetryPending id)
-                                )
                             | _ -> None)
 
                         |> List.map (
@@ -1160,7 +1152,7 @@ module TerminalClient =
                                     safe (ClientChrome.abbreviate 40 recovered.text)
                                     + " · "
                                     + recovered.admission.label
-                                    + sprintf " · %d references · %s" recovered.references.Length id
+                                    + sprintf " · %d references" recovered.references.Length
 
                                 [ "Restore recovered message",
                                   description,
@@ -1178,7 +1170,7 @@ module TerminalClient =
                             else
                                 Some(
                                     "Return to newer draft",
-                                    safe (ClientChrome.abbreviate 40 retained.editor.Text) + " · " + id,
+                                    safe (ClientChrome.abbreviate 40 retained.editor.Text),
                                     fun () -> act (ClientAction.ReturnNewerDraft id)
                                 ))
 

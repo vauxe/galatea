@@ -27,6 +27,26 @@ The baseline still requires path or attachment input, source inspection, and rea
 
 ## Tests
 
+Exercise complete conversation journeys, including interruptions between submission and response.
+Combine each affected journey with empty drafts, newer typing, saved attachments, disconnection, and Session switching where applicable.
+Cover both compact and ordinary terminal widths.
+These scenarios cover important state boundaries; they do not exhaust every possible event ordering.
+
+| journey | required observations |
+|---|---|
+| First message and further guidance | Create one Session. Keep later typing editable while output streams. Deliver guidance to the intended Session. |
+| Model and tool execution | Inspect progress without executing actions. Preserve approval scope and distinguish cancellation from completed effects. |
+| Stop and continue | Esc dismisses local interactions before interrupting work. Preserve the draft. Pause, Resume, Stop, and Compact need no empty confirmation page. |
+| Questions and approvals | Keep answer drafts separate. Repeated confirmation uses the original identity. A late answer cannot answer a newer question. |
+| Recall, rewind, and fork | Recall copies input without changing history. Rewind selects a prior turn. Fork preserves the source. Confirm uncertain operations through their original actions. |
+| References and files | Capture complete content before submission. Preserve newer attachments when older captures or receipts arrive. Inspection and copying never submit context implicitly. |
+| Navigation and settings | Return to the original draft and focus. Changing the highlighted Session does not retarget an operation. Settings drafts require explicit save. |
+| Delivery failure and reconnection | Retain the original payload and identity. Preserve newer drafts. Refresh facts without replaying mutations automatically. |
+| Shared Sessions and late results | Other clients can change the selected path. Reload history while retaining local drafts. Late results remain with their originating request. |
+| Shell and agent work | Keep independent drafts and cancellation targets. Explicit agent controls do not interrupt the user's local shell. |
+| Limits and unavailable content | Refuse before losing drafts or claiming success. Preserve inspection and recovery when a new operation is unavailable. |
+| Exit and restart | Preserve unconfirmed work during guarded keyboard exit. Explicit quit follows the host mode. Restart restores saved facts, not unsaved client drafts. |
+
 Preserve coverage for implemented behavior and failure contracts.
 For workspace text, test malformed ranges, UTF-8 alignment, version changes, duplicate replies, and independent picker and reader ownership.
 For lists, test multiple pages, covered responses, Back navigation, stale cursors, and changed Git versions.
@@ -65,7 +85,7 @@ current verification boundaries.
 | search and request independence | Test matches in hidden reasoning, tool text, and across page boundaries. Reveal the matching source, then return to the original folds and anchor. With identical backend input, verify identical request fixtures after display, inspection, and appearance changes. |
 | Markdown and geometry | Test growing tables with widening columns, late reference definitions, open fences, open links, and changed confirmation. Test horizontal reading, cache eviction, reflow, and height-only resize. Test full parsing when an append cannot preserve the existing layout. Verify correct preservation or invalidation of source-based selections. |
 | input ownership | Test Enter during execution, pending cancellation, empty Enter, and empty Tab. Test field, list, and completion focus, plus every arrow and history boundary. Test multiline soft wraps, long-short-long rows, CJK, combining characters, emoji, and resize. Verify one action per key and validation of conflicts and aliases. |
-| history editing | Test double Esc, prompt selection, pagination, cancellation, and accepted restoration at compact widths. Verify complete text, saved attachments, fork prefixes, stale replies, and newer drafts. Verify that preparation failures leave history unchanged. |
+| history editing | Test double Esc, prompt selection, pagination, cancellation, and accepted restoration at compact widths. Verify complete text, saved attachments, fork prefixes, stale replies, and newer drafts. After disconnection, confirm the retained prompt through the picker, even when refreshed history excludes it. Repeat `/fork` and verify that it confirms the original fork. Verify that preparation failures leave history unchanged. |
 | paste and completion | With a menu open, send a bracketed paste containing multiline text, `/`, `!`, and `@`. Verify one undo step and full refusal when the paste exceeds its limit. Test completion before a suffix, dismissal of individual occurrences, and stale token or directory results. Verify that completion does not implicitly create references, upload content, or send messages. |
 | browsers and navigation | Verify full available list height in Sessions, Files, Changes, and Search. Test preservation of filters, scroll, and identity through return and refresh. Distinguish child disclosure from Right and Open. Test the guarded empty-composer Left action and one anchored menu. Test consumed outside-dismissal clicks, nested return, and removal of the origin. Verify that hidden controls receive no input. |
 | workspace and references | Test directory queries and capture before Session creation, identical filenames, changed previews, diff bases, byte limits, and redelivery. Verify that capture stays with its original draft and blocks only that draft's submission. Verify that browsing never attaches content and sending never rereads a path. |

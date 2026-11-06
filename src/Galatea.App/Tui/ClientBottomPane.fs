@@ -189,15 +189,16 @@ module ClientBottomPane =
             fit
                 None
                 [ if ClientComposer.executionActive state then
-                      hint KeyActionId.ComposerInterrupt (if dismissesView then "Back" else "Interrupt shell")
+                      hint KeyActionId.PanelDismiss (if dismissesView then "Back" else "Interrupt shell")
                   elif editor.Length > 0 then
                       hint KeyActionId.ComposerSend "Run"
-                  hint KeyActionId.PanelDismiss (if dismissesView then "Back" else "Message") ]
+                  if not (ClientComposer.executionActive state) then
+                      hint KeyActionId.PanelDismiss (if dismissesView then "Back" else "Message") ]
         | None ->
             fit
                 None
                 [ if ClientComposer.executionActive state then
-                      hint KeyActionId.ComposerInterrupt (if dismissesView then "Back" else "Interrupt")
+                      hint KeyActionId.PanelDismiss (if dismissesView then "Back" else "Interrupt")
                   if hasDraft then
                       hint
                           KeyActionId.ComposerSend
@@ -336,7 +337,7 @@ module ClientBottomPane =
                           "Local only"
 
                   let messageLabel =
-                      if compactShell then
+                      if compactShell || ClientComposer.executionActive snapshot then
                           "Message"
                       else
                           "Message"

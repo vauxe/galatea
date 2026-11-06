@@ -26,12 +26,7 @@ type PanelKind =
     | Notice
     | Preferences
     | Rename
-    | Pause
-    | Resume
-    | Cancel
-    | End
     | Close
-    | Compact
     | Rewind
 
     member this.key =
@@ -59,12 +54,7 @@ type PanelKind =
         | PanelKind.Notice -> "notice"
         | PanelKind.Preferences -> "preferences"
         | PanelKind.Rename -> "rename"
-        | PanelKind.Pause -> "pause"
-        | PanelKind.Resume -> "resume"
-        | PanelKind.Cancel -> "cancel"
-        | PanelKind.End -> "end"
         | PanelKind.Close -> "close"
-        | PanelKind.Compact -> "compact"
         | PanelKind.Rewind -> "rewind"
 
 [<RequireQualifiedAccess>]

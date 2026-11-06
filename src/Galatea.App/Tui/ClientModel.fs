@@ -1250,6 +1250,10 @@ type ClientAction =
     | SetShellSharing of bool
     | RunShell of id: string * command: string
     | Interrupt
+    | PauseAgent
+    | ResumeAgent
+    | StopAgent
+    | CompactContext
     | RemoveReference of string
     | CopyLatest
     | CopySelection of readerKey: ReaderKey
@@ -1533,15 +1537,15 @@ module ClientCommands =
           { name = "Pause"
             purpose = "Stop starting new agent work"
             slash = None
-            action = ClientAction.OpenPanel PanelKind.Pause }
+            action = ClientAction.PauseAgent }
           { name = "Resume"
             purpose = "Continue paused agent work"
             slash = None
-            action = ClientAction.OpenPanel PanelKind.Resume }
+            action = ClientAction.ResumeAgent }
           { name = "Stop"
             purpose = "Cancel agent execution"
             slash = None
-            action = ClientAction.OpenPanel PanelKind.Cancel }
+            action = ClientAction.StopAgent }
           { name = "Close session"
             purpose = "End this Session"
             slash = None
@@ -1565,7 +1569,7 @@ module ClientCommands =
           { name = "Compact context"
             purpose = "Summarize model context"
             slash = Some "/compact"
-            action = ClientAction.OpenPanel PanelKind.Compact }
+            action = ClientAction.CompactContext }
           { name = "Help"
             purpose = "Keys and interaction guidance"
             slash = Some "/help"

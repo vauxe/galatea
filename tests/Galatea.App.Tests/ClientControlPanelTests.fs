@@ -193,7 +193,7 @@ let tests =
               "unit"
               [ panelCase "a stopped Session keeps Resume available"
                 <| fun _ ->
-                    let state = initial PanelKind.Resume
+                    let state = initial PanelKind.Status
 
                     let stopped =
                         { state.sessions["root"] with
@@ -205,7 +205,7 @@ let tests =
                             sessions = state.sessions.Add("root", stopped) }
 
                     Expect.isNone
-                        (CommandAvailability.reason state (ClientAction.OpenPanel PanelKind.Resume))
+                        (CommandAvailability.reason state (ClientAction.ResumeAgent))
                         "stopping differs from idle"
                 panelCase "Preferences key editor stages changes without altering the composer"
                 <| fun _ ->

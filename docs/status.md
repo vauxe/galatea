@@ -38,7 +38,10 @@ See [layout and configuration](layout-and-config.md) for supported settings and 
   A fork can also select the current prefix when tool pairing is complete.
   Mid-turn guidance cannot be selected independently.
   Double Esc and `/rewind` open the turn picker; `/fork` branches the current conversation.
+  With no active interaction, Esc interrupts running work and preserves the draft.
+  Pause, Resume, Stop, and Compact execute directly; Close retains confirmation.
   Accepted prompt edits restore complete text and saved attachments through scoped capture tokens.
+  Unconfirmed edits remain in the turn picker; repeating `/fork` confirms an unconfirmed fork without creating another branch.
   Prepared image parts cannot currently be restored into the composer.
   Keyboard fixtures provide automated evidence; human real-terminal acceptance remains separate.
   Missing retained source data prevents selection instead of reconstructing it from a later summary.
