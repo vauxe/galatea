@@ -135,8 +135,13 @@ let tests =
                             "each copy uses the same range"
 
                         rightClick ()
-                        terminal.WaitFor("Copy message", lifetime.Token).GetAwaiter().GetResult()
-                        Expect.equal copies.Count 3 "a later right click opens message actions"
+                        terminal.TabToRegion("composer", lifetime.Token)
+
+                        Expect.isFalse
+                            (terminal.Screen.Contains "Copy message")
+                            "right click never opens an action menu"
+
+                        Expect.equal copies.Count 3 "a later right click without selection does not copy"
                     finally
                         lifetime.Cancel()
 

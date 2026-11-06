@@ -77,7 +77,7 @@ module TerminalHelp =
         + " starts or finishes; "
         + configured KeyActionId.ConversationClearSelection
         + " clears. Reading controls (fixed): arrows move the reader; PageUp/Down scroll; Ctrl+Home/End move to the ends; Shift+arrows extend selection. In the composer, Up/Down browse inputs from this Session and mode when empty or already browsing, and otherwise move through multiline text.\n\n"
-        + "Type ! at the start to enter Shell mode. Use the Message button or Backspace on an empty shell draft to return. Commands run locally without interactive input while this client stays usable; Ctrl+C cancels a running command. Sharing records the captured result without waking the agent. @ finds files to attach. Pasting never executes commands.\n\n"
+        + "With an empty message and no running work, press Esc twice to choose a previous prompt. Enter rewinds and restores it for editing; Esc cancels. /fork continues in a new Session. Type ! at the start to enter Shell mode. Use the Message button or Backspace on an empty shell draft to return. Commands run locally without interactive input while this client stays usable; Ctrl+C cancels a running command. Sharing records the captured result without waking the agent. @ finds files to attach. Pasting never executes commands.\n\n"
         + "Effective key bindings\n"
         + shortcuts
 
@@ -786,7 +786,14 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                     let _, _, activate = values[index]
                                     invoke activate () }
                     |> Ui.key key.terminalKey
-                    |> Ui.bind (TerminalKeys.configureControl (preferences ()))
+                    |> Ui.bind (fun bindings ->
+                        TerminalKeys.configureControl (preferences ()) bindings
+
+                        if panel.name = PanelKind.Rewind then
+                            for alias, original in [ "Left", Key.Down; "Right", Key.Up ] do
+                                if not (ClientPreferences.usesChord (preferences ()) alias) then
+                                    bindings.TryFind(KeyPress.Of original)
+                                    |> Option.iter (fun action -> TerminalKeys.bind bindings alias action))
 
                 if fileBrowser then
                     widget.FillHeight()
@@ -958,19 +965,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 (fun () -> dispatch (ClientAction.CopySelection key))
                 ignore
                 ignore
-                (fun _ ->
-                    let currentReader = reader ()
-                    let selectedText = currentReader.SelectedText
-
-                    change (
-                        TerminalPanelAction.SetContext(
-                            title,
-                            (if selectedText <> "" then selectedText else content),
-                            selectedText <> ""
-                        )
-                    )
-
-                    dispatch (ClientAction.OpenPanel(if reading then PanelKind.ReaderActions else PanelKind.Item)))
                 (fun target ->
                     if (actions.current ()).selected = state.selected then
                         actions.openLink target)
@@ -1733,6 +1727,25 @@ type TerminalPanels(actions: TerminalPanelActions) =
                           (fun () ->
                               let identity = item.record.Value
                               control (fun session -> ControlRequest.WithdrawInput(session, identity.value)))
+                      | _ -> ()
+                      match retained with
+                      | Some item when
+                          item.kind = ItemKind.User
+                          && item.record.IsSome
+                          && (ClientState.rewindCandidates state
+                              |> List.exists (fun candidate -> candidate.id = item.id))
+                          ->
+                          "rewind",
+                          "Rewind before this turn",
+                          (fun () -> dispatch (ClientAction.RewindPrompt item.record.Value.value))
+
+                          "fork",
+                          "Fork before this turn",
+                          (fun () ->
+                              let selector = "fork-" + Guid.NewGuid().ToString("N")
+
+                              control (fun session ->
+                                  ControlRequest.Fork(session, selector, Some item.record.Value.value)))
                       | _ -> ()
                       if not contextSelected then
                           match contextCode with
@@ -3168,6 +3181,34 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             if not savingDefaults then
                 rows.Add(button "Save defaults" (fun () -> dispatch ClientAction.ApplyDefaults))
+        | PanelKind.Rewind ->
+            rows.Add(text "Select a prompt to edit. Enter rewinds before that turn; Esc cancels.")
+            rows.Add(text "Files and external resources are not reverted.")
+            let candidates = ClientState.rewindCandidates state
+
+            rows.Add(
+                list (
+                    candidates
+                    |> List.map (fun item ->
+                        item.id,
+                        item.text.Replace("\n", " "),
+                        fun () -> dispatch (ClientAction.RewindPrompt item.record.Value.value))
+                )
+            )
+
+            match view.cursor with
+            | Some cursor ->
+                rows.Add(button "Load older turns" (fun () -> dispatch (ClientAction.LoadHistory(Some cursor, None))))
+            | None -> ()
+
+            let selected =
+                panel.view.listSelections.TryFind
+                    { panel = PanelKind.Rewind
+                      slot = PanelListSlot.Main }
+
+            candidates
+            |> List.tryFind (fun item -> Some item.id = selected || (selected.IsNone && item.id = candidates.Head.id))
+            |> Option.iter (fun item -> rows.Add(display ReaderSlot.Help "Selected prompt" item.text))
         | PanelKind.Pause
         | PanelKind.Resume
         | PanelKind.Cancel

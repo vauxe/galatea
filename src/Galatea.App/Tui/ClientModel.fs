@@ -979,6 +979,8 @@ type QueuedMessage =
 [<RequireQualifiedAccess>]
 type RequestContext =
     | Message of MessageOrigin
+    | PrepareRewind of editorVersion: int64 * text: string
+    | RestorePrompt of InputDraft
     | ContentBytes of ContentReadTarget
     | Capture of draft: (EditorKey * int64 * int * int) option
     | SettingsRead of panel: PanelKind
@@ -1087,7 +1089,8 @@ module NavigationFrame =
         | NavigationFrame.Settings(_, panel, _) -> Option.toList panel
 
 type TerminalInteractionState =
-    { preferences: ClientPreferences
+    { backtrackPrimed: bool
+      preferences: ClientPreferences
       clipboardPending: (string * string * (ReaderKey * TranscriptState) option) option
       preferencesPending: string option
       preferencesNotice: string option
@@ -1111,7 +1114,8 @@ type TerminalInteractionState =
 
 module TerminalInteractionState =
     let empty =
-        { preferences = ClientPreferences.defaults
+        { backtrackPrimed = false
+          preferences = ClientPreferences.defaults
           clipboardPending = None
           preferencesPending = None
           preferencesNotice = None
@@ -1183,6 +1187,9 @@ type ClientAction =
     | OpenEvidence of RecordId
     | SetEditor of key: EditorKey * editor: TextEditor
     | SearchReferences of target: string
+    | BacktrackEscape
+    | RewindPrompt of input: string
+    | ForkConversation
     | BrowseInput of direction: int
     | SubmitComposer
     | RefreshLayout
@@ -1547,6 +1554,14 @@ module ClientCommands =
             purpose = "Set the Session token budget"
             slash = None
             action = ClientAction.OpenPanel PanelKind.Budget }
+          { name = "Edit previous prompt"
+            purpose = "Choose a turn to rewind and edit"
+            slash = Some "/rewind"
+            action = ClientAction.OpenPanel PanelKind.Rewind }
+          { name = "Fork conversation"
+            purpose = "Continue in a new Session, keeping this one"
+            slash = Some "/fork"
+            action = ClientAction.ForkConversation }
           { name = "Compact context"
             purpose = "Summarize model context"
             slash = Some "/compact"

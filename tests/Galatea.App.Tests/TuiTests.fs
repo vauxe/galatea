@@ -82,6 +82,7 @@ let private session =
       instance = "fixture"
       revision = 0L
       history_position = 0L
+      path_position = 0L
       active_calls = []
       tokens_charged = 3L
       blocked_calls = []

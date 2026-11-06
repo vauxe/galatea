@@ -13,6 +13,6 @@ module internal GoalPresentation =
             | GoalState.Completed -> GoalRunState.Completed
             | GoalState.Failed -> GoalRunState.Failed
             | GoalState.Cancelled -> GoalRunState.Cancelled
-          objective = ExactText.value goal.definition.objective
+          objective = ExactText.value goal.definition
           reason = ExactText.value goal.reason
           evidence = goal.observations |> List.map (CallId.toText >> RecordId.create) }

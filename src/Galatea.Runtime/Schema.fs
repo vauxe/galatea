@@ -4,7 +4,7 @@ open Microsoft.Data.Sqlite
 
 module internal Schema =
     // See AGENTS.md#store-compatibility for versioning against compatibility baselines.
-    let formatVersion = 10
+    let formatVersion = 11
 
     let statements =
         [ $"""
@@ -26,6 +26,9 @@ module internal Schema =
               selector TEXT NOT NULL UNIQUE,
               controls BLOB NOT NULL,
               presentation_epoch TEXT,
+              active_turn TEXT REFERENCES entries(id),
+              history_path INTEGER NOT NULL REFERENCES conversation_paths(id),
+              path_position INTEGER NOT NULL DEFAULT 0 CHECK (path_position >= 0),
               ended INTEGER NOT NULL DEFAULT 0 CHECK (ended IN (0, 1)),
               payload BLOB NOT NULL,
               CHECK ((assignment_call IS NULL AND assignment_digest IS NULL AND report_input IS NULL)
@@ -99,11 +102,34 @@ module internal Schema =
           """
           CREATE TABLE context_envelopes (
               session_id TEXT NOT NULL REFERENCES sessions(id),
-              observation_id TEXT PRIMARY KEY NOT NULL REFERENCES observations(id),
+              observation_id TEXT NOT NULL REFERENCES observations(id),
               start_index INTEGER NOT NULL CHECK (start_index >= 0),
-              predecessors_removed INTEGER NOT NULL CHECK (predecessors_removed IN (0, 1))
+              predecessors_removed INTEGER NOT NULL CHECK (predecessors_removed IN (0, 1)),
+              PRIMARY KEY (session_id, observation_id)
           ) STRICT;
           """
+          """
+          CREATE TABLE conversation_paths (
+              id INTEGER PRIMARY KEY,
+              parent_id INTEGER REFERENCES conversation_paths(id),
+              parent_count INTEGER NOT NULL DEFAULT 0 CHECK (parent_count >= 0),
+              CHECK ((parent_id IS NULL AND parent_count = 0) OR (parent_id IS NOT NULL AND parent_id < id AND parent_count > 0))
+          ) STRICT;
+          """
+          """
+          CREATE TABLE conversation_items (
+              path_id INTEGER NOT NULL REFERENCES conversation_paths(id),
+              ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+              input_id TEXT REFERENCES entries(id),
+              observation_id TEXT REFERENCES observations(id),
+              item_index INTEGER,
+              turn_start INTEGER CHECK (turn_start IS NULL OR (turn_start >= 0 AND turn_start <= ordinal AND input_id IS NOT NULL)),
+              PRIMARY KEY (path_id, ordinal),
+              CHECK ((input_id IS NOT NULL AND observation_id IS NULL AND item_index IS NULL)
+                     OR (input_id IS NULL AND observation_id IS NOT NULL AND item_index IS NOT NULL AND item_index >= 0))
+          ) STRICT;
+          """
+          "CREATE UNIQUE INDEX history_inputs ON conversation_items(path_id, input_id) WHERE input_id IS NOT NULL;"
           """
           CREATE TABLE content_objects (
               digest TEXT PRIMARY KEY NOT NULL,

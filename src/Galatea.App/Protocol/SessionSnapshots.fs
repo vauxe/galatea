@@ -139,6 +139,7 @@ type SessionSnapshot =
       budget_limit: int64 option
       balance: int64 option
       history_position: int64
+      path_position: int64
       active_calls: CallSnapshot list
       tokens_charged: int64
       blocked_calls: string list
@@ -173,7 +174,7 @@ module SessionSnapshot =
             for name in [ "selector"; "preview"; "state"; "budget_owner" ] do
                 WireJson.text root name |> ignore
 
-            for name in [ "revision"; "tokens_charged"; "running_calls" ] do
+            for name in [ "revision"; "tokens_charged"; "running_calls"; "path_position" ] do
                 match WireJson.optionalInt64 root name with
                 | Some value when value >= 0L -> ()
                 | _ -> invalidOp ("Session " + name + " must be a nonnegative integer.")
@@ -201,6 +202,9 @@ module SessionSnapshot =
             | _ -> invalidOp "Session context window must be a nonnegative integer."
 
             let snapshot = root.Deserialize<SessionSnapshot>() |> Option.ofObj |> Option.get
+
+            if snapshot.path_position > snapshot.history_position then
+                invalidOp "Session path_position cannot exceed history_position."
 
             snapshot.question
             |> Option.iter (fun question ->

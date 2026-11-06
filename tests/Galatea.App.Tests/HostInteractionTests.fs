@@ -92,6 +92,7 @@ let tests =
                           instance = "fixture"
                           revision = 0L
                           history_position = 0L
+                          path_position = 0L
                           active_calls = []
                           tokens_charged = 0L
                           blocked_calls = []

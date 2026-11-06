@@ -1363,6 +1363,7 @@ let private runKeyboardWorkflow () =
               instance = "00112233445566778899aabbccddeeff"
               revision = 0L
               history_position = 0L
+              path_position = 0L
               active_calls = []
               tokens_charged = 0L
               blocked_calls = []
@@ -1627,7 +1628,9 @@ let private runKeyboardWorkflow () =
 
         until (fun () -> screen.Contains "No output is available yet.") "ordinary tool outcome"
         Expect.isFalse (screen.Contains "inspection argument marker") "ordinary expansion omits argument detail"
-        clickTextButton 2 "demo.inspect"
+        write "\t"
+        settle ()
+        write "/message actions\r"
         until (fun () -> screen.Contains "Copy displayed output") "tool context action"
         clickTextButton 0 "Details"
         until (fun () -> screen.Contains "Copy exact arguments") "diagnostics controls"
@@ -1636,8 +1639,6 @@ let private runKeyboardWorkflow () =
         settle ()
         until (fun () -> screen.Contains "Copy displayed output") "tool context restored"
         write "\u001b"
-        settle ()
-        write "\t"
         settle ()
 
         write "/settings\r"

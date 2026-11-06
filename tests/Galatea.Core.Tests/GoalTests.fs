@@ -12,7 +12,7 @@ let private text value = ExactText.tryCreate 4096L value |> ok
 let private goal =
     { revision = 1L
       source = EntryId.derive [ "goal" ] |> ok
-      definition = { objective = text "Produce the artifact." }
+      definition = (text "Produce the artifact.")
       state = GoalState.Active
       reason = text "Authorized."
       observations = []
@@ -45,13 +45,9 @@ let tests =
 
                 testCase "goals require a nonblank objective"
                 <| fun () ->
-                    Expect.isOk (TaskDefinition.validate goal.definition) "ordinary objective"
+                    Expect.isOk (Goal.validateObjective goal.definition) "ordinary objective"
 
-                    Expect.isError
-                        (TaskDefinition.validate
-                            { goal.definition with
-                                objective = text " " })
-                        "blank objective"
+                    Expect.isError (Goal.validateObjective (text " ")) "blank objective"
 
                 testCase "every decision requires a reason and an open goal"
                 <| fun () ->

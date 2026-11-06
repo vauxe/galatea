@@ -24,6 +24,7 @@ let snapshot session : SessionSnapshot =
       budget_limit = None
       balance = None
       history_position = 0L
+      path_position = 0L
       active_calls = []
       tokens_charged = 0L
       blocked_calls = []

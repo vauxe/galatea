@@ -162,7 +162,7 @@ let private prepareGoalCall (store: Store) directory =
         receipt.session,
         "goal",
         source,
-        SessionControl.Goal(0L, Some { objective = exact "Finish work" }),
+        SessionControl.Goal(0L, Some(exact "Finish work")),
         Instant 1L
     )
     |> ok
@@ -747,7 +747,7 @@ let tests =
                             receipt.session,
                             "set-goal",
                             source,
-                            SessionControl.Goal(0L, Some { objective = exact "Finish work" }),
+                            SessionControl.Goal(0L, Some(exact "Finish work")),
                             now ()
                         )
                         |> ok
@@ -1626,7 +1626,7 @@ let tests =
                                     store.StartChild(
                                         contentLimits,
                                         call.id,
-                                        { definition = { objective = exact "Produce a useful result." }
+                                        { definition = (exact "Produce a useful result.")
                                           inputs = body "Selected context."
                                           binding = call.binding
                                           goal = false }

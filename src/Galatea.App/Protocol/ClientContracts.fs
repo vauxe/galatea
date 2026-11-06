@@ -274,6 +274,7 @@ module ConversationQuery =
 
 [<RequireQualifiedAccess>]
 type HistoryReadView =
+    | InputDraft of RecordId
     | ContentBytes of digest: string * range: HistoryRange
     | RecordText of record: RecordId * entry: string option * field: RecordField * range: HistoryRange
     | Conversation of ConversationQuery
@@ -350,9 +351,10 @@ module HistoryRead =
               maximumBytes = bounded "maximum_bytes" 16_384 16_384 }
 
         match text "view" with
-        | Some("content_bytes" | "record_text" | "conversation" as view) ->
+        | Some("content_bytes" | "record_text" | "conversation" | "input_draft" as view) ->
             let fields =
                 match view with
+                | "input_draft" -> [ "record" ]
                 | "content_bytes" -> [ "digest"; "offset"; "maximum_bytes" ]
                 | "record_text" -> [ "record"; "entry"; "field"; "offset"; "maximum_bytes" ]
                 | _ -> [ "query"; "around"; "record"; "cursor"; "after"; "through"; "page_size" ]
@@ -366,6 +368,7 @@ module HistoryRead =
 
             let view =
                 match view with
+                | "input_draft" -> HistoryReadView.InputDraft(required "record" |> RecordId.create)
                 | "content_bytes" -> HistoryReadView.ContentBytes(required "digest", range ())
                 | "record_text" ->
                     HistoryReadView.RecordText(
@@ -403,6 +406,9 @@ module HistoryRead =
             root["maximum_bytes"] <- JsonValue.Create value.maximumBytes
 
         match request.view with
+        | HistoryReadView.InputDraft record ->
+            text "view" "input_draft"
+            text "record" record.value
         | HistoryReadView.ContentBytes(digest, slice) ->
             text "view" "content_bytes"
             text "digest" digest
@@ -451,6 +457,8 @@ type ControlRequest =
     | Close of session: string
     | Compact of session: string
     | WithdrawInput of session: string * input: string
+    | Rewind of session: string * beforeInput: string
+    | Fork of session: string * selector: string * beforeInput: string option
     | Budget of session: string * tokens: int64
     | Bind of session: string * change: BindingRequest
     | Goal of GoalRequest
@@ -474,6 +482,8 @@ module ControlRequest =
                 match operation with
                 | "budget" -> [ "session"; "tokens" ]
                 | "withdraw_input" -> [ "session"; "input_id" ]
+                | "rewind" -> [ "session"; "before_input" ]
+                | "fork" -> [ "session"; "selector"; "before_input" ]
                 | "bind" -> [ "session"; "model"; "reasoning_effort"; "workdir"; "tools" ]
                 | _ -> [ "session" ]
 
@@ -488,6 +498,8 @@ module ControlRequest =
             | "close" -> ControlRequest.Close session
             | "compact" -> ControlRequest.Compact session
             | "withdraw_input" -> ControlRequest.WithdrawInput(session, text root "input_id")
+            | "rewind" -> ControlRequest.Rewind(session, text root "before_input")
+            | "fork" -> ControlRequest.Fork(session, text root "selector", optional root "before_input")
             | "budget" ->
                 let value = root.GetProperty "tokens"
                 let mutable tokens = 0L
@@ -550,6 +562,13 @@ module ControlRequest =
         | ControlRequest.WithdrawInput(session, input) ->
             operation "withdraw_input" session
             text "input_id" input
+        | ControlRequest.Rewind(session, before) ->
+            operation "rewind" session
+            text "before_input" before
+        | ControlRequest.Fork(session, selector, before) ->
+            operation "fork" session
+            text "selector" selector
+            optional "before_input" before
         | ControlRequest.Budget(session, tokens) ->
             operation "budget" session
             root.Add("tokens", JsonValue.Create tokens)

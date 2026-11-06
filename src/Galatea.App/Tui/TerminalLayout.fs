@@ -37,6 +37,7 @@ module TerminalLayout =
               PanelKind.Preferences
               PanelKind.Goal
               PanelKind.Budget
+              PanelKind.Rewind
               PanelKind.Compact
               PanelKind.Pause
               PanelKind.Resume

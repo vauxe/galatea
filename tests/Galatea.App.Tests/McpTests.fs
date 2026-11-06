@@ -585,7 +585,7 @@ let ``mounted MCP tools use the common capability adapter`` () =
             store.StartChild(
                 limits,
                 call.id,
-                { definition = { objective = exact "child" }
+                { definition = (exact "child")
                   inputs = body "context"
                   binding = childBinding
                   goal = false }

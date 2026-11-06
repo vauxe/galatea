@@ -144,6 +144,87 @@ module internal ClientHistory =
             do! check retained.IsSome "Session is unavailable."
 
             match request.view with
+            | HistoryReadView.InputDraft identity ->
+                let! inputId = EntryId.tryParse identity.value |> Result.mapError _.Message
+                use _captureScope = store.BeginContentCapture()
+                let! input = store.RewindInput(session, inputId)
+                let parts = AgentContent.parts input.content
+
+                do!
+                    check
+                        (parts
+                         |> List.forall (function
+                             | ContentPart.Image _ -> false
+                             | _ -> true))
+                        "This input contains prepared image data that cannot be restored to the composer."
+
+                let references =
+                    parts
+                    |> List.choose (function
+                        | ContentPart.Reference reference
+                        | ContentPart.Media reference -> Some reference
+                        | _ -> None)
+
+                do!
+                    check
+                        (references.Length <= 128
+                         && (references |> List.sumBy ExactContentRef.byteLength) <= 64L * 1024L * 1024L)
+                        "Original attachments exceed the pending capture limit."
+
+                let! captures =
+                    references
+                    |> traverse (fun reference ->
+                        result {
+                            let digest = ExactContentRef.digest reference |> ContentDigest.toText
+                            // A bounded range read also verifies the retained file's length and digest.
+                            do! store.ReadContent(reference, 0L, 1, 1) |> Result.map ignore
+
+                            let! token =
+                                store.IssueCapture(
+                                    Some session,
+                                    retained.Value.binding.workingDirectory,
+                                    digest,
+                                    ExactContentRef.byteLength reference
+                                )
+
+                            return
+                                { token = token
+                                  digest = digest
+                                  media_type = ExactContentRef.mediaType reference
+                                  byte_length = ExactContentRef.byteLength reference
+                                  preview = ExactContentRef.preview reference |> Option.map ExactText.value
+                                  preview_truncated = (ExactContentRef.preview reference).IsSome
+                                  origin =
+                                    CaptureOrigin.Text
+                                        { kind = CaptureKind.Message
+                                          id = identity.value
+                                          version = Some digest
+                                          path = None
+                                          baseVersion = None
+                                          target = None
+                                          rangeStart = None
+                                          rangeEnd = None } }
+                        })
+
+                let text =
+                    parts
+                    |> List.choose (function
+                        | ContentPart.Text text -> Some(ExactText.value text)
+                        | _ -> None)
+                    |> String.concat ""
+
+                let reply =
+                    HistoryReply.InputDraft
+                        { input = identity.value
+                          text = text
+                          references = captures }
+
+                do!
+                    check
+                        (Utf8.byteCount ((HistoryReply.encode reply).ToJsonString()) <= 900_000)
+                        "Original input exceeds the editable response limit."
+
+                return reply
             | HistoryReadView.ContentBytes(digest, range) ->
                 return!
                     contentBytes store digest range.offset range.maximumBytes

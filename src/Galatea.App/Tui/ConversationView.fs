@@ -281,7 +281,6 @@ module ConversationView =
         (onCopySelection: unit -> unit)
         (onExpand: string -> unit)
         (onLoadEarlier: unit -> unit)
-        (onAction: string -> unit)
         (onLink: string -> unit)
         (onBlankClick: unit -> unit)
         (configureKeys: Bindings -> unit)
@@ -373,17 +372,9 @@ module ConversationView =
             key Key.Escape (fun () -> change _.ClearSelection())
 
             bindings.RightClick <-
-                Some(fun args ->
-                    let selected = (state ()).SelectedText
-
-                    if selected <> "" then
-                        onCopySelection ()
-                    else
-                        match (displayed ()).HitTest(args.LocalColumn, args.LocalRow) with
-                        | Some position when sourceStillAt args.LocalColumn args.LocalRow position ->
-                            change (fun value -> value.SetCursor position)
-                            onAction position.EntryId
-                        | _ -> ())
+                Some(fun _ ->
+                    if (state ()).SelectedText <> "" then
+                        onCopySelection ())
 
             bindings.DoubleClick <-
                 Some(fun args ->

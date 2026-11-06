@@ -13,11 +13,11 @@
     <Compile Include="Protocol/ClientValues.fs" />
     <Compile Include="Protocol/ClientContracts.fs" />
     <Compile Include="Protocol/HistorySlices.fs" />
-    <Compile Include="Protocol/HistoryResponse.fs" />
     <Compile Include="Protocol/SettingsContracts.fs" />
     <Compile Include="Protocol/WorkspaceContracts.fs" />
     <Compile Include="Protocol/WorkspaceText.fs" />
     <Compile Include="Protocol/WorkspaceResponse.fs" />
+    <Compile Include="Protocol/HistoryResponse.fs" />
     <Compile Include="Protocol/SessionSnapshots.fs" />
     <Compile Include="Protocol/CapabilityPage.fs" />
     <Compile Include="Protocol/Protocol.fs" />

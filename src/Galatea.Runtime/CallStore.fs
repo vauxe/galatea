@@ -50,6 +50,7 @@ module CallStore =
 
                 let observation = beginModelIn transaction call request now
 
+                ConversationPath.beginRequest transaction request
                 GoalRecords.resume transaction call.session
 
                 call, observation)
@@ -152,7 +153,9 @@ module CallStore =
                         if not resultInputs.IsEmpty && Context.closed before then
                             addCut boundary (resultInputs |> List.maxBy _.position).position
 
-                        SessionContext.append transaction call.session completed request.inputs response actions
+                        let indices = Transcript.responseIndices response actions
+                        SessionContext.append transaction call.session completed request.inputs response indices
+                        ConversationPath.appendResponse transaction call.session completed indices
                         let history = request.conversation @ Transcript.response actions
 
                         if Context.closed history then
@@ -257,6 +260,9 @@ module CallStore =
                             (content limits "Continue the interrupted response.")
                         |> ignore
 
+                    if not cancelled then
+                        ConversationPath.finishIfIdle transaction call.session
+
                     completed, admitted, replies)
 
         member internal this.ModelInFlight(session) =
@@ -359,6 +365,7 @@ module CallStore =
                     |> ignore
                 | _ -> ()
 
+                ConversationPath.finishIfIdle transaction call.session
                 completed, result)
 
         member internal this.FailTurn(observationId, outcome: CallOutcome<TurnResponse>, now) =

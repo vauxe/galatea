@@ -95,10 +95,7 @@ let tests =
 
                                                     let artifact =
                                                         ModelItem.Text(
-                                                            body (
-                                                                ExactText.value assignment.definition.objective
-                                                                + " result"
-                                                            )
+                                                            body (ExactText.value assignment.definition + " result")
                                                         )
 
                                                     return

@@ -17,6 +17,7 @@ type ConversationRecord =
       id: string
       position: int64
       recordedAt: int64
+      startsTurn: bool
       inputState: string option
       includedInputs: EntryId list
       call: Call option
@@ -92,6 +93,7 @@ module HistoryStore =
           position = reader.GetInt64 2
           recordedAt = reader.GetInt64 3
           inputState = if kind = "input" then Some(reader.GetString 5) else None
+          startsTurn = reader.GetInt64(9) <> 0L
           includedInputs = []
           call =
             match payload with
@@ -151,6 +153,19 @@ module HistoryStore =
                 let hasGoal = GoalRecords.read transaction session.id |> Option.exists Goal.isOpen
                 inputs, history, envelopes, hasGoal)
 
+        /// Read an editable user input from the selected path, including shared fork prefixes.
+        member this.RewindInput(session: SessionId, input: EntryId) =
+            this.Transact(fun transaction ->
+                ConversationPath.boundary transaction session (Some input) |> ignore
+
+                query
+                    transaction
+                    "SELECT payload FROM entries WHERE id = @input AND payload IS NOT NULL;"
+                    [ "@input", box (EntryId.toText input) ]
+                    (fun reader -> Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))
+                |> List.tryHead
+                |> Option.defaultWith (fun () -> Dispatch.reject "Original input is unavailable."))
+
         member this.ConversationRecord(identity: string, ?session: SessionId) =
             this.Transact(fun transaction ->
                 if String.IsNullOrWhiteSpace identity || identity.Length > 256 then
@@ -163,15 +178,22 @@ module HistoryStore =
 
                 query
                     transaction
-                    """
-                    SELECT kind, id, position, recorded_at, payload, state, call_payload, purpose, approval FROM (
-                        SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, i.recorded_at, i.payload, CASE WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END AS state, NULL AS call_payload, NULL AS purpose, NULL AS approval FROM entries i WHERE (@session IS NULL OR i.session_id = @session)
+                    (selectedHistorySql
+                     + """
+                    SELECT kind, id, position, recorded_at, payload, state, call_payload, purpose, approval,
+                           EXISTS(SELECT 1 FROM session_history h WHERE h.input_id = records.id AND h.turn_start IS NOT NULL)
+                    FROM (
+                        SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, i.recorded_at, i.payload, CASE WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END AS state, NULL AS call_payload, NULL AS purpose, NULL AS approval FROM entries i WHERE (@session IS NULL OR i.session_id = @session) OR EXISTS(SELECT 1 FROM session_history h WHERE h.input_id = i.id)
                         UNION ALL
-                        SELECT 'call', c.id, c.position, c.recorded_at, c.payload, c.state, c.payload, json_extract(c.metadata, '$.purpose'), json_extract(c.metadata, '$.approval') FROM calls c WHERE (@session IS NULL OR c.session_id = @session)
+                        SELECT 'call', c.id, c.position, c.recorded_at, c.payload, c.state, c.payload, json_extract(c.metadata, '$.purpose'), json_extract(c.metadata, '$.approval') FROM calls c WHERE (@session IS NULL OR c.session_id = @session
+                          OR EXISTS(SELECT 1 FROM session_history h LEFT JOIN entries i ON i.id = h.input_id
+                                    WHERE h.observation_id = c.id OR json_extract(i.metadata, '$.parent') = c.id))
                         UNION ALL
-                        SELECT 'observation', a.id, a.position, a.recorded_at, a.payload, '', c.payload, json_extract(c.metadata, '$.purpose'), json_extract(c.metadata, '$.approval') FROM observations a JOIN calls c ON c.id = a.id WHERE (@session IS NULL OR c.session_id = @session) AND a.completed = 1
-                    ) WHERE id = @id AND (@kind = '' OR kind = @kind) ORDER BY position DESC LIMIT 1;
-                    """
+                        SELECT 'observation', a.id, a.position, a.recorded_at, a.payload, '', c.payload, json_extract(c.metadata, '$.purpose'), json_extract(c.metadata, '$.approval') FROM observations a JOIN calls c ON c.id = a.id WHERE (@session IS NULL OR c.session_id = @session
+                          OR EXISTS(SELECT 1 FROM session_history h LEFT JOIN entries i ON i.id = h.input_id
+                                    WHERE h.observation_id = c.id OR json_extract(i.metadata, '$.parent') = c.id)) AND a.completed = 1
+                    ) records WHERE id = @id AND (@kind = '' OR kind = @kind) ORDER BY position DESC LIMIT 1;
+                    """)
                     [ "@session", session |> Option.map SessionId.toText |> Database.optionalText
                       "@id", box identity
                       "@kind", box kind ]
@@ -231,8 +253,15 @@ module HistoryStore =
                 if queryText |> Option.exists (fun value -> value.Length > 256) then
                     Dispatch.reject "Conversation search is too long."
 
+                let pathPosition =
+                    scalar
+                        transaction
+                        "SELECT path_position FROM sessions WHERE id = @session;"
+                        [ "@session", box (SessionId.toText session) ]
+                    |> unbox<int64>
+
                 let filter =
-                    Serialization.encode (session, queryText, anchor, identity, after)
+                    Serialization.encode (session, queryText, anchor, identity, after, pathPosition)
                     |> ContentDigest.compute
                     |> ContentDigest.toText
 
@@ -272,6 +301,34 @@ module HistoryStore =
                     |> Option.map _.snapshot
                     |> Option.defaultValue (defaultArg through maximum)
 
+                if snapshot < pathPosition then
+                    Dispatch.reject "Conversation path changed; refresh the Session before reading history."
+
+                let parameters =
+                    [ "@session", box (SessionId.toText session)
+                      "@path", box pathPosition
+                      "@audit", box (if queryText.IsSome || identity.IsSome then 1 else 0) ]
+
+                let records =
+                    selectedHistorySql
+                    + """
+                    , records AS (
+                        SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, NULL AS owner FROM entries i
+                        WHERE (i.session_id = @session AND (@audit = 1 OR i.kind = 'control' OR (i.position > @path AND (@path = 0 OR i.retired = 0 OR json_extract(i.metadata, '$.source') = 'user'))))
+                           OR EXISTS(SELECT 1 FROM session_history h WHERE h.session_id = @session AND h.input_id = i.id)
+                        UNION ALL
+                        SELECT 'call', c.id, c.position, c.parent_id FROM calls c
+                        WHERE (c.session_id = @session AND (@audit = 1 OR c.position > @path))
+                           OR EXISTS(SELECT 1 FROM session_history h LEFT JOIN entries i ON i.id = h.input_id
+                                     WHERE h.session_id = @session AND (h.observation_id = c.id OR json_extract(i.metadata, '$.parent') = c.id))
+                        UNION ALL
+                        SELECT 'observation', a.id, a.position, a.id FROM observations a JOIN calls c ON c.id = a.id
+                        WHERE a.completed = 1 AND ((c.session_id = @session AND (@audit = 1 OR c.position > @path))
+                           OR EXISTS(SELECT 1 FROM session_history h LEFT JOIN entries i ON i.id = h.input_id
+                                     WHERE h.session_id = @session AND (h.observation_id = c.id OR json_extract(i.metadata, '$.parent') = c.id)))
+                    )
+                    """
+
                 let before, anchorPosition =
                     match parsed, anchor with
                     | Some value, _ -> value.before, None
@@ -280,8 +337,9 @@ module HistoryStore =
                         let found =
                             query
                                 transaction
-                                "SELECT position FROM entries WHERE id = @id AND session_id = @session UNION ALL SELECT position FROM calls WHERE id = @id AND session_id = @session UNION ALL SELECT a.position FROM observations a JOIN calls c ON c.id = a.id WHERE a.id = @id AND c.session_id = @session ORDER BY position DESC LIMIT 1;"
-                                [ "@id", box identity; "@session", box (SessionId.toText session) ]
+                                (records
+                                 + "SELECT position FROM records WHERE id = @id ORDER BY position DESC LIMIT 1;")
+                                (parameters @ [ "@id", box identity ])
                                 (fun reader -> reader.GetInt64 0)
                             |> List.tryHead
                             |> Option.defaultWith (fun () -> Dispatch.reject "Conversation anchor is unavailable.")
@@ -289,18 +347,12 @@ module HistoryStore =
                         let newer =
                             query
                                 transaction
-                                """
-                                WITH records AS (
-                                    SELECT position FROM entries WHERE session_id = @session
-                                    UNION ALL SELECT position FROM calls WHERE session_id = @session
-                                    UNION ALL SELECT a.position FROM observations a JOIN calls c ON c.id = a.id WHERE c.session_id = @session AND a.completed = 1
-                                )
-                                SELECT position FROM records WHERE position > @anchor AND position <= @snapshot ORDER BY position LIMIT @limit;
-                                """
-                                [ "@session", box (SessionId.toText session)
-                                  "@anchor", box found
-                                  "@snapshot", box snapshot
-                                  "@limit", box (pageSize / 2) ]
+                                (records
+                                 + "SELECT position FROM records WHERE position > @anchor AND position <= @snapshot ORDER BY position LIMIT @limit;")
+                                (parameters
+                                 @ [ "@anchor", box found
+                                     "@snapshot", box snapshot
+                                     "@limit", box (pageSize / 2) ])
                                 (fun reader -> reader.GetInt64 0)
 
                         newer
@@ -309,14 +361,9 @@ module HistoryStore =
                         |> fun position -> position + 1L, Some found
 
                 let sql =
-                    """
-                    WITH records AS (
-                        SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, NULL AS owner FROM entries i WHERE i.session_id = @session
-                        UNION ALL
-                        SELECT 'call', c.id, c.position, c.parent_id FROM calls c WHERE c.session_id = @session
-                        UNION ALL
-                        SELECT 'observation', a.id, a.position, a.id FROM observations a JOIN calls c ON c.id = a.id WHERE c.session_id = @session AND a.completed = 1
-                    ), page AS MATERIALIZED (
+                    records
+                    + """
+                    , page AS MATERIALIZED (
                         SELECT kind, id, position FROM records
                         WHERE position < @before AND position <= @snapshot AND position > @after
                           AND (@id IS NULL OR id = @id OR owner = @id)
@@ -325,7 +372,8 @@ module HistoryStore =
                     SELECT p.kind, p.id, p.position, COALESCE(i.recorded_at, a.recorded_at, c.recorded_at),
                            CASE WHEN p.kind IN ('input', 'control') THEN i.payload WHEN p.kind = 'call' THEN c.payload ELSE a.payload END,
                            CASE WHEN p.kind = 'call' THEN c.state WHEN p.kind = 'observation' THEN '' WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END,
-                           c.payload, json_extract(c.metadata, '$.purpose'), json_extract(c.metadata, '$.approval')
+                           c.payload, json_extract(c.metadata, '$.purpose'), json_extract(c.metadata, '$.approval'),
+                           EXISTS(SELECT 1 FROM session_history h WHERE h.input_id = p.id AND h.turn_start IS NOT NULL)
                     FROM page p
                     LEFT JOIN entries i ON p.kind IN ('input', 'control') AND i.id = p.id
                     LEFT JOIN observations a ON p.kind = 'observation' AND a.id = p.id
@@ -340,12 +388,12 @@ module HistoryStore =
                     query
                         transaction
                         sql
-                        [ "@session", box (SessionId.toText session)
-                          "@before", box before
-                          "@snapshot", box snapshot
-                          "@after", box (defaultArg after 0L)
-                          "@id", Database.optionalText identity
-                          "@limit", box scanLimit ]
+                        (parameters
+                         @ [ "@before", box before
+                             "@snapshot", box snapshot
+                             "@after", box (defaultArg after 0L)
+                             "@id", Database.optionalText identity
+                             "@limit", box scanLimit ])
                         (fun reader ->
                             let matches =
                                 match queryText with
@@ -382,6 +430,17 @@ module HistoryStore =
                     page,
                     continuation
                 ))
+
+        member this.IsCurrentPathCall(call: Call) =
+            this.Transact(fun transaction ->
+                let position =
+                    scalar
+                        transaction
+                        "SELECT path_position FROM sessions WHERE id = @session;"
+                        [ "@session", box (SessionId.toText call.session) ]
+                    |> unbox<int64>
+
+                call.position > position)
 
         member this.CallCancelled(id) =
             this.Transact(fun transaction -> callIn transaction id |> fst |> callCancelled transaction)

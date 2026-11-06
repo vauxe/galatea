@@ -2,16 +2,6 @@ namespace Galatea.Core
 
 open System
 
-/// An authorized objective.
-type TaskDefinition = { objective: ExactText }
-
-module TaskDefinition =
-    let validate (definition: TaskDefinition) =
-        if String.IsNullOrWhiteSpace(ExactText.value definition.objective) then
-            Error "An objective is required."
-        else
-            Ok()
-
 [<RequireQualifiedAccess>]
 type GoalState =
     | Active
@@ -24,7 +14,7 @@ type GoalState =
 type Goal =
     { revision: int64
       source: EntryId
-      definition: TaskDefinition
+      definition: ExactText
       state: GoalState
       reason: ExactText
       observations: CallId list
@@ -50,6 +40,12 @@ type GoalDecisionContext =
       newerRequest: bool }
 
 module Goal =
+    let validateObjective (objective: ExactText) =
+        if String.IsNullOrWhiteSpace(ExactText.value objective) then
+            Error "An objective is required."
+        else
+            Ok()
+
     let validateContext (goal: Goal) context =
         if context.revision <> Some goal.revision || context.cancelled then
             Error "The goal decision belongs to an obsolete goal revision."

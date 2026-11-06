@@ -235,7 +235,12 @@ module ClientNavigation =
                         else
                             next
 
-                    if name = PanelKind.Reference then
+                    if name = PanelKind.Rewind then
+                        requestFocus
+                            { key = Some "rewind:list"
+                              region = FocusRegion.Panel }
+                            next
+                    elif name = PanelKind.Reference then
                         region FocusRegion.Composer next
                     elif TerminalLayout.isBrowser name then
                         next.interaction.browserFocus.TryFind(next.selected, name)

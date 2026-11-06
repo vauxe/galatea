@@ -343,6 +343,31 @@ module CompactionStore =
                                 [ "@id", box (CallId.toText observationId) ]
                             |> ignore
 
+                            // Keep the selected-history boundary independently of compacted context ordinals.
+                            let historyCount =
+                                scalar
+                                    transaction
+                                    (selectedHistorySql
+                                     + """
+                                    SELECT COALESCE(MAX(covered), 0) FROM (
+                                        SELECT h.ordinal + 1 AS covered FROM session_context x JOIN session_history h
+                                          ON h.session_id = x.session_id AND (h.input_id = x.input_id OR
+                                             (h.observation_id = x.observation_id AND h.item_index = x.item_index))
+                                        WHERE x.session_id = @session AND x.ordinal < @cut
+                                        UNION ALL
+                                        SELECT json_extract(i.metadata, '$.history_count') FROM session_context x JOIN entries i ON i.id = x.input_id
+                                        WHERE x.session_id = @session AND x.ordinal < @cut AND i.kind = 'summary'
+                                    );
+                                    """)
+                                    [ "@session", box (SessionId.toText call.session); "@cut", box cut.itemCount ]
+                                |> unbox<int64>
+
+                            execute
+                                transaction
+                                "UPDATE entries SET metadata = CAST(json_set(metadata, '$.history_count', @count) AS BLOB) WHERE id = @input;"
+                                [ "@count", box historyCount; "@input", box (EntryId.toText input.id) ]
+                            |> ignore
+
                             SessionContext.compact transaction call.session cut retainedUsers input
                             Some(rebuiltTokens, retainedUsers), None
 

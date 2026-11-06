@@ -199,7 +199,7 @@ Reject malformed input and unknown operation fields before admission.
 | message | Admit text and authorized content references to a Session. |
 | answer | Admit an explicit answer associated with one retained question. |
 | diagnostics | Inspect saved model-request estimates and reported usage. |
-| control | Pause, resume, cancel, close, compact, withdraw pending input, edit a Goal, change a budget, or change Session settings. |
+| control | Pause, resume, cancel, close, compact, withdraw pending input, rewind, fork, edit a Goal, change a budget, or change Session settings. |
 | sessions | List or inspect saved Sessions within this store. |
 | rename | Change a Session's display title without changing its identity. |
 | quit_agent | Request shutdown of the connected host and all its Sessions. |
@@ -307,6 +307,38 @@ The user can submit a shorter replacement as a new message and explicitly resume
 Clients show Withdraw for pending user input and explain conflicts without erasing the original text.
 Other windows receive the same committed withdrawal state through normal synchronization.
 
+### Conversation selection
+
+`rewind` and `fork` use ordinary control requests and deduplication.
+The `input_draft` history view accepts `record`, identifying an initial user input on the selected path.
+It returns `input`, complete inline `text`, and `references` using the existing captured-content shape.
+References contain host-issued tokens scoped to this Session and working directory.
+This read retains attachment bytes without changing the conversation path or rereading workspace files.
+Missing input, missing attachments, unsupported prepared images, or capture-limit failures refuse preparation.
+The client submits rewind only after successful preparation and restores input only after control acceptance.
+Conversation input metadata includes `starts_turn` for the selected path's editable boundaries.
+Only the user can apply rewind and fork controls to root Sessions.
+`before_input` identifies an initial user message on the selected conversation path.
+The selected turn and every later turn are excluded.
+
+```json
+{"kind":"control","id":"rewind-1","control":"rewind","session":"main","before_input":"entry_..."}
+{"kind":"control","id":"fork-1","control":"fork","session":"main","selector":"alternative","before_input":"entry_..."}
+```
+
+For `fork`, omit `before_input` to select the current prefix with complete tool pairing.
+`selector` must name a new Session.
+The accepted receipt identifies the new Session, including after identical redelivery.
+Fork preserves the source Session.
+[Conversation paths](memory.md#conversation-paths) defines settings, budgets, retention, and execution isolation.
+
+Session snapshots contain `path_position`, the latest committed path replacement position, or zero before any replacement.
+When it changes, clients invalidate pending history reads and reload the selected conversation.
+They preserve local drafts and discard provisional output from the replaced execution.
+History cursors bind the path position; obsolete cursors and snapshot boundaries are rejected.
+Ordinary conversation pages follow the selected path and include retained control records.
+Explicit search and record reads can inspect excluded facts from their originating Session.
+
 ## Outbound objects
 
 The terminal receives typed values and asynchronous events.
@@ -332,7 +364,7 @@ Review states are defined by [Host execution](shell.md#host-execution), separate
 Retained tool items carry the same decision in their metadata.
 
 Send host metadata before initial Session snapshots, even when the store has no Sessions.
-Host metadata includes `protocol_version: 3`; clients reject missing or incompatible versions.
+Host metadata includes `protocol_version: 4`; clients reject missing or incompatible versions.
 Host approval questions permit 32,768 UTF-8 bytes; ordinary `ask_user` text remains limited to 4,096 bytes.
 One invocation ID associates its operation, saved result, and stream; no separate Attempt ID crosses this interface.
 
@@ -346,7 +378,7 @@ Reject duplicate Session IDs, parent cycles within a page, and invalid ordering 
 Malformed Session-list, capability, settings, and rename replies preserve their request ID in a problem response.
 Rename receipts must identify the requested Session.
 
-History replies carry `view`: `conversation`, `record_text`, or `content_bytes`.
+History replies carry `view`: `conversation`, `record_text`, `content_bytes`, or `input_draft`.
 Decode them into typed pages or slices before client state accepts them.
 Model history carries the exact included input IDs, so incremental client updates preserve pending-input state.
 A reply must match the requested view and source; malformed replies preserve request correlation in a problem result.
@@ -378,7 +410,7 @@ Request cancellation retains its cancellation semantics.
 ## History and workspace
 
 The `history` operation requires `session_id` and an explicit `view`.
-Views are `conversation`, `record_text`, and `content_bytes`; each accepts only its own fields.
+Views are `conversation`, `record_text`, `content_bytes`, and `input_draft`; each accepts only its own fields.
 The obsolete `recall` operation is rejected.
 History queries do not start model execution.
 

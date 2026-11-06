@@ -706,7 +706,7 @@ module internal StoreRecords =
         query transaction """
             SELECT c.state FROM calls c JOIN calls parent ON parent.id = c.parent_id
             WHERE c.session_id = @session AND c.kind = 'tool' AND c.initial_result = 0
-              AND parent.kind = 'model';
+              AND parent.kind = 'model' AND c.position > (SELECT path_position FROM sessions WHERE id = @session);
             """ [ "@session", box (SessionId.toText session) ] (fun reader -> reader.GetString 0)
 
     let hasUnobservedToolResults transaction session =
@@ -1074,6 +1074,46 @@ module internal StoreRecords =
                 )
         | _ -> outcome
 
+    /// Prefix each history query with this CTE and bind @session to its sole source Session.
+    let selectedHistorySql =
+        """
+        WITH RECURSIVE history_segments(path_id, cutoff) AS (
+            SELECT p.id, COALESCE((SELECT MAX(ordinal) + 1 FROM conversation_items WHERE path_id = p.id), p.parent_count)
+            FROM sessions s JOIN conversation_paths p ON p.id = s.history_path WHERE s.id = @session
+            UNION ALL
+            SELECT p.parent_id, MIN(h.cutoff, p.parent_count)
+            FROM history_segments h JOIN conversation_paths p ON p.id = h.path_id
+            WHERE p.parent_id IS NOT NULL AND MIN(h.cutoff, p.parent_count) > 0
+        ), session_history AS (
+            SELECT @session AS session_id, i.ordinal, i.input_id, i.observation_id, i.item_index, i.turn_start
+            FROM history_segments h JOIN conversation_items i ON i.path_id = h.path_id AND i.ordinal < h.cutoff
+        )
+        """
+
+    let historyLength transaction session =
+        scalar
+            transaction
+            """
+            SELECT COALESCE((SELECT MAX(ordinal) + 1 FROM conversation_items WHERE path_id = p.id), p.parent_count)
+            FROM sessions s JOIN conversation_paths p ON p.id = s.history_path WHERE s.id = @session;
+            """
+            [ "@session", box (SessionId.toText session) ]
+        |> unbox<int64>
+
+    let appendHistoryInput transaction session (input: Input) =
+        execute
+            transaction
+            (selectedHistorySql
+             + """
+            INSERT INTO conversation_items(path_id, ordinal, input_id)
+            SELECT history_path, @ordinal, @input FROM sessions WHERE id = @session
+            AND NOT EXISTS(SELECT 1 FROM session_history WHERE session_id = @session AND input_id = @input);
+            """)
+            [ "@session", box (SessionId.toText session)
+              "@ordinal", box (historyLength transaction session)
+              "@input", box (EntryId.toText input.id) ]
+        |> ignore
+
     let derivedInput transaction session sourceCall suffix kind body =
         if (sessionIn transaction session).IsNone then
             Dispatch.reject "Session not found."
@@ -1101,6 +1141,24 @@ module internal StoreRecords =
                 | _ -> "UPDATE entries SET retired = 1 WHERE id = @id;"
 
             execute transaction sql [ "@id", box (EntryId.toText input.id) ] |> ignore
+
+        let pathPosition =
+            scalar
+                transaction
+                "SELECT path_position FROM sessions WHERE id = @session;"
+                [ "@session", box (SessionId.toText session) ]
+            |> unbox<int64>
+
+        if call.position < pathPosition then
+            execute
+                transaction
+                "UPDATE entries SET retired = 1, useful = 0 WHERE id = @id;"
+                [ "@id", box (EntryId.toText input.id) ]
+            |> ignore
+        else
+            match kind with
+            | InputKind.ToolResult _ -> appendHistoryInput transaction session input
+            | _ -> ()
 
         input
 

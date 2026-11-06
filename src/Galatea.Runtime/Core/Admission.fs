@@ -140,18 +140,25 @@ module Transcript =
             | ItemAdmission.RejectedTool(call, _) -> Some(TranscriptItem.ToolCall call)
             | ItemAdmission.Diagnostic _ -> None)
 
-    let appendInputs history (inputs: Input list) =
-        let results, other =
-            inputs
-            |> List.partition (fun value ->
+    let responseIndices (output: TurnResponse) (items: ItemAdmission list) =
+        items
+        |> List.choose (function
+            | ItemAdmission.Reply(index, _)
+            | ItemAdmission.Tool(index, _) -> Some index
+            | ItemAdmission.RejectedTool(call, _) ->
+                output.items |> List.findIndex ((=) (ModelItem.ToolCall call)) |> Some
+            | ItemAdmission.Diagnostic _ -> None)
+
+    let orderedInputs (inputs: Input list) =
+        inputs
+        |> List.sortBy (fun value ->
+            let rank =
                 match value.kind with
-                | InputKind.ToolResult _ -> true
-                | _ -> false)
+                | InputKind.ToolResult _ -> 0
+                | InputKind.Presentation -> 1
+                | _ -> 2
 
-        let ordered values =
-            values |> List.sortBy (fun (value: Input) -> value.position) |> List.map input
+            rank, value.position)
 
-        let presentations, other =
-            other |> List.partition (fun input -> input.kind = InputKind.Presentation)
-
-        history @ ordered results @ ordered presentations @ ordered other
+    let appendInputs history inputs =
+        history @ (orderedInputs inputs |> List.map input)

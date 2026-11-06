@@ -18,6 +18,7 @@ module CommandAvailability =
         | ClientAction.OpenPanel PanelKind.Help
         | ClientAction.OpenPanel PanelKind.Status
         | ClientAction.OpenPanel PanelKind.Notice -> None
+        | ClientAction.ForkConversation when view.session.IsNone -> Some "Send a message before creating a fork."
         | ClientAction.CopyLatest ->
             if
                 view.items
@@ -40,6 +41,7 @@ module CommandAvailability =
                   PanelKind.Close
                   PanelKind.Goal
                   PanelKind.Budget
+                  PanelKind.Rewind
                   PanelKind.Compact ]
             && view.session.IsNone
             ->

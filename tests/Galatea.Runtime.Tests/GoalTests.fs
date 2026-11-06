@@ -23,7 +23,7 @@ let private body value = Content.text limits value |> ok
 
 let private owner = InputSource.User
 
-let private definition objective = { objective = text objective }
+let private definition objective = (text objective)
 
 let private checkBinding = (fun _ _ -> Ok(CallResources.execution None))
 
@@ -156,7 +156,7 @@ let tests =
                             "conflict admits no input or continuation"
 
                         Expect.equal
-                            (store.Goal session |> ok |> Option.get).definition.objective
+                            (store.Goal session |> ok |> Option.get).definition
                             (text "newer")
                             "newer definition survives"
 

@@ -141,10 +141,7 @@ let tests =
                                 receipt.session,
                                 "goal",
                                 owner,
-                                SessionControl.Goal(
-                                    0L,
-                                    Some { objective = exact "Produce total.txt with the verified total." }
-                                ),
+                                SessionControl.Goal(0L, Some(exact "Produce total.txt with the verified total.")),
                                 now ()
                             )
                             |> ok
@@ -186,7 +183,7 @@ let tests =
                                         store.StartChild(
                                             limits,
                                             call.id,
-                                            { definition = { objective = exact (string ((index + 1) * 10)) }
+                                            { definition = (exact (string ((index + 1) * 10)))
                                               inputs = body "Write your integer to a private artifact."
                                               binding =
                                                 { call.binding with
@@ -228,7 +225,7 @@ let tests =
                                             do! barrier.Task.WaitAsync(cancellation)
                                             let child = store.Session context.session |> ok |> Option.get
 
-                                            let value = child.assignment.Value.definition.objective |> ExactText.value
+                                            let value = child.assignment.Value.definition |> ExactText.value
 
                                             File.WriteAllText(
                                                 Path.Combine(root, SessionId.toText child.id + ".txt"),

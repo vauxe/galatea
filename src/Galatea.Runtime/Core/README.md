@@ -23,8 +23,8 @@ Runtime records replies and admits tool requests.
 `Transcript` converts records into conversation items.
 `NativeEnvelope` holds provider-specific replay data.
 
-A `TaskDefinition` records an objective.
-Goals and delegation briefs share its objective validation.
+Goals and delegation briefs store objective text directly as `ExactText`.
+They share nonblank objective validation through `Goal.validateObjective`.
 
 An optional `Goal` records status, revision, reason, observations, and continuation count.
 Ordinary assignments do not require a Goal.

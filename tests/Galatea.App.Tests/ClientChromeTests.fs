@@ -25,6 +25,7 @@ let private session id title =
       instance = "fixture"
       revision = 0L
       history_position = 0L
+      path_position = 0L
       active_calls = []
       tokens_charged = 4L
       blocked_calls = []
@@ -425,6 +426,7 @@ let tests =
                             budget_owner = Unchecked.defaultof<string>
                             balance = Some 0L
                             history_position = 0L
+                            path_position = 0L
                             active_calls = []
                             tokens_charged = 500L }
 

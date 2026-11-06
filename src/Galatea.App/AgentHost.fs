@@ -266,6 +266,11 @@ module internal AgentHost =
                                         delta.text
                                     )
                                 )
+                            | RuntimeEvent.CallChanged(call, _, _)
+                            | RuntimeEvent.Reply(call, _, _) when
+                                not (store.IsCurrentPathCall call |> Result.defaultWith invalidOp)
+                                ->
+                                ()
                             | RuntimeEvent.CallChanged(call, observation, state) ->
                                 publish (
                                     Notification.Call(

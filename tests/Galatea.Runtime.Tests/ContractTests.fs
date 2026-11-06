@@ -141,7 +141,705 @@ let tests =
         "execution contracts"
         [ testList
               "integration"
-              [ testCase "dispatch requires both admitted and current tool authority"
+              [ testCase "conversation forks and rewinds select history without changing retained facts"
+                <| fun () ->
+                    temporary (fun root store ->
+                        let mutable number = 0
+
+                        let configuration =
+                            settings
+                                (model (fun _ ->
+                                    number <- number + 1
+                                    response [ ModelItem.Text(body ("reply-" + string number)) ]))
+                                []
+
+                        let first = admit store root "first" []
+                        run store configuration first.session
+                        let second = admit store root "second" []
+                        run store configuration first.session
+                        let original, _ = store.Conversation(first.session, limits) |> ok
+                        Expect.equal original.Length 4 "two completed turns"
+
+                        let fork =
+                            store.ApplyControl(
+                                limits,
+                                first.session,
+                                "fork",
+                                owner,
+                                SessionControl.Fork("branch", Some second.entry),
+                                now ()
+                            )
+                            |> ok
+
+                        let inherited, _ = store.Conversation(fork.session, limits) |> ok
+                        Expect.equal inherited (original |> List.take 2) "fork inherits only the selected prefix"
+
+                        Expect.equal
+                            (store.Conversation(first.session, limits) |> ok |> fst)
+                            original
+                            "source is unchanged"
+
+                        Expect.isEmpty
+                            (store.PendingInputs fork.session
+                             |> ok
+                             |> List.filter (fun input -> input.kind = InputKind.Message))
+                            "fork does not replay old input"
+
+                        let forkAgain =
+                            store.ApplyControl(
+                                limits,
+                                first.session,
+                                "fork",
+                                owner,
+                                SessionControl.Fork("branch", Some second.entry),
+                                now ()
+                            )
+                            |> ok
+
+                        Expect.isTrue forkAgain.duplicate "fork retries are deduplicated"
+                        Expect.equal forkAgain.session fork.session "deduplication returns the same fork"
+                        let page = store.ConversationPage(fork.session, None, None, None, None, 32) |> ok
+
+                        Expect.isTrue
+                            (page.entries
+                             |> List.exists (fun record -> record.id = EntryId.toText first.entry))
+                            "fork history includes inherited input"
+
+                        Expect.isFalse
+                            (page.entries
+                             |> List.exists (fun record -> record.id = EntryId.toText second.entry))
+                            "fork excludes the suffix"
+
+                        let anchored =
+                            store.ConversationPage(fork.session, None, Some(EntryId.toText first.entry), None, None, 2)
+                            |> ok
+
+                        Expect.isTrue
+                            (anchored.entries
+                             |> List.exists (fun record -> record.id = EntryId.toText first.entry))
+                            "paging around inherited input uses the selected path"
+
+                        control store first.session "rewind" (SessionControl.Rewind second.entry)
+
+                        Expect.equal
+                            (store.Conversation(first.session, limits) |> ok |> fst)
+                            inherited
+                            "rewind selects the same prefix"
+
+                        Expect.isNonEmpty
+                            (store.RetainedEntryParts(EntryId.toText second.entry) |> ok)
+                            "removed input remains an inspectable fact"
+
+                        let page = store.ConversationPage(first.session, None, None, None, None, 32) |> ok
+
+                        Expect.isFalse
+                            (page.entries
+                             |> List.exists (fun record -> record.id = EntryId.toText second.entry))
+                            "normal history follows the selected path"
+
+                        let third = admit store root "third" []
+                        run store configuration third.session
+
+                        let replies =
+                            store.Conversation(third.session, limits)
+                            |> ok
+                            |> fst
+                            |> List.choose (function
+                                | TranscriptItem.AssistantText body -> Some(Content.preview body)
+                                | _ -> None)
+
+                        Expect.equal
+                            replies
+                            [ "reply-1"; "reply-3" ]
+                            "new prompt continues from the retained reply, not the removed suffix"
+
+                        Expect.equal
+                            (store.Conversation(fork.session, limits) |> ok |> fst)
+                            inherited
+                            "later writes do not change the fork")
+                testCase "history lookup work is independent of unrelated Sessions"
+                <| fun () ->
+                    temporary (fun root store ->
+                        let first = admit store root "first" []
+
+                        run
+                            store
+                            (settings (model (fun _ -> response [ ModelItem.Text(body "reply") ])) [])
+                            first.session
+
+                        let branch =
+                            store.ApplyControl(
+                                limits,
+                                first.session,
+                                "fork",
+                                owner,
+                                SessionControl.Fork("branch", None),
+                                now ()
+                            )
+                            |> ok
+
+                        let lookupWork () =
+                            store.Transact(fun transaction ->
+                                let mutable steps = 0
+
+                                let progress =
+                                    SQLitePCL.delegate_progress (fun _ ->
+                                        steps <- steps + 1
+                                        0)
+
+                                SQLitePCL.raw.sqlite3_progress_handler (
+                                    transaction.connection.Handle,
+                                    1,
+                                    progress,
+                                    null
+                                )
+
+                                try
+                                    let inputs =
+                                        StoreRecords.query
+                                            transaction
+                                            (StoreRecords.selectedHistorySql
+                                             + "SELECT input_id FROM session_history WHERE input_id = @input;")
+                                            [ "@session", box (SessionId.toText branch.session)
+                                              "@input", box (EntryId.toText first.entry) ]
+                                            (fun reader -> reader.GetString 0)
+
+                                    Expect.equal
+                                        inputs
+                                        [ EntryId.toText first.entry ]
+                                        "the inherited input remains visible"
+
+                                    steps
+                                finally
+                                    SQLitePCL.raw.sqlite3_progress_handler (
+                                        transaction.connection.Handle,
+                                        0,
+                                        Unchecked.defaultof<_>,
+                                        null
+                                    ))
+                            |> ok
+
+                        let before = lookupWork ()
+                        let binding = (store.Session first.session |> ok |> Option.get).binding
+
+                        for index in 1..128 do
+                            let selector = sprintf "unrelated-%d" index
+
+                            let other =
+                                store.AdmitMessage(
+                                    limits,
+                                    { requestId = selector
+                                      selector = selector
+                                      requestedWorkdir = None
+                                      binding = binding
+                                      content = body "unrelated" }
+                                )
+                                |> ok
+
+                            control store other.session (selector + "-close") SessionControl.Close
+
+                        let after = lookupWork ()
+                        Expect.isGreaterThan before 0 "SQLite work was observed"
+                        Expect.isLessThanOrEqual after (before + 64) "lookup must not traverse unrelated Sessions"
+
+                        printfn
+                            "Scoped history lookup: %d -> %d SQLite VM steps after adding 128 unrelated Sessions."
+                            before
+                            after)
+                testCase "rewind and fork share prefixes without rewriting earlier paths"
+                <| fun () ->
+                    temporary (fun root store ->
+                        let configuration =
+                            settings (model (fun _ -> response [ ModelItem.Text(body "reply") ])) []
+
+                        let first = admit store root "first" []
+                        run store configuration first.session
+                        let second = admit store root "second" []
+                        run store configuration first.session
+                        let original = store.Conversation(first.session, limits) |> ok |> fst
+
+                        let path (store: Store) session =
+                            store.Transact(fun transaction ->
+                                StoreRecords.query transaction """
+                                    SELECT p.id, p.parent_id, p.parent_count,
+                                           (SELECT COUNT(*) FROM conversation_items WHERE path_id = p.id)
+                                    FROM sessions s JOIN conversation_paths p ON p.id = s.history_path WHERE s.id = @session;
+                                    """ [ "@session", box (SessionId.toText session) ] (fun reader ->
+                                    reader.GetInt64 0,
+                                    (if reader.IsDBNull 1 then None else Some(reader.GetInt64 1)),
+                                    reader.GetInt64 2,
+                                    reader.GetInt64 3)
+                                |> List.exactlyOne)
+                            |> ok
+
+                        let rows (store: Store) pathId =
+                            store.Transact(fun transaction ->
+                                StoreRecords.query transaction """
+                                    SELECT ordinal, COALESCE(input_id, observation_id), COALESCE(item_index, -1), COALESCE(turn_start, -1)
+                                    FROM conversation_items WHERE path_id = @path ORDER BY ordinal;
+                                    """ [ "@path", box pathId ] (fun reader ->
+                                    reader.GetInt64 0, reader.GetString 1, reader.GetInt64 2, reader.GetInt64 3))
+                            |> ok
+
+                        let fork session selector before =
+                            store.ApplyControl(
+                                limits,
+                                session,
+                                selector,
+                                owner,
+                                SessionControl.Fork(selector, before),
+                                now ()
+                            )
+                            |> ok
+
+                        let sourcePath, _, _, _ = path store first.session
+                        let branch = fork first.session "branch" None
+                        let branchPath, parent, inherited, own = path store branch.session
+
+                        Expect.equal
+                            (parent, inherited, own)
+                            (Some sourcePath, 4L, 0L)
+                            "fork references a fixed prefix without copying it"
+
+                        // Appending to the source must not grow an existing fork's prefix.
+                        let third = admit store root "third" []
+                        run store configuration third.session
+
+                        Expect.equal
+                            (store.Conversation(branch.session, limits) |> ok |> fst)
+                            original
+                            "source append stays outside fork"
+
+                        let abandoned = rows store sourcePath
+                        Expect.equal abandoned.Length 6 "source still includes all three turns"
+
+                        control store first.session "rewind-second" (SessionControl.Rewind second.entry)
+                        let rewindPath, parent, inherited, own = path store first.session
+                        Expect.notEqual rewindPath sourcePath "rewind changes the path identity"
+
+                        Expect.equal
+                            (parent, inherited, own)
+                            (Some sourcePath, 2L, 0L)
+                            "rewind creates the same kind of prefix reference"
+
+                        Expect.equal (rows store sourcePath) abandoned "rewind preserves the abandoned route"
+
+                        Expect.equal
+                            (store.Conversation(branch.session, limits) |> ok |> fst)
+                            original
+                            "existing fork remains readable"
+
+                        // This cut lies inside inherited history, beyond an empty intermediate path.
+                        let nested = fork branch.session "nested" (Some second.entry)
+                        let _, parent, inherited, own = path store nested.session
+
+                        Expect.equal
+                            (parent, inherited, own)
+                            (Some branchPath, 2L, 0L)
+                            "nested fork also references its source"
+
+                        let prefix = original |> List.take 2
+
+                        Expect.equal
+                            (store.Conversation(nested.session, limits) |> ok |> fst)
+                            prefix
+                            "nested ancestry resolves the exact prefix"
+
+                        let fourth = admit store root "fourth" []
+                        run store configuration fourth.session
+                        Expect.equal (rows store sourcePath) abandoned "new work appends only to the successor"
+
+                        Expect.equal
+                            (store.Conversation(nested.session, limits) |> ok |> fst)
+                            prefix
+                            "new work cannot modify another path"
+
+                        let selected = store.Conversation(first.session, limits) |> ok |> fst
+                        (store :> IDisposable).Dispose()
+                        use reopened = Store.openDirectory root |> ok
+
+                        Expect.equal
+                            (reopened.Conversation(first.session, limits) |> ok |> fst)
+                            selected
+                            "current path survives reopen"
+
+                        Expect.equal
+                            (reopened.Conversation(branch.session, limits) |> ok |> fst)
+                            original
+                            "fork survives source rewind and reopen"
+
+                        Expect.equal
+                            (reopened.Conversation(nested.session, limits) |> ok |> fst)
+                            prefix
+                            "nested prefix survives reopen"
+
+                        Expect.equal (rows reopened sourcePath) abandoned "abandoned route remains stored"
+
+                        control reopened first.session "rewind-first" (SessionControl.Rewind first.entry)
+                        let _, parent, inherited, own = path reopened first.session
+                        Expect.equal (parent, inherited, own) (None, 0L, 0L) "empty rewind has no inherited prefix"
+
+                        Expect.isEmpty
+                            (reopened.Conversation(first.session, limits) |> ok |> fst)
+                            "first-turn rewind selects empty history"
+
+                        Expect.equal
+                            (reopened.Conversation(branch.session, limits) |> ok |> fst)
+                            original
+                            "empty rewind preserves other paths")
+                testCase
+                    "historical selection discards later summaries and rejects unavailable source records atomically"
+                <| fun () ->
+                    temporary (fun root store ->
+                        let configuration =
+                            settings
+                                (model (fun request ->
+                                    match request.purpose with
+                                    | ModelPurpose.Compact _ ->
+                                        response [ ModelItem.Text(body "SUMMARY INCLUDING THE LATER TURN") ]
+                                    | ModelPurpose.Respond ->
+                                        response [ ModelItem.Text(body (String.replicate 800 "answer ")) ]))
+                                []
+
+                        let first = admit store root "first" []
+                        run store configuration first.session
+                        let prefix, _ = store.Conversation(first.session, limits) |> ok
+                        let second = admit store root "second" []
+                        run store configuration second.session
+                        control store first.session "compact" SessionControl.Compact
+                        run store configuration first.session
+                        let compacted, _ = store.Conversation(first.session, limits) |> ok
+
+                        Expect.isTrue
+                            (compacted
+                             |> List.exists (function
+                                 | TranscriptItem.Input(_, value) ->
+                                     (Content.preview value).Contains "SUMMARY INCLUDING"
+                                 | _ -> false))
+                            "fixture installed a later summary"
+
+                        let branch =
+                            store.ApplyControl(
+                                limits,
+                                first.session,
+                                "branch",
+                                owner,
+                                SessionControl.Fork("branch", Some second.entry),
+                                now ()
+                            )
+                            |> ok
+
+                        Expect.equal
+                            (store.Conversation(branch.session, limits) |> ok |> fst)
+                            prefix
+                            "historical fork restores originals instead of the later summary"
+
+                        control store branch.session "close" SessionControl.Close
+                        store.CleanHistory(0L, 1024) |> ok |> ignore
+
+                        let current =
+                            store.ApplyControl(
+                                limits,
+                                first.session,
+                                "current",
+                                owner,
+                                SessionControl.Fork("current", None),
+                                now ()
+                            )
+                            |> ok
+
+                        Expect.equal
+                            (store.Conversation(current.session, limits) |> ok |> fst)
+                            compacted
+                            "current fork reuses a valid summary after original payload retention"
+
+                        let pathState () =
+                            store.Transact(fun transaction ->
+                                StoreRecords.query
+                                    transaction
+                                    "SELECT history_path, (SELECT COUNT(*) FROM conversation_paths) FROM sessions WHERE id = @session;"
+                                    [ "@session", box (SessionId.toText first.session) ]
+                                    (fun reader -> reader.GetInt64 0, reader.GetInt64 1)
+                                |> List.exactlyOne)
+                            |> ok
+
+                        let beforeFailure = pathState ()
+
+                        let failed =
+                            store.ApplyControl(
+                                limits,
+                                first.session,
+                                "missing",
+                                owner,
+                                SessionControl.Fork("missing", Some second.entry),
+                                now ()
+                            )
+
+                        Expect.isError failed "missing retained response cannot be guessed"
+
+                        Expect.isNone
+                            (store.Session(SessionId.ofSelector "missing" |> ok) |> ok)
+                            "failed fork does not leave a new Session"
+
+                        let controls = store.Controls first.session |> ok
+
+                        Expect.isError
+                            (store.ApplyControl(
+                                limits,
+                                first.session,
+                                "missing-rewind",
+                                owner,
+                                SessionControl.Rewind second.entry,
+                                now ()
+                            ))
+                            "rewind also requires available originals"
+
+                        Expect.equal
+                            (store.Controls first.session |> ok)
+                            controls
+                            "failed rewind does not stop the Session"
+
+                        Expect.equal
+                            (store.Conversation(first.session, limits) |> ok |> fst)
+                            compacted
+                            "failed selection preserves the current working context"
+
+                        Expect.equal
+                            (pathState ())
+                            beforeFailure
+                            "failed selections preserve the pointer and leave no successor paths")
+                testCase "shared native envelopes are scoped independently in each fork"
+                <| fun () ->
+                    temporary (fun root store ->
+                        let configuration =
+                            settings
+                                (model (fun request ->
+                                    { response [ ModelItem.Text(body "native reply") ] with
+                                        envelope =
+                                            Some
+                                                { startIndex = request.conversation.Length
+                                                  itemCount = 1
+                                                  outputTokens = None
+                                                  dialect = "test"
+                                                  model = "fixture"
+                                                  prefixDigest = request.prefixDigest
+                                                  predecessorsRemoved = false
+                                                  content = exact "native bytes" } }))
+                                []
+
+                        let first = admit store root "first" []
+                        run store configuration first.session
+                        let second = admit store root "second" []
+                        run store configuration first.session
+
+                        let branch =
+                            store.ApplyControl(
+                                limits,
+                                first.session,
+                                "branch",
+                                owner,
+                                SessionControl.Fork("branch", Some second.entry),
+                                now ()
+                            )
+                            |> ok
+
+                        let sourceBefore = store.Conversation(first.session, limits) |> ok
+                        let selected, envelopes = store.Conversation(branch.session, limits) |> ok
+                        Expect.equal selected.Length 2 "one complete inherited response"
+                        Expect.equal envelopes.Length 1 "fork has its own native span"
+                        Expect.equal envelopes[0].startIndex 1 "span matches selected prefix"
+                        control store branch.session "rewind-first" (SessionControl.Rewind first.entry)
+
+                        Expect.isEmpty
+                            (store.Conversation(branch.session, limits) |> ok |> snd)
+                            "fork envelope removed"
+
+                        Expect.equal
+                            (store.Conversation(first.session, limits) |> ok)
+                            sourceBefore
+                            "source native data is untouched")
+                testCase "rewind fences late tools and preserves external changes"
+                <| fun () ->
+                    temporary (fun root store ->
+                        let first = admit store root "first" [ "write" ]
+
+                        let declaration =
+                            (tool "write" (fun _ _ _ -> Task.FromResult(CallOutcome.Returned None))).declaration
+
+                        let _, observation = claimOwnerTurn store first.session [ declaration ]
+
+                        let _, calls, _ =
+                            store.CommitTurn(
+                                limits,
+                                observation.id,
+                                response [ native "write" ],
+                                (fun _ _ -> Ok(CallResources.execution None)),
+                                now ()
+                            )
+                            |> ok
+
+                        let call, started = store.StartTool((List.exactlyOne calls).id, now ()) |> ok
+                        let path = Path.Combine(root, "effect.txt")
+                        File.WriteAllText(path, "already changed")
+                        control store first.session "rewind" (SessionControl.Rewind first.entry)
+
+                        let _, delivered =
+                            store.CompleteTool(
+                                limits,
+                                started.id,
+                                CallOutcome.Returned(Some(body "late tool result")),
+                                now ()
+                            )
+                            |> ok
+
+                        Expect.equal (File.ReadAllText path) "already changed" "conversation changes never undo files"
+                        Expect.isTrue (store.CallCancelled call.id |> ok) "old call is fenced"
+                        Expect.isSome delivered "late result remains recorded"
+
+                        Expect.isFalse
+                            (store.PendingInputs first.session
+                             |> ok
+                             |> List.exists (fun input -> input.source = InputSource.Call call.id))
+                            "late result cannot enter the new path"
+
+                        let next = admit store root "next" [ "write" ]
+                        let captured = ResizeArray<TurnRequest>()
+
+                        run
+                            store
+                            (settings
+                                (model (fun request ->
+                                    captured.Add request
+                                    response [ ModelItem.Text(body "new") ]))
+                                [])
+                            next.session
+
+                        Expect.isFalse
+                            ((text captured[0]).Contains "late tool result")
+                            "new model request excludes the old result")
+                testCase "mid-turn guidance is not an independent rewind boundary"
+                <| fun () ->
+                    temporary (fun root store ->
+                        let first = admit store root "first" []
+                        let _, observation = claimOwnerTurn store first.session []
+                        let steer = admit store root "steer" []
+
+                        store.CommitTurn(
+                            limits,
+                            observation.id,
+                            response [ ModelItem.Text(body "partial") ],
+                            (fun _ _ -> Ok(CallResources.execution None)),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        let _, next = claimOwnerTurn store first.session []
+
+                        store.CommitTurn(
+                            limits,
+                            next.id,
+                            response [ ModelItem.Text(body "finished") ],
+                            (fun _ _ -> Ok(CallResources.execution None)),
+                            now ()
+                        )
+                        |> ok
+                        |> ignore
+
+                        let before = store.Controls first.session |> ok
+
+                        let rejected =
+                            store.ApplyControl(
+                                limits,
+                                first.session,
+                                "bad-rewind",
+                                owner,
+                                SessionControl.Rewind steer.entry,
+                                now ()
+                            )
+
+                        Expect.isError rejected "steer belongs to the initial user turn"
+
+                        Expect.equal
+                            (store.Controls first.session |> ok)
+                            before
+                            "failed selection leaves execution controls unchanged"
+
+                        control store first.session "rewind" (SessionControl.Rewind first.entry)
+
+                        Expect.isEmpty
+                            (store.Conversation(first.session, limits) |> ok |> fst)
+                            "whole turn can be removed")
+                testCase "controls that finish idle work establish a new rewind boundary"
+                <| fun () ->
+                    for clearGoal in [ true; false ] do
+                        temporary (fun root store ->
+                            let first = admit store root "first" []
+
+                            if clearGoal then
+                                control store first.session "goal" (SessionControl.Goal(0L, Some(exact "Finish")))
+
+                            let _, observation = claimOwnerTurn store first.session []
+
+                            let pending =
+                                if clearGoal then
+                                    None
+                                else
+                                    Some(admit store root "steer" [])
+
+                            store.CommitTurn(
+                                limits,
+                                observation.id,
+                                response [ ModelItem.Text(body "first reply") ],
+                                (fun _ _ -> Ok(CallResources.execution None)),
+                                now ()
+                            )
+                            |> ok
+                            |> ignore
+
+                            let operation =
+                                match pending with
+                                | Some input -> SessionControl.WithdrawInput input.entry
+                                | None -> SessionControl.Goal(1L, None)
+
+                            control store first.session "finish" operation
+
+                            Expect.equal
+                                (store.SessionState first.session |> ok)
+                                "idle"
+                                "control finishes pending work"
+
+                            let second = admit store root "second" []
+                            let _, next = claimOwnerTurn store first.session []
+
+                            store.CommitTurn(
+                                limits,
+                                next.id,
+                                response [ ModelItem.Text(body "second reply") ],
+                                (fun _ _ -> Ok(CallResources.execution None)),
+                                now ()
+                            )
+                            |> ok
+                            |> ignore
+
+                            let page = store.ConversationPage(first.session, None, None, None, None, 32) |> ok
+
+                            let entry =
+                                page.entries |> List.find (fun entry -> entry.id = EntryId.toText second.entry)
+
+                            Expect.isTrue entry.startsTurn "new message starts a separately editable turn"
+                            control store first.session "rewind-second" (SessionControl.Rewind second.entry)
+                            let history, _ = store.Conversation(first.session, limits) |> ok
+
+                            Expect.equal
+                                (history
+                                 |> List.filter (function
+                                     | TranscriptItem.Input(InputSource.User, _) -> true
+                                     | _ -> false)
+                                 |> List.length)
+                                1
+                                "rewind preserves the first user turn")
+                testCase "dispatch requires both admitted and current tool authority"
                 <| fun () ->
                     for admitted, current in [ false, true; true, false; true, true ] do
                         temporary (fun root store ->
@@ -301,11 +999,7 @@ let tests =
                     temporary (fun root store ->
                         let receipt = admit store root "first" [ "record" ]
 
-                        control
-                            store
-                            receipt.session
-                            "goal"
-                            (SessionControl.Goal(0L, Some { objective = exact "Finish the work." }))
+                        control store receipt.session "goal" (SessionControl.Goal(0L, Some(exact "Finish the work.")))
 
                         let declaration =
                             (tool "record" (fun _ _ _ -> Task.FromResult(CallOutcome.Returned None))).declaration
@@ -371,11 +1065,7 @@ let tests =
                     temporary (fun root store ->
                         let first = admit store root "first" [ "record" ]
 
-                        control
-                            store
-                            first.session
-                            "goal"
-                            (SessionControl.Goal(0L, Some { objective = exact "Finish later." }))
+                        control store first.session "goal" (SessionControl.Goal(0L, Some(exact "Finish later.")))
 
                         let goal = store.Goal first.session |> ok
                         let _, observation = claimOwnerTurn store first.session []
@@ -801,7 +1491,7 @@ let tests =
                                 store.StartChild(
                                     limits,
                                     source.id,
-                                    { definition = { objective = exact "Finish child work." }
+                                    { definition = (exact "Finish child work.")
                                       inputs = body "Selected context."
                                       binding = source.binding
                                       goal = false }
@@ -944,11 +1634,7 @@ let tests =
                             let first = admit store root "first" []
                             let second = admit store root "second" []
 
-                            control
-                                store
-                                first.session
-                                "goal"
-                                (SessionControl.Goal(0L, Some { objective = exact "Old goal" }))
+                            control store first.session "goal" (SessionControl.Goal(0L, Some(exact "Old goal")))
 
                             if restartWith = "paused-message" then
                                 control store first.session "pause" SessionControl.Pause
@@ -980,7 +1666,7 @@ let tests =
                                     store
                                     first.session
                                     "new-goal"
-                                    (SessionControl.Goal(revision, Some { objective = exact "New goal" }))
+                                    (SessionControl.Goal(revision, Some(exact "New goal")))
                             | _ -> admit store root "after-stop" [] |> ignore
 
                             if restartWith = "paused-message" then
@@ -1077,7 +1763,7 @@ let tests =
                                 store
                                 receipt.session
                                 "goal"
-                                (SessionControl.Goal(0L, Some { objective = exact "Finish the work." }))
+                                (SessionControl.Goal(0L, Some(exact "Finish the work.")))
 
                             let originalGoal = store.Goal receipt.session |> ok
                             use entered = new ManualResetEventSlim(false)
@@ -1781,7 +2467,7 @@ let tests =
                             store
                             receipt.session
                             "goal"
-                            (SessionControl.Goal(0L, Some { objective = exact "Wait for user input" }))
+                            (SessionControl.Goal(0L, Some(exact "Wait for user input")))
 
                         let mutable turns = 0
 
@@ -1834,7 +2520,7 @@ let tests =
                             store
                             receipt.session
                             "goal"
-                            (SessionControl.Goal(0L, Some { objective = exact "Need user guidance" }))
+                            (SessionControl.Goal(0L, Some(exact "Need user guidance")))
 
                         let requests = ResizeArray<TurnRequest>()
                         let mutable usefulInputs = Set.empty
@@ -1947,10 +2633,7 @@ let tests =
                             store
                             receipt.session
                             "goal"
-                            (SessionControl.Goal(
-                                0L,
-                                Some { objective = exact "Finish after the user supplies guidance" }
-                            ))
+                            (SessionControl.Goal(0L, Some(exact "Finish after the user supplies guidance")))
 
                         let mutable turns = 0
 
@@ -2036,7 +2719,7 @@ let tests =
                                      |> ok
                                      |> Option.map _.revision
                                      |> Option.defaultValue 0L),
-                                    Some { objective = exact objective }
+                                    Some(exact objective)
                                 ))
 
                         let mutable admitted = false

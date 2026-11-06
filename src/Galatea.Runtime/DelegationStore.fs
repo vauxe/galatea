@@ -17,7 +17,7 @@ module internal Delegation =
                 ("Assignment from Session "
                  + SessionId.toText assignment.parent
                  + ". Objective:\n"
-                 + ExactText.value assignment.definition.objective)
+                 + ExactText.value assignment.definition)
 
         AgentContent.tryCreate limits (AgentContent.parts heading @ AgentContent.parts assignment.inputs)
         |> Result.mapError _.Message
@@ -27,7 +27,7 @@ module internal Delegation =
         Serialization.encode value |> ContentDigest.compute |> ContentDigest.toText
 
     let validateBrief (brief: DelegationBrief) =
-        TaskDefinition.validate brief.definition |> Dispatch.require
+        Goal.validateObjective brief.definition |> Dispatch.require
 
     let sessionTarget transaction source target allowParent =
         let caller = requireDelegationCall transaction source
@@ -518,7 +518,7 @@ module DelegationStore =
 
                     execute
                         transaction
-                        "INSERT INTO sessions(id, root_id, assignment_call, execution_call, assignment_digest, selector, controls, payload) VALUES (@id, @root, @call, @call, @meaning, @selector, @controls, @payload);"
+                        "INSERT INTO conversation_paths DEFAULT VALUES; INSERT INTO sessions(id, root_id, assignment_call, execution_call, assignment_digest, selector, controls, payload, history_path) VALUES (@id, @root, @call, @call, @meaning, @selector, @controls, @payload, last_insert_rowid());"
                         [ "@id", box (SessionId.toText id)
                           "@root", box (SessionId.toText (rootSessionIn transaction parent.id))
                           "@call", box (CallId.toText sourceCall)
@@ -692,10 +692,9 @@ module DelegationStore =
                                         limits
                                         target
                                         id
-                                        { objective =
-                                            ExactText.tryCreate limits.maxInlineUtf8Bytes "Cleared goal."
-                                            |> Result.mapError _.Message
-                                            |> Database.require }
+                                        (ExactText.tryCreate limits.maxInlineUtf8Bytes "Cleared goal."
+                                         |> Result.mapError _.Message
+                                         |> Database.require)
 
                                     GoalRecords.retireContinuation transaction target
 

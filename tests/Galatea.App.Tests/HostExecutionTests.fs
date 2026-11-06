@@ -749,10 +749,7 @@ let tests =
                                     if reviews = 1 then
                                         control
                                             fixture
-                                            (SessionControl.Goal(
-                                                0L,
-                                                Some { objective = exact "Inspect only; do not write files." }
-                                            ))
+                                            (SessionControl.Goal(0L, Some(exact "Inspect only; do not write files.")))
 
                                         Task.FromResult(
                                             reviewResponse (
@@ -819,7 +816,7 @@ let tests =
                 testCase "clearing automatic pursuit does not revoke admitted action evidence"
                 <| fun () ->
                     withFixture true (fun fixture ->
-                        control fixture (SessionControl.Goal(0L, Some { objective = exact "Write marker." }))
+                        control fixture (SessionControl.Goal(0L, Some(exact "Write marker.")))
                         let mutable reviews = 0
 
                         withModelReview
@@ -857,9 +854,7 @@ let tests =
                                         "no effects while paused"
 
                                     if changeGuidance then
-                                        control
-                                            fixture
-                                            (SessionControl.Goal(0L, Some { objective = exact "Inspect only." }))
+                                        control fixture (SessionControl.Goal(0L, Some(exact "Inspect only.")))
 
                                     control fixture SessionControl.Resume
 
@@ -1104,7 +1099,7 @@ let tests =
 
                         let work = start fixture call CancellationToken.None
                         createSession fixture.store fixture.root "main" |> ignore
-                        control fixture (SessionControl.Goal(0L, Some { objective = exact "Another objective." }))
+                        control fixture (SessionControl.Goal(0L, Some(exact "Another objective.")))
 
                         Expect.equal
                             (approval fixture call.id).status
@@ -2338,8 +2333,7 @@ let tests =
                                     fixture.store.StartChild(
                                         limits,
                                         source.id,
-                                        { definition =
-                                            { objective = exact "Use the service within inherited authority." }
+                                        { definition = (exact "Use the service within inherited authority.")
                                           inputs = body "Complete the delegated task."
                                           binding = source.binding
                                           goal = false }

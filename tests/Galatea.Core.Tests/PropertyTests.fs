@@ -158,6 +158,53 @@ let tests =
                             let actual = Context.breakdown request
                             actual.nativeContinuity = nativeCost && actual.conversation = neutralCost
                     )
+                testCase "retained response indices match admitted transcript items"
+                <| fun () ->
+                    Check.One(
+                        config,
+                        fun (values: byte list) ->
+                            let items =
+                                values
+                                |> List.mapi (fun index value ->
+                                    if value % 5uy = 0uy then
+                                        ModelItem.Invalid "invalid output"
+                                    elif value % 3uy = 0uy then
+                                        ModelItem.Text(Content.text limits (sprintf "reply-%d" index) |> ok)
+                                    else
+                                        ModelItem.ToolCall(
+                                            tool
+                                                (sprintf "call-%d" (index % 5))
+                                                (if value % 2uy = 0uy then "sum" else "unavailable")
+                                                (sprintf "{\"n\":%d}" value)
+                                        ))
+
+                            let output =
+                                { items = items
+                                  envelope = None
+                                  visibleReasoning = None
+                                  stopReason = StopReason.Natural
+                                  usage = ModelUsage.unknown }
+
+                            let admitted =
+                                Admission.items
+                                    limits
+                                    [ { name = "sum"
+                                        description = "sum"
+                                        inputSchema = exact "{}"
+                                        contractKey = "sum-v1" } ]
+                                    output
+
+                            let retained =
+                                Transcript.responseIndices output admitted
+                                |> List.map (fun index ->
+                                    match items[index] with
+                                    | ModelItem.Text content -> TranscriptItem.AssistantText content
+                                    | ModelItem.ToolCall call -> TranscriptItem.ToolCall call
+                                    | ModelItem.Invalid _ ->
+                                        failtest "Invalid output cannot enter retained conversation.")
+
+                            retained = Transcript.response admitted
+                    )
                 testCase "identity framing distinguishes field boundaries and empty fields"
                 <| fun () ->
                     Check.One(

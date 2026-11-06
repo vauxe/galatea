@@ -35,7 +35,7 @@ let private temporary action =
         if Directory.Exists root then
             Directory.Delete(root, true)
 
-let private define () = { objective = text "Finish the task" }
+let private define () = (text "Finish the task")
 
 let private control (store: Store) session id value =
     store.ApplyControl(limits, session, id, source, value, Instant 1L)
@@ -959,12 +959,7 @@ let tests =
                                     store
                                     session
                                     "revision"
-                                    (SessionControl.Goal(
-                                        1L,
-                                        Some
-                                            { define () with
-                                                objective = text "Use another artifact" }
-                                    ))
+                                    (SessionControl.Goal(1L, Some(text "Use another artifact")))
                             elif change = "guidance" then
                                 store.AdmitMessage(
                                     limits,

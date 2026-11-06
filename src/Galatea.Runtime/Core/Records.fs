@@ -63,14 +63,14 @@ module BindingChange =
             tools = change.tools |> Option.defaultValue binding.tools }
 
 type DelegationBrief =
-    { definition: TaskDefinition
+    { definition: ExactText
       inputs: AgentContent
       binding: SessionBinding
       goal: bool }
 
 [<RequireQualifiedAccess>]
 type ChildGoalAction =
-    | Set of TaskDefinition
+    | Set of ExactText
     | Clear
     | Reactivate
 
@@ -81,7 +81,7 @@ type ChildGoalChange =
 type ChildAssignment =
     { call: CallId
       parent: SessionId
-      definition: TaskDefinition
+      definition: ExactText
       inputs: AgentContent }
 
 type Session =
@@ -481,12 +481,14 @@ type SessionControl =
     | Pause
     | Compact
     | WithdrawInput of EntryId
+    | Rewind of beforeInput: EntryId
+    | Fork of selector: string * beforeInput: EntryId option
     | Resume
     | Cancel
     | Close
     | Budget of int64
     | Bind of BindingChange
-    | Goal of expectedRevision: int64 * definition: TaskDefinition option
+    | Goal of expectedRevision: int64 * definition: ExactText option
 
 module SessionControl =
     let name =
@@ -494,6 +496,8 @@ module SessionControl =
         | SessionControl.Pause -> "pause"
         | SessionControl.Compact -> "compact"
         | SessionControl.WithdrawInput _ -> "withdraw_input"
+        | SessionControl.Rewind _ -> "rewind"
+        | SessionControl.Fork _ -> "fork"
         | SessionControl.Resume -> "resume"
         | SessionControl.Cancel -> "cancel"
         | SessionControl.Close -> "close"

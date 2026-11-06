@@ -11,7 +11,7 @@ module private Presentation =
 
         let calls =
             rows
-                "SELECT id, kind, state FROM calls WHERE session_id = @session AND kind <> 'model' AND state <> 'settled' AND COALESCE(json_extract(metadata, '$.purpose'), '') <> 'host_review' ORDER BY position LIMIT 33;"
+                "SELECT id, kind, state FROM calls WHERE session_id = @session AND position > (SELECT path_position FROM sessions WHERE id = @session) AND kind <> 'model' AND state <> 'settled' AND COALESCE(json_extract(metadata, '$.purpose'), '') <> 'host_review' ORDER BY position LIMIT 33;"
                 (fun reader ->
                     {| call = reader.GetString 0
                        kind = reader.GetString 1
@@ -124,7 +124,7 @@ module PresentationStore =
                                   + EntryId.toText goal.source
                                   + "\nObjective:\n"
 
-                              yield "goal", content limits (header + ExactText.value goal.definition.objective)
+                              yield "goal", content limits (header + ExactText.value goal.definition)
                           | None -> ()
                           let stoppedAt = (dispatchControlsIn transaction session).cancelPosition
 

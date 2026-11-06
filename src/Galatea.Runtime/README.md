@@ -126,7 +126,8 @@ Context helpers use the same records.
 | [CallStore.fs](CallStore.fs) | Starts model steps and queued tools through separate operations. Commits model output, tool results, replies, and usage. |
 | [RecoveryStore.fs](RecoveryStore.fs) | Saves interrupted outcomes and suspends unfinished Sessions. Requires explicit resume without external replay. |
 | [ChildBinding.fs](ChildBinding.fs) | Intersects inherited tool selections. Validates child bindings. |
-| [SessionContext.fs](SessionContext.fs) | Appends references to saved inputs and responses. Replaces the covered references during compaction and retains native span provenance. |
+| [ConversationPath.fs](ConversationPath.fs) | Tracks user-turn boundaries and switches Session path pointers for rewind and fork. |
+| [SessionContext.fs](SessionContext.fs) | Builds, installs, and validates working context and native replay spans. Selects safe prefixes and replaces covered references during compaction. |
 | [HistoryStore.fs](HistoryStore.fs) | Reads the current conversation. Queries Calls, invocation observations, budgets, and resource state. |
 | [Context.fs](Context.fs) | Estimates request size and fits pending inputs. Checks tool/result pairing and supplies compaction instructions. |
 | [CompactionStore.fs](CompactionStore.fs) | Selects history to summarize. Starts and completes compaction, including shrink checks, fit checks, and failure suspension. |

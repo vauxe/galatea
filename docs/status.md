@@ -7,11 +7,11 @@ Update this page when a gap or qualification boundary changes.
 
 ## Design transition
 
-The store uses format 10. The host protocol uses version 3.
+The store uses format 11. The host protocol uses version 4.
 Clients reject missing or incompatible host versions.
 Stores require the exact current schema and store format version.
 
-Store formats 1 through 9 are incompatible.
+Store formats 1 through 10 are incompatible.
 No automatic migration or importer exists; incompatible stores are rejected without modification.
 Stores containing the removed `tool_selections` table are incompatible.
 Retain the matching build for old history, or select a fresh data directory.
@@ -30,6 +30,19 @@ Run checks through `shell` or MCP tools, and request reviews through `delegate`.
 See [layout and configuration](layout-and-config.md) for supported settings and storage behavior.
 
 ## Runtime and storage
+
+- Root Sessions support rewind and fork at retained initial user-message boundaries.
+  Both create a successor path that references an earlier prefix; previous paths remain stored.
+  Navigation to abandoned paths and path-metadata collection remain unimplemented.
+  A query-work fixture checks that unrelated Sessions do not increase selected-path traversal work.
+  A fork can also select the current prefix when tool pairing is complete.
+  Mid-turn guidance cannot be selected independently.
+  Double Esc and `/rewind` open the turn picker; `/fork` branches the current conversation.
+  Accepted prompt edits restore complete text and saved attachments through scoped capture tokens.
+  Prepared image parts cannot currently be restored into the composer.
+  Keyboard fixtures provide automated evidence; human real-terminal acceptance remains separate.
+  Missing retained source data prevents selection instead of reconstructing it from a later summary.
+  File rollback, workspace snapshots, and branch merging remain outside these controls.
 
 - Dispatch and work queries read execution facts in single transactions, independently of display labels.
   Session notifications are coalesced before snapshot construction; unchanged scheduler visits emit no update.
@@ -80,7 +93,7 @@ Use `openai-chatgpt` for subscription access. `openai-chat` endpoints must accep
   Requests expire on stop or backend restart. Host stdin and EOF receive independent review within the launch scope.
   Fixed reviewer operations inspect workspace files through directory-bound descriptors; normal inspection rounds do not consume retry attempts.
   Backend settings default to three evidence attempts, 90 seconds, and a 262,144-token reservation budget per review.
-  Manual questions support complete bounded stdin and launch text through wire protocol version 3.
+  Manual questions support complete bounded stdin and launch text through wire protocol version 4.
   Host bodies and approval reasons use payload retention; issued launch arguments remain protected until Session closure.
   Docker manages destination-based network policy; Galatea does not mutate those rules. PTY interaction remains unimplemented.
   Local fixtures exercise retired-request refusal, stdin approval, reviewer inspection, denial, cancellation, Session boundaries, and host command control.

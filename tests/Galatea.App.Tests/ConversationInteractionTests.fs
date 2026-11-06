@@ -71,7 +71,6 @@ let private withConversationActionsWithPalette
     withButton
     copyOnSelect
     onLink
-    onAction
     check
     =
     let mutable view = TranscriptState().SetEntries(entries).Layout(width, height)
@@ -122,7 +121,6 @@ let private withConversationActionsWithPalette
                 (fun () -> copies.Enqueue((current ()).SelectedText))
                 expand
                 ignore
-                onAction
                 onLink
                 ignore
                 ignore
@@ -149,7 +147,7 @@ let private withConversationActionsWithPalette
     finally
         stopView runningApp running
 
-let private withConversationActions width height entries visible withButton copyOnSelect onLink onAction check =
+let private withConversationActions width height entries visible withButton copyOnSelect onLink check =
     withConversationActionsWithPalette
         (TerminalTheme.create None)
         width
@@ -159,11 +157,10 @@ let private withConversationActions width height entries visible withButton copy
         withButton
         copyOnSelect
         onLink
-        onAction
         check
 
 let private withConversationCore width height entries visible withButton onLink check =
-    withConversationActions width height entries visible withButton true onLink ignore check
+    withConversationActions width height entries visible withButton true onLink check
 
 let private withConversation width height entries visible check =
     withConversationCore
@@ -245,7 +242,6 @@ let tests =
                             "Reviewing"
                             false
                             true
-                            ignore
                             ignore
                             (fun _ presentation copies expansions clicks setEntries _ cancellation ->
                                 setEntries [ approved ]
@@ -410,33 +406,28 @@ let tests =
                             (view ()).Entries.Head.expanded)
 
                         Expect.equal (expansions.ToArray()) [| "tool" |] "only the disclosure toggles the detail")
-                testCase "right-click actions target the pointed entry rather than the old cursor"
+                testCase "right-click without a selection preserves the cursor and clipboard"
                 <| fun _ ->
-                    let actions = ConcurrentQueue<string>()
-
                     withConversationActions
                         24
                         5
                         [ entry "first" Message "" "alpha" true; entry "second" Message "" "beta" true ]
                         "beta"
-                        false
+                        true
                         true
                         ignore
-                        actions.Enqueue
-                        (fun _ presentation _ _ _ _ _ cancellation ->
+                        (fun view presentation copies _ clicks _ _ cancellation ->
+                            let before = view ()
                             let x, y = findText presentation "beta"
-                            presentation.Push(sgr 2 x y 'M')
-                            waitUntil presentation cancellation "context action" (fun () -> actions.Count = 1)
-
-                            Expect.equal
-                                (actions.ToArray())
-                                [| "second" |]
-                                "right click uses the entry under the pointer")
+                            let buttonX, buttonY = findText presentation "Action"
+                            presentation.Push(sgr 2 x y 'M' + sgr 0 buttonX buttonY 'M' + sgr 0 buttonX buttonY 'm')
+                            waitUntil presentation cancellation "input after right click" (fun () -> clicks.Count = 1)
+                            Expect.isEmpty copies "an empty selection never writes the clipboard"
+                            Expect.equal (view ()).Cursor before.Cursor "right click does not retarget the cursor"
+                            Expect.equal (view ()).Top before.Top "reading position stays unchanged")
                 testCase "right-click requests the existing selection without clearing it before confirmation"
                 <| fun _ ->
                     for copyOnSelect in [ false; true ] do
-                        let actions = ConcurrentQueue<string>()
-
                         withConversationActions
                             24
                             5
@@ -445,7 +436,6 @@ let tests =
                             false
                             copyOnSelect
                             ignore
-                            actions.Enqueue
                             (fun view presentation copies _ _ _ _ cancellation ->
                                 let firstX, firstY = findText presentation "alpha"
                                 let secondX, secondY = findText presentation "beta"
@@ -481,7 +471,6 @@ let tests =
                                     (if copyOnSelect then [| "alp"; "alp" |] else [| "alp" |])
                                     "right click copies only the existing selection"
 
-                                Expect.equal actions.Count 0 "selection right click does not open message actions"
                                 Expect.equal (view ()).Selection selection "right click retains the original selection"
                                 Expect.equal (view ()).Cursor cursor "right click does not retarget the reading cursor"
                                 Expect.equal (view ()).Top top "right click does not move the reading viewport"
@@ -616,7 +605,6 @@ let tests =
                         false
                         true
                         ignore
-                        ignore
                         (fun _ presentation _ _ _ _ _ _ ->
                             let cellAt value =
                                 let x, y = findText presentation value
@@ -718,7 +706,6 @@ let tests =
                         "Done"
                         false
                         true
-                        ignore
                         ignore
                         (fun view presentation copies _ _ _ _ cancellation ->
                             Expect.stringContains presentation.Screen "> Request" "user source retains its prompt"

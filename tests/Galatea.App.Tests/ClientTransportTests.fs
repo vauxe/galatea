@@ -281,7 +281,8 @@ let tests =
                         "opaque material survives"
 
                     for view in
-                        [ HistoryReadView.RecordText(
+                        [ HistoryReadView.InputDraft identity
+                          HistoryReadView.RecordText(
                               identity,
                               Some "unrelated:display",
                               RecordField.Text,
@@ -398,6 +399,7 @@ let tests =
                         let snapshot =
                             { QueryResponseFixtures.snapshot "main" with
                                 history_position = 1L
+                                path_position = 0L
                                 active_calls = [ call ] }
 
                         Expect.equal
@@ -578,6 +580,9 @@ let tests =
                           ControlRequest.Close "main"
                           ControlRequest.Compact "main"
                           ControlRequest.WithdrawInput("main", "input-reference")
+                          ControlRequest.Rewind("main", "input-reference")
+                          ControlRequest.Fork("main", "branch", None)
+                          ControlRequest.Fork("main", "branch", Some "input-reference")
                           ControlRequest.Budget("main", 4294967296L)
                           for effort in [ None; Some None; Some(Some "high") ] do
                               ControlRequest.Bind(
@@ -723,6 +728,149 @@ let tests =
                             item.kind
                             ItemKind.Model
                             "the live call supplies incremental evidence before completion")
+                testCase "editable input reads retain exact text and attachments across a fork"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+
+                        let limits =
+                            { maxParts = 32
+                              maxInlineUtf8Bytes = 65536L
+                              maxReferencedBytes = 1048576L
+                              maxPreviewUtf8Bytes = 1024L }
+
+                        let binding =
+                            { model = "test"
+                              dialect = "test"
+                              reasoningEffort = None
+                              workingDirectory = root
+                              tools = Set.empty }
+
+                        let original = String.replicate 8000 "原文"
+                        let bytes = [| 0uy; 1uy; 255uy |]
+
+                        let reference =
+                            store.RetainContent(limits.maxReferencedBytes, "image/png", None, bytes) |> ok
+
+                        let body =
+                            AgentContent.tryCreate
+                                limits
+                                [ ContentPart.Text(ExactText.tryCreate 65536L original |> ok)
+                                  ContentPart.Media reference ]
+                            |> ok
+
+                        let receipt =
+                            store.AdmitMessage(
+                                limits,
+                                { requestId = "original"
+                                  selector = "main"
+                                  requestedWorkdir = None
+                                  binding = binding
+                                  content = body }
+                            )
+                            |> ok
+
+                        let input = store.PendingInputs receipt.session |> ok |> List.exactlyOne
+
+                        store.BeginModelStep(
+                            { session = receipt.session
+                              purpose = ModelPurpose.Respond
+                              imageDetailPolicy = ImageDetailPolicy.PerImage
+                              binding = binding
+                              prefix = Content.text limits "instructions" |> ok
+                              prefixDigest = "prefix"
+                              tools = []
+                              conversation = Transcript.appendInputs [] [ input ]
+                              envelopes = []
+                              inputs = [ input.id ] },
+                            Instant 1L
+                        )
+                        |> ok
+                        |> ignore
+
+                        let read session =
+                            ClientHistory.read
+                                store
+                                { session = SessionId.toText session
+                                  view = HistoryReadView.InputDraft(RecordId.create (EntryId.toText input.id)) }
+                            |> ok
+
+                        let draft =
+                            match read receipt.session with
+                            | HistoryReply.InputDraft draft -> draft
+                            | _ -> failtest "expected draft"
+
+                        Expect.equal draft.text original "preview limit cannot truncate editable input"
+                        let attachment = draft.references |> List.exactlyOne
+
+                        Expect.equal
+                            attachment.digest
+                            (ExactContentRef.digest reference |> ContentDigest.toText)
+                            "original bytes are reused"
+
+                        Expect.equal
+                            (store.RedeemCaptures(Some receipt.session, root, [ attachment.token ]) |> ok)
+                            [ attachment.digest ]
+                            "capture is usable in the same Session"
+
+                        let wire =
+                            Notification.History("draft-read", HistoryReply.InputDraft draft)
+                            |> Protocol.encode
+
+                        match ClientProtocol.decode 1048576 wire |> ok with
+                        | Notification.History(_, HistoryReply.InputDraft restored) ->
+                            Expect.equal restored draft "structured draft round trips"
+                        | _ -> failtest "expected draft response"
+
+                        let page = store.ConversationPage(receipt.session, None, None, None, None, 32) |> ok
+
+                        Expect.isTrue
+                            (page.entries |> List.find (fun item -> item.id = EntryId.toText input.id)).startsTurn
+                            "picker boundary comes from the stored path"
+
+                        let fork =
+                            store.ApplyControl(
+                                limits,
+                                receipt.session,
+                                "fork-request",
+                                InputSource.User,
+                                SessionControl.Fork("alternative", None),
+                                Instant 2L
+                            )
+                            |> ok
+
+                        let forkDraft =
+                            match read fork.session with
+                            | HistoryReply.InputDraft draft -> draft
+                            | _ -> failtest "expected inherited draft"
+
+                        Expect.equal forkDraft.text original "shared parent inputs can be edited"
+
+                        let inherited =
+                            store.ConversationRecord(EntryId.toText input.id, session = fork.session) |> ok
+
+                        Expect.isTrue
+                            (inherited |> Option.exists _.startsTurn)
+                            "exact reads use the fork's selected path too"
+
+                        let token = forkDraft.references.Head.token
+
+                        Expect.isError
+                            (store.RedeemCaptures(Some receipt.session, root, [ token ]))
+                            "capture does not cross Session targets"
+
+                        Expect.isOk
+                            (store.RedeemCaptures(Some fork.session, root, [ token ]))
+                            "capture belongs to the fork"
+
+                        File.Delete(Path.Combine(root, "content", attachment.digest))
+
+                        Expect.isError
+                            (ClientHistory.read
+                                store
+                                { session = SessionId.toText fork.session
+                                  view = HistoryReadView.InputDraft(RecordId.create (EntryId.toText input.id)) })
+                            "missing attachment refuses preparation before a rewind")
                 testCase "typed control history remains visible without becoming message content"
                 <| fun () ->
                     let session = SessionId.derive [ "control" ] |> ok
@@ -744,6 +892,7 @@ let tests =
                               recordedAt = 4L
                               purpose = None
                               approval = None
+                              startsTurn = false
                               inputState = None
                               includedInputs = []
                               call = None
@@ -835,6 +984,7 @@ let tests =
                               recordedAt = 1L
                               purpose = None
                               approval = None
+                              startsTurn = false
                               inputState = None
                               includedInputs = []
                               call = None
@@ -982,6 +1132,7 @@ let tests =
                           recordedAt = 1L
                           purpose = None
                           approval = None
+                          startsTurn = false
                           inputState = None
                           includedInputs = []
                           call = Some call
@@ -1344,8 +1495,8 @@ let tests =
                           """{"kind":"host","instance":"a","mode":"shared","protocol_version":2}"""
                           """{"kind":"host","instance":"a","mode":"shared","protocol_version":99}"""
                           """{"kind":"host","instance":"a"}"""
-                          """{"kind":"host","instance":"a","mode":"other","protocol_version":3}"""
-                          """{"kind":"host","instance":" ","mode":"shared","protocol_version":3}"""
+                          """{"kind":"host","instance":"a","mode":"other","protocol_version":4}"""
+                          """{"kind":"host","instance":" ","mode":"shared","protocol_version":4}"""
                           """{"kind":"host","instance":"a","mode":"shared","mode":"standalone","protocol_version":1}"""
                           """{"kind":"host","instance":"a","mode":"shared","extra":true,"protocol_version":1}""" ] do
                         Expect.isError (ClientProtocol.decode 4096 raw) "invalid mode metadata is not guessed"

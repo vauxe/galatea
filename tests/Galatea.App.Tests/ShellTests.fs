@@ -195,7 +195,7 @@ let private childOwner fixture =
         fixture.store.StartChild(
             limits,
             call.id,
-            { definition = { objective = exact "Run a command." }
+            { definition = (exact "Run a command.")
               inputs = body "Selected context."
               binding = call.binding
               goal = false }

@@ -44,6 +44,11 @@ Each conversation retains its last completed history boundary and one pending hi
 Snapshot positions trigger bounded reads; all missing pages complete before the boundary advances.
 Live updates merge during these reads, while drafts and older-history navigation remain local.
 The interface displays synchronization progress and failed history reads.
+A changed `path_position` invalidates cached conversation records and pending history reads.
+The client reloads the selected prefix while preserving local drafts.
+An accepted local prompt-edit request separately restores its prepared text and attachment references into its originating composer.
+Other clients preserve their own drafts.
+Preparation and restoration use pending-request contexts, without a separate queue or history-version browser.
 
 [Snapshot synchronization](client.md#shared-operations) defines bounds and active-operation restoration.
 Request identities and stream identities prevent duplicate or stale rendering.
@@ -126,7 +131,8 @@ Storage access and display formatting explicitly extract its text.
 Record-text reads require a recorded identity. Content-byte reads use their explicit digest and optional record association.
 Each item derives one `RetainedEntry` containing its record identity and display key.
 Read requests, chunk progress, and deferred copies use this value to identify their source.
-Only the retained-read module constructs requests; automatic reply completion uses the same item lookup as explicit reads.
+The retained-read module constructs record-text and content-byte requests.
+Automatic reply completion uses the same item lookup as explicit reads.
 Tool history carries its tool name independently of its label.
 Changing a label cannot select a different tool formatter.
 
@@ -458,6 +464,7 @@ Capture follows the same active control through redraw and resize; removing or c
 Other buttons cannot move or release that capture.
 A drag suppresses its pending click; a stationary release invokes it.
 Without an accepted right drag, `RightClick` runs on press as before.
+Transcript views use this callback only to copy an existing selection; keyboard actions own their operation menus.
 
 Editor gestures must not overwrite newer accepted text with an old frame.
 

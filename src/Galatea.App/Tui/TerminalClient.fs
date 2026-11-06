@@ -728,6 +728,8 @@ module TerminalClient =
                             returnToSearch ()
                         elif (ClientState.conversation state).shellMode then
                             exitShell ()
+                        elif ClientComposer.focused state && ClientState.canBacktrack state then
+                            act ClientAction.BacktrackEscape
                         else
                             focus FocusRegion.Composer
 
@@ -744,7 +746,6 @@ module TerminalClient =
                             (fun () ->
                                 if conversation.cursor.IsSome then
                                     act (ClientAction.LoadHistory(conversation.cursor, None)))
-                            context
                             (fun target ->
                                 if state.selected = snapshot.selected then
                                     openLink target)
@@ -779,10 +780,22 @@ module TerminalClient =
                             state.retainedNewerDrafts
                             |> Map.exists (fun _ draft -> draft.editor.Length > 0 || not draft.references.IsEmpty)
 
-                        if recoveredWork || retainedWork then
+                        let pendingHistoryChange =
+                            state.pending
+                            |> Map.exists (fun _ pending ->
+                                match pending.request with
+                                | Request.Control(_, ControlRequest.Rewind _)
+                                | Request.Control(_, ControlRequest.Fork _) -> true
+                                | _ -> false)
+
+                        if recoveredWork || retainedWork || pendingHistoryChange then
                             act (
-                                ClientAction.Notice
-                                    "Recovered drafts remain. Review them before exiting, or use /quit."
+                                ClientAction.Notice(
+                                    if pendingHistoryChange then
+                                        "Unconfirmed history changes remain. Confirm them before exiting, or use /quit."
+                                    else
+                                        "Recovered drafts remain. Review them before exiting, or use /quit."
+                                )
                             )
 
                             act (ClientAction.OpenPanel PanelKind.Notice)
@@ -1111,6 +1124,18 @@ module TerminalClient =
                                             message.text
                                     ),
                                     "",
+                                    fun () -> act (ClientAction.RetryPending id)
+                                )
+                            | Request.Control(_, ControlRequest.Rewind _) when request.target = snapshot.selected ->
+                                Some(
+                                    "Retry rewind",
+                                    "Confirm the pending rewind using its original request identity",
+                                    fun () -> act (ClientAction.RetryPending id)
+                                )
+                            | Request.Control(_, ControlRequest.Fork _) when request.target = snapshot.selected ->
+                                Some(
+                                    "Retry fork",
+                                    "Confirm the pending fork using its original request identity",
                                     fun () -> act (ClientAction.RetryPending id)
                                 )
                             | _ -> None)

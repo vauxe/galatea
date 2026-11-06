@@ -140,7 +140,7 @@ let private start (store: Store) (call: Call) =
     let _, observation = store.StartTool(call.id, Instant 3L) |> ok
 
     let brief =
-        { definition = { objective = exact "Produce a useful result." }
+        { definition = (exact "Produce a useful result.")
           inputs = body "Selected context."
           binding = call.binding
           goal = false }
@@ -209,7 +209,7 @@ let tests =
                         let outside = Path.Combine(Path.GetDirectoryName root |> nonNull, "outside")
 
                         let brief =
-                            { definition = { objective = exact "Inspect the environment." }
+                            { definition = (exact "Inspect the environment.")
                               inputs = body "Context."
                               binding =
                                 { call.binding with
@@ -428,8 +428,7 @@ let tests =
                                       action = action }
                             )
 
-                        let set text =
-                            ChildGoalAction.Set { objective = exact text }
+                        let set text = ChildGoalAction.Set(exact text)
 
                         let first = change 1 0L (set "first objective") "first task" |> ok
                         Expect.isTrue (store.Controls child |> ok).paused "followup cannot clear pause"
@@ -509,7 +508,7 @@ let tests =
                             (store.StartChild(
                                 limits,
                                 calls[1].id,
-                                { definition = { objective = exact "new child" }
+                                { definition = (exact "new child")
                                   inputs = body ""
                                   binding = calls[1].binding
                                   goal = false }
@@ -661,7 +660,7 @@ let tests =
                                     store.StartChild(
                                         limits,
                                         calls[0].id,
-                                        { definition = { objective = exact "Continue after restart" }
+                                        { definition = (exact "Continue after restart")
                                           inputs = body "context"
                                           binding = calls[0].binding
                                           goal = true }
@@ -735,7 +734,7 @@ let tests =
                             store.StartChild(
                                 limits,
                                 calls[0].id,
-                                { definition = { objective = exact "Finish" }
+                                { definition = (exact "Finish")
                                   inputs = body "context"
                                   binding = calls[0].binding
                                   goal = false }
@@ -865,8 +864,7 @@ let tests =
                         temporary (fun root ->
                             use store = Store.openDirectory root |> ok
 
-                            let parent, calls =
-                                prepareWithGoal store root 1 (Some { objective = exact "Coordinate children" })
+                            let parent, calls = prepareWithGoal store root 1 (Some(exact "Coordinate children"))
 
                             let child, _ = start store calls[0]
 
@@ -1371,7 +1369,7 @@ let tests =
 
                         Expect.equal
                             (store.SessionPreview child |> ok)
-                            (ExactText.value brief.definition.objective)
+                            (ExactText.value brief.definition)
                             "brief objective provides a readable child preview"
 
                         let matching =
@@ -1457,7 +1455,7 @@ let tests =
                         let _, started = store.StartTool(call.id, Instant 3L) |> ok
 
                         let brief: DelegationBrief =
-                            { definition = { objective = exact "Finish the artifact" }
+                            { definition = (exact "Finish the artifact")
                               inputs = body "Evidence"
                               binding = call.binding
                               goal = true }
@@ -1701,7 +1699,7 @@ let tests =
                             let _, observation = store.StartTool(calls.Head.id, Instant 3L) |> ok
 
                             let brief =
-                                { definition = { objective = exact "Analyze the evidence." }
+                                { definition = (exact "Analyze the evidence.")
                                   inputs = body "Evidence A."
                                   binding = calls.Head.binding
                                   goal = false }
@@ -1718,9 +1716,7 @@ let tests =
                                     limits,
                                     calls.Head.id,
                                     { brief with
-                                        definition =
-                                            { brief.definition with
-                                                objective = exact "changed" } }
+                                        definition = (exact "changed") }
                                 ))
                                 "same Call cannot change its brief"
 
@@ -2002,7 +1998,7 @@ let tests =
                         let original = calls.Head.binding
 
                         let brief binding =
-                            { definition = { objective = exact "Inspect." }
+                            { definition = (exact "Inspect.")
                               inputs = body "context"
                               binding = binding
                               goal = false }
@@ -2072,7 +2068,7 @@ let tests =
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok
 
-                        let goal = { objective = exact "First objective" }
+                        let goal = (exact "First objective")
 
                         let parent, calls = prepareWithGoal store root 1 (Some goal)
                         let child, _ = start store calls.Head
@@ -2082,12 +2078,7 @@ let tests =
                             parent,
                             "new-goal",
                             owner,
-                            SessionControl.Goal(
-                                1L,
-                                Some
-                                    { goal with
-                                        objective = exact "New objective" }
-                            ),
+                            SessionControl.Goal(1L, Some(exact "New objective")),
                             Instant 5L
                         )
                         |> ok
@@ -2129,7 +2120,7 @@ let tests =
                         let _, observation = store.StartTool(calls[1].id, Instant 3L) |> ok
 
                         let brief =
-                            { definition = { objective = exact "Complete the assigned task." }
+                            { definition = (exact "Complete the assigned task.")
                               inputs = body "context"
                               binding = calls[1].binding
                               goal = false }

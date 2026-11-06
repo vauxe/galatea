@@ -31,6 +31,18 @@ module internal ClientControl =
                 EntryId.tryParse input
                 |> Result.mapError _.Message
                 |> Result.map (fun entry -> session, SessionControl.WithdrawInput entry)
+            | ControlRequest.Rewind(session, before) ->
+                EntryId.tryParse before
+                |> Result.mapError _.Message
+                |> Result.map (fun before -> session, SessionControl.Rewind before)
+            | ControlRequest.Fork(session, selector, before) ->
+                let parsed =
+                    match before with
+                    | None -> Ok None
+                    | Some value -> EntryId.tryParse value |> Result.mapError _.Message |> Result.map Some
+
+                parsed
+                |> Result.map (fun before -> session, SessionControl.Fork(selector, before))
             | ControlRequest.Budget(session, tokens) -> Ok(session, SessionControl.Budget tokens)
             | ControlRequest.Bind(session, binding) ->
                 let change =
@@ -44,13 +56,13 @@ module internal ClientControl =
                 else
                     Ok(session, SessionControl.Bind change)
             | ControlRequest.Goal goal ->
-                let definition: Result<TaskDefinition option, string> =
+                let definition: Result<ExactText option, string> =
                     match goal.definition with
                     | None -> Ok None
                     | Some definition ->
                         ExactText.tryCreate limits.maxInlineUtf8Bytes definition.objective
                         |> Result.mapError _.Message
-                        |> Result.map (fun objective -> Some { objective = objective })
+                        |> Result.map Some
 
                 definition
                 |> Result.map (fun definition -> goal.session, SessionControl.Goal(goal.expected_revision, definition))

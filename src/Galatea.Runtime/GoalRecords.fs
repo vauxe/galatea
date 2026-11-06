@@ -80,7 +80,7 @@ module internal GoalRecords =
         | _ -> ()
 
     let start transaction limits session source definition =
-        TaskDefinition.validate definition |> Dispatch.require
+        Goal.validateObjective definition |> Dispatch.require
 
         let previousRevision =
             query

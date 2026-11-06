@@ -32,6 +32,7 @@ type PanelKind =
     | End
     | Close
     | Compact
+    | Rewind
 
     member this.key =
         match this with
@@ -64,6 +65,7 @@ type PanelKind =
         | PanelKind.End -> "end"
         | PanelKind.Close -> "close"
         | PanelKind.Compact -> "compact"
+        | PanelKind.Rewind -> "rewind"
 
 [<RequireQualifiedAccess>]
 type PanelListSlot =

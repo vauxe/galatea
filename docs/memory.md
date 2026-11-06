@@ -322,6 +322,44 @@ Larger objects use streaming verification for each read. Closing the Store relea
 
 An unavailable reference does not authorize a substitute file.
 
+## Conversation paths
+
+A Session points to a conversation path, separate from its compacted working context.
+A path contains a fixed prefix reference to an earlier path and its own ordered input and model-response references.
+Appends extend only the current path; inherited prefixes keep their original boundaries.
+Original records hold content; paths do not copy their payloads.
+History queries traverse only the selected Session's path ancestry.
+
+Model dispatch adds selected inputs once; retries do not duplicate them.
+Completed responses and initial tool results append references to their saved records.
+Compaction changes working context without replacing this selection.
+
+A user turn starts with its initial user input and includes subsequent model steps, tools, and accepted guidance until execution becomes idle.
+Its boundary follows preceding tool results and precedes its initial input.
+Guidance within a running turn has no independent rewind boundary.
+Automatic Goal work can extend the same turn.
+`TurnRequest` and `TurnResponse` describe individual model exchanges, not user turns.
+
+Rewind and fork create a successor path from the selected prefix through the same operation.
+Rewind points the current root Session to that successor before an initial user input.
+It fences current execution, cancels its Goal, retires pending inputs, and leaves the Session stopped.
+New user input can start fresh execution under the remaining controls.
+Old observations remain retained; late results cannot enter the replacement context.
+
+Fork points a new idle root Session to the successor.
+It inherits current execution settings and the configured budget limit, with independent accounting and no active Goal, pending inputs, or running handles.
+These controls do not undo files or external operations.
+Previous paths remain stored, including suffixes excluded by rewind.
+Path identifiers are internal storage identities; these controls do not provide navigation back to abandoned paths.
+
+Both operations reuse an active summary only when its complete coverage lies inside the selected prefix.
+Otherwise, they rebuild working context from selected original records.
+Native response spans belong to each Session independently.
+A summary covering excluded history cannot supply replacement context.
+Missing source payloads or incomplete tool pairing reject the operation atomically.
+Retention protects active working context, not every historical rewind point.
+Neither operation promises unlimited historical recovery.
+
 ## Status and history access
 
 Clients inspect Session snapshots for execution state, settings, Goal, resource balance, and waiting or suspension reasons.

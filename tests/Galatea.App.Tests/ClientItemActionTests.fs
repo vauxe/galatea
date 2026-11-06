@@ -190,6 +190,40 @@ let tests =
                                     (withdrawal ())
                                     (Some("session", expected))
                                     "raw identity is passed unchanged")
+                testCase "historical message actions use retained identities for rewind and fork"
+                <| fun () ->
+                    for fork in [ false; true ] do
+                        let source =
+                            { item "input:display" ItemKind.User "original prompt" None with
+                                record = Some(RecordId.create "retained-input")
+                                metadata =
+                                    Some(System.Text.Json.JsonSerializer.SerializeToElement {| starts_turn = true |}) }
+
+                        withItemMenu source false "original prompt" None (fun presentation _ effects _ cancellation ->
+                            Expect.stringContains presentation.Screen "Rewind before this turn" "rewind is available"
+                            Expect.stringContains presentation.Screen "Fork before this turn" "fork is available"
+                            activateAction presentation cancellation (if fork then 2 else 1)
+
+                            let request () =
+                                effects.ToArray()
+                                |> Array.tryPick (function
+                                    | ClientEffect.Send(Request.Control(_, control)) -> Some(Choice1Of2 control)
+                                    | ClientEffect.Send(Request.ReadHistory(_,
+                                                                            { session = session
+                                                                              view = HistoryReadView.InputDraft input })) ->
+                                        Some(Choice2Of2(session, input.value))
+                                    | _ -> None)
+
+                            waitUntil presentation cancellation "history selection" (fun () -> (request ()).IsSome)
+
+                            match request () with
+                            | Some(Choice1Of2(ControlRequest.Fork(session, selector, Some input))) when fork ->
+                                Expect.equal session "session" "source Session"
+                                Expect.equal input "retained-input" "retained boundary"
+                                Expect.isTrue (selector.StartsWith "fork-") "new selector"
+                            | Some(Choice2Of2(session, input)) when not fork ->
+                                Expect.equal (session, input) ("session", "retained-input") "explicit rewind boundary"
+                            | actual -> failtestf "Unexpected control: %A" actual)
                 testCase "complete message has one copy action that copies its source without opening details"
                 <| fun _ ->
                     let source = "A **bold** retained answer"

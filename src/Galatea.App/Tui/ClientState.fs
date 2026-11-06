@@ -208,6 +208,39 @@ module ClientState =
             |> Seq.map snd
             |> Seq.tryFind (fun s -> s.selector = state.selected)
 
+    let rewindCandidates (state: ClientSnapshot) =
+        let view = conversation state
+
+        view.displayOrder
+        |> List.rev
+        |> List.choose (fun id -> view.items.TryFind id)
+        |> List.filter (fun item ->
+            item.kind = ItemKind.User
+            && item.record.IsSome
+            && item.metadata
+               |> Option.exists (fun value ->
+                   ClientJson.field "starts_turn" value
+                   |> Option.exists (fun field -> field.ValueKind = JsonValueKind.True)))
+
+    let canBacktrack (state: ClientSnapshot) =
+        let view = conversation state
+
+        let editor =
+            state.interaction.editors.TryFind(EditorKey.composer state.selected false)
+
+        state.connected
+        && view.session.IsSome
+        && not view.shellMode
+        && view.references.IsEmpty
+        && not (hasPendingCapture state.selected state)
+        && editor |> Option.forall (fun editor -> editor.Length = 0)
+        && not (hasPendingCancel state.selected state)
+        && selectedSession state
+           |> Option.exists (fun session ->
+               session.running_calls = 0
+               && session.state <> SessionRunState.Running
+               && session.state <> SessionRunState.Ended)
+
     /// Admission belongs to the request, even after the shared question resolves or its panel closes.
     let pendingAnswers (state: ClientSnapshot) =
         state.pending
@@ -1002,7 +1035,35 @@ module ClientState =
                 | None -> state
             | _ -> state
 
-        let next, effects = updateCore event input
+        let input =
+            match event with
+            | ClientEvent.Act ClientAction.BacktrackEscape
+            | ClientEvent.Act ClientAction.RefreshLayout -> input
+            | ClientEvent.Act _ ->
+                { input with
+                    interaction =
+                        { input.interaction with
+                            backtrackPrimed = false } }
+            | _ -> input
+
+        let (next: ClientSnapshot), effects = updateCore event input
+
+        let next =
+            if
+                next.selected <> input.selected
+                || next.workView <> input.workView
+                || next.activePanel <> input.activePanel
+            then
+                { next with
+                    pending =
+                        next.pending
+                        |> Map.map (fun _ pending ->
+                            match pending.context with
+                            | RequestContext.PrepareRewind _ -> { pending with current = false }
+                            | _ -> pending) }
+            else
+                next
+
         reconcileFeedback event state next effects, effects
 
     and private updateCore event state =
@@ -1142,6 +1203,7 @@ module ClientState =
 
                 match requested with
                 | Some action -> apply (ClientEvent.Act action) next
+                | None when name = PanelKind.Rewind -> history next.selected None None next
                 | None when name = PanelKind.Tools ->
                     apply (ClientEvent.Act(ClientAction.RefreshCapabilities("", None))) next
                 | None -> next, []
@@ -1198,6 +1260,62 @@ module ClientState =
                 let next, _ = apply (ClientEvent.Act ClientAction.ShowConversation) state
 
                 apply (ClientEvent.Act(ClientAction.LoadHistory(None, Some(HistoryTarget.recordOnly record)))) next
+            | ClientAction.BacktrackEscape ->
+                if not (canBacktrack state) || state.panel.IsSome then
+                    { state with
+                        interaction =
+                            { state.interaction with
+                                backtrackPrimed = false } },
+                    []
+                elif state.interaction.backtrackPrimed then
+                    apply (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Rewind)) state
+                else
+                    { state with
+                        interaction =
+                            { state.interaction with
+                                backtrackPrimed = true } },
+                    []
+            | ClientAction.ForkConversation ->
+                match (conversation state).session with
+                | None -> apply (ClientEvent.Act(ClientAction.Notice "Send a message before creating a fork.")) state
+                | Some session ->
+                    apply
+                        (ClientEvent.Act(
+                            control
+                                (fun _ -> ControlRequest.Fork(session, "fork-" + Guid.NewGuid().ToString("N"), None))
+                                state
+                        ))
+                        state
+            | ClientAction.RewindPrompt input ->
+                let pending =
+                    state.pending
+                    |> Map.exists (fun _ request ->
+                        request.target = state.selected
+                        && match request.request with
+                           | Request.ReadHistory(_, { view = HistoryReadView.InputDraft _ })
+                           | Request.Control(_, ControlRequest.Rewind _) -> true
+                           | _ -> false)
+
+                match (conversation state).session with
+                | Some session when not pending ->
+                    let id, next = requestId state
+
+                    let version =
+                        state.interaction.editors.TryFind(EditorKey.composer state.selected false)
+                        |> Option.map (fun editor -> editor.Version, editor.Text)
+                        |> Option.defaultValue (0L, "")
+
+                    sendAs
+                        state.selected
+                        state.activePanel
+                        (RequestContext.PrepareRewind version)
+                        (Request.ReadHistory(
+                            id,
+                            { session = session
+                              view = HistoryReadView.InputDraft(RecordId.create input) }
+                        ))
+                        next
+                | _ -> state, []
             | ClientAction.BrowseInput direction ->
                 match inputNavigation direction state with
                 | None -> state, []
@@ -1645,9 +1763,15 @@ module ClientState =
             | ClientAction.RetryPending id ->
                 match state.pending.TryFind id with
                 | Some pending when state.connected ->
-                    match pending.request with
-                    | Request.Message _
-                    | Request.Answer _ -> state, [ ClientEffect.Send pending.request ]
+                    match pending.request, pending.context with
+                    | Request.Message _, _
+                    | Request.Answer _, _
+                    | Request.Control(_, ControlRequest.Rewind _), RequestContext.RestorePrompt _ ->
+                        state, [ ClientEffect.Send pending.request ]
+                    | Request.Control(_, ControlRequest.Fork _), _ ->
+                        { state with
+                            pending = state.pending.Add(id, { pending with current = true }) },
+                        [ ClientEffect.Send pending.request ]
                     | _ -> state, []
                 | _ ->
                     { state with
@@ -1655,7 +1779,7 @@ module ClientState =
                             if state.connected then
                                 localFeedback
                                     ClientOperation.Retry
-                                    "No unconfirmed message is available to retry."
+                                    "No unconfirmed request is available to retry."
                                     state
                             else
                                 ClientFeedback.report
@@ -2050,6 +2174,20 @@ module ClientState =
                     let id, next = requestId state
                     sendRequest RequestContext.Default (Request.Answer(id, session, question, text)) next
             | ClientAction.SendRequest request -> sendRequest (requestContext request state) request state
+            | ClientAction.SendControl(ControlRequest.Fork(session, _, _)) when
+                state.pending
+                |> Map.exists (fun _ pending ->
+                    match pending.request with
+                    | Request.Control(_, ControlRequest.Fork(source, _, _)) -> source = session
+                    | _ -> false)
+                ->
+                { state with
+                    feedback =
+                        localFeedback
+                            ClientOperation.Control
+                            "A fork is awaiting confirmation. Use /retry fork to confirm the original request."
+                            state },
+                []
             | ClientAction.SendControl control ->
                 let id, next = requestId state
                 sendRequest RequestContext.Default (Request.Control(id, control)) next
@@ -2468,9 +2606,11 @@ module ClientState =
                 let retained =
                     state.pending
                     |> Map.filter (fun _ request ->
-                        match request.request with
-                        | Request.Message _
-                        | Request.Answer _ -> true
+                        match request.request, request.context with
+                        | Request.Message _, _
+                        | Request.Answer _, _
+                        | Request.Control(_, ControlRequest.Fork _), _
+                        | Request.Control(_, ControlRequest.Rewind _), RequestContext.RestorePrompt _ -> true
                         | _ -> false)
 
                 let next =
@@ -2633,6 +2773,10 @@ module ClientState =
                 ->
                 state, []
             | Notification.Session snapshot ->
+                let pathChanged =
+                    state.sessions.TryFind snapshot.session
+                    |> Option.exists (fun previous -> previous.path_position <> snapshot.path_position)
+
                 let bindingChanged =
                     state.sessions.TryFind snapshot.session
                     |> Option.exists (fun previous -> previous.binding <> snapshot.binding)
@@ -2680,6 +2824,42 @@ module ClientState =
                                     else
                                         None
                                 reveal = if v.session = Some snapshot.session then v.reveal else None })
+                        next
+
+                let next =
+                    if pathChanged then
+                        let next =
+                            change
+                                key
+                                (fun view ->
+                                    let local =
+                                        view.items
+                                        |> Map.filter (fun _ item ->
+                                            item.recordPosition.IsNone && item.call.IsNone && item.turn.IsNone)
+
+                                    { view with
+                                        items = local
+                                        displayOrder = view.displayOrder |> List.filter local.ContainsKey
+                                        toolDetails = Map.empty
+                                        includedInputs = Set.empty
+                                        cursor = None
+                                        historyLoaded = false
+                                        historyThrough = None
+                                        historyRequest = None
+                                        desiredHistoryTarget = None
+                                        reveal = None
+                                        expanded = Set.empty })
+                                next
+
+                        let pending =
+                            next.pending
+                            |> Map.map (fun _ pending ->
+                                match pending.request with
+                                | Request.ReadHistory _ when pending.target = key -> { pending with current = false }
+                                | _ -> pending)
+
+                        { next with pending = pending }
+                    else
                         next
 
                 let attention =
@@ -2903,6 +3083,55 @@ module ClientState =
 
                                     updated, effects @ emitted)
                                 (next, historyEffects)
+                    | Request.Control(_, ControlRequest.Fork _) when next.selected = pending.target && pending.current ->
+                        apply (ClientEvent.Act(ClientAction.SelectSession session)) next
+                    | Request.Control(_, ControlRequest.Rewind _) ->
+                        let next =
+                            match pending.context with
+                            | RequestContext.RestorePrompt draft ->
+                                let key = EditorKey.composer pending.target false
+
+                                let next =
+                                    updateEditor
+                                        key
+                                        (fun editor ->
+                                            editor.Replace(
+                                                if editor.Length = 0 then
+                                                    draft.text
+                                                else
+                                                    draft.text + "\n\n" + editor.Text
+                                            ))
+                                        next
+
+                                let next =
+                                    change
+                                        pending.target
+                                        (fun view ->
+                                            { view with
+                                                references = draft.references @ view.references })
+                                        next
+
+                                if next.selected = pending.target && next.activePanel = pending.view then
+                                    { next with
+                                        activePanel = None
+                                        interaction =
+                                            { next.interaction with
+                                                panelOrigin =
+                                                    Some
+                                                        { key = None
+                                                          region = FocusRegion.Composer } } }
+                                else
+                                    next
+                            | _ -> next
+
+                        let next, effects = requestSessionMetadata pending.target session next
+
+                        { next with
+                            feedback =
+                                ClientFeedback.progress
+                                    "Conversation rewound. Files and external resources were not reverted."
+                                    next.feedback },
+                        effects
                     | Request.Answer(_, _, question, _) ->
                         let next =
                             match next.panel with
@@ -3306,6 +3535,34 @@ module ClientState =
                             pending = state.pending.Remove id }
 
                     match reply with
+                    | HistoryReply.InputDraft draft ->
+                        let version =
+                            next.interaction.editors.TryFind(EditorKey.composer pending.target false)
+                            |> Option.map (fun editor -> editor.Version, editor.Text)
+                            |> Option.defaultValue (0L, "")
+
+                        let unchanged = pending.context = RequestContext.PrepareRewind version
+
+                        match pending.request with
+                        | Request.ReadHistory(_,
+                                              { session = session
+                                                view = HistoryReadView.InputDraft input }) when
+                            unchanged
+                            && pending.current
+                            && pending.target = next.selected
+                            && pending.view = next.activePanel
+                            && pending.view.IsSome
+                            && input.value = draft.input
+                            ->
+                            let controlId, next = requestId next
+
+                            sendAs
+                                pending.target
+                                pending.view
+                                (RequestContext.RestorePrompt draft)
+                                (Request.Control(controlId, ControlRequest.Rewind(session, draft.input)))
+                                next
+                        | _ -> next, []
                     | HistoryReply.ContentBytes slice ->
                         match pending.contentRead with
                         | Some read -> ClientReads.contentReceived pending id read slice next
@@ -3574,9 +3831,10 @@ module ClientState =
             | Notification.Call call when
                 state.sessions.TryFind call.session
                 |> Option.exists (fun snapshot ->
-                    snapshot.history_position > 0L
-                    && call.sequence <= snapshot.history_position
-                    && not (snapshot.active_calls |> List.exists (fun active -> active.call = call.call)))
+                    call.sequence < snapshot.path_position
+                    || snapshot.history_position > 0L
+                       && call.sequence <= snapshot.history_position
+                       && not (snapshot.active_calls |> List.exists (fun active -> active.call = call.call)))
                 ->
                 state, []
             | Notification.Call call ->
@@ -3687,7 +3945,16 @@ module ClientState =
             | Notification.Delta(session, turn, reasoning, text) ->
                 let current = state.calls.TryFind turn
 
-                if current |> Option.exists (fun c -> c.state <> CallRunState.Running) then
+                let replaced =
+                    state.sessions.TryFind session
+                    |> Option.exists (fun snapshot ->
+                        snapshot.path_position > 0L
+                        && (current |> Option.forall (fun call -> call.sequence < snapshot.path_position)))
+
+                if
+                    replaced
+                    || (current |> Option.exists (fun c -> c.state <> CallRunState.Running))
+                then
                     state, []
                 else
                     let target = keyFor session state

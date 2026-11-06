@@ -486,7 +486,171 @@ let tests =
         [ completionTests
           testList
               "integration"
-              [ testCase "standalone quit and shared quit agent bypass pending TUI admission"
+              [ testCase "double Escape previews turns and Enter restores the selected prompt"
+                <| fun () ->
+                    for columns, lines in [ 80, 24; 40, 12 ] do
+                        use peer = new ClientConnectionFixture()
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                        let presentation = TestPresentation(columns, lines)
+
+                        let running =
+                            TerminalClient.runWith
+                                presentation.Device
+                                presentation.Attach
+                                (fun _ -> Ok())
+                                (Path.GetTempPath())
+                                "main"
+                                peer.Connection
+                                cancellation.Token
+
+                        let notify value =
+                            peer.Notify(value, cancellation.Token).GetAwaiter().GetResult()
+
+                        let wait text =
+                            presentation.WaitFor(text, cancellation.Token).GetAwaiter().GetResult()
+
+                        try
+                            let session =
+                                { session = "session-id"
+                                  selector = "main"
+                                  title = None
+                                  preview = ""
+                                  parent = None
+                                  state = SessionRunState.Idle
+                                  goal = None
+                                  binding =
+                                    { model = "echo"
+                                      reasoning_effort = None
+                                      workdir = Path.GetTempPath()
+                                      tools = [] }
+                                  question = None
+                                  budget_owner = "session-id"
+                                  budget_limit = None
+                                  balance = None
+                                  instance = "fixture"
+                                  revision = 0L
+                                  history_position = 2L
+                                  path_position = 0L
+                                  active_calls = []
+                                  tokens_charged = 0L
+                                  blocked_calls = []
+                                  running_calls = 0
+                                  context =
+                                    { estimated_tokens = None
+                                      window_tokens = 10000L } }
+
+                            notify (Notification.Session session)
+
+                            let history =
+                                expectRequest peer peer presentation cancellation.Token "history" (function
+                                    | Request.ReadHistory(_, { view = HistoryReadView.Conversation _ }) -> true
+                                    | _ -> false)
+
+                            let item position text =
+                                { id = "input:" + string position
+                                  record = Some(RecordId.create (string position))
+                                  session = "session-id"
+                                  sequence = position
+                                  recorded_at_ms = position
+                                  kind = ItemKind.User
+                                  label = "You"
+                                  tool = None
+                                  text = Some text
+                                  state = Some ItemState.Complete
+                                  call = None
+                                  turn = None
+                                  source = Some "user"
+                                  parts = []
+                                  part_count = 0
+                                  arguments = None
+                                  metadata = Some(JsonSerializer.SerializeToElement {| starts_turn = true |})
+                                  availability = ContentAvailability.Exact }
+
+                            notify (
+                                Notification.History(
+                                    Request.id history,
+                                    HistoryReply.Conversation
+                                        { snapshot = Some 2L
+                                          entries = [ item 2L "latest prompt"; item 1L "older prompt" ]
+                                          cursor = None }
+                                )
+                            )
+
+                            wait "latest prompt"
+                            presentation.Push "\u001b"
+                            wait "again"
+                            presentation.Push "\u001b"
+                            wait "Select a prompt"
+                            presentation.Push "\u001b"
+                            presentation.WaitForAbsent("Select a prompt", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.Push "\u001b"
+                            wait "again"
+                            presentation.Push "\u001b"
+                            wait "Select a prompt"
+                            presentation.Push "\u001b[D\r"
+
+                            let read =
+                                expectRequest peer peer presentation cancellation.Token "original input" (function
+                                    | Request.ReadHistory(_, { view = HistoryReadView.InputDraft _ }) -> true
+                                    | _ -> false)
+
+                            match read with
+                            | Request.ReadHistory(_, { view = HistoryReadView.InputDraft input }) ->
+                                Expect.equal input.value "1" "Left selects the older turn"
+                            | _ -> failtest "expected input read"
+
+                            notify (
+                                Notification.History(
+                                    Request.id read,
+                                    HistoryReply.InputDraft
+                                        { input = "1"
+                                          text = "restored exact prompt"
+                                          references = [] }
+                                )
+                            )
+
+                            let rewind =
+                                expectRequest peer peer presentation cancellation.Token "rewind" (function
+                                    | Request.Control(_, ControlRequest.Rewind(_, "1")) -> true
+                                    | _ -> false)
+
+                            presentation.Push "\u001b"
+                            presentation.WaitForAbsent("Select a prompt", cancellation.Token).GetAwaiter().GetResult()
+                            presentation.TabToRegion("composer", cancellation.Token)
+                            presentation.Push "\u0004"
+                            wait "Unconfirmed"
+                            Expect.isFalse running.IsCompleted "empty-composer exit preserves pending recovery"
+                            presentation.Push "\u001b"
+
+                            presentation
+                                .WaitForNoBounds("notice:button:Back", cancellation.Token)
+                                .GetAwaiter()
+                                .GetResult()
+
+                            presentation.TabToRegion("composer", cancellation.Token)
+                            presentation.Push "/retry rewind\r"
+
+                            let retried =
+                                expectRequest peer peer presentation cancellation.Token "retry rewind" (function
+                                    | Request.Control(_, ControlRequest.Rewind _) -> true
+                                    | _ -> false)
+
+                            Expect.equal
+                                retried
+                                rewind
+                                "keyboard retry preserves the pending request identity and payload"
+
+                            notify (Notification.Accepted(Request.id rewind, "session-id", "rewind-record", 3L))
+                            presentation.WaitForEditorCursor("restored exact prompt".Length, cancellation.Token)
+
+                            Expect.equal
+                                (presentation.FocusedEditor |> Option.map fst)
+                                (Some "restored exact prompt")
+                                "confirmation returns an editable draft"
+                        finally
+                            cancellation.Cancel()
+                            running.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+                testCase "standalone quit and shared quit agent bypass pending TUI admission"
                 <| fun () ->
                     for mode, command in [ HostMode.Standalone, "/quit"; HostMode.Shared, "/quit-agent" ] do
                         use peer = new ClientConnectionFixture()
@@ -1756,6 +1920,7 @@ let tests =
                                   instance = "fixture"
                                   revision = 0L
                                   history_position = 0L
+                                  path_position = 0L
                                   active_calls = []
                                   tokens_charged = 0L
                                   blocked_calls = []
@@ -2598,6 +2763,7 @@ let tests =
                                   instance = "fixture"
                                   revision = 0L
                                   history_position = 0L
+                                  path_position = 0L
                                   active_calls = []
                                   tokens_charged = 0L
                                   blocked_calls = []
@@ -3069,7 +3235,8 @@ let tests =
                                         (row + 1)
                                 )
 
-                            clickTextButton 2 "demo.inspect"
+                            presentation.TabToRegion("composer", cancellation.Token)
+                            presentation.Push("/message actions\r")
 
                             presentation.WaitFor("Copy displayed output", cancellation.Token).GetAwaiter().GetResult()
 

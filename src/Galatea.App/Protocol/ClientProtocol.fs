@@ -97,7 +97,7 @@ module ClientProtocol =
             | "host" ->
                 WireJson.fields "host" (set [ "kind"; "instance"; "mode"; "protocol_version" ]) root
 
-                if WireJson.optionalInt64 root "protocol_version" <> Some 3L then
+                if WireJson.optionalInt64 root "protocol_version" <> Some 4L then
                     invalidOp "Unsupported client protocol. Run matching host and client versions."
 
                 let instance = text "instance"

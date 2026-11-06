@@ -23,6 +23,7 @@
     <Compile Include="UserQuestions.fs" />
     <Compile Include="StoreRecords.fs" />
     <Compile Include="SessionContext.fs" />
+    <Compile Include="ConversationPath.fs" />
     <Compile Include="ChildMessages.fs" />
     <Compile Include="GoalRecords.fs" />
     <Compile Include="GoalTool.fs" />

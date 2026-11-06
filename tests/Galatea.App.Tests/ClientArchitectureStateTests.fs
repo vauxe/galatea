@@ -43,6 +43,7 @@ let private session =
       instance = "fixture"
       revision = 0L
       history_position = 0L
+      path_position = 0L
       active_calls = []
       tokens_charged = 0L
       blocked_calls = []
@@ -92,7 +93,396 @@ let tests =
         "client architecture state"
         [ testList
               "unit"
-              [ testCase "Session workdir snapshots invalidate covered workspace requests"
+              [ testCase
+                    "rewind snapshots replace history and ignore an older in-flight page without changing the draft"
+                <| fun () ->
+                    let step event state =
+                        ClientTransition.update 120 40 event state
+
+                    let initial =
+                        ClientState.create (absolutePath "/project") "main"
+                        |> withEditor (EditorKey.Message "main") (TextEditor("unsent draft"))
+
+                    let loading, effects =
+                        step
+                            (ClientEvent.Received(Notification.Session { session with history_position = 10L }))
+                            initial
+
+                    let first, _ = historyRequest effects
+                    let loaded, _ = historyPage first 10L None [ 5L; 10L ] loading
+
+                    let pending, effects =
+                        step
+                            (ClientEvent.Received(
+                                Notification.Session
+                                    { session with
+                                        revision = 1L
+                                        history_position = 15L }
+                            ))
+                            loaded
+
+                    let stale, _ = historyRequest effects
+
+                    let rewound, effects =
+                        step
+                            (ClientEvent.Received(
+                                Notification.Session
+                                    { session with
+                                        revision = 2L
+                                        history_position = 20L
+                                        path_position = 19L }
+                            ))
+                            pending
+
+                    let fresh, query = historyRequest effects
+                    Expect.isNone query.after "new selection reloads from a fresh boundary"
+                    Expect.isEmpty (ClientState.conversation rewound).items "old selected records disappear"
+
+                    Expect.equal
+                        rewound.interaction.editors[EditorKey.Message "main"].Text
+                        "unsent draft"
+                        "local editor survives"
+
+                    let ignored, _ = historyPage stale 15L None [ 15L ] rewound
+
+                    Expect.isFalse
+                        ((ClientState.conversation ignored).items.ContainsKey "input:15")
+                        "stale page cannot restore the suffix"
+
+                    let restored, _ = historyPage fresh 20L None [ 5L ] ignored
+
+                    Expect.isTrue
+                        ((ClientState.conversation restored).items.ContainsKey "input:5")
+                        "selected prefix is loaded"
+
+                    Expect.isFalse
+                        ((ClientState.conversation restored).items.ContainsKey "input:10")
+                        "removed suffix stays absent"
+                testCase "double Escape previews history and editing cancels the prime"
+                <| fun () ->
+                    let initial, _ =
+                        ClientTransition.update
+                            120
+                            40
+                            (ClientEvent.Received(Notification.Session session))
+                            (ClientState.create (absolutePath "/project") "main")
+
+                    let initial = { initial with connected = true }
+                    let primed, effects = apply ClientAction.BacktrackEscape initial
+                    Expect.isTrue primed.interaction.backtrackPrimed "first press primes"
+                    Expect.isNone primed.panel "first press does not open a view"
+                    Expect.isEmpty effects "preview has no destructive effect"
+                    let browsing, effects = apply ClientAction.BacktrackEscape primed
+
+                    Expect.equal
+                        (browsing.panel |> Option.map _.name)
+                        (Some PanelKind.Rewind)
+                        "second press opens picker"
+
+                    Expect.isFalse
+                        (effects
+                         |> List.exists (function
+                             | ClientEffect.Send(Request.Control _) -> true
+                             | _ -> false))
+                        "browsing never rewinds"
+
+                    let cancelled, _ = apply ClientAction.ClosePanel browsing
+                    Expect.isNone cancelled.panel "Escape can leave without changing history"
+
+                    let typed, _ =
+                        apply (ClientAction.SetEditor(EditorKey.Message "main", TextEditor("draft"))) primed
+
+                    let empty, _ =
+                        apply (ClientAction.SetEditor(EditorKey.Message "main", TextEditor())) typed
+
+                    let fresh, _ = apply ClientAction.BacktrackEscape empty
+                    Expect.isNone fresh.panel "typing resets the pair"
+
+                    let busy =
+                        { initial with
+                            sessions = initial.sessions.Add(session.session, { session with running_calls = 1 }) }
+
+                    Expect.isFalse (ClientState.canBacktrack busy) "execution owns cancellation"
+                    Expect.isFalse (ClientState.canBacktrack typed) "draft is not overwritten"
+                testCase "rewind preparation restores complete input only after acceptance and keeps newer drafts"
+                <| fun () ->
+                    let step event state =
+                        ClientTransition.update 120 40 event state
+
+                    let initial, _ =
+                        step
+                            (ClientEvent.Received(Notification.Session session))
+                            (ClientState.create (absolutePath "/project") "main")
+
+                    let initial = { initial with connected = true }
+                    let opened, _ = apply (ClientAction.OpenPanel PanelKind.Rewind) initial
+                    let preparing, effects = apply (ClientAction.RewindPrompt "turn-input") opened
+
+                    let read =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.ReadHistory(id, { view = HistoryReadView.InputDraft _ })) ->
+                                Some id
+                            | _ -> None)
+
+                    let draft =
+                        { input = "turn-input"
+                          text = String.replicate 8000 "原文"
+                          references = [] }
+
+                    let rewinding, effects =
+                        step (ClientEvent.Received(Notification.History(read, HistoryReply.InputDraft draft))) preparing
+
+                    let control =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Control(id, ControlRequest.Rewind(_, "turn-input"))) -> Some id
+                            | _ -> None)
+
+                    Expect.equal
+                        (ClientComposer.editor rewinding).Text
+                        ""
+                        "loading and submitting do not overwrite input"
+
+                    let typed, _ =
+                        apply (ClientAction.SetEditor(EditorKey.Message "main", TextEditor("new draft"))) rewinding
+
+                    let accepted, _ =
+                        step (ClientEvent.Received(Notification.Accepted(control, "s", "control-record", 20L))) typed
+
+                    Expect.equal
+                        (ClientComposer.editor accepted).Text
+                        (draft.text + "\n\nnew draft")
+                        "exact original and newer draft survive"
+
+                    Expect.isNone accepted.panel "successful edit returns to composer"
+
+                    Expect.equal
+                        (ClientNavigation.origin accepted).region
+                        FocusRegion.Composer
+                        "composer receives focus"
+
+                    let closed, _ = apply ClientAction.ClosePanel preparing
+                    let reopened, _ = apply (ClientAction.OpenPanel PanelKind.Rewind) closed
+
+                    let ignored, effects =
+                        step (ClientEvent.Received(Notification.History(read, HistoryReply.InputDraft draft))) reopened
+
+                    Expect.isFalse
+                        (effects
+                         |> List.exists (function
+                             | ClientEffect.Send(Request.Control _) -> true
+                             | _ -> false))
+                        "cancelled preparation cannot rewind after reopening"
+
+                    Expect.equal (ClientComposer.editor ignored).Text "" "cancelled input is not restored"
+
+                    for navigation in
+                        [ ClientAction.OpenSettings
+                          ClientAction.OpenWorkspace
+                          ClientAction.ShowConversation
+                          ClientAction.NewSession "other" ] do
+                        let left, _ = apply navigation preparing
+                        let returned, _ = apply ClientAction.CloseSettings left
+
+                        let _, effects =
+                            step
+                                (ClientEvent.Received(Notification.History(read, HistoryReply.InputDraft draft)))
+                                returned
+
+                        Expect.isFalse
+                            (effects
+                             |> List.exists (function
+                                 | ClientEffect.Send(Request.Control _) -> true
+                                 | _ -> false))
+                            "leaving preparation permanently invalidates the read"
+
+                    let changed, _ =
+                        apply (ClientAction.SetEditor(EditorKey.Message "main", TextEditor("keep"))) preparing
+
+                    let unchanged, effects =
+                        step (ClientEvent.Received(Notification.History(read, HistoryReply.InputDraft draft))) changed
+
+                    Expect.isEmpty effects "editing during preparation cancels mutation"
+                    Expect.equal (ClientComposer.editor unchanged).Text "keep" "newer draft stays exact"
+                testCase "rewind retains exact recovery across disconnect and explicit retry"
+                <| fun () ->
+                    let step event state =
+                        ClientTransition.update 120 40 event state
+
+                    let initial, _ =
+                        step
+                            (ClientEvent.Received(Notification.Session session))
+                            (ClientState.create (absolutePath "/project") "main")
+
+                    let opened, _ =
+                        apply (ClientAction.OpenPanel PanelKind.Rewind) { initial with connected = true }
+
+                    let preparing, effects = apply (ClientAction.RewindPrompt "turn-input") opened
+
+                    let read =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.ReadHistory(id, { view = HistoryReadView.InputDraft _ })) ->
+                                Some id
+                            | _ -> None)
+
+                    let reference =
+                        WorkspaceResponseFixtures.captured "original-file" "original.txt" "saved"
+
+                    let draft =
+                        { input = "turn-input"
+                          text = "original prompt"
+                          references = [ reference ] }
+
+                    let rewinding, effects =
+                        step (ClientEvent.Received(Notification.History(read, HistoryReply.InputDraft draft))) preparing
+
+                    let request =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Control(_, ControlRequest.Rewind _) as request) -> Some request
+                            | _ -> None)
+
+                    let id = Request.id request
+                    let disconnected, _ = step (ClientEvent.Disconnected "receipt lost") rewinding
+
+                    Expect.equal
+                        disconnected.pending[id].context
+                        (RequestContext.RestorePrompt draft)
+                        "original is retained"
+
+                    let _, effects = apply (ClientAction.RetryPending id) disconnected
+                    Expect.isEmpty effects "disconnected retry sends nothing"
+                    let connected, effects = step ClientEvent.Reconnected disconnected
+
+                    Expect.isFalse
+                        (effects
+                         |> List.exists (function
+                             | ClientEffect.Send(Request.Control _) -> true
+                             | _ -> false))
+                        "reconnect does not replay mutation"
+
+                    let refreshed, _ =
+                        step
+                            (ClientEvent.Received(
+                                Notification.Session
+                                    { session with
+                                        revision = 1L
+                                        path_position = 19L
+                                        history_position = 20L }
+                            ))
+                            connected
+
+                    let typed, _ =
+                        apply (ClientAction.SetEditor(EditorKey.Message "main", TextEditor("new draft"))) refreshed
+
+                    let superseded, _ = apply (ClientAction.SendControl(ControlRequest.Pause "s")) typed
+                    let retrying, effects = apply (ClientAction.RetryPending id) superseded
+
+                    Expect.equal
+                        effects
+                        [ ClientEffect.Send request ]
+                        "retry preserves identity and payload despite intervening operations"
+
+                    let switched, _ = apply (ClientAction.NewSession "other") retrying
+
+                    let accepted, _ =
+                        step (ClientEvent.Received(Notification.Accepted(id, "s", "control-record", 19L))) switched
+
+                    Expect.equal accepted.selected "other" "late receipt does not steal focus"
+
+                    Expect.equal
+                        accepted.interaction.editors[EditorKey.Message "main"].Text
+                        "original prompt\n\nnew draft"
+                        "original and newer draft survive"
+
+                    Expect.equal accepted.conversations["main"].references [ reference ] "saved attachment survives"
+
+                    let duplicate, _ =
+                        step (ClientEvent.Received(Notification.Accepted(id, "s", "control-record", 19L))) accepted
+
+                    Expect.equal
+                        duplicate.interaction.editors[EditorKey.Message "main"].Text
+                        "original prompt\n\nnew draft"
+                        "duplicate receipt does not duplicate text"
+
+                    Expect.equal
+                        duplicate.conversations["main"].references
+                        [ reference ]
+                        "duplicate receipt does not duplicate attachment"
+                testCase "fork command retains the source until the backend accepts the new Session"
+                <| fun () ->
+                    let initial, _ =
+                        ClientTransition.update
+                            120
+                            40
+                            (ClientEvent.Received(Notification.Session session))
+                            (ClientState.create (absolutePath "/project") "main")
+
+                    let initial =
+                        { initial with connected = true }
+                        |> withEditor (EditorKey.Message "main") (TextEditor("/fork"))
+
+                    let pending, effects = apply ClientAction.SubmitComposer initial
+
+                    let id =
+                        effects
+                        |> List.pick (function
+                            | ClientEffect.Send(Request.Control(id, ControlRequest.Fork("s", _, None))) -> Some id
+                            | _ -> None)
+
+                    Expect.equal pending.selected "main" "source remains selected while pending"
+
+                    let accepted, _ =
+                        ClientTransition.update
+                            120
+                            40
+                            (ClientEvent.Received(Notification.Accepted(id, "forked", "control-record", 20L)))
+                            pending
+
+                    Expect.equal accepted.selected "forked" "accepted fork becomes selected"
+                    Expect.isTrue (accepted.conversations.ContainsKey "main") "source conversation survives"
+
+                    let step event state =
+                        ClientTransition.update 120 40 event state
+
+                    let disconnected, _ = step (ClientEvent.Disconnected "fork receipt lost") pending
+
+                    Expect.equal
+                        disconnected.pending[id].request
+                        pending.pending[id].request
+                        "fork identity survives disconnection"
+
+                    let connected, _ = step ClientEvent.Reconnected disconnected
+
+                    for action in
+                        [ ClientAction.ForkConversation
+                          ClientAction.SendControl(ControlRequest.Fork("s", "another-fork", Some "turn-input")) ] do
+                        let _, effects = apply action connected
+
+                        Expect.isFalse
+                            (effects
+                             |> List.exists (function
+                                 | ClientEffect.Send(Request.Control(_, ControlRequest.Fork _)) -> true
+                                 | _ -> false))
+                            "unknown fork admission must be confirmed before creating another branch"
+
+                    let superseded, _ =
+                        apply (ClientAction.SendControl(ControlRequest.Pause "s")) connected
+
+                    let retrying, effects = apply (ClientAction.RetryPending id) superseded
+
+                    Expect.contains
+                        effects
+                        (ClientEffect.Send pending.pending[id].request)
+                        "explicit retry reuses the complete original fork"
+
+                    let confirmed, _ =
+                        step (ClientEvent.Received(Notification.Accepted(id, "forked", "control-record", 20L))) retrying
+
+                    Expect.equal confirmed.selected "forked" "explicit retry can confirm and open the original branch"
+                testCase "Session workdir snapshots invalidate covered workspace requests"
                 <| fun () ->
                     let step event state =
                         ClientTransition.update 100 30 event state |> fst

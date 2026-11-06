@@ -1283,6 +1283,36 @@ A shorter replacement is a new message; it does not rewrite the original.
 If dispatch wins the race, show the conflict and retain the original message.
 After correction, offer explicit Resume and show any remaining suspension reason.
 
+### Conversation rewind and fork
+
+With an empty composer and no running work, press Esc twice to edit a previous prompt.
+The first press shows a hint; the second opens the turn picker.
+Use Left or Down for older prompts, and Right or Up for newer prompts.
+Press Enter to confirm, or Esc to cancel without changing history.
+Use Load older turns to browse earlier pages.
+The `/rewind` command opens the same picker.
+Only initial messages at retained user-turn boundaries appear.
+
+Confirmation reads the complete original input before submitting the rewind.
+After acceptance, the composer restores its text and saved attachments.
+If a newer draft exists, restoration appends that draft after the original text and keeps its references.
+Cancellation, navigation, or draft edits during preparation prevent a late response from submitting the rewind.
+Unavailable original content causes refusal without changing history.
+Rewind keeps the current Session.
+
+Disconnection preserves an unconfirmed rewind with its original text and attachments.
+After reconnecting, use `/retry rewind` to resend the same request identity and confirm its outcome.
+Reconnection does not automatically resend the rewind.
+
+Use `/fork` to continue from the current context in a new Session.
+User-message actions also offer Rewind before this turn and Fork before this turn.
+Fork selects the new Session after admission succeeds.
+An unconfirmed fork survives disconnection and prevents another fork from the same source.
+Use `/retry fork` to confirm the original request after reconnecting.
+Both actions preserve external files and resources.
+All connected views reload after the selected path changes.
+See [Conversation selection](client.md#conversation-selection) for the shared contract.
+
 ## Workspace and review
 
 The full Workspace browser is an optional client feature.
@@ -1559,7 +1589,7 @@ button. These keys edit text normally when the composer has focus.
 | release a nonempty text selection | automatically copy the selection as plain text |
 | double-click text | select a word and copy it |
 | right-click with a nonempty text selection | Copy the selection directly. After confirmed success, clear that selection and preserve the reading position. This works with automatic copying disabled. |
-| right-click without a text selection | open the pointed item's compact action menu |
+| right-click without a text selection | Do nothing; preserve the reading cursor and viewport. |
 | click the editor | focus it and place the cursor |
 | click unused conversation space | focus the composer without moving its cursor |
 | click a control or link | perform its labelled action; dragging to select does not activate it |
@@ -1671,11 +1701,9 @@ its explicit list and child-disclosure rules. Text views use the [reading and
 selection rules](#selection-and-copying). Command suggestions include actions
 for the selected message and open file, with the target named in the entry.
 
-Readers also have an Actions button. Right-click copies an existing text
-selection directly. Without one, it opens contextual actions. These expose
-opening links, copying, adding references, removing attachments, and reordering
-settings without a dedicated shortcut. Menus keep focus until dismissed, then
-restore their origin.
+Readers also have an Actions button. Keyboard actions expose links, copying, references, attachments, and settings operations.
+Menus keep focus until dismissed, then restore their origin.
+Right-click only copies an existing text selection. Without a selection, it leaves the reading state unchanged.
 
 | key | effect |
 |---|---|
@@ -1851,6 +1879,8 @@ Common actions have these direct commands:
 | `/search` | search the current conversation |
 | `/model` | choose a model and supported reasoning effort |
 | `/copy` | copy the latest completed agent reply in the current Session |
+| `/rewind` | choose a previous prompt, rewind before its turn, and restore it for editing |
+| `/fork` | create and select a new Session from the current conversation |
 | `/compact` | open the context-compaction controls |
 | `/goal` | inspect the objective, decision, and observations; explicitly edit, resume, or clear continued work |
 | `/settings` | edit current-Session settings, defaults, and interface preferences with explicit scope |

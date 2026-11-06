@@ -12,6 +12,7 @@ type SessionStatus =
     { session: Session
       preview: string
       historyPosition: int64
+      pathPosition: int64
       state: string
       goal: Goal option
       question: UserQuestion option
@@ -92,7 +93,7 @@ module SessionStore =
     let private sessionPreviewIn (session: Session) =
         match session.preview, session.assignment with
         | Some preview, _ -> Some preview
-        | None, Some assignment -> normalizedPreviewText (ExactText.value assignment.definition.objective)
+        | None, Some assignment -> normalizedPreviewText (ExactText.value assignment.definition)
         | None, None -> None
 
     let private validatedTitle (title: string) =
@@ -420,7 +421,7 @@ module SessionStore =
 
                         execute
                             transaction
-                            "INSERT INTO sessions(id, root_id, selector, controls, payload) VALUES (@id, @id, @selector, @controls, @payload);"
+                            "INSERT INTO conversation_paths DEFAULT VALUES; INSERT INTO sessions(id, root_id, selector, controls, payload, history_path) VALUES (@id, @id, @selector, @controls, @payload, last_insert_rowid());"
                             [ "@id", box (SessionId.toText sessionId)
                               "@selector", box session.selector
                               "@controls", Database.blob ControlState.initial
@@ -550,7 +551,7 @@ module SessionStore =
                     let active =
                         query
                             transaction
-                            "SELECT c.payload, c.state, (SELECT a.payload FROM observations a WHERE a.id = c.id ORDER BY a.position DESC LIMIT 1) FROM calls c WHERE c.session_id = @session AND c.state <> 'settled' AND COALESCE(json_extract(c.metadata, '$.purpose'), '') <> 'host_review' ORDER BY c.position;"
+                            "SELECT c.payload, c.state, (SELECT a.payload FROM observations a WHERE a.id = c.id ORDER BY a.position DESC LIMIT 1) FROM calls c WHERE c.session_id = @session AND c.position > (SELECT path_position FROM sessions WHERE id = @session) AND c.state <> 'settled' AND COALESCE(json_extract(c.metadata, '$.purpose'), '') <> 'host_review' ORDER BY c.position;"
                             [ "@session", box (SessionId.toText id) ]
                             (fun reader ->
                                 let call = Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)
@@ -574,6 +575,12 @@ module SessionStore =
                             |> Option.map (fun approval -> call.id, approval))
                         |> Map.ofList
                       preview = sessionPreviewIn session |> Option.defaultValue ""
+                      pathPosition =
+                        scalar
+                            transaction
+                            "SELECT path_position FROM sessions WHERE id = @id;"
+                            [ "@id", box (SessionId.toText id) ]
+                        |> unbox<int64>
                       historyPosition =
                         scalar transaction "SELECT next_position - 1 FROM metadata WHERE id = 1;" []
                         |> unbox<int64>
@@ -923,6 +930,61 @@ module SessionStore =
                             Dispatch.reject
                                 "The originating delegation invocation can no longer control this Session.")
 
+                    let original = sessionId
+
+                    let sessionId, session, prefix =
+                        match control with
+                        | SessionControl.Fork(selector, before) ->
+                            if String.IsNullOrWhiteSpace selector then
+                                Dispatch.reject "A fork requires a nonblank Session selector."
+
+                            if source <> InputSource.User || session.assignment.IsSome then
+                                Dispatch.reject "Only the user can fork a root Session."
+
+                            let target =
+                                SessionId.ofSelector selector |> Result.mapError _.Message |> Database.require
+
+                            if sessionIn transaction target |> Option.isSome then
+                                Dispatch.reject "The fork selector already exists."
+
+                            let count = ConversationPath.boundary transaction original before
+
+                            let roots =
+                                scalar transaction "SELECT COUNT(*) FROM sessions WHERE id = root_id AND ended = 0;" []
+                                |> unbox<int64>
+
+                            if roots >= int64 transaction.limits.maxRootSessions then
+                                Dispatch.reject "Root Session capacity is full."
+
+                            let fork =
+                                { session with
+                                    id = target
+                                    selector = selector
+                                    title = None
+                                    preview = None
+                                    assignment = None }
+
+                            execute
+                                transaction
+                                "INSERT INTO sessions(id, root_id, selector, controls, payload, history_path) SELECT @id, @id, @selector, @controls, @payload, history_path FROM sessions WHERE id = @source;"
+                                [ "@id", box (SessionId.toText target)
+                                  "@source", box (SessionId.toText original)
+                                  "@selector", box selector
+                                  "@controls",
+                                  Database.blob
+                                      { ControlState.initial with
+                                          budget = (controlsIn transaction original).budget }
+                                  "@payload", Database.blob fork ]
+                            |> ignore
+
+                            target, fork, Some count
+                        | SessionControl.Rewind before ->
+                            if source <> InputSource.User || session.assignment.IsSome then
+                                Dispatch.reject "Only the user can rewind a root Session."
+
+                            sessionId, session, Some(ConversationPath.boundary transaction sessionId (Some before))
+                        | _ -> sessionId, session, None
+
                     let controls = controlsIn transaction sessionId
 
                     if controls.ended then
@@ -940,6 +1002,13 @@ module SessionStore =
 
                     let updated =
                         match control with
+                        | SessionControl.Fork _ -> controls
+                        | SessionControl.Rewind _ ->
+                            { controls with
+                                cancelPosition = position
+                                stopped = true
+                                compactRequested = false
+                                outputRepairs = 0 }
                         | SessionControl.Compact ->
                             { controls with
                                 compactRequested = true }
@@ -1069,6 +1138,20 @@ module SessionStore =
                     if updated.cancelPosition = position then
                         cancelSessionWork transaction contentLimits sessionId now
 
+                    match control with
+                    | SessionControl.Rewind _ ->
+                        execute
+                            transaction
+                            "UPDATE entries SET retired = 1, useful = 0 WHERE session_id = @session AND consumed_by IS NULL;"
+                            [ "@session", box (SessionId.toText sessionId) ]
+                        |> ignore
+                    | _ -> ()
+
+                    prefix
+                    |> Option.iter (fun count ->
+                        ConversationPath.select transaction original sessionId count position
+                        ConversationPath.notice transaction contentLimits sessionId position)
+
                     let record =
                         { id = id
                           session = sessionId
@@ -1079,8 +1162,19 @@ module SessionStore =
                     appendControl transaction record meaning
 
                     match control with
+                    | SessionControl.Cancel
+                    | SessionControl.Close ->
+                        execute
+                            transaction
+                            "UPDATE sessions SET active_turn = NULL WHERE id = @session;"
+                            [ "@session", box (SessionId.toText sessionId) ]
+                        |> ignore
+                    | _ -> ()
+
+                    match control with
                     | SessionControl.Goal(_, definition) ->
                         GoalRecords.set transaction contentLimits sessionId id definition
+                    | SessionControl.Rewind _
                     | SessionControl.Cancel
                     | SessionControl.Close ->
                         GoalRecords.cancel transaction contentLimits sessionId "Goal was cancelled."
@@ -1094,6 +1188,8 @@ module SessionStore =
                                 { Goal.resume goal.reason goal with
                                     continuations = 0 })
                     | _ -> ()
+
+                    ConversationPath.finishIfIdle transaction sessionId
 
                     { entry = id
                       session = sessionId

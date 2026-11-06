@@ -109,7 +109,8 @@ module ClientProjection =
         | ConversationPayload.Input input ->
             let kind, metadata =
                 match input.kind with
-                | InputKind.Message when input.source = InputSource.User -> ItemKind.User, None
+                | InputKind.Message when input.source = InputSource.User ->
+                    ItemKind.User, Some(JsonSerializer.SerializeToElement {| starts_turn = record.startsTurn |})
                 | InputKind.Message -> ItemKind.Message, None
                 | InputKind.ContextOnly value ->
                     let parsed =
@@ -495,6 +496,7 @@ module ClientProjection =
                 call limits operation observation state
                 |> withApproval (status.approvals.TryFind operation.id))
           history_position = status.historyPosition
+          path_position = status.pathPosition
           tokens_charged = status.tokensCharged
           blocked_calls = status.blockedCalls |> List.map CallId.toText
           running_calls = status.runningCalls

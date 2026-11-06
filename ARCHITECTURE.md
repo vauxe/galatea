@@ -208,6 +208,12 @@ Compaction preserves working information for the next decision, with source refe
 Runtime supplies current state from its records; summaries do not own Goals, authority, or live operation handles.
 Compaction changes active context without rewriting retained history.
 
+The Session separately points to an uncompressed conversation path.
+Rewind and fork create successor paths that reference a fixed prefix of an earlier path.
+Rewind changes the current Session's pointer; fork creates another Session with its own pointer.
+Both rebuild context from selected records without replaying tools or restoring external resources.
+[Conversation paths](docs/memory.md#conversation-paths) defines turn boundaries and execution isolation.
+
 Each Session has one owner for state changes and at most one model request in flight.
 Sessions within one host share bounded provider and tool capacity.
 Tools from one response can execute concurrently within available capacity and adapter restrictions.

@@ -139,6 +139,8 @@ module ClientBottomPane =
             { text = text; action = action }
 
         match state.notice with
+        | _ when state.interaction.backtrackPrimed && ClientState.canBacktrack state ->
+            fit None [ hint KeyActionId.PanelDismiss "again to edit a previous prompt" ]
         | Some notice ->
             { text = singleLine notice
               action = Some FooterAction.Details }
@@ -220,6 +222,9 @@ module ClientBottomPane =
                                   else
                                       "↑ History"
                               )
+
+                          if ClientState.canBacktrack state then
+                              hint KeyActionId.PanelDismiss "twice: edit previous"
 
                           Some "/ commands" ]
 

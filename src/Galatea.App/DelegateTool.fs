@@ -32,7 +32,7 @@ module internal DelegateTool =
           references: ContentDigest list }
 
     type private StartRequest =
-        { definition: TaskDefinition
+        { definition: ExactText
           inputs: BriefInput
           binding: BindingChange
           preset: string option
@@ -67,10 +67,9 @@ module internal DelegateTool =
                 let content value = Content.text limits value |> require
 
                 let definition value =
-                    { objective =
-                        ExactText.tryCreate limits.maxInlineUtf8Bytes value
-                        |> Result.mapError _.Message
-                        |> require }
+                    ExactText.tryCreate limits.maxInlineUtf8Bytes value
+                    |> Result.mapError _.Message
+                    |> require
 
                 let fields allowed value =
                     for field in (JsonValue.asObject value).EnumerateObject() do

@@ -44,11 +44,13 @@ let tests =
                         Transcript.appendInputs
                             history
                             [ input "message" 5L InputKind.Message "guidance"
+                              input "presentation" 10L InputKind.Presentation "current goal"
                               input "result" 9L (InputKind.ToolResult "call") "result" ]
 
                     Expect.equal
                         actual
                         [ history.Head
                           TranscriptItem.ToolResult("call", body "result")
+                          TranscriptItem.Input(source, body "current goal")
                           TranscriptItem.Input(source, body "guidance") ]
                         "only the new input batch is ordered" ] ]
