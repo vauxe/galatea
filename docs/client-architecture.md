@@ -579,6 +579,7 @@ Observe output completion between bounded input batches, even when the input que
 
 `ITerminalDevice.Write` accepts cancellation and must interrupt transport backpressure.
 Shutdown cancels and joins active I/O before stopping the device.
+The UI loop awaits the input reader asynchronously before restoring terminal modes.
 A write failure terminates the run; partial output never commits a frame.
 Cleanup closes incomplete control sequences and requests mode restoration within a 250-millisecond write budget.
 If the terminal remains blocked, escape-based restoration is best effort; device shutdown still restores operating-system terminal settings.

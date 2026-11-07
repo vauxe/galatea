@@ -67,6 +67,12 @@ jobs:
       # Unit tests already run in the matrix. Full covers integration and e2e.
       - name: Build and run full suites
         run: dotnet run --project tools/Build -- --target full
+      - name: Check terminal lifecycle with one pool worker
+        env:
+          DOTNET_PROCESSOR_COUNT: '1'
+          DOTNET_ThreadPool_ForceMinWorkerThreads: '1'
+          DOTNET_ThreadPool_ForceMaxWorkerThreads: '1'
+        run: timeout 30s dotnet tests/Galatea.Terminal.Tests/bin/Debug/net10.0/Galatea.Terminal.Tests.dll --filter 'Galatea.Terminal.ui app.integration.lifecycle'
 
   avatar-native:
     name: Avatar native build (Linux x64)

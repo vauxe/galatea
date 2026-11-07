@@ -3,6 +3,7 @@ namespace Galatea.Terminal
 open System
 open System.Collections.Generic
 open System.Diagnostics
+open System.Runtime.ExceptionServices
 open System.Threading
 open System.Threading.Tasks
 
@@ -1276,6 +1277,8 @@ type UiApp
                     lock gate (fun () -> presentation.SubmitFrame(writer, frame, stop.Token, outputReady))
                     |> Option.iter frameCompleted
 
+                let mutable failure: ExceptionDispatchInfo option = None
+
                 try
                     try
                         stop.Token.ThrowIfCancellationRequested()
@@ -1558,16 +1561,21 @@ type UiApp
 
                         do! reader
                         readerError |> Option.iter raise
-                    with :? OperationCanceledException when stop.IsCancellationRequested ->
-                        ()
-                finally
+                    with
+                    | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                    | error -> failure <- Some(ExceptionDispatchInfo.Capture error)
+
                     requestStop run
 
                     // Input must stop before a handoff or a later run can reuse the device.
                     try
-                        reader.GetAwaiter().GetResult()
+                        do! reader
                     with _ ->
                         ()
+
+                    failure |> Option.iter (fun error -> error.Throw())
+                finally
+                    requestStop run
 
                     dispatching |> Option.iter (fun delivery -> (delivery :> IDisposable).Dispose())
 
