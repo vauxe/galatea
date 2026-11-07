@@ -2,7 +2,10 @@ module Galatea.App.ClientWorkspaceTests
 
 open System
 open System.IO
+open System.Diagnostics
 open System.Text.Json
+open System.Threading
+open System.Threading.Tasks
 open Galatea.Protocol
 open Expecto
 open Galatea.App
@@ -75,7 +78,99 @@ let private git = Galatea.GitFixture.run
 let tests =
     testList
         "client workspace/integration"
-        [ testCase "list, search and preview obey authority and expose limits"
+        [ testSequenced (
+              testCase "Git cancellation covers output held after the command exits"
+              <| fun () ->
+                  if OperatingSystem.IsWindows() then
+                      skiptest "The fixture uses a Unix shell."
+
+                  temporary (fun root ->
+                      let data = Path.Combine(root, "data")
+                      Directory.CreateDirectory data |> ignore
+                      use store = Store.openDirectory data |> ok
+                      let authority = HostFileAuthority.tryCreate root [ data ] |> ok
+                      let parentFile = Path.Combine(root, "parent")
+                      let childFile = Path.Combine(root, "child")
+                      let cli = Path.Combine(root, "git")
+
+                      let quote (text: string) =
+                          "'" + text.Replace("'", "'\"'\"'") + "'"
+
+                      File.WriteAllText(
+                          cli,
+                          "#!/bin/sh\nprintf '%s' $$ > "
+                          + quote parentFile
+                          + "\nsleep 30 &\nprintf '%s' $! > "
+                          + quote childFile
+                          + "\nprintf ok\nexit 0\n"
+                      )
+
+                      File.SetUnixFileMode(
+                          cli,
+                          UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+                      )
+
+                      let previousPath = Environment.GetEnvironmentVariable "PATH"
+                      Environment.SetEnvironmentVariable("PATH", root + string Path.PathSeparator + previousPath)
+                      use cancellation = new CancellationTokenSource()
+
+                      let alive pid =
+                          try
+                              use child = Process.GetProcessById pid
+                              not child.HasExited
+                          with :? ArgumentException ->
+                              false
+
+                      let pending =
+                          Task.Run(fun () ->
+                              ClientWorkspace.handle
+                                  limits
+                                  store
+                                  authority
+                                  root
+                                  (fun _ _ -> Ok "unused")
+                                  (WorkspaceAction.GitStatus(".", None, 64))
+                                  cancellation.Token)
+
+                      try
+                          Expect.isTrue
+                              (SpinWait.SpinUntil(
+                                  (fun () ->
+                                      File.Exists parentFile
+                                      && File.Exists childFile
+                                      && (Int32.TryParse(File.ReadAllText parentFile) |> fst)
+                                      && (Int32.TryParse(File.ReadAllText childFile) |> fst)
+                                      && not (alive (int (File.ReadAllText parentFile)))),
+                                  TimeSpan.FromSeconds 5.
+                              ))
+                              "the command exits while its child retains output"
+
+                          Expect.isFalse pending.IsCompleted "output is still pending"
+                          cancellation.Cancel()
+
+                          Expect.throwsT<OperationCanceledException>
+                              (fun () -> pending.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult() |> ignore)
+                              "cancellation also interrupts output capture"
+                      finally
+                          Environment.SetEnvironmentVariable("PATH", previousPath)
+                          cancellation.Cancel()
+
+                          if File.Exists childFile then
+                              let parsed, pid = Int32.TryParse(File.ReadAllText childFile)
+
+                              if parsed && alive pid then
+                                  use child = Process.GetProcessById pid
+                                  child.Kill true
+
+                          try
+                              pending.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ignore
+                          with :? OperationCanceledException ->
+                              ()
+
+                  )
+          )
+
+          testCase "list, search and preview obey authority and expose limits"
           <| fun () ->
               temporary (fun root ->
                   let data = Path.Combine(root, "data")

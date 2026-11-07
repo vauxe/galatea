@@ -57,6 +57,9 @@ module internal ClientWorkspace =
 
             do! check (gitProcess.Start()) "Could not start Git."
 
+            use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
+            deadline.CancelAfter(TimeSpan.FromSeconds 5.)
+
             let readBounded (stream: Stream) =
                 task {
                     use output = new MemoryStream()
@@ -64,7 +67,7 @@ module internal ClientWorkspace =
                     let mutable reading = true
 
                     while reading do
-                        let! count = stream.ReadAsync(buffer.AsMemory())
+                        let! count = stream.ReadAsync(buffer.AsMemory(), deadline.Token)
 
                         if count = 0 then
                             reading <- false
@@ -85,21 +88,26 @@ module internal ClientWorkspace =
                 input
                 |> Option.map (fun value ->
                     task {
-                        do! gitProcess.StandardInput.WriteAsync(value: string)
+                        do! gitProcess.StandardInput.WriteAsync((value: string).AsMemory(), deadline.Token)
                         gitProcess.StandardInput.Close()
                     })
 
             try
                 // Each query is bounded on its own and by the client request that asked for it.
-                use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
-                deadline.CancelAfter(TimeSpan.FromSeconds 5.)
-
                 let! () =
                     try
-                        gitProcess.WaitForExitAsync(deadline.Token).GetAwaiter().GetResult()
+                        let pending =
+                            [| yield output :> Task
+                               yield error :> Task
+                               yield gitProcess.WaitForExitAsync(deadline.Token)
+                               yield! sending |> Option.toArray |> Array.map (fun work -> work :> Task) |]
+
+                        Task.WhenAll(pending).WaitAsync(deadline.Token).GetAwaiter().GetResult()
                         Ok()
                     with :? OperationCanceledException ->
-                        gitProcess.Kill(true)
+                        if not gitProcess.HasExited then
+                            gitProcess.Kill(true)
+
                         cancellation.ThrowIfCancellationRequested()
                         Error "Git query timed out."
 

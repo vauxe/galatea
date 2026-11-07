@@ -2,6 +2,9 @@ module Galatea.App.DockerSandboxTests
 
 open System
 open System.IO
+open System.Diagnostics
+open System.Threading
+open System.Threading.Tasks
 open Expecto
 open Galatea.App
 open Galatea.Core
@@ -430,6 +433,87 @@ let tests =
     testList
         "Galatea.App.DockerSandboxTests"
         [ testList
+              "integration"
+              [ testCase "activation command deadline includes inherited output pipes"
+                <| fun () ->
+                    if OperatingSystem.IsWindows() then
+                        skiptest "The fixture uses a Unix shell."
+
+                    let root, _, _, cli = environment ()
+                    let pidFile = Path.Combine(root, "child")
+                    let parentFile = Path.Combine(root, "parent")
+
+                    let alive pid =
+                        try
+                            use child = Process.GetProcessById pid
+                            not child.HasExited
+                        with :? ArgumentException ->
+                            false
+
+                    let quote (text: string) =
+                        "'" + text.Replace("'", "'\"'\"'") + "'"
+
+                    try
+                        for redirect in [ "2>/dev/null"; ">/dev/null" ] do
+                            File.Delete pidFile
+                            File.Delete parentFile
+
+                            File.WriteAllText(
+                                cli,
+                                "#!/bin/sh\nprintf '%s' $$ > "
+                                + quote parentFile
+                                + "\nsleep 30 "
+                                + redirect
+                                + " &\nprintf '%s' $! > "
+                                + quote pidFile
+                                + "\nexit 0\n"
+                            )
+
+                            File.SetUnixFileMode(
+                                cli,
+                                UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+                            )
+
+                            use deadline = new CancellationTokenSource()
+                            let pending = Task.Run(fun () -> DockerSandbox.runProcess deadline.Token cli [])
+
+                            try
+                                Expect.isTrue
+                                    (SpinWait.SpinUntil(
+                                        (fun () ->
+                                            File.Exists parentFile
+                                            && File.Exists pidFile
+                                            && (Int32.TryParse(File.ReadAllText parentFile) |> fst)
+                                            && (Int32.TryParse(File.ReadAllText pidFile) |> fst)
+                                            && not (alive (int (File.ReadAllText parentFile)))),
+                                        TimeSpan.FromSeconds 5.
+                                    ))
+                                    "the command exits while its child retains output"
+
+                                Expect.isFalse pending.IsCompleted "output is still pending"
+                                deadline.Cancel()
+                                let result = pending.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult()
+                                Expect.equal result (Error "process timed out") "the deadline includes output EOF"
+                            finally
+                                deadline.Cancel()
+
+                                if File.Exists pidFile then
+                                    let parsed, pid = Int32.TryParse(File.ReadAllText pidFile)
+
+                                    if parsed then
+                                        try
+                                            use child = Process.GetProcessById pid
+
+                                            if not child.HasExited then
+                                                child.Kill true
+                                        with :? ArgumentException ->
+                                            ()
+
+                                pending.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ignore
+                    finally
+                        Directory.Delete(root, true) ]
+
+          testList
               "unit"
               [ testCase
                     "sandbox working directories do not depend on host path checks"

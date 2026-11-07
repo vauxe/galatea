@@ -6,6 +6,8 @@ open System.Diagnostics
 open System.IO
 open System.Text
 open System.Text.Json
+open System.Threading
+open System.Threading.Tasks
 open Galatea.Core
 
 type DockerSandboxConfig =
@@ -126,7 +128,7 @@ module DockerSandbox =
                 else
                     None))
 
-    let private readBounded (reader: TextReader) =
+    let private readBounded (reader: TextReader) cancellation =
         task {
             let buffer = Array.zeroCreate<char> 4096
             let output = StringBuilder()
@@ -134,7 +136,7 @@ module DockerSandbox =
             let mutable exceeded = false
 
             while reading && not exceeded do
-                let! count = reader.ReadAsync(buffer.AsMemory())
+                let! count = reader.ReadAsync(buffer.AsMemory(), cancellation)
 
                 if count = 0 then
                     reading <- false
@@ -146,7 +148,7 @@ module DockerSandbox =
             return if exceeded then Error() else Ok(output.ToString())
         }
 
-    let private productionRunner: DockerSandboxRunner =
+    let internal runProcess (cancellation: CancellationToken) : DockerSandboxRunner =
         fun cli arguments ->
             try
                 let start = ProcessStartInfo()
@@ -164,17 +166,17 @@ module DockerSandbox =
                 if not (childProcess.Start()) then
                     Error "process did not start"
                 else
-                    let stdout = readBounded childProcess.StandardOutput
-                    let stderr = readBounded childProcess.StandardError
+                    try
+                        let stdout = readBounded childProcess.StandardOutput cancellation
+                        let stderr = readBounded childProcess.StandardError cancellation
+                        let exited = childProcess.WaitForExitAsync(cancellation)
 
-                    if not (childProcess.WaitForExit(30_000)) then
-                        try
-                            childProcess.Kill(true)
-                        with _ ->
-                            ()
+                        Task
+                            .WhenAll(stdout :> Task, stderr :> Task, exited)
+                            .WaitAsync(cancellation)
+                            .GetAwaiter()
+                            .GetResult()
 
-                        Error "process timed out"
-                    else
                         match stdout.GetAwaiter().GetResult(), stderr.GetAwaiter().GetResult() with
                         | Ok output, Ok error ->
                             Ok
@@ -182,11 +184,19 @@ module DockerSandbox =
                                   stdout = output
                                   stderr = error }
                         | _ -> Error "process output exceeded the activation limit"
+                    finally
+                        if not childProcess.HasExited then
+                            childProcess.Kill(true)
             with
+            | :? OperationCanceledException -> Error "process timed out"
             | :? Win32Exception as failure -> Error failure.Message
             | :? InvalidOperationException as failure -> Error failure.Message
             | :? IOException as failure -> Error failure.Message
             | :? DecoderFallbackException as failure -> Error failure.Message
+
+    let private productionRunner cli arguments =
+        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
+        runProcess deadline.Token cli arguments
 
     let private run runner cli command arguments =
         runner cli arguments
