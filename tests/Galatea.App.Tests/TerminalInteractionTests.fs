@@ -12,6 +12,7 @@ open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
 open Expecto
+open Galatea.TestSupport
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
@@ -486,7 +487,54 @@ let tests =
         [ completionTests
           testList
               "integration"
-              [ testCase "double Escape previews turns and Enter restores the selected prompt"
+              [ testCaseOnDedicatedThread "control bounds wait for layout after screen text becomes visible"
+                <| fun () ->
+                    let presentation = TestPresentation()
+                    let inner = presentation.Device
+                    use written = new ManualResetEventSlim(false)
+                    use release = new ManualResetEventSlim(false)
+                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+
+                    let device =
+                        { new ITerminalDevice with
+                            member _.Size = inner.Size
+                            member _.Start() = inner.Start()
+                            member _.Stop() = inner.Stop()
+                            member _.Read(token) = inner.Read token
+
+                            member _.Write(text, token) =
+                                inner.Write(text, token)
+
+                                if text.Contains "VISIBLE" then
+                                    written.Set()
+                                    release.Wait token
+
+                            [<CLIEvent>]
+                            member _.Resized = inner.Resized }
+
+                    let app = UiApp(device, fun () -> Ui.button "VISIBLE" ignore |> Ui.key "control")
+                    presentation.Attach app
+                    let running = app.RunAsync cancellation.Token
+
+                    try
+                        Expect.isTrue (written.Wait(TimeSpan.FromSeconds 5.)) "frame bytes reach the screen"
+                        presentation.WaitFor("VISIBLE", cancellation.Token).GetAwaiter().GetResult()
+                        Expect.isNone (presentation.Bounds "control") "visible bytes precede layout commit"
+                        let bounds = presentation.WaitForBounds("control", cancellation.Token)
+                        Expect.isFalse bounds.IsCompleted "the bounds waiter does not accept screen text alone"
+                        release.Set()
+                        let committed = bounds.GetAwaiter().GetResult()
+                        Expect.isGreaterThan committed.Width 0 "the committed control has usable bounds"
+
+                        Expect.equal
+                            (presentation.Bounds "control")
+                            (Some committed)
+                            "the waiter returns committed bounds"
+                    finally
+                        release.Set()
+                        stopView app running
+
+                testCase "double Escape previews turns and Enter restores the selected prompt"
                 <| fun () ->
                     for columns, lines in [ 80, 24; 40, 12 ] do
                         use peer = new ClientConnectionFixture()
@@ -971,15 +1019,17 @@ let tests =
                             sendQuery writer "settings" (Request.id settings) testSettings cancellation.Token
                             presentation.WaitFor("Demo echo", cancellation.Token).GetAwaiter().GetResult()
 
-                            Expect.isSome
-                                (presentation.Bounds "footer.details")
-                                "global notice has a keyboard-reachable Details control"
+                            presentation.WaitForBounds("footer.details", cancellation.Token).GetAwaiter().GetResult()
+                            |> ignore
 
                             presentation.WaitForFocusedRegion("composer", cancellation.Token).GetAwaiter().GetResult()
                             presentation.WaitFor("echo", cancellation.Token).GetAwaiter().GetResult()
 
+                            let statusBounds =
+                                presentation.WaitForBounds("status", cancellation.Token).GetAwaiter().GetResult()
+
                             let initialRows = presentation.Screen.Split('\n')
-                            let statusY = (presentation.Bounds "status" |> Option.get).Y
+                            let statusY = statusBounds.Y
                             let status = initialRows[statusY]
 
                             Expect.isFalse
@@ -1397,13 +1447,16 @@ let tests =
                                 (presentation.ScreenContains "/sessions to resume")
                                 "the action picker replaces the old history hint"
 
+                            let statusBounds =
+                                presentation.WaitForBounds("status", cancellation.Token).GetAwaiter().GetResult()
+
                             let initialRows = presentation.Screen.Split('\n')
 
                             Expect.isFalse
                                 (presentation.ScreenContains "New session")
                                 "empty conversation has no placeholder title"
 
-                            let initialStatus = initialRows[(presentation.Bounds "status" |> Option.get).Y]
+                            let initialStatus = initialRows[statusBounds.Y]
                             Expect.stringContains initialStatus "echo" "draft status shows the configured model"
                             Expect.isFalse (initialStatus.Contains "Idle") "idle draft omits routine activity"
 
@@ -2387,7 +2440,12 @@ let tests =
                             presentation.Screen.Split('\n')
                             |> Array.tryFindIndex (fun row -> row.Contains("Jump to latest"))
                             |> Option.iter (fun y ->
-                                let bounds = presentation.Bounds "conversation.latest" |> Option.get
+                                let bounds =
+                                    presentation
+                                        .WaitForBounds("conversation.latest", cancellation.Token)
+                                        .GetAwaiter()
+                                        .GetResult()
+
                                 let screenRows = presentation.Screen.Split('\n')
                                 let width = screenRows[y].Length
 

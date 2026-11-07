@@ -464,8 +464,10 @@ let tests =
                         let tabRow () =
                             presentation.Bounds "settings:button:Interface" |> Option.map _.Y
 
-                        let loadingY = tabRow ()
-                        Expect.isSome loadingY "the tabs render while the request is pending"
+                        let loadingBounds =
+                            presentation.WaitForBounds("settings:button:Interface", token).GetAwaiter().GetResult()
+
+                        let loadingY = Some loadingBounds.Y
                         replace settled
                         absent presentation token "Loading"
                         Expect.equal (tabRow ()) loadingY "the response leaves each control in place")

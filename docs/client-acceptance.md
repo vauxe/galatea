@@ -56,6 +56,8 @@ Check real backend workspace responses against the shared validators.
 Invalid replies must preserve content and report failure, including replies to saved return panels.
 Shared terminal fixtures live under `tests/TerminalSupport`.
 The App test harness injects interface operations.
+When tests inspect control geometry, wait for committed bounds.
+Visible screen text does not prove that the corresponding layout is committed.
 
 Test host liveness between a recorded invocation and worker registration.
 Before sending selection keys, PTY tests wait for the requested options to appear.
