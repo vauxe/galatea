@@ -6,6 +6,7 @@ open System.Collections.Concurrent
 open System.Threading
 open System.Threading.Tasks
 open Expecto
+open Galatea.TestSupport
 open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.App.TerminalInteractionTests
@@ -620,7 +621,7 @@ let tests =
                         "reader cache follows its own response" ]
           testList
               "integration"
-              [ testCase "rename panel accepts a Unicode title through its editor"
+              [ testCaseOnDedicatedThread "rename panel accepts a Unicode title through its editor"
                 <| fun () ->
                     let actionsSeen = ConcurrentQueue<ClientAction>()
 
@@ -700,7 +701,7 @@ let tests =
                     finally
                         stopView app running
 
-                testCase "model menu keeps candidate separate until explicit Apply"
+                testCaseOnDedicatedThread "model menu keeps candidate separate until explicit Apply"
                 <| fun () ->
                     let initial = ClientState.create (absolutePath "/project") "draft"
 
@@ -806,7 +807,8 @@ let tests =
                     finally
                         stopView app running
 
-                testCase "selected Session details show a concise preview without shrinking a narrow list"
+                testCaseOnDedicatedThread
+                    "selected Session details show a concise preview without shrinking a narrow list"
                 <| fun () ->
                     let entry id preview activity =
                         JsonSerializer.SerializeToElement
@@ -851,7 +853,7 @@ let tests =
                         Expect.isGreaterThanOrEqual listBounds.Height 4 "the narrow list keeps room for navigation"
                         Expect.isFalse (presentation.ScreenContains "Excerpt:") "short screens hide secondary details")
 
-                testCase "empty Session list distinguishes loading failure and no matches"
+                testCaseOnDedicatedThread "empty Session list distinguishes loading failure and no matches"
                 <| fun () ->
                     withSessionPanel [] (fun presentation _ _ updateStatus cancellation ->
                         updateStatus (Some "pending") None
@@ -883,7 +885,7 @@ let tests =
                             (presentation.ScreenContains "Session search failed")
                             "a true empty result is distinct")
 
-                testCase "Enter keeps the focused Session after refreshed rows reorder"
+                testCaseOnDedicatedThread "Enter keeps the focused Session after refreshed rows reorder"
                 <| fun () ->
                     let initial =
                         [ item "session-a" None "Project A" "Idle" 2 20L
@@ -902,7 +904,7 @@ let tests =
                         presentation.Push "\r"
                         Task.Delay(100, cancellation).GetAwaiter().GetResult()
                         Expect.equal (selected.ToArray()) [| "session-b" |] "activation follows the same Session ID")
-                testCase "Session disclosure is separate from Enter and Right opening"
+                testCaseOnDedicatedThread "Session disclosure is separate from Enter and Right opening"
                 <| fun () ->
                     let entries =
                         [ item "root" None "Project" "Idle" 2 20L
@@ -945,7 +947,7 @@ let tests =
                         presentation.Push "\r"
                         presentation.WaitFor("Inspect", cancellation).GetAwaiter().GetResult()
                         Expect.isEmpty (selected.ToArray()) "showing children does not open a Session")
-                testCase "a removed focused Session gets a disabled placeholder until navigation"
+                testCaseOnDedicatedThread "a removed focused Session gets a disabled placeholder until navigation"
                 <| fun () ->
                     let initial =
                         [ item "session-a" None "Project A" "Idle" 2 20L

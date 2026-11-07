@@ -6,6 +6,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
+open Galatea.TestSupport
 open Galatea.App.TerminalInteractionTests
 open Galatea.Protocol
 open Galatea.Tui
@@ -98,7 +99,7 @@ let tests =
         "multi-client terminal interaction"
         [ testList
               "integration"
-              [ testCase "two clients keep separate drafts and one exit leaves the other usable"
+              [ testCaseOnDedicatedThread "two clients keep separate drafts and one exit leaves the other usable"
                 <| fun _ ->
                     if OperatingSystem.IsLinux() then
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 30.)
@@ -274,7 +275,8 @@ let tests =
                             secondRunning.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
                         finally
                             cancellation.Cancel()
-                testCase "unconfirmed admission keeps its draft and requires an explicit retry after reconnect"
+                testCaseOnDedicatedThread
+                    "unconfirmed admission keeps its draft and requires an explicit retry after reconnect"
                 <| fun _ ->
                     if OperatingSystem.IsLinux() then
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)

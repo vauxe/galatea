@@ -6,6 +6,7 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading
 open Expecto
+open Galatea.TestSupport
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
@@ -207,7 +208,7 @@ let tests =
                     Expect.isFalse (acknowledged.pending.ContainsKey id) "receipt retires its request" ]
           testList
               "integration"
-              [ testCase "unconfirmed answers remain reachable after closing and reconnecting"
+              [ testCaseOnDedicatedThread "unconfirmed answers remain reachable after closing and reconnecting"
                 <| fun () ->
                     for nextQuestion in [ None; Some { question with id = "question-2" } ] do
                         let sent, effects =
@@ -270,7 +271,8 @@ let tests =
                                 (ClientState.selectedSession acknowledged |> Option.bind _.question)
                                 nextQuestion
                                 "old receipt cannot resolve the next question")
-                testCase "full question and similar long options remain readable with keyboard scrolling"
+                testCaseOnDedicatedThread
+                    "full question and similar long options remain readable with keyboard scrolling"
                 <| fun () ->
                     let longQuestion =
                         { question with
@@ -308,7 +310,7 @@ let tests =
                         | Request.Answer(_, _, _, text) ->
                             Expect.equal text longQuestion.options[5] "label numbering does not change answer text"
                         | _ -> failtest "Expected answer")
-                testCase "keyboard selects and submits choices at supported panel sizes"
+                testCaseOnDedicatedThread "keyboard selects and submits choices at supported panel sizes"
                 <| fun () ->
                     for columns, rows in [ 120, 40; 80, 24; 40, 12 ] do
                         inspect columns rows (initial ()) (fun terminal token current ->
@@ -330,7 +332,7 @@ let tests =
                                     ("session", question.id, "Full")
                                     "Down selected the second choice"
                             | _ -> failtest "Expected a typed answer")
-                testCase "keyboard enters free text without changing the ordinary composer"
+                testCaseOnDedicatedThread "keyboard enters free text without changing the ordinary composer"
                 <| fun () ->
                     let state = initial ()
                     let key = EditorKey.composer "main" false

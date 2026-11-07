@@ -58,6 +58,8 @@ Shared terminal fixtures live under `tests/TerminalSupport`.
 The App test harness injects interface operations.
 When tests inspect control geometry, wait for committed bounds.
 Visible screen text does not prove that the corresponding layout is committed.
+Use `testCaseOnDedicatedThread` for synchronous tests that wait for terminal input, output, or UI state.
+The test body must leave shared thread-pool workers available for UI continuations.
 
 Test host liveness between a recorded invocation and worker registration.
 Before sending selection keys, PTY tests wait for the requested options to appear.

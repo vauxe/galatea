@@ -534,7 +534,7 @@ let tests =
                         release.Set()
                         stopView app running
 
-                testCase "double Escape previews turns and Enter restores the selected prompt"
+                testCaseOnDedicatedThread "double Escape previews turns and Enter restores the selected prompt"
                 <| fun () ->
                     for columns, lines in [ 80, 24; 40, 12 ] do
                         use peer = new ClientConnectionFixture()
@@ -802,7 +802,7 @@ let tests =
                         finally
                             cancellation.Cancel()
                             running.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
-                testCase "standalone quit and shared quit agent bypass pending TUI admission"
+                testCaseOnDedicatedThread "standalone quit and shared quit agent bypass pending TUI admission"
                 <| fun () ->
                     for mode, command in [ HostMode.Standalone, "/quit"; HostMode.Shared, "/quit-agent" ] do
                         use peer = new ClientConnectionFixture()
@@ -874,7 +874,7 @@ let tests =
                             release.TrySetResult() |> ignore
                             cancellation.Cancel()
                             running.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
-                testCase "editing a draft model in Settings keeps project reasoning inherited"
+                testCaseOnDedicatedThread "editing a draft model in Settings keeps project reasoning inherited"
                 <| fun _ ->
                     if not (OperatingSystem.IsWindows()) then
                         let directory =
@@ -988,7 +988,7 @@ let tests =
                             if Directory.Exists directory then
                                 Directory.Delete(directory, true)
 
-                testCase "panel dismissal restores the exact control through resize and late replies"
+                testCaseOnDedicatedThread "panel dismissal restores the exact control through resize and late replies"
                 <| fun _ ->
                     if not (OperatingSystem.IsWindows()) then
                         use peer = new ClientConnectionFixture()
@@ -1399,7 +1399,7 @@ let tests =
                             cancellation.Cancel()
 
                             cancellation.Cancel()
-                testCase
+                testCaseOnDedicatedThread
                     "pasted text stays in composer; continuation newline sends one multiline message; stream updates in place"
                 <| fun _ ->
                     if OperatingSystem.IsLinux() then
@@ -2687,7 +2687,7 @@ let tests =
                                 failtestf "Ctrl+C did not exit an idle empty composer. Screen: %s" presentation.Screen
                         finally
                             cancellation.Cancel()
-                testCase "keyboard workflow configures and inspects a conversation"
+                testCaseOnDedicatedThread "keyboard workflow configures and inspects a conversation"
                 <| fun _ ->
                     if OperatingSystem.IsLinux() then
                         let directory =

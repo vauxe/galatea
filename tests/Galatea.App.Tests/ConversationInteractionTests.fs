@@ -5,6 +5,7 @@ open System.Collections.Concurrent
 open System.Threading
 open System.Threading.Tasks
 open Expecto
+open Galatea.TestSupport
 open Galatea.App.TerminalInteractionTests
 open Galatea.Tui
 open Galatea.Terminal
@@ -185,7 +186,7 @@ let tests =
         "conversation interaction"
         [ testList
               "integration"
-              [ testCase "host review frames update without suggesting execution or requiring color"
+              [ testCaseOnDedicatedThread "host review frames update without suggesting execution or requiring color"
                 <| fun _ ->
                     let preferences =
                         { ClientPreferences.defaults with
@@ -276,7 +277,8 @@ let tests =
                                 Expect.equal copies.Count 0 "redraw does not copy"
                                 Expect.equal expansions.Count 0 "redraw does not change disclosure"
                                 Expect.equal clicks.Count 0 "redraw does not activate controls")
-                testCase "a stationary link click opens its target only on release and drag still copies"
+                testCaseOnDedicatedThread
+                    "a stationary link click opens its target only on release and drag still copies"
                 <| fun _ ->
                     let links = ConcurrentQueue<string>()
 
@@ -324,7 +326,7 @@ let tests =
                                 (view ()).Selection.IsNone)
 
                             Expect.equal links.Count 1 "a retargeted link cannot open from an old press")
-                testCase "a link changed before the next frame cannot open from stale coordinates"
+                testCaseOnDedicatedThread "a link changed before the next frame cannot open from stale coordinates"
                 <| fun _ ->
                     let links = ConcurrentQueue<string>()
 
@@ -342,7 +344,7 @@ let tests =
                             presentation.WaitFor("updated", cancellation).GetAwaiter().GetResult()
                             Expect.isEmpty (links.ToArray()) "stale coordinates cannot open the new target"
                             Expect.isNone (view ()).Cursor "stale coordinates cannot move the new cursor")
-                testCase "rightward summary drags copy visible text without opening details"
+                testCaseOnDedicatedThread "rightward summary drags copy visible text without opening details"
                 <| fun _ ->
                     for kind in [ Reasoning; Tool ] do
                         for expanded in [ false; true ] do
@@ -368,7 +370,7 @@ let tests =
 
                                     Expect.equal (copies.ToArray()) [| "De" |] "summary selection copies only its text"
                                     Expect.equal expansions.Count 0 "drag does not toggle the detail")
-                testCase "clicking an omission expands long tool output"
+                testCaseOnDedicatedThread "clicking an omission expands long tool output"
                 <| fun _ ->
                     let output = [ 1..24 ] |> List.map (sprintf "line%02d") |> String.concat "\n"
 
@@ -388,7 +390,7 @@ let tests =
                         presentation.WaitFor("line21", cancellation).GetAwaiter().GetResult()
                         Expect.equal (expansions.ToArray()) [| "tool" |] "omission activates the tool detail"
                         Expect.equal (view ()).Rows[21].text "    line21" "expansion shows the omitted source")
-                testCase "an inset header expands only from its disclosure"
+                testCaseOnDedicatedThread "an inset header expands only from its disclosure"
                 <| fun _ ->
                     let output = [ 1..21 ] |> List.map (sprintf "line%02d") |> String.concat "\n"
 
@@ -406,7 +408,7 @@ let tests =
                             (view ()).Entries.Head.expanded)
 
                         Expect.equal (expansions.ToArray()) [| "tool" |] "only the disclosure toggles the detail")
-                testCase "right-click without a selection preserves the cursor and clipboard"
+                testCaseOnDedicatedThread "right-click without a selection preserves the cursor and clipboard"
                 <| fun _ ->
                     withConversationActions
                         24
@@ -425,7 +427,8 @@ let tests =
                             Expect.isEmpty copies "an empty selection never writes the clipboard"
                             Expect.equal (view ()).Cursor before.Cursor "right click does not retarget the cursor"
                             Expect.equal (view ()).Top before.Top "reading position stays unchanged")
-                testCase "right-click requests the existing selection without clearing it before confirmation"
+                testCaseOnDedicatedThread
+                    "right-click requests the existing selection without clearing it before confirmation"
                 <| fun _ ->
                     for copyOnSelect in [ false; true ] do
                         withConversationActions
@@ -481,7 +484,7 @@ let tests =
                                     "right click keeps horizontal reading position"
 
                                 Expect.equal (view ()).Follow follow "right click does not follow newer output")
-                testCase "cross-line drag direction follows text order rather than screen columns"
+                testCaseOnDedicatedThread "cross-line drag direction follows text order rather than screen columns"
                 <| fun _ ->
                     for startX, startY, endX, endY, expected in [ 3, 1, 2, 2, "cd\nef"; 2, 2, 3, 1, "cd\ne" ] do
                         withConversation
@@ -492,7 +495,8 @@ let tests =
                             (fun view presentation copies _ _ cancellation ->
                                 drag presentation view copies startX startY endX endY cancellation
                                 Expect.equal (copies.ToArray()) [| expected |] "selection uses document order")
-                testCase "long code remains reachable by Ctrl+End and arrows, and copies exact code text"
+                testCaseOnDedicatedThread
+                    "long code remains reachable by Ctrl+End and arrows, and copies exact code text"
                 <| fun _ ->
                     let code = "0123456789ABCDEFGHIJ-tail"
 
@@ -512,7 +516,7 @@ let tests =
                             presentation.WaitFor("0123456789", cancellation).GetAwaiter().GetResult()
                             presentation.Push(String.replicate 24 "\u001b[C")
                             presentation.WaitFor("-tail", cancellation).GetAwaiter().GetResult())
-                testCase "wide table end and beginning are both reachable by keyboard"
+                testCaseOnDedicatedThread "wide table end and beginning are both reachable by keyboard"
                 <| fun _ ->
                     let table =
                         "| Name | Very long heading | Final |\n| --- | --- | --- |\n| A | 123456789012345 | WIDE_END |"
@@ -527,7 +531,8 @@ let tests =
                             presentation.WaitFor("WIDE_END", cancellation).GetAwaiter().GetResult()
                             presentation.Push("\u001b[1;5H")
                             presentation.WaitFor("Name", cancellation).GetAwaiter().GetResult())
-                testCase "SGR drag copies across messages once and keeps source range after streaming and resize"
+                testCaseOnDedicatedThread
+                    "SGR drag copies across messages once and keeps source range after streaming and resize"
                 <| fun _ ->
                     let first = entry "a" Message "" "alpha" true
                     let second = entry "b" Message "" "beta" false
@@ -550,7 +555,7 @@ let tests =
                             Expect.equal (view ()).Selection selection "actual reflow preserves source endpoints"
                             Expect.equal (view ()).SelectedText "alpha\n\nbeta" "append and resize retain selection"
                             Expect.equal copies.Count 1 "redraw and stream do not copy again")
-                testCase "dragging over expandable tool text does not activate its click action"
+                testCaseOnDedicatedThread "dragging over expandable tool text does not activate its click action"
                 <| fun _ ->
                     withConversation
                         24
@@ -564,7 +569,7 @@ let tests =
                             drag presentation view copies bodyX bodyY (replyX + 2) replyY cancellation
                             Expect.equal expansions.Count 0 "drag did not expand the tool"
                             Expect.equal copies.Count 1 "drag still selected text")
-                testCase "known input surface and emphasis colors follow conversation roles"
+                testCaseOnDedicatedThread "known input surface and emphasis colors follow conversation roles"
                 <| fun _ ->
                     let palette = TerminalTheme.createWithAppearance HighContrastDark None
 
@@ -676,7 +681,7 @@ let tests =
                                 "strong notice headings retain their failure color"
 
                             Expect.isGreaterThan requestX 1 "user prompt precedes the source")
-                testCase "color Off leaves the conversation hierarchy and source copy usable"
+                testCaseOnDedicatedThread "color Off leaves the conversation hierarchy and source copy usable"
                 <| fun _ ->
                     let preferences =
                         { ClientPreferences.defaults with
@@ -755,7 +760,7 @@ let tests =
                             let answerX, answerY = findText presentation "Done"
                             drag presentation view copies answerX answerY (answerX + 2) answerY cancellation
                             Expect.equal (copies.ToArray()) [| "Don" |] "copy contains only assistant source")
-                testCase "dragging beyond the right edge scrolls code and copies offscreen source"
+                testCaseOnDedicatedThread "dragging beyond the right edge scrolls code and copies offscreen source"
                 <| fun _ ->
                     let code = "0123456789ABCDEFGHIJ"
 
@@ -780,7 +785,7 @@ let tests =
                             presentation.Push(sgr 0 14 1 'm')
                             waitUntil presentation cancellation "copy after edge drag" (fun () -> copies.Count = 1)
                             Expect.equal (copies.ToArray()) [| code |] "copy includes offscreen code")
-                testCase "reverse drag across a soft wrap keeps joined emoji intact without a newline"
+                testCaseOnDedicatedThread "reverse drag across a soft wrap keeps joined emoji intact without a newline"
                 <| fun _ ->
                     withConversation
                         4
@@ -791,7 +796,7 @@ let tests =
                             Expect.equal (view ()).Rows.Length 2 "text wraps after the joined emoji"
                             drag presentation view copies 2 2 2 1 cancellation
                             Expect.equal (copies.ToArray()) [| "b👩‍💻c" |] "reverse range uses source graphemes")
-                testCase "empty click and redraw do not copy; drag over a button does not activate it"
+                testCaseOnDedicatedThread "empty click and redraw do not copy; drag over a button does not activate it"
                 <| fun _ ->
                     let item = entry "a" Message "" "alpha" true
 

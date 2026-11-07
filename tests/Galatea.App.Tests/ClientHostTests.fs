@@ -4,6 +4,7 @@ open System
 open System.Threading
 open System.Threading.Tasks
 open Expecto
+open Galatea.TestSupport
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
@@ -55,7 +56,7 @@ let tests =
         "client host"
         [ testList
               "integration"
-              [ testCase "explicit right-click copy clears selection only after clipboard success"
+              [ testCaseOnDedicatedThread "explicit right-click copy clears selection only after clipboard success"
                 <| fun () ->
                     use peer = new BlockedPeer()
                     let connection = peer :> IClientConnection
@@ -152,7 +153,7 @@ let tests =
 
                         connection.Close().GetAwaiter().GetResult()
 
-                testCase "blocked protocol write does not block typing, received notices or shutdown"
+                testCaseOnDedicatedThread "blocked protocol write does not block typing, received notices or shutdown"
                 <| fun () ->
                     use peer = new BlockedPeer()
                     let connection = peer :> IClientConnection
@@ -198,7 +199,7 @@ let tests =
                         peer.Cancelled.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
                         connection.Close().GetAwaiter().GetResult()
 
-                testCase "quit waits for blocked message write and admission before exiting"
+                testCaseOnDedicatedThread "quit waits for blocked message write and admission before exiting"
                 <| fun () ->
                     use peer = new BlockedPeer()
                     let connection = peer :> IClientConnection
@@ -266,7 +267,7 @@ let tests =
 
                         connection.Close().GetAwaiter().GetResult()
 
-                testCase "keyboard exit keeps disconnected recovery drafts until explicit quit"
+                testCaseOnDedicatedThread "keyboard exit keeps disconnected recovery drafts until explicit quit"
                 <| fun () ->
                     use peer = new BlockedPeer()
                     let connection = peer :> IClientConnection

@@ -6,6 +6,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
+open Galatea.TestSupport
 open Galatea.Protocol
 open Galatea.Tui
 open Galatea.App.TerminalInteractionTests
@@ -149,7 +150,7 @@ let tests =
                     | other -> failtestf "Expected side-by-side reader, got %A" other ]
           testList
               "integration"
-              [ testCase "custom navigation shortcuts reach the application from the composer"
+              [ testCaseOnDedicatedThread "custom navigation shortcuts reach the application from the composer"
                 <| fun _ ->
                     for chord, input in [ "Left", "\u001b[D"; "Tab", "\t"; "Up", "\u001b[A" ] do
                         let path =
@@ -253,7 +254,7 @@ let tests =
                                 ()
 
                             File.Delete path
-                testCase "Shell buttons advertise their activation without running the draft"
+                testCaseOnDedicatedThread "Shell buttons advertise their activation without running the draft"
                 <| fun _ ->
                     use peer = new ClientConnectionFixture()
                     use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
@@ -300,7 +301,7 @@ let tests =
                             awaitUnit running
                         with :? OperationCanceledException ->
                             ()
-                testCase "composer footer follows focus and survives compact resize"
+                testCaseOnDedicatedThread "composer footer follows focus and survives compact resize"
                 <| fun _ ->
                     use peer = new ClientConnectionFixture()
                     use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 20.)
@@ -398,7 +399,7 @@ let tests =
                             awaitUnit running
                         with :? OperationCanceledException ->
                             ()
-                testCase "Workspace reader, picker, and draft survive layout changes"
+                testCaseOnDedicatedThread "Workspace reader, picker, and draft survive layout changes"
                 <| fun _ ->
                     if not (OperatingSystem.IsWindows()) then
                         let workdir = Path.GetTempPath()

@@ -5,6 +5,7 @@ open System.Collections.Concurrent
 open System.Threading
 open System.Threading.Tasks
 open Expecto
+open Galatea.TestSupport
 open Galatea.Protocol
 open Galatea.App.TerminalInteractionTests
 open Galatea.Tui
@@ -156,7 +157,7 @@ let tests =
         "item actions"
         [ testList
               "integration"
-              [ testCase "withdraw uses retained input identity and requires it"
+              [ testCaseOnDedicatedThread "withdraw uses retained input identity and requires it"
                 <| fun () ->
                     for identity in [ Some "raw:input:record"; None ] do
                         let source =
@@ -190,7 +191,7 @@ let tests =
                                     (withdrawal ())
                                     (Some("session", expected))
                                     "raw identity is passed unchanged")
-                testCase "historical message actions use retained identities for rewind and fork"
+                testCaseOnDedicatedThread "historical message actions use retained identities for rewind and fork"
                 <| fun () ->
                     for fork in [ false; true ] do
                         let source =
@@ -224,7 +225,8 @@ let tests =
                             | Some(Choice2Of2(session, input)) when not fork ->
                                 Expect.equal (session, input) ("session", "retained-input") "explicit rewind boundary"
                             | actual -> failtestf "Unexpected control: %A" actual)
-                testCase "complete message has one copy action that copies its source without opening details"
+                testCaseOnDedicatedThread
+                    "complete message has one copy action that copies its source without opening details"
                 <| fun _ ->
                     let source = "A **bold** retained answer"
 
@@ -257,7 +259,7 @@ let tests =
                                      | ClientAction.OpenPanel PanelKind.Diagnostics -> true
                                      | _ -> false))
                                 "copy does not open diagnostics")
-                testCase "selected text offers only selection actions and copies the selected range"
+                testCaseOnDedicatedThread "selected text offers only selection actions and copies the selected range"
                 <| fun _ ->
                     withItemMenu
                         (item "reply" ItemKind.Assistant "whole message" None)
@@ -276,7 +278,8 @@ let tests =
                             activateAction presentation cancellation 0
                             waitUntil presentation cancellation "selection copy" (fun () -> effects.Count = 1)
                             Expect.equal (copied (effects.ToArray())) [| "selected words" |] "selection stays scoped")
-                testCase "chunked message requests complete retained text instead of copying its preview"
+                testCaseOnDedicatedThread
+                    "chunked message requests complete retained text instead of copying its preview"
                 <| fun _ ->
                     withItemMenu
                         (item "reply" ItemKind.Assistant "bounded preview" (Some ContentAvailability.Chunked))
@@ -306,7 +309,7 @@ let tests =
                             Expect.isSome
                                 (current ()).pendingCopy
                                 "copy remains pending until the complete source arrives")
-                testCase "code action copies literal content without Markdown fences"
+                testCaseOnDedicatedThread "code action copies literal content without Markdown fences"
                 <| fun _ ->
                     let code = "let answer = 42\n"
 
@@ -320,7 +323,7 @@ let tests =
                             activateAction presentation cancellation 1
                             waitUntil presentation cancellation "literal code copy" (fun () -> effects.Count = 1)
                             Expect.equal (copied (effects.ToArray())) [| code |] "fences are excluded")
-                testCase "tool actions distinguish displayed output from disclosure and diagnostics"
+                testCaseOnDedicatedThread "tool actions distinguish displayed output from disclosure and diagnostics"
                 <| fun _ ->
                     withItemMenu
                         (item "tool" ItemKind.Tool "retained raw output" None)

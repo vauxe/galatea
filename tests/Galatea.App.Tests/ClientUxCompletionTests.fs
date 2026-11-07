@@ -7,6 +7,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
+open Galatea.TestSupport
 open Galatea.App.TerminalInteractionTests
 open Galatea.Protocol
 open Galatea.Terminal
@@ -168,7 +169,7 @@ let tests =
         "client UX completion"
         [ testList
               "integration"
-              [ testCase "offline footer offers reconnect instead of an unavailable Send action"
+              [ testCaseOnDedicatedThread "offline footer offers reconnect instead of an unavailable Send action"
                 <| fun _ ->
                     withClient (fun presentation _ _ peer _ cancellation ->
                         presentation.WaitFor("Demo echo", cancellation) |> waitUnit
@@ -245,7 +246,7 @@ let tests =
                         presentation.Push("\r")
                         presentation.WaitFor("reconnect before sending", cancellation) |> waitUnit
                         Expect.equal presentation.FocusedEditor (Some("offline draft", 13)) "refusal preserves editor")
-                testCase "blocked draft keeps its Status action through keyboard focus and activation"
+                testCaseOnDedicatedThread "blocked draft keeps its Status action through keyboard focus and activation"
                 <| fun _ ->
                     withClient (fun presentation _ writer _ _ cancellation ->
                         presentation.Push("/warnings\r")
@@ -272,7 +273,7 @@ let tests =
                             presentation.FocusedEditor
                             (Some("retained draft", 14))
                             "inspecting the blocker preserves the unsent draft")
-                testCase "narrow footer keeps attention actionable and explains active submission"
+                testCaseOnDedicatedThread "narrow footer keeps attention actionable and explains active submission"
                 <| fun _ ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         presentation.Push("/warnings\r")
@@ -318,7 +319,8 @@ let tests =
 
                         eventually presentation cancellation "draft restored after attention" (fun () ->
                             presentation.FocusedEditor = Some("keep this draft", 15)))
-                testCase "local commands stream without terminal handoff and cancellation keeps the draft"
+                testCaseOnDedicatedThread
+                    "local commands stream without terminal handoff and cancellation keeps the draft"
                 <| fun _ ->
                     if OperatingSystem.IsLinux() then
                         withClient (fun presentation reader writer _ _ cancellation ->
@@ -368,7 +370,7 @@ let tests =
                                     cancellation
                             | other -> failtestf "Expected shared shell result, got %A" other)
 
-                testCase
+                testCaseOnDedicatedThread
                     "Shell exits through empty Backspace, Escape, and a visible Message control without losing drafts"
                 <| fun _ ->
                     withClient (fun presentation reader writer _ _ cancellation ->
@@ -435,7 +437,8 @@ let tests =
                         exited ()
                         expectNoUserRequest reader writer cancellation)
 
-                testCase "appearance applies to the live client and returns to Auto without losing the draft"
+                testCaseOnDedicatedThread
+                    "appearance applies to the live client and returns to Auto without losing the draft"
                 <| fun _ ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         presentation.Push("draft")
@@ -550,7 +553,8 @@ let tests =
                             "appearance preserves draft and cursor"
 
                         expectNoUserRequest reader writer cancellation)
-                testCase "Auto colors status fields on an unknown background and Color Off restores defaults"
+                testCaseOnDedicatedThread
+                    "Auto colors status fields on an unknown background and Color Off restores defaults"
                 <| fun _ ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         let status () =
@@ -627,7 +631,7 @@ let tests =
                             let cell = presentation.Cell(x, offY) |> Option.get
                             Expect.isFalse cell.Foreground.HasValue "Color Off uses the terminal foreground"
                             Expect.isFalse cell.Background.HasValue "Color Off uses the terminal background")
-                testCase "fullscreen file browsing exposes status details while preserving its query"
+                testCaseOnDedicatedThread "fullscreen file browsing exposes status details while preserving its query"
                 <| fun _ ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         presentation.Push("/files\r")
@@ -669,7 +673,7 @@ let tests =
                             presentation.FocusedEditor = Some("needle", 6))
 
                         expectNoUserRequest reader writer cancellation)
-                testCase "open status details follow disconnection and copy the current state"
+                testCaseOnDedicatedThread "open status details follow disconnection and copy the current state"
                 <| fun _ ->
                     withClient (fun presentation reader writer peer copies cancellation ->
                         presentation.Push("/files\r")
@@ -701,7 +705,7 @@ let tests =
                         Expect.isFalse
                             ((copies.ToArray()[0]).Contains "Connection: connected")
                             "no stale connection claim")
-                testCase "notice details copy the complete text and Escape restores the draft"
+                testCaseOnDedicatedThread "notice details copy the complete text and Escape restores the draft"
                 <| fun _ ->
                     withClient (fun presentation reader writer _ copies cancellation ->
                         presentation.Push("draft survives")
@@ -750,7 +754,7 @@ let tests =
                             "dismissing notice details restores the draft"
 
                         expectNoUserRequest reader writer cancellation)
-                testCase "unavailable slash command explains why and Enter preserves the draft"
+                testCaseOnDedicatedThread "unavailable slash command explains why and Enter preserves the draft"
                 <| fun _ ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         presentation.Push("/copy")
@@ -766,7 +770,7 @@ let tests =
 
                         Expect.equal presentation.FocusedEditor (Some("/copy", 5)) "Enter keeps the command draft"
                         expectNoUserRequest reader writer cancellation)
-                testCase "command suggestions omit duplicates and connected reconnect actions"
+                testCaseOnDedicatedThread "command suggestions omit duplicates and connected reconnect actions"
                 <| fun _ ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         for query, expected, absent in
@@ -792,7 +796,7 @@ let tests =
                                 presentation.FocusedEditor = Some("", 0))
 
                         expectNoUserRequest reader writer cancellation)
-                testCase "clear starts a fresh conversation without ending the previous Session"
+                testCaseOnDedicatedThread "clear starts a fresh conversation without ending the previous Session"
                 <| fun _ ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         send
@@ -823,7 +827,7 @@ let tests =
                             Expect.equal message.text "next task" "the new conversation accepts input"
                             Expect.notEqual (Message.selector message) (Some "main") "input targets a fresh selector"
                         | request -> failtestf "Expected a message in the new conversation, got %A" request)
-                testCase "status and warnings remain available after disconnection"
+                testCaseOnDedicatedThread "status and warnings remain available after disconnection"
                 <| fun _ ->
                     withClient (fun presentation _ _ peer _ cancellation ->
                         peer.Disconnect()
@@ -836,7 +840,7 @@ let tests =
                         presentation.Push("/warnings\r")
                         presentation.WaitFor("Copy full notice", cancellation) |> waitUnit
                         Expect.stringContains presentation.Screen "Disconnected:" "notice shows the connection failure")
-                testCase "diff opens Changes and requests the workspace Git status"
+                testCaseOnDedicatedThread "diff opens Changes and requests the workspace Git status"
                 <| fun _ ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         presentation.Push("/diff\r")
@@ -856,7 +860,7 @@ let tests =
                         presentation.WaitFor("edited.fs", cancellation) |> waitUnit
                         Expect.stringContains presentation.Screen "Diff: index → working tree" "Changes is open"
                         expectNoUserRequest reader writer cancellation)
-                testCase "compact executes directly while goal keeps its explicit editor"
+                testCaseOnDedicatedThread "compact executes directly while goal keeps its explicit editor"
                 <| fun _ ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         for command in [ "/compact"; "/goal" ] do
@@ -912,7 +916,7 @@ let tests =
                             "explicit edit exposes the complete definition"
 
                         expectNoUserRequest reader writer cancellation)
-                testCase "clicking a local reply link sends only workspace preview"
+                testCaseOnDedicatedThread "clicking a local reply link sends only workspace preview"
                 <| fun _ ->
                     withClient (fun presentation reader writer _ _ cancellation ->
                         let session =
