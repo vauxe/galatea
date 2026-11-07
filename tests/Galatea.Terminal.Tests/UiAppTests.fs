@@ -4,6 +4,7 @@ open System
 open System.Threading
 open System.Threading.Tasks
 open Expecto
+open Galatea.TestSupport
 open Galatea.Terminal
 
 let private waitUntil (description: string) (condition: unit -> bool) =
@@ -248,7 +249,7 @@ let tests =
         "ui app"
         [ testList
               "integration"
-              [ testCase "lifecycle admits startup posts but rejects idle and stopped posts"
+              [ testCaseOnDedicatedThread "lifecycle admits startup posts but rejects idle and stopped posts"
                 <| fun () ->
                     let inner = TestTerminalDevice(24, 3)
                     use entered = new ManualResetEventSlim(false)
@@ -278,7 +279,7 @@ let tests =
                     Expect.isFalse (app.TryPost ignore) "stopped work is refused"
                     Expect.equal device.Stops 1 "device restored once"
 
-                testCase "lifecycle rejects duplicate startup and preserves stop during Start"
+                testCaseOnDedicatedThread "lifecycle rejects duplicate startup and preserves stop during Start"
                 <| fun () ->
                     let inner = TestTerminalDevice(24, 3)
                     use entered = new ManualResetEventSlim(false)
@@ -310,7 +311,8 @@ let tests =
                     Expect.isFalse executed "stop abandons pending work"
                     Expect.isFalse app.Running "run finished"
 
-                testCase "lifecycle retains ownership through cleanup and isolates old parent cancellation"
+                testCaseOnDedicatedThread
+                    "lifecycle retains ownership through cleanup and isolates old parent cancellation"
                 <| fun () ->
                     let inner = TestTerminalDevice(24, 3)
                     use entered = new ManualResetEventSlim(false)
@@ -356,7 +358,7 @@ let tests =
                     Expect.equal device.Starts 2 "only admitted runs start"
                     Expect.equal device.Stops 2 "each run restores the device"
 
-                testCase "lifecycle releases ownership after startup failure"
+                testCaseOnDedicatedThread "lifecycle releases ownership after startup failure"
                 <| fun () ->
                     let inner = TestTerminalDevice(24, 3)
                     let mutable fail = true
@@ -386,7 +388,7 @@ let tests =
                     Expect.equal device.Starts 2 "retry acquires ownership"
                     Expect.equal device.Stops 2 "failed and successful runs both clean up"
 
-                testCase "lifecycle handles parent cancellation before and during startup"
+                testCaseOnDedicatedThread "lifecycle handles parent cancellation before and during startup"
                 <| fun () ->
                     let inner = TestTerminalDevice(24, 3)
                     use entered = new ManualResetEventSlim(false)
@@ -421,7 +423,7 @@ let tests =
                     Expect.equal inner.Output "" "cancelled startup writes no terminal escapes"
                     Expect.equal device.Stops 1 "cancelled startup restores the device"
 
-                testCase "updates publish before drawing and completion follows output"
+                testCaseOnDedicatedThread "updates publish before drawing and completion follows output"
                 <| fun () ->
                     let device = TestTerminalDevice(24, 3)
                     let gate = obj ()
@@ -478,7 +480,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "before-frame consumes the latest update outside the state gate"
+                testCaseOnDedicatedThread "before-frame consumes the latest update outside the state gate"
                 <| fun () ->
                     let device = TestTerminalDevice(24, 3)
                     let gate = obj ()
@@ -523,7 +525,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "frame interval validates bounds and zero remains idle without changes"
+                testCaseOnDedicatedThread "frame interval validates bounds and zero remains idle without changes"
                 <| fun () ->
                     let device = TestTerminalDevice(24, 3)
 
@@ -558,7 +560,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "zero interval still stops"
 
-                testCase "pre-run invalidation cannot suppress an update after startup"
+                testCaseOnDedicatedThread "pre-run invalidation cannot suppress an update after startup"
                 <| fun () ->
                     let device = TestTerminalDevice(24, 3)
                     let mutable label = "before"
@@ -576,7 +578,8 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "vertical editor movement keeps a cell column across short rows and reaches draft ends"
+                testCaseOnDedicatedThread
+                    "vertical editor movement keeps a cell column across short rows and reaches draft ends"
                 <| fun () ->
                     let device = TestTerminalDevice(20, 5)
                     let mutable editor = (TextEditor "abcdef\nx\nabcdef").SetCursor 5
@@ -619,7 +622,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "vertical movement crosses soft wraps at grapheme cell boundaries"
+                testCaseOnDedicatedThread "vertical movement crosses soft wraps at grapheme cell boundaries"
                 <| fun () ->
                     let device = TestTerminalDevice(4, 4)
                     let mutable editor = (TextEditor "a中e\u0301z123").SetCursor 2
@@ -651,7 +654,8 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "the runtime probes, draws, edits, and places the terminal cursor for input methods"
+                testCaseOnDedicatedThread
+                    "the runtime probes, draws, edits, and places the terminal cursor for input methods"
                 <| fun () ->
                     let device =
                         TestTerminalDevice(40, 10, background = (30uy, 37uy, 46uy), keyboard = true)
@@ -685,7 +689,7 @@ let tests =
                     Expect.equal (device.Read _.KeyboardFlags) 0 "keyboard flags popped"
                     Expect.isFalse (device.Read(fun screen -> screen.ModeEnabled 1006)) "mouse reporting off"
 
-                testCase "keys reach the focused control first and bubble to ancestors"
+                testCaseOnDedicatedThread "keys reach the focused control first and bubble to ancestors"
                 <| fun () ->
                     let device = TestTerminalDevice(40, 10)
                     let sample = Sample()
@@ -704,7 +708,8 @@ let tests =
                     waitUntil "reverse traversal" (fun () -> app.FocusedKey = "editor")
                     finish app running cancellation
 
-                testCase "typed runs commit together and a bound character redirects the remaining batch"
+                testCaseOnDedicatedThread
+                    "typed runs commit together and a bound character redirects the remaining batch"
                 <| fun () ->
                     let device = TestTerminalDevice(40, 5)
                     let mutable first = TextEditor()
@@ -751,7 +756,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "custom text handlers still receive individual graphemes"
+                testCaseOnDedicatedThread "custom text handlers still receive individual graphemes"
                 <| fun () ->
                     let device = TestTerminalDevice(20, 3)
                     let received = Collections.Concurrent.ConcurrentQueue<string>()
@@ -786,7 +791,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "large raw text uses bounded commits and one undo step"
+                testCaseOnDedicatedThread "large raw text uses bounded commits and one undo step"
                 <| fun () ->
                     let device = TestTerminalDevice(40, 4)
                     let input = String('q', 4096)
@@ -823,7 +828,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "self-posting work presents intermediate frames"
+                testCaseOnDedicatedThread "self-posting work presents intermediate frames"
                 <| fun () ->
                     let device = TestTerminalDevice(30, 3)
                     let mutable count = 0
@@ -859,7 +864,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "input backpressure stops device reads and cancellation releases admission"
+                testCaseOnDedicatedThread "input backpressure stops device reads and cancellation releases admission"
                 <| fun () ->
                     let inner = TestTerminalDevice(24, 4)
                     let device = CountingInputDevice(inner)
@@ -909,7 +914,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 2.)) "loop stops"
 
-                testCase "resize and output completion bypass a long input batch"
+                testCaseOnDedicatedThread "resize and output completion bypass a long input batch"
                 <| fun () ->
                     let device = TestTerminalDevice(24, 4)
                     let mutable handled = 0
@@ -956,7 +961,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 2.)) "stop bypasses input backlog"
 
-                testCase "terminal frame output does not hold the shared state gate"
+                testCaseOnDedicatedThread "terminal frame output does not hold the shared state gate"
                 <| fun () ->
                     let inner = TestTerminalDevice(20, 3)
                     use writing = new ManualResetEventSlim(false)
@@ -981,7 +986,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "backpressure coalesces state while input uses the completed layout"
+                testCaseOnDedicatedThread "backpressure coalesces state while input uses the completed layout"
                 <| fun () ->
                     let inner = TestTerminalDevice(24, 4, colorUpdates = true)
                     use writing = new ManualResetEventSlim(false)
@@ -1048,7 +1053,7 @@ let tests =
                     Expect.equal device.WriterThreads 1 "startup, frames, queries and cleanup share one writer"
                     Expect.isFalse device.StoppedDuringWrite "writer returns before device shutdown"
 
-                testCase "a full repaint request survives completion of an older frame"
+                testCaseOnDedicatedThread "a full repaint request survives completion of an older frame"
                 <| fun () ->
                     let inner = TestTerminalDevice(24, 4)
                     use writing = new ManualResetEventSlim(false)
@@ -1087,7 +1092,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 2.)) "loop stops"
 
-                testCase "stop cancels an active frame and permits a clean restart"
+                testCaseOnDedicatedThread "stop cancels an active frame and permits a clean restart"
                 <| fun () ->
                     let inner = TestTerminalDevice(24, 4)
                     use writing = new ManualResetEventSlim(false)
@@ -1115,7 +1120,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (again.Wait(TimeSpan.FromSeconds 2.)) "a second run stops cleanly"
 
-                testCase "a partial output failure preserves the committed layout and restores modes"
+                testCaseOnDedicatedThread "a partial output failure preserves the committed layout and restores modes"
                 <| fun () ->
                     let inner = TestTerminalDevice(24, 4)
                     use writing = new ManualResetEventSlim(false)
@@ -1151,7 +1156,7 @@ let tests =
                     Expect.isTrue device.Stopped "failed output still stops the device"
                     Expect.isFalse device.StoppedDuringWrite "cleanup follows the failed operation"
 
-                testCase "clicks focus and activate; the wheel never moves focus"
+                testCaseOnDedicatedThread "clicks focus and activate; the wheel never moves focus"
                 <| fun () ->
                     let device = TestTerminalDevice(40, 10)
                     let sample = Sample()
@@ -1171,7 +1176,7 @@ let tests =
                     Expect.equal app.FocusedKey "ok" "wheel keeps focus"
                     finish app running cancellation
 
-                testCase "wheel scrolls a focused panel and Tab restores focus visibility"
+                testCaseOnDedicatedThread "wheel scrolls a focused panel and Tab restores focus visibility"
                 <| fun () ->
                     let device = TestTerminalDevice(20, 6)
 
@@ -1216,7 +1221,7 @@ let tests =
                     finally
                         finish app running cancellation
 
-                testCase "a modal layer takes keys and dismisses on an outside click"
+                testCaseOnDedicatedThread "a modal layer takes keys and dismisses on an outside click"
                 <| fun () ->
                     let device = TestTerminalDevice(40, 10)
                     let sample = Sample()
@@ -1235,7 +1240,7 @@ let tests =
                     Expect.isEmpty sample.Activated "the click did not reach the screen below"
                     finish app running cancellation
 
-                testCase "dragging selects editor text and the loop can run again with state kept"
+                testCaseOnDedicatedThread "dragging selects editor text and the loop can run again with state kept"
                 <| fun () ->
                     let device = TestTerminalDevice(40, 10)
                     let sample = Sample()
@@ -1255,7 +1260,7 @@ let tests =
                     Expect.equal app.FocusedKey "ok" "focus survives a handoff"
                     finish app again cancellation
 
-                testCase "input EOF during terminal probing ends the run"
+                testCaseOnDedicatedThread "input EOF during terminal probing ends the run"
                 <| fun () ->
                     let device = TestTerminalDevice(40, 10)
                     device.Close()
@@ -1265,7 +1270,8 @@ let tests =
                     Expect.isFalse app.Running "run state is cleared"
                     Expect.isFalse (device.Read _.AlternateScreen) "terminal modes are restored"
 
-                testCase "startup actions follow frame preparation while first output can remain pending"
+                testCaseOnDedicatedThread
+                    "startup actions follow frame preparation while first output can remain pending"
                 <| fun () ->
                     let inner = TestTerminalDevice(40, 10, modeReports = false)
                     use writing = new ManualResetEventSlim(false)
@@ -1302,7 +1308,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "device read failure ends the run and reports the error"
+                testCaseOnDedicatedThread "device read failure ends the run and reports the error"
                 <| fun () ->
                     let inner = TestTerminalDevice(40, 10)
                     let device = FaultingDevice(inner, failRead = true)
@@ -1320,7 +1326,7 @@ let tests =
                     Expect.isTrue device.Stopped "terminal mode is restored"
                     Expect.isFalse app.Running "run state is cleared"
 
-                testCase "a delayed UTF-8 continuation still completes one character"
+                testCaseOnDedicatedThread "a delayed UTF-8 continuation still completes one character"
                 <| fun () ->
                     let device = TestTerminalDevice(40, 10)
                     let sample = Sample()
@@ -1333,7 +1339,7 @@ let tests =
                     waitUntil "completed character" (fun () -> sample.Editor.Text = "中")
                     finish app running cancellation
 
-                testCase "an unsupported terminal is probed without enabling color notifications"
+                testCaseOnDedicatedThread "an unsupported terminal is probed without enabling color notifications"
                 <| fun () ->
                     let device = TestTerminalDevice(40, 10)
                     let app, running, cancellation = start device (Sample())
@@ -1344,7 +1350,7 @@ let tests =
                     Expect.isFalse (device.Output.Contains "\u001b[?2031h") "no unsupported mode enable command"
                     finish app running cancellation
 
-                testCase "an already enabled color update mode is left in its original state"
+                testCaseOnDedicatedThread "an already enabled color update mode is left in its original state"
                 <| fun () ->
                     let device =
                         TestTerminalDevice(40, 10, background = (10uy, 20uy, 30uy), colorUpdateSetting = 1)
@@ -1359,7 +1365,8 @@ let tests =
                     Expect.isFalse (device.Output.Contains "\u001b[?2031h") "already enabled mode is not enabled again"
                     Expect.isFalse (device.Output.Contains "\u001b[?2031l") "preexisting mode is not disabled"
 
-                testCase "color notification requeries both colors, redraws, and leaves typed text intact"
+                testCaseOnDedicatedThread
+                    "color notification requeries both colors, redraws, and leaves typed text intact"
                 <| fun () ->
                     let device =
                         TestTerminalDevice(
@@ -1408,7 +1415,7 @@ let tests =
                     finish app running cancellation
                     Expect.isFalse (device.Read(fun screen -> screen.ModeEnabled 2031)) "owned mode restored"
 
-                testCase "color reporting is restored and reprobed after a terminal handoff"
+                testCaseOnDedicatedThread "color reporting is restored and reprobed after a terminal handoff"
                 <| fun () ->
                     let device = TestTerminalDevice(40, 10, colorUpdates = true)
                     let app, running, cancellation = start device (Sample())
@@ -1435,7 +1442,8 @@ let tests =
                     Expect.isTrue (again.Wait(TimeSpan.FromSeconds 5.)) "second run ends"
                     Expect.isFalse (device.Read(fun screen -> screen.ModeEnabled 2031)) "second cleanup restores mode"
 
-                testCase "cleanup restores reported preexisting modes including hidden cursor and alternate screen"
+                testCaseOnDedicatedThread
+                    "cleanup restores reported preexisting modes including hidden cursor and alternate screen"
                 <| fun () ->
                     for enabled in [ false; true ] do
                         let device = TestTerminalDevice(40, 10)
@@ -1460,7 +1468,7 @@ let tests =
 
                         Expect.isFalse (device.Read _.CursorVisible) "initially hidden cursor stays hidden"
 
-                testCase "unreported modes use terminal private mode save and restore"
+                testCaseOnDedicatedThread "unreported modes use terminal private mode save and restore"
                 <| fun () ->
                     let device = TestTerminalDevice(40, 10, modeReports = false)
                     (device :> ITerminalDevice).Write("\u001b[?25l\u001b[?1003h\u001b[?2004h", CancellationToken.None)
@@ -1472,7 +1480,7 @@ let tests =
                     Expect.isTrue (device.Read(fun screen -> screen.ModeEnabled 2004)) "saved paste mode restored"
                     Expect.isFalse (device.Read _.AlternateScreen) "original main screen restored"
 
-                testCase "offscreen editor dragging extends selection into the newly scrolled row"
+                testCaseOnDedicatedThread "offscreen editor dragging extends selection into the newly scrolled row"
                 <| fun () ->
                     let device = TestTerminalDevice(10, 2)
                     let mutable editor = (TextEditor(String.replicate 4 "0123456789")).SetCursor 0
@@ -1504,7 +1512,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "typing after editor press survives the pending click and drag"
+                testCaseOnDedicatedThread "typing after editor press survives the pending click and drag"
                 <| fun () ->
                     let device = TestTerminalDevice(20, 3)
                     let mutable editor = TextEditor("hello")
@@ -1547,7 +1555,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "pointer presses and double clicks cannot replace text typed before its frame"
+                testCaseOnDedicatedThread "pointer presses and double clicks cannot replace text typed before its frame"
                 <| fun () ->
                     let device = TestTerminalDevice(20, 3)
                     let mutable editor = TextEditor("hello")
@@ -1591,7 +1599,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "a modal opened during pointer capture cancels the covered action"
+                testCaseOnDedicatedThread "a modal opened during pointer capture cancels the covered action"
                 <| fun () ->
                     let device = TestTerminalDevice(20, 3)
                     let mutable modal = false
@@ -1643,7 +1651,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "drag capture follows the same control through redraw and resize"
+                testCaseOnDedicatedThread "drag capture follows the same control through redraw and resize"
                 <| fun () ->
                     let device = TestTerminalDevice(20, 3)
                     let mutable starts = 0
@@ -1686,7 +1694,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "right drag captures only its button and preserves right click fallback"
+                testCaseOnDedicatedThread "right drag captures only its button and preserves right click fallback"
                 <| fun () ->
                     let device = TestTerminalDevice(20, 3)
                     let mutable starts, moves, finishes, clicks, leftStarts = 0, 0, 0, 0, 0
@@ -1755,7 +1763,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "a captured click survives redraw and resize without a drag"
+                testCaseOnDedicatedThread "a captured click survives redraw and resize without a drag"
                 <| fun () ->
                     let device = TestTerminalDevice(20, 3)
                     let mutable starts = 0
@@ -1805,7 +1813,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "removed anonymous control cannot finish an earlier pointer capture"
+                testCaseOnDedicatedThread "removed anonymous control cannot finish an earlier pointer capture"
                 <| fun () ->
                     let device = TestTerminalDevice(20, 3)
                     let mutable shown = true
@@ -1850,7 +1858,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "a second press replaces the earlier pending click and drag"
+                testCaseOnDedicatedThread "a second press replaces the earlier pending click and drag"
                 <| fun () ->
                     let device = TestTerminalDevice(20, 3)
                     let mutable starts = 0
@@ -1895,7 +1903,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "queued pointer input targets the displayed layout until the next frame"
+                testCaseOnDedicatedThread "queued pointer input targets the displayed layout until the next frame"
                 <| fun () ->
                     let device = TestTerminalDevice(30, 8)
                     let mutable expanded = false
@@ -2021,7 +2029,8 @@ let tests =
                                 (EditorLayout.columnOf text geometry.Rows[0] offset)
                                 "cached columns agree with direct prefix measurement at every scalar boundary"
 
-                testCase "an unwrapped long line clips before a partial wide grapheme and keeps hit testing"
+                testCaseOnDedicatedThread
+                    "an unwrapped long line clips before a partial wide grapheme and keeps hit testing"
                 <| fun () ->
                     let device = TestTerminalDevice(6, 2)
                     let prefix = String('a', 4096)
@@ -2054,7 +2063,7 @@ let tests =
                         app.Stop()
                         Expect.isTrue (running.Wait(TimeSpan.FromSeconds 5.)) "loop stops"
 
-                testCase "failed restore output still stops the terminal device"
+                testCaseOnDedicatedThread "failed restore output still stops the terminal device"
                 <| fun () ->
                     let inner = TestTerminalDevice(40, 10)
                     let device = FaultingDevice(inner, failRestoreWrite = true)
@@ -2067,7 +2076,7 @@ let tests =
                     Expect.isTrue device.Stopped "device is stopped even if output fails"
                     Expect.isFalse app.Running "run state is cleared"
 
-                testCase "failed startup stops the device without entering terminal modes"
+                testCaseOnDedicatedThread "failed startup stops the device without entering terminal modes"
                 <| fun () ->
                     let inner = TestTerminalDevice(40, 10)
                     let device = FaultingDevice(inner, failStart = true)

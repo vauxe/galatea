@@ -1,10 +1,27 @@
 module Galatea.TestSupport
 
-// Shared runner configuration, linked into every test project.
+// Shared test helpers and runner configuration, linked into every test project.
 
 open System
 open System.Text.Json
+open System.Threading
+open System.Threading.Tasks
 open Expecto
+
+// Blocking fixtures must leave pool workers available for the continuations they await.
+let testCaseOnDedicatedThread name verify =
+    testCaseAsync
+        name
+        (async {
+            do!
+                Task.Factory.StartNew(
+                    Action verify,
+                    CancellationToken.None,
+                    TaskCreationOptions.LongRunning,
+                    TaskScheduler.Default
+                )
+                |> Async.AwaitTask
+        })
 
 let private known = set [ "unit"; "integration"; "e2e"; "live" ]
 

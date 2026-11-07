@@ -4,8 +4,8 @@ open System
 open System.Collections.Concurrent
 open System.Text.Json
 open System.Threading
-open System.Threading.Tasks
 open Expecto
+open Galatea.TestSupport
 open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
@@ -171,27 +171,12 @@ let private focusEditor (presentation: TestPresentation) token key =
     click presentation token key
     presentation.WaitForFocusedMetric(key, token).GetAwaiter().GetResult()
 
-// Synchronous terminal assertions must leave pool workers available for the UI continuations they await.
-let private panelCase name verify =
-    testCaseAsync
-        name
-        (async {
-            do!
-                Task.Factory.StartNew(
-                    Action verify,
-                    CancellationToken.None,
-                    TaskCreationOptions.LongRunning,
-                    TaskScheduler.Default
-                )
-                |> Async.AwaitTask
-        })
-
 let tests =
     testList
         "client control panels"
         [ testList
               "unit"
-              [ panelCase "a stopped Session keeps Resume available"
+              [ testCaseOnDedicatedThread "a stopped Session keeps Resume available"
                 <| fun _ ->
                     let state = initial PanelKind.Status
 
@@ -207,7 +192,7 @@ let tests =
                     Expect.isNone
                         (CommandAvailability.reason state (ClientAction.ResumeAgent))
                         "stopping differs from idle"
-                panelCase "Preferences key editor stages changes without altering the composer"
+                testCaseOnDedicatedThread "Preferences key editor stages changes without altering the composer"
                 <| fun _ ->
                     let initialState = initial PanelKind.Preferences
                     let composer = TextEditor "unsent draft"
@@ -318,7 +303,7 @@ let tests =
                             history
                             "history is untouched")
 
-                panelCase "waiting goal is presented as Session attention"
+                testCaseOnDedicatedThread "waiting goal is presented as Session attention"
                 <| fun _ ->
                     let state = initial PanelKind.Sessions
 
@@ -340,7 +325,7 @@ let tests =
 
                     Expect.stringContains row.label "Goal waiting" "recorded waiting state outranks idle"
 
-                panelCase "Goal shows recorded definition and preserves a prefilled edit"
+                testCaseOnDedicatedThread "Goal shows recorded definition and preserves a prefilled edit"
                 <| fun _ ->
                     inspect (initial PanelKind.Goal) (fun presentation token act _ _ ->
                         shown presentation token "Ship the report"
@@ -350,7 +335,7 @@ let tests =
                         act ClientAction.BeginGoalEdit
                         shown presentation token "Objective")
 
-                panelCase "Goal apply submits the complete definition and reviews a changed revision"
+                testCaseOnDedicatedThread "Goal apply submits the complete definition and reviews a changed revision"
                 <| fun _ ->
                     let editing, _ =
                         (ClientTransition.update 120 40)
@@ -403,7 +388,7 @@ let tests =
 
                     Expect.isFalse (fst (payload.TryGetProperty "deadline")) "no Goal deadline"
 
-                panelCase "child Budget names the shared owner and has no child mutation"
+                testCaseOnDedicatedThread "child Budget names the shared owner and has no child mutation"
                 <| fun _ ->
                     let state = initial PanelKind.Budget
                     let child = session "child" (Some "root")
@@ -424,7 +409,7 @@ let tests =
                         shown presentation token "Open root budget"
                         absent presentation token "Apply new total")
 
-                panelCase "Tools names host availability without claiming a model offer"
+                testCaseOnDedicatedThread "Tools names host availability without claiming a model offer"
                 <| fun _ ->
                     let entry: CapabilityEntry =
                         { id = "tool:file.read"
@@ -459,7 +444,7 @@ let tests =
                         shown presentation token "file.read · selected · unavailable"
                         shown presentation token "request offer.")
 
-                panelCase "a pending panel response does not move the controls below the title"
+                testCaseOnDedicatedThread "a pending panel response does not move the controls below the title"
                 <| fun _ ->
                     let settled = initial PanelKind.Settings
 
@@ -484,7 +469,8 @@ let tests =
                         replace settled
                         absent presentation token "Loading"
                         Expect.equal (tabRow ()) loadingY "the response leaves each control in place")
-                panelCase "setup and settings share field text, cursor and undo without staging cursor movement"
+                testCaseOnDedicatedThread
+                    "setup and settings share field text, cursor and undo without staging cursor movement"
                 <| fun () ->
                     let state =
                         initial PanelKind.Setup
@@ -556,7 +542,7 @@ let tests =
                             SettingsFixtures.defaults.version
                             "switching does not rebase edits")
 
-                panelCase "model choices keep Session scope after editing defaults"
+                testCaseOnDedicatedThread "model choices keep Session scope after editing defaults"
                 <| fun () ->
                     let state = initial PanelKind.Model
 
@@ -592,7 +578,7 @@ let tests =
                             (submitted().Value.StartsWith("new-", StringComparison.Ordinal))
                             "the prior defaults scope cannot hide the candidate")
 
-                panelCase "reader actions submit the byte offset belonging to the displayed file"
+                testCaseOnDedicatedThread "reader actions submit the byte offset belonging to the displayed file"
                 <| fun () ->
                     for file, offset in [ "/report/a.txt", 2L; "/report/b.txt", 5L ] do
                         let state = initial PanelKind.ReaderActions
@@ -656,7 +642,7 @@ let tests =
                                 submitted
                                 "navigation uses the displayed file and its independent draft offset")
 
-                panelCase "settings and connection setup submit the reviewed draft version"
+                testCaseOnDedicatedThread "settings and connection setup submit the reviewed draft version"
                 <| fun _ ->
                     for panelName, buttonName in [ PanelKind.Settings, "Apply"; PanelKind.Setup, "Save defaults" ] do
                         let state = initial panelName
@@ -724,7 +710,8 @@ let tests =
                             Expect.isNone
                                 (presentation.Bounds(panelName.key + ":button:" + buttonName))
                                 "the form shows its pending save instead of another save button")
-                panelCase "Tools Edit access opens current Session settings and Apply binds this Session"
+                testCaseOnDedicatedThread
+                    "Tools Edit access opens current Session settings and Apply binds this Session"
                 <| fun _ ->
                     let state = initial PanelKind.Tools
 
@@ -792,7 +779,7 @@ let tests =
                             [ "shell"; "open" ]
                             "Apply submits the access scope")
 
-                panelCase "Archived Session panels show unavailable details and request exact metadata"
+                testCaseOnDedicatedThread "Archived Session panels show unavailable details and request exact metadata"
                 <| fun _ ->
                     for panelName, unavailableText, falseClaim in
                         [ PanelKind.Status, "Session details are unavailable", "Local conversation draft"
@@ -824,7 +811,7 @@ let tests =
 
                             Expect.isTrue requested (panelName.key + " refreshes exact archived metadata"))
 
-                panelCase "Notice offers return to the retained newer editor after restore"
+                testCaseOnDedicatedThread "Notice offers return to the retained newer editor after restore"
                 <| fun _ ->
                     let recovered =
                         { target = "draft"
@@ -860,7 +847,7 @@ let tests =
                             "newer message"
                             "return restores editor")
 
-                panelCase "Confirmed admission keeps copy but hides duplicate restore"
+                testCaseOnDedicatedThread "Confirmed admission keeps copy but hides duplicate restore"
                 <| fun _ ->
                     let recovered =
                         { target = "draft"
@@ -877,7 +864,7 @@ let tests =
                         shown presentation token "Copy recovered message"
                         absent presentation token "Restore recovered message")
 
-                panelCase "Archived attention row opens a source view while Session details load"
+                testCaseOnDedicatedThread "Archived attention row opens a source view while Session details load"
                 <| fun _ ->
                     let row =
                         JsonSerializer.SerializeToElement
@@ -928,7 +915,7 @@ let tests =
                             "the retained Session metadata is loaded")
 
 
-                panelCase "unknown outcomes remain inspectable without result replacement controls"
+                testCaseOnDedicatedThread "unknown outcomes remain inspectable without result replacement controls"
                 <| fun _ ->
                     let state = initial PanelKind.Call
 
@@ -951,7 +938,7 @@ let tests =
 
                         absent presentation token "Mark failed")
 
-                panelCase "Call source remains actionable when only the Session blocker ID is cached"
+                testCaseOnDedicatedThread "Call source remains actionable when only the Session blocker ID is cached"
                 <| fun _ ->
                     let state = initial PanelKind.Call
                     let selected = state.sessions["root"]
