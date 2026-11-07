@@ -139,6 +139,9 @@ Use a dedicated kind label or a slash- or dot-separated label such as `workspace
 The shared runner rejects missing kinds, conflicting kinds, empty suites, and focused tests before discovery or execution.
 
 Test projects run one at a time, with four Expecto workers per project.
+The shared runner executes synchronous test bodies on dedicated threads.
+Their waits must leave shared thread-pool workers available for application continuations.
+
 Keep independent tests parallel.
 Use `testSequenced` for tests that change process-wide state read by other tests, including inherited environment variables.
 Use `testSequencedGroup` when only tests sharing a named resource need serialization.

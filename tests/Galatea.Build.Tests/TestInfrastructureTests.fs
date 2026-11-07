@@ -43,6 +43,28 @@ let tryRun argv =
                   "fixture" ]
 
             Some 0
+        elif mode = "pool" then
+            runTests
+                [||]
+                (testList
+                    "unit"
+                    [ for index in 1..4 do
+                          testCase (sprintf "blocking case %d" index) (fun () ->
+                              Expect.isFalse
+                                  Thread.CurrentThread.IsThreadPoolThread
+                                  "blocking bodies have their own threads"
+
+                              let pending = Task.Run(fun () -> index)
+                              let result = pending.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+                              Expect.equal result index "pool work completes while every fixture waits")
+
+                      testCaseAsync
+                          "asynchronous cases still run"
+                          (async {
+                              let! result = Task.Run(fun () -> 5) |> Async.AwaitTask
+                              Expect.equal result 5 "asynchronous code retains its result"
+                          }) ])
+            |> Some
         elif mode = "report" then
             runTests
                 [| "--filter-test-list"
@@ -211,7 +233,18 @@ let tests =
                         "pending cases and separated labels remain discoverable" ]
           testList
               "integration"
-              [ testCase "XML reports preserve complete distinct names after kind selection"
+              [ testCase "blocking test bodies leave four pool workers available"
+                <| fun () ->
+                    temporary (fun root ->
+                        let command = start "pool" root
+                        command.Environment["DOTNET_PROCESSOR_COUNT"] <- "1"
+                        command.Environment["DOTNET_ThreadPool_ForceMinWorkerThreads"] <- "4"
+                        command.Environment["DOTNET_ThreadPool_ForceMaxWorkerThreads"] <- "4"
+                        let log = Path.Combine(root, "pool.log")
+                        let code = TestSuites.runProcess command (TimeSpan.FromSeconds 10.) log
+                        Expect.equal code 0 (File.ReadAllText log))
+
+                testCase "XML reports preserve complete distinct names after kind selection"
                 <| fun () ->
                     temporary (fun root ->
                         let log = Path.Combine(root, "report.log")

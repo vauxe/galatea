@@ -9,19 +9,38 @@ open System.Threading.Tasks
 open Expecto
 
 // Blocking fixtures must leave pool workers available for the continuations they await.
+let private onDedicatedThread verify =
+    async {
+        do!
+            Task.Factory.StartNew(
+                Action verify,
+                CancellationToken.None,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default
+            )
+            |> Async.AwaitTask
+    }
+
 let testCaseOnDedicatedThread name verify =
-    testCaseAsync
-        name
-        (async {
-            do!
-                Task.Factory.StartNew(
-                    Action verify,
-                    CancellationToken.None,
-                    TaskCreationOptions.LongRunning,
-                    TaskScheduler.Default
-                )
-                |> Async.AwaitTask
-        })
+    testCaseAsync name (onDedicatedThread verify)
+
+let rec private isolateSynchronousTests =
+    function
+    | TestCase(Sync verify, state) -> TestCase(Async(onDedicatedThread verify), state)
+    | TestCase(SyncWithCancel verify, state) ->
+        TestCase(
+            Async(
+                async {
+                    let! cancellation = Async.CancellationToken
+                    do! onDedicatedThread (fun () -> verify cancellation)
+                }
+            ),
+            state
+        )
+    | TestCase _ as test -> test
+    | TestLabel(label, test, state) -> TestLabel(label, isolateSynchronousTests test, state)
+    | TestList(tests, state) -> TestList(List.map isolateSynchronousTests tests, state)
+    | Test.Sequenced(order, test) -> Test.Sequenced(order, isolateSynchronousTests test)
 
 let private known = set [ "unit"; "integration"; "e2e"; "live" ]
 
@@ -123,4 +142,4 @@ let runTests argv tests =
                 eprintfn "No tests match the selected kind."
                 2
             else
-                runTestsWithCLIArgs expectoDefaults remaining selected
+                runTestsWithCLIArgs expectoDefaults remaining (isolateSynchronousTests selected)
