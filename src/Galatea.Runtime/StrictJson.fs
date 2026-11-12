@@ -19,7 +19,7 @@ open Microsoft.FSharp.Reflection
 module StrictJson =
     let private options =
         let value = JsonSerializerOptions(JsonSerializerOptions.Strict)
-        // Option fields are absent members. Required members are checked after decoding,
+        // Option fields are absent members. Required members are checked against the document,
         // because the serializer treats every constructor parameter alike.
         value.RespectRequiredConstructorParameters <- false
         value.MakeReadOnly()
@@ -51,36 +51,6 @@ module StrictJson =
     let private isEntry (target: Type) =
         target.IsGenericType
         && target.GetGenericTypeDefinition() = typedefof<KeyValuePair<_, _>>
-
-    /// The path of the first required member left unset by an absent JSON member.
-    let rec private missing (path: string) (value: obj | null) (target: Type) : string option =
-        match value with
-        | null -> if isOption target then None else Some path
-        | value when isOption target ->
-            let inner = (target.GetProperty "Value" |> nonNull).GetValue value
-            missing path inner (target.GetGenericArguments()[0])
-        | value when FSharpType.IsRecord(target, true) ->
-            FSharpType.GetRecordFields(target, true)
-            |> Array.tryPick (fun field ->
-                missing (path + "." + memberName field) (field.GetValue value) field.PropertyType)
-        | :? IEnumerable as items when target <> typeof<string> ->
-            let element = elementType target
-
-            if isEntry element then
-                let key = element.GetProperty "Key" |> nonNull
-                let entryValue = element.GetProperty "Value" |> nonNull
-                let valueType = element.GetGenericArguments()[1]
-
-                items
-                |> Seq.cast<obj>
-                |> Seq.tryPick (fun entry ->
-                    missing (path + "." + string (key.GetValue entry)) (entryValue.GetValue entry) valueType)
-            else
-                items
-                |> Seq.cast<obj>
-                |> Seq.indexed
-                |> Seq.tryPick (fun (index, item) -> missing (path + "[" + string index + "]") item element)
-        | _ -> None
 
     /// The first explicit null on an option member, or with `required` the first absent non-option member.
     /// Run it before decoding for nulls and after decoding for absent members, so type errors come first.
@@ -158,10 +128,9 @@ module StrictJson =
             | None ->
                 let value = JsonSerializer.Deserialize(element, typeof<'T>, options)
 
-                match structure true "$" element typeof<'T>, missing "$" value typeof<'T> with
-                | Some message, _ -> Error message
-                | None, Some path -> Error(path + " is required")
-                | None, None -> Ok(unbox<'T> value)
+                match structure true "$" element typeof<'T> with
+                | Some message -> Error message
+                | None -> Ok(unbox<'T> value)
         with :? JsonException as failure ->
             Error(describe failure)
 
