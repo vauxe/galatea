@@ -542,7 +542,7 @@ let tests =
                             schema
                             "optional fields are not rewritten"
 
-                    for dialect in [ "responses"; "chat" ] do
+                    for dialect in [ ProviderDialect.Responses; ProviderDialect.Chat ] do
                         Expect.isFalse
                             (ProviderJson.supportsStrict dialect (System.Text.Json.Nodes.JsonNode.Parse schema))
                             "OpenAI still requires every property"
@@ -1120,7 +1120,7 @@ let tests =
                         + "}"
 
                     let check schema expected =
-                        for dialect in [ "responses"; "chat" ] do
+                        for dialect in [ ProviderDialect.Responses; ProviderDialect.Chat ] do
                             Expect.equal
                                 (ProviderJson.supportsStrict dialect (parse schema))
                                 expected
@@ -1131,7 +1131,7 @@ let tests =
                     check oversizedEnum false
 
                     Expect.isTrue
-                        (ProviderJson.supportsStrict "messages" (parse oversizedEnum))
+                        (ProviderJson.supportsStrict ProviderDialect.Messages (parse oversizedEnum))
                         "OpenAI limits do not constrain Messages"
 
                     for levels in [ 10; 11 ] do

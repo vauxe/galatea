@@ -10,9 +10,6 @@ open JsonValue
 open ProviderJson
 
 module internal ResponsesCodec =
-    let private digest value =
-        value |> Utf8.encode |> ContentDigest.compute |> ContentDigest.toText
-
     let private replayable (item: JsonElement) =
         item.ValueKind = JsonValueKind.Object
         && match field item "id" with
@@ -130,7 +127,8 @@ module internal ResponsesCodec =
                 let schema = JsonNode.Parse(ExactText.value tool.inputSchema)
 
                 let strict =
-                    configuration.capabilities.strictSchema && supportsStrict "responses" schema
+                    configuration.capabilities.strictSchema
+                    && supportsStrict ProviderDialect.Responses schema
 
                 node
                     [ "type", text "function"

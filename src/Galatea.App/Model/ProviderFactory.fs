@@ -49,6 +49,17 @@ module internal ProviderFactory =
                           onUnauthorized = None }
                 }
 
+    type private ProviderCodec =
+        { dialect: ProviderDialect
+          body: string
+          endpoint: string
+          receive: string -> bool
+          finish: unit -> TurnResponse
+          isComplete: System.Text.Json.JsonElement -> bool
+          usage: System.Text.Json.JsonElement -> ModelUsage
+          decode: System.Text.Json.JsonElement -> TurnResponse
+          continuation: unit -> (string * System.Text.Json.Nodes.JsonNode list) option }
+
     let private createAdapter
         (connections: ResponsesTransport.Pool)
         limits
@@ -86,9 +97,6 @@ module internal ProviderFactory =
                                     outputTokens = Some 0L } }
                     ) }
         else
-            let responses = ProviderKind.dialect configuration.kind = "responses"
-
-
             { imageDetailPolicy = ModelCapabilities.imageDetailPolicy configuration configuration.model
               turn =
                 fun context request cancellation ->
@@ -98,49 +106,52 @@ module internal ProviderFactory =
                         task {
                             let media = ProviderMedia.bounded limits.maxReferencedBytes resolve
 
-                            let body, endpoint, receive, finish, isComplete, decode, continuation =
-                                match configuration.kind with
-                                | ProviderKind.Anthropic ->
+                            let codec =
+                                match ProviderKind.dialect configuration.kind with
+                                | ProviderDialect.Messages ->
                                     let stream = MessagesCodec.Stream(limits, configuration, request, context)
 
-                                    MessagesCodec.render configuration media request,
-                                    "/messages",
-                                    stream.Receive,
-                                    stream.Finish,
-                                    MessagesCodec.isComplete,
-                                    MessagesCodec.decode limits configuration request,
-                                    (fun () -> None)
-                                | ProviderKind.Chat
-                                | ProviderKind.DeepSeekChat ->
+                                    { dialect = ProviderDialect.Messages
+                                      body = MessagesCodec.render configuration media request
+                                      endpoint = "/messages"
+                                      receive = stream.Receive
+                                      finish = stream.Finish
+                                      isComplete = MessagesCodec.isComplete
+                                      usage = MessagesCodec.usage
+                                      decode = MessagesCodec.decode limits configuration request
+                                      continuation = fun () -> None }
+                                | ProviderDialect.Chat ->
                                     let stream = ChatCodec.Stream(limits, configuration, request, context)
 
-                                    ChatCodec.render configuration media request,
-                                    "/chat/completions",
-                                    stream.Receive,
-                                    stream.Finish,
-                                    ChatCodec.isComplete,
-                                    ChatCodec.decode limits configuration request,
-                                    (fun () -> None)
-                                | ProviderKind.Responses
-                                | ProviderKind.ChatGpt
-                                | ProviderKind.DeepSeekResponses ->
+                                    { dialect = ProviderDialect.Chat
+                                      body = ChatCodec.render configuration media request
+                                      endpoint = "/chat/completions"
+                                      receive = stream.Receive
+                                      finish = stream.Finish
+                                      isComplete = ChatCodec.isComplete
+                                      usage = ChatCodec.usage
+                                      decode = ChatCodec.decode limits configuration request
+                                      continuation = fun () -> None }
+                                | ProviderDialect.Responses ->
                                     let stream = ResponsesCodec.Stream(limits, configuration, request, context)
 
-                                    ResponsesCodec.render configuration media request,
-                                    "/responses",
-                                    stream.Receive,
-                                    stream.Finish,
-                                    ResponsesCodec.isComplete,
-                                    ResponsesCodec.decode limits configuration request,
-                                    (fun () -> stream.Continuation)
-                                | ProviderKind.Stub -> invalidOp "The stub provider does not use a native codec."
+                                    { dialect = ProviderDialect.Responses
+                                      body = ResponsesCodec.render configuration media request
+                                      endpoint = "/responses"
+                                      receive = stream.Receive
+                                      finish = stream.Finish
+                                      isComplete = ResponsesCodec.isComplete
+                                      usage = ResponsesCodec.usage
+                                      decode = ResponsesCodec.decode limits configuration request
+                                      continuation = fun () -> stream.Continuation }
+                                | ProviderDialect.Stub -> invalidOp "The stub provider does not use a native codec."
 
                             let mutable complete = None
                             let mutable completeContinuation = None
 
                             let onData raw =
                                 if raw = "[DONE]" then
-                                    receive raw
+                                    codec.receive raw
                                 else
                                     let value = parse raw
 
@@ -148,13 +159,8 @@ module internal ProviderFactory =
                                         execution <- ExecutionEvidence.Started
 
                                     // A provider can answer a streaming request with its complete reply.
-                                    if isComplete value then
-                                        let usage =
-                                            match configuration.kind with
-                                            | ProviderKind.Anthropic -> MessagesCodec.usage value
-                                            | ProviderKind.Chat
-                                            | ProviderKind.DeepSeekChat -> ChatCodec.usage value
-                                            | _ -> ResponsesCodec.usage value
+                                    if codec.isComplete value then
+                                        let usage = codec.usage value
 
                                         context.observeUsage usage
 
@@ -164,17 +170,18 @@ module internal ProviderFactory =
                                                     "ChatGPT plan requests require a response.completed stream event."
                                             )
 
-                                        let response = decode value
+                                        let response = codec.decode value
                                         complete <- Some response
 
-                                        if responses then
+                                        if codec.dialect = ProviderDialect.Responses then
                                             completeContinuation <- ResponsesCodec.continuation value
 
                                         false
                                     else
-                                        receive raw
+                                        codec.receive raw
 
-                            let finishResponse () = complete |> Option.defaultWith finish
+                            let finishResponse () =
+                                complete |> Option.defaultWith codec.finish
 
                             return!
                                 ProviderHttp.withAuthorizationRecovery
@@ -182,23 +189,24 @@ module internal ProviderFactory =
                                     (fun authorization ->
                                         execution <- ExecutionEvidence.Unknown
 
-                                        if responses then
+                                        if codec.dialect = ProviderDialect.Responses then
                                             connections.Read(
                                                 configuration,
                                                 request.session,
                                                 authorization,
-                                                body,
+                                                codec.body,
                                                 onData,
                                                 finishResponse,
-                                                (fun () -> completeContinuation |> Option.orElseWith continuation),
+                                                (fun () ->
+                                                    completeContinuation |> Option.orElseWith codec.continuation),
                                                 cancellation
                                             )
                                         else
                                             ProviderHttp.readSse
                                                 configuration.maxResponseBytes
-                                                (configuration.baseUrl + endpoint)
+                                                (configuration.baseUrl + codec.endpoint)
                                                 authorization
-                                                body
+                                                codec.body
                                                 onData
                                                 finishResponse
                                                 cancellation)

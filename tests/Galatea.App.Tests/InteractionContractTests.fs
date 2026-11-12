@@ -326,7 +326,7 @@ let tests =
                         (fst (read.GetProperty("properties").TryGetProperty "offset"))
                         "list field is excluded"
 
-                    for dialect in [ "responses"; "messages" ] do
+                    for dialect in [ ProviderDialect.Responses; ProviderDialect.Messages ] do
                         Expect.isFalse
                             (ProviderJson.supportsStrict dialect (JsonNode.Parse(schema.GetRawText())))
                             "unsupported strict schema stays non-strict"

@@ -145,7 +145,10 @@ module internal ChatCodec =
             request.tools
             |> List.map (fun tool ->
                 let schema = JsonNode.Parse(ExactText.value tool.inputSchema)
-                let strict = configuration.capabilities.strictSchema && supportsStrict "chat" schema
+
+                let strict =
+                    configuration.capabilities.strictSchema
+                    && supportsStrict ProviderDialect.Chat schema
 
                 let definition =
                     node

@@ -47,6 +47,21 @@ type ProviderCapabilities =
       reasoningField: string option
       reasoningSummary: ReasoningSummary }
 
+[<RequireQualifiedAccess>]
+type ProviderDialect =
+    | Stub
+    | Responses
+    | Chat
+    | Messages
+
+    /// The stored and wire name, used by native envelopes and Session bindings.
+    member this.key =
+        match this with
+        | Stub -> "stub"
+        | Responses -> "responses"
+        | Chat -> "chat"
+        | Messages -> "messages"
+
 module internal ProviderKind =
     let name (kind: ProviderKind) = kind.key
 
@@ -62,13 +77,13 @@ module internal ProviderKind =
 
     let dialect =
         function
-        | ProviderKind.Stub -> "stub"
+        | ProviderKind.Stub -> ProviderDialect.Stub
         | ProviderKind.Responses
         | ProviderKind.ChatGpt
-        | ProviderKind.DeepSeekResponses -> "responses"
-        | ProviderKind.Anthropic -> "messages"
+        | ProviderKind.DeepSeekResponses -> ProviderDialect.Responses
+        | ProviderKind.Anthropic -> ProviderDialect.Messages
         | ProviderKind.Chat
-        | ProviderKind.DeepSeekChat -> "chat"
+        | ProviderKind.DeepSeekChat -> ProviderDialect.Chat
 
     let isDeepSeek kind =
         kind = ProviderKind.DeepSeekChat || kind = ProviderKind.DeepSeekResponses
@@ -243,7 +258,7 @@ module internal ProviderJson =
 
                     closed
                     && (isNull value["required"] || value["required"] :? JsonArray)
-                    && (if dialect = "messages" then
+                    && (if dialect = ProviderDialect.Messages then
                             Set.isSubset required names
                         else
                             required = names)
@@ -263,7 +278,8 @@ module internal ProviderJson =
             && value
                |> Seq.forall (fun property ->
                    Set.contains property.Key strictKeywords
-                   || (dialect <> "messages" && Set.contains property.Key strictOpenAiKeywords))
+                   || (dialect <> ProviderDialect.Messages
+                       && Set.contains property.Key strictOpenAiKeywords))
             && (match value["enum"] with
                 | null -> true
                 | :? JsonArray as values -> values |> Seq.forall (fun item -> isNull item || item :? JsonValue)
@@ -281,11 +297,11 @@ module internal ProviderJson =
                       "ipv4"
                       "ipv6"
                       "uuid"
-                      if dialect = "messages" then
+                      if dialect = ProviderDialect.Messages then
                           "uri" ]
                     |> List.exists (fun supported -> format.ToJsonString() = JsonSerializer.Serialize supported)
                 | _ -> false)
-            && (dialect <> "messages"
+            && (dialect <> ProviderDialect.Messages
                 || (match value["minItems"] with
                     | null -> true
                     | value -> value.ToJsonString() = "0" || value.ToJsonString() = "1"))
@@ -354,10 +370,14 @@ module internal ProviderJson =
             && (nonNull root["type"]).ToJsonString() = "\"object\""
             && isNull root["anyOf"]
             && strictNode dialect root
-            && (dialect = "messages" || withinOpenAiLimits root)
+            && (dialect = ProviderDialect.Messages || withinOpenAiLimits root)
         | _ -> false
 
-    let dialect configuration = ProviderKind.dialect configuration.kind
+    let dialect configuration =
+        (ProviderKind.dialect configuration.kind).key
+
+    let digest (value: string) =
+        value |> Utf8.encode |> ContentDigest.compute |> ContentDigest.toText
 
     let withEnvelope
         limits

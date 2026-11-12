@@ -45,7 +45,7 @@ module internal ModelCapabilities =
 
         let original =
             input
-            && ProviderKind.dialect configuration.kind = "responses"
+            && ProviderKind.dialect configuration.kind = ProviderDialect.Responses
             && (configuration.capabilities.imageDetailOriginal
                 |> Option.defaultValue supportsOriginal)
 

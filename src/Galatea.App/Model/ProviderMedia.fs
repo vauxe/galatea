@@ -70,7 +70,13 @@ module internal ProviderMedia =
 
         let textBlock value =
             node
-                [ "type", text (if dialect = "responses" then "input_text" else "text")
+                [ "type",
+                  text (
+                      if dialect = ProviderDialect.Responses then
+                          "input_text"
+                      else
+                          "text"
+                  )
                   "text", text value ]
 
         [ yield!
@@ -118,13 +124,13 @@ module internal ProviderMedia =
                               )
 
                       match dialect with
-                      | "messages" ->
+                      | ProviderDialect.Messages ->
                           yield
                               node
                                   [ "type", text "image"
                                     "source",
                                     node [ "type", text "base64"; "media_type", text media; "data", text data ] ]
-                      | "chat" ->
+                      | ProviderDialect.Chat ->
                           yield
                               node
                                   [ "type", text "image_url"

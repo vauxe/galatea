@@ -10,9 +10,6 @@ open JsonValue
 open ProviderJson
 
 module internal MessagesCodec =
-    let private digest value =
-        value |> Utf8.encode |> ContentDigest.compute |> ContentDigest.toText
-
     // Request limits count optional properties and unions, including nested schemas.
     let private schemaCosts schema =
         let mutable optional = 0
@@ -62,7 +59,8 @@ module internal MessagesCodec =
                 let schema = JsonNode.Parse(ExactText.value declaration.inputSchema)
 
                 let eligible =
-                    configuration.capabilities.strictSchema && supportsStrict "messages" schema
+                    configuration.capabilities.strictSchema
+                    && supportsStrict ProviderDialect.Messages schema
 
                 let optional, unions = if eligible then schemaCosts schema else 0, 0
 

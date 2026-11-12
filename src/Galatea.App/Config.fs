@@ -221,7 +221,10 @@ module Config =
         match value with
         | None -> Ok defaults.reasoningSummary
         | Some "none" -> Ok ReasoningSummary.Disabled
-        | Some name when ProviderKind.dialect kind = "chat" && not (String.IsNullOrWhiteSpace name) ->
+        | Some name when
+            ProviderKind.dialect kind = ProviderDialect.Chat
+            && not (String.IsNullOrWhiteSpace name)
+            ->
             Ok(ReasoningSummary.ChatField name)
         | Some("summary" | "summarized") when kind = ProviderKind.Anthropic -> Ok ReasoningSummary.Summarized
         | Some name when kind = ProviderKind.Responses || kind = ProviderKind.ChatGpt ->
@@ -239,7 +242,8 @@ module Config =
         match value |> Option.orElse defaults.reasoningField with
         | Some name when not (List.contains name [ "reasoning"; "reasoning_content" ]) ->
             fail path "must be reasoning or reasoning_content."
-        | Some _ when ProviderKind.dialect kind <> "chat" -> fail path "is only supported by Chat providers."
+        | Some _ when ProviderKind.dialect kind <> ProviderDialect.Chat ->
+            fail path "is only supported by Chat providers."
         | field -> Ok field
 
     let private validateProviderSpecific (kind: ProviderKind) (dto: CapabilitiesDto) =
@@ -250,7 +254,7 @@ module Config =
                 require
                     (path "websockets")
                     "is only supported by Responses providers."
-                    (dto.websockets.IsNone || ProviderKind.dialect kind = "responses")
+                    (dto.websockets.IsNone || ProviderKind.dialect kind = ProviderDialect.Responses)
 
             do!
                 require
@@ -263,7 +267,7 @@ module Config =
                     (path "image_detail_original")
                     "is only supported by Responses providers."
                     (dto.image_detail_original <> Some true
-                     || ProviderKind.dialect kind = "responses")
+                     || ProviderKind.dialect kind = ProviderDialect.Responses)
 
             do!
                 require
@@ -330,7 +334,7 @@ module Config =
                 require
                     "$.model.capabilities.reasoning_replay"
                     "requires reasoning_field for Chat providers."
-                    (ProviderKind.dialect kind <> "chat"
+                    (ProviderKind.dialect kind <> ProviderDialect.Chat
                      || replay = ReasoningReplay.None
                      || field.IsSome)
 
