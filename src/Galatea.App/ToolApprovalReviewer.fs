@@ -168,7 +168,8 @@ Return only one JSON object with exactly these fields: {"outcome":"allow" or "de
                                                 | other -> other
                                         with
                                         | :? StoreFailure as error -> return raise error
-                                        | _ -> return failed "Host review failed or was cancelled."
+                                        // The review boundary fails closed, keeping the cause for diagnosis.
+                                        | error -> return failed ("Host review failed: " + error.Message)
                                     }
 
                                 let outcome =
