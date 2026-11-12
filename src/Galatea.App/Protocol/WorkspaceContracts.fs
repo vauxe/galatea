@@ -171,10 +171,10 @@ module WorkspaceWire =
         { kind: string
           id: string
           operation: string
-          session_id: JsonElement
-          workdir: JsonElement
-          path: JsonElement
-          cursor: JsonElement
+          session_id: string option
+          workdir: string option
+          path: string option
+          cursor: string option
           page_size: int64 option
           show_ignored: bool option }
 
@@ -182,21 +182,21 @@ module WorkspaceWire =
         { kind: string
           id: string
           operation: string
-          session_id: JsonElement
-          workdir: JsonElement
-          path: JsonElement
-          query: JsonElement
-          mode: JsonElement
-          continuation: JsonElement
+          session_id: string option
+          workdir: string option
+          path: string option
+          query: string option
+          mode: string option
+          continuation: string option
           page_size: int64 option }
 
     type Preview =
         { kind: string
           id: string
           operation: string
-          session_id: JsonElement
-          workdir: JsonElement
-          path: JsonElement
+          session_id: string option
+          workdir: string option
+          path: string option
           line: int64 option
           offset: int64 option
           maximum_bytes: int64 option }
@@ -205,49 +205,49 @@ module WorkspaceWire =
         { kind: string
           id: string
           operation: string
-          session_id: JsonElement
-          workdir: JsonElement
-          path: JsonElement
-          cursor: JsonElement
+          session_id: string option
+          workdir: string option
+          path: string option
+          cursor: string option
           page_size: int64 option }
 
     type GitDiff =
         { kind: string
           id: string
           operation: string
-          session_id: JsonElement
-          workdir: JsonElement
-          path: JsonElement
+          session_id: string option
+          workdir: string option
+          path: string option
           staged: bool option
           offset: int64 option
           maximum_bytes: int64 option
-          expected_version: JsonElement }
+          expected_version: string option }
 
     type Mkdir =
         { kind: string
           id: string
           operation: string
-          session_id: JsonElement
-          workdir: JsonElement
-          path: JsonElement }
+          session_id: string option
+          workdir: string option
+          path: string option }
 
     type CaptureFile =
         { kind: string
           id: string
           operation: string
-          session_id: JsonElement
-          workdir: JsonElement
+          session_id: string option
+          workdir: string option
           path: string
           offset: int64 option
           maximum_bytes: int64 option
-          expected_version: JsonElement }
+          expected_version: string option }
 
     type CaptureText =
         { kind: string
           id: string
           operation: string
-          session_id: JsonElement
-          workdir: JsonElement
+          session_id: string option
+          workdir: string option
           text: string
           source: JsonElement }
 
@@ -280,29 +280,19 @@ module WorkspaceAction =
           workdir: string option
           action: WorkspaceAction }
 
-    let private parts (sessionId: JsonElement) (workdir: JsonElement) action =
-        result {
-            let! session = RequestChecks.optionalText "$.session_id" sessionId
-            let! directory = RequestChecks.optionalText "$.workdir" workdir
-
-            let value: Parts =
-                { session_id = session
-                  workdir = directory
-                  action = action }
-
-            return value
-        }
-
-    /// Optional text members take null as absent; an empty value is also absent when `blank` is set.
-    let private text (path: string) (blank: bool) (value: JsonElement) =
-        RequestChecks.optionalText path value
-        |> Result.map (if blank then RequestChecks.blankToNone else id)
+    let private parts (sessionId: string option) (workdir: string option) action =
+        Ok(
+            { session_id = sessionId
+              workdir = workdir
+              action = action }
+            : Parts
+        )
 
     let private list root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.List> root
-            let! path = text "$.path" false wire.path
-            let! cursor = text "$.cursor" true wire.cursor
+            let path = wire.path
+            let cursor = RequestChecks.blankToNone wire.cursor
             let! size = RequestChecks.size "$.page_size" 128 128 wire.page_size
 
             return!
@@ -313,10 +303,10 @@ module WorkspaceAction =
     let private search root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.Search> root
-            let! path = text "$.path" false wire.path
-            let! query = text "$.query" false wire.query
-            let! mode = text "$.mode" false wire.mode
-            let! continuation = text "$.continuation" true wire.continuation
+            let path = wire.path
+            let query = wire.query
+            let mode = wire.mode
+            let continuation = RequestChecks.blankToNone wire.continuation
             let! size = RequestChecks.size "$.page_size" 50 128 wire.page_size
 
             let! mode =
@@ -333,7 +323,7 @@ module WorkspaceAction =
     let private preview root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.Preview> root
-            let! path = text "$.path" false wire.path
+            let path = wire.path
 
             let! position =
                 match wire.line, wire.offset with
@@ -355,8 +345,8 @@ module WorkspaceAction =
     let private gitStatus root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.GitStatus> root
-            let! path = text "$.path" false wire.path
-            let! cursor = text "$.cursor" true wire.cursor
+            let path = wire.path
+            let cursor = RequestChecks.blankToNone wire.cursor
             let! size = RequestChecks.size "$.page_size" 50 128 wire.page_size
 
             return!
@@ -367,8 +357,8 @@ module WorkspaceAction =
     let private gitDiff root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.GitDiff> root
-            let! path = text "$.path" false wire.path
-            let! version = text "$.expected_version" true wire.expected_version
+            let path = wire.path
+            let version = RequestChecks.blankToNone wire.expected_version
             let! offset = RequestChecks.bounded "$.offset" 0L 0L Int64.MaxValue wire.offset
             let! maximum = RequestChecks.size "$.maximum_bytes" 65536 262144 wire.maximum_bytes
 
@@ -382,14 +372,14 @@ module WorkspaceAction =
     let private mkdir root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.Mkdir> root
-            let! path = text "$.path" false wire.path
+            let path = wire.path
             return! WorkspaceAction.Mkdir(defaultArg path ".") |> parts wire.session_id wire.workdir
         }
 
     let private captureFile root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.CaptureFile> root
-            let! version = text "$.expected_version" true wire.expected_version
+            let version = RequestChecks.blankToNone wire.expected_version
             let! offset = RequestChecks.bounded "$.offset" 0L 0L Int64.MaxValue wire.offset
 
             let! maximum =

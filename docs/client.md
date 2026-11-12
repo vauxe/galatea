@@ -364,7 +364,9 @@ Review states are defined by [Host execution](shell.md#host-execution), separate
 Retained tool items carry the same decision in their metadata.
 
 Send host metadata before initial Session snapshots, even when the store has no Sessions.
-Host metadata includes `protocol_version: 4`; clients reject missing or incompatible versions.
+Host metadata includes `protocol_version: 5`; clients reject missing or incompatible versions.
+Requests omit absent optional members.
+A request accepts null only where its field documents it: settings edits and `bind` `reasoning_effort`.
 Host approval questions permit 32,768 UTF-8 bytes; ordinary `ask_user` text remains limited to 4,096 bytes.
 One invocation ID associates its operation, saved result, and stream; no separate Attempt ID crosses this interface.
 

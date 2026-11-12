@@ -52,7 +52,7 @@ module SettingsWire =
         { kind: string
           id: string
           operation: string
-          workdir: JsonElement }
+          workdir: string option }
 
     type SetDefaults =
         { kind: string
@@ -66,8 +66,8 @@ module SettingsWire =
           id: string
           operation: string
           session_id: string
-          query: JsonElement
-          cursor: JsonElement
+          query: string option
+          cursor: string option
           page_size: int64 option }
 
     type Values =
@@ -170,11 +170,8 @@ module SettingsRequest =
         |> Result.map (fun () -> value)
 
     let private get root =
-        result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<SettingsWire.Get> root
-            let! workdir = RequestChecks.optionalText "$.workdir" wire.workdir
-            return SettingsRequest.Get workdir
-        }
+        Galatea.Runtime.StrictJson.decodeElement<SettingsWire.Get> root
+        |> Result.map (fun wire -> SettingsRequest.Get wire.workdir)
 
     let private setDefaults root =
         result {
@@ -188,11 +185,7 @@ module SettingsRequest =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<SettingsWire.Capabilities> root
 
-            let! query =
-                RequestChecks.optionalText "$.query" wire.query
-                |> Result.map (Option.defaultValue "")
-
-            let! cursor = RequestChecks.optionalText "$.cursor" wire.cursor
+            let query = defaultArg wire.query ""
             do! check (query.Length <= 256) "$.query is too long."
             let! size = RequestChecks.size "$.page_size" 30 100 wire.page_size
             let! session = version "$.session_id" wire.session_id
@@ -201,7 +194,7 @@ module SettingsRequest =
                 SettingsRequest.Capabilities
                     { session_id = session
                       query = query
-                      cursor = cursor
+                      cursor = wire.cursor
                       page_size = size }
         }
 

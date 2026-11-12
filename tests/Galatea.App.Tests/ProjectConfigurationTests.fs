@@ -4,6 +4,7 @@ open System
 open System.IO
 open System.Text
 open System.Text.Json
+open System.Text.Json.Nodes
 open System.Threading
 open Galatea.Protocol
 open Expecto
@@ -52,14 +53,16 @@ let private run directory requests : JsonElement list =
     |> Array.toList
 
 let private message id selector workdir (model: string option) =
-    JsonSerializer.Serialize
-        {| kind = "message"
-           id = id
-           session = selector
-           workdir = workdir
-           model = model
-           text = "saved context"
-           context_only = true |}
+    let root = JsonObject()
+    root["kind"] <- JsonValue.Create "message"
+    root["id"] <- JsonValue.Create(id: string)
+    root["session"] <- JsonValue.Create(selector: string)
+    root["workdir"] <- JsonValue.Create(workdir: string)
+    root["text"] <- JsonValue.Create "saved context"
+    root["context_only"] <- JsonValue.Create true
+
+    model |> Option.iter (fun value -> root["model"] <- JsonValue.Create value)
+    root.ToJsonString()
 
 let private sessions (events: JsonElement list) =
     events

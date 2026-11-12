@@ -833,11 +833,14 @@ let tests =
                         SessionsQuery.empty
                         "omitted filters use documented defaults"
 
-                    Expect.equal
-                        (decode
-                            """{"kind":"sessions","id":"nulls","query":null,"directory":null,"state":null,"session_id":null,"cursor":null}""")
-                        SessionsQuery.empty
-                        "nullable optional text remains omitted"
+                    for name in [ "query"; "directory"; "state"; "session_id"; "cursor" ] do
+                        Expect.equal
+                            (Protocol.decode 4096 ("{\"kind\":\"sessions\",\"id\":\"nulls\",\"" + name + "\":null}"))
+                            (Error
+                                { id = Some "nulls"
+                                  session = None
+                                  text = "$." + name + " cannot be null" })
+                            "requests omit absent optional text instead of sending null"
 
                     let filters =
                         { SessionsQuery.empty with

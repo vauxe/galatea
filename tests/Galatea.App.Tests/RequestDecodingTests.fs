@@ -265,15 +265,40 @@ let tests =
                   "$.tools cannot be null"
                   """{"kind":"control","id":"c","control":"bind","session":"s","tools":null}"""
 
-          testCase "text members that were optional on the wire still take null as absent"
+          testCase "an explicit null on an optional text member is refused with its path"
           <| fun () ->
-              match
-                  Protocol.decode
-                      4096
-                      """{"kind":"message","id":"m","session":"main","text":"x","workdir":null,"model":null}"""
-              with
-              | Ok(Request.Message { target = MessageTarget.Selector("main", None, None, None) }) -> ()
-              | other -> failtestf "%A" other
+              refuses
+                  (Some "m")
+                  "$.workdir cannot be null"
+                  """{"kind":"message","id":"m","session":"main","text":"x","workdir":null}"""
+
+              refuses
+                  (Some "d")
+                  "$.call_id cannot be null"
+                  """{"kind":"diagnostics","id":"d","session_id":"s","call_id":null}"""
+
+              refuses
+                  (Some "w")
+                  "$.cursor cannot be null"
+                  """{"kind":"workspace","id":"w","operation":"list","session_id":"s","cursor":null}"""
+
+              refuses
+                  (Some "h")
+                  "$.query cannot be null"
+                  """{"kind":"history","id":"h","view":"conversation","session_id":"s","query":null}"""
+
+              refuses
+                  (Some "s")
+                  "$.workdir cannot be null"
+                  """{"kind":"settings","id":"s","operation":"get","workdir":null}"""
+
+          testCase "encoders omit absent optional members"
+          <| fun () ->
+              for name, request in requests do
+                  Expect.isFalse
+                      ((ClientProtocol.encode request).Contains "null"
+                       && not (name.StartsWith "control bind" || name = "settings set"))
+                      (name + " writes no null")
 
           testCase "a bind keeps absent, null, and text reasoning efforts apart"
           <| fun () ->

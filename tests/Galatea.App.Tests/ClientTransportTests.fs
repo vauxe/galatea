@@ -1503,8 +1503,8 @@ let tests =
                           """{"kind":"host","instance":"a","mode":"shared","protocol_version":2}"""
                           """{"kind":"host","instance":"a","mode":"shared","protocol_version":99}"""
                           """{"kind":"host","instance":"a"}"""
-                          """{"kind":"host","instance":"a","mode":"other","protocol_version":4}"""
-                          """{"kind":"host","instance":" ","mode":"shared","protocol_version":4}"""
+                          """{"kind":"host","instance":"a","mode":"other","protocol_version":5}"""
+                          """{"kind":"host","instance":" ","mode":"shared","protocol_version":5}"""
                           """{"kind":"host","instance":"a","mode":"shared","mode":"standalone","protocol_version":1}"""
                           """{"kind":"host","instance":"a","mode":"shared","extra":true,"protocol_version":1}""" ] do
                         Expect.isError (ClientProtocol.decode 4096 raw) "invalid mode metadata is not guessed"

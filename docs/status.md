@@ -7,7 +7,7 @@ Update this page when a gap or qualification boundary changes.
 
 ## Design transition
 
-The store uses format 11. The host protocol uses version 4.
+The store uses format 11. The host protocol uses version 5.
 Clients reject missing or incompatible host versions.
 Stores require the exact current schema and store format version.
 
@@ -83,7 +83,7 @@ Use `openai-chatgpt` for subscription access. `openai-chat` endpoints must accep
   Requests expire on stop or backend restart. Host stdin and EOF receive independent review within the launch scope.
   Fixed reviewer operations inspect workspace files through directory-bound descriptors; normal inspection rounds do not consume retry attempts.
   Each review has fixed budgets of three evidence attempts, 90 seconds, and a 262,144-token reservation.
-  Manual questions support complete bounded stdin and launch text through wire protocol version 4.
+  Manual questions support complete bounded stdin and launch text through wire protocol version 5.
   Host bodies and approval reasons use payload retention; issued launch arguments remain protected until Session closure.
   Docker manages destination-based network policy; Galatea does not mutate those rules. PTY interaction remains unimplemented.
   Local fixtures exercise retired-request refusal, stdin approval, reviewer inspection, denial, cancellation, Session boundaries, and host command control.

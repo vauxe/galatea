@@ -208,13 +208,13 @@ type IClientConnection =
     abstract Close: unit -> Task
 
 /// Shapes of the single-object client requests. Field names are the JSON member names.
-/// Text members that accept null as absent, and `capture`, which accepts only an object, are `JsonElement` members.
+/// `capture` is a `JsonElement` member because it accepts only an object.
 module RequestWire =
     type Diagnostics =
         { kind: string
           id: string
           session_id: string
-          call_id: JsonElement }
+          call_id: string option }
 
     type Answer =
         { kind: string
@@ -228,14 +228,14 @@ module RequestWire =
     type Submit =
         { kind: string
           id: string
-          session: JsonElement
-          session_id: JsonElement
+          session: string option
+          session_id: string option
           text: string
-          workdir: JsonElement
+          workdir: string option
           attachments: string list option
           captures: string list option
-          model: JsonElement
-          reasoning_effort: JsonElement
+          model: string option
+          reasoning_effort: string option
           context_only: bool option
           capture: JsonElement }
 
@@ -252,8 +252,7 @@ module Protocol =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<RequestWire.Diagnostics> root
             let! session = identity "$.session_id" wire.session_id
-            let! call = RequestChecks.optionalText "$.call_id" wire.call_id
-            return Request.Diagnostics(id, session, call)
+            return Request.Diagnostics(id, session, wire.call_id)
         }
 
     let private answer id root =
@@ -293,20 +292,16 @@ module Protocol =
 
     let private messageTarget (wire: RequestWire.Submit) =
         result {
-            let! selector = RequestChecks.optionalText "$.session" wire.session
-            let! selector = selector |> traverseOption (identity "$.session")
-            let! sessionId = RequestChecks.optionalText "$.session_id" wire.session_id
-            let! sessionId = sessionId |> traverseOption (identity "$.session_id")
-            let! workdir = RequestChecks.optionalText "$.workdir" wire.workdir
-            let! model = RequestChecks.optionalText "$.model" wire.model
-            let! effort = RequestChecks.optionalText "$.reasoning_effort" wire.reasoning_effort
+            let! selector = wire.session |> traverseOption (identity "$.session")
+            let! sessionId = wire.session_id |> traverseOption (identity "$.session_id")
 
             match selector, sessionId with
-            | Some selector, None -> return MessageTarget.Selector(selector, workdir, model, effort)
+            | Some selector, None ->
+                return MessageTarget.Selector(selector, wire.workdir, wire.model, wire.reasoning_effort)
             | None, Some id ->
                 do!
                     check
-                        (workdir.IsNone && model.IsNone && effort.IsNone)
+                        (wire.workdir.IsNone && wire.model.IsNone && wire.reasoning_effort.IsNone)
                         "$.session_id cannot be combined with workdir, model, or reasoning_effort."
 
                 return MessageTarget.Session id
@@ -418,7 +413,7 @@ module Protocol =
             text "id" id
         | Notification.Host host ->
             text "kind" "host"
-            number "protocol_version" 4L
+            number "protocol_version" 5L
             text "instance" host.instance
 
             text

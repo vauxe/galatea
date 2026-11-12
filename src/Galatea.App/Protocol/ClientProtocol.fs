@@ -10,11 +10,12 @@ module ClientProtocol =
     let encode request =
         match request with
         | Request.Diagnostics(id, session, call) ->
-            JsonSerializer.Serialize
-                {| kind = "diagnostics"
-                   id = id
-                   session_id = session
-                   call_id = call |}
+            let root = JsonObject()
+            root.Add("kind", JsonValue.Create "diagnostics")
+            root.Add("id", JsonValue.Create id)
+            root.Add("session_id", JsonValue.Create session)
+            call |> Option.iter (fun call -> root.Add("call_id", JsonValue.Create call))
+            root.ToJsonString()
         | Request.Answer(id, session, question, answer) ->
             JsonSerializer.Serialize
                 {| kind = "answer"
@@ -97,7 +98,7 @@ module ClientProtocol =
             | "host" ->
                 WireJson.fields "host" (set [ "kind"; "instance"; "mode"; "protocol_version" ]) root
 
-                if WireJson.optionalInt64 root "protocol_version" <> Some 4L then
+                if WireJson.optionalInt64 root "protocol_version" <> Some 5L then
                     invalidOp "Unsupported client protocol. Run matching host and client versions."
 
                 let instance = text "instance"

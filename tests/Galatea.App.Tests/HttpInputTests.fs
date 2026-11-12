@@ -315,12 +315,21 @@ let tests =
                             let _, receipt =
                                 post
                                     writer
-                                    (JsonSerializer.Serialize
-                                        {| kind = "message"
-                                           id = id
-                                           session = "main"
-                                           workdir = (if id = "first" then Some root else None)
-                                           text = text |})
+                                    (JsonSerializer.Serialize(
+                                        if id = "first" then
+                                            {| kind = "message"
+                                               id = id
+                                               session = "main"
+                                               workdir = root
+                                               text = text |}
+                                            |> JsonSerializer.SerializeToNode
+                                        else
+                                            {| kind = "message"
+                                               id = id
+                                               session = "main"
+                                               text = text |}
+                                            |> JsonSerializer.SerializeToNode
+                                    ))
 
                             Expect.equal
                                 (kind receipt)

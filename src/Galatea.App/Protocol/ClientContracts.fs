@@ -123,13 +123,13 @@ module SessionsWire =
     type Query =
         { kind: string
           id: string
-          query: JsonElement
-          session_id: JsonElement
-          directory: JsonElement
-          state: JsonElement
+          query: string option
+          session_id: string option
+          directory: string option
+          state: string option
           include_ended: bool option
           attention_only: bool option
-          cursor: JsonElement
+          cursor: string option
           page_size: int64 option }
 
 module SessionsQuery =
@@ -146,11 +146,6 @@ module SessionsQuery =
     let decode (root: JsonElement) : Result<SessionsQuery, string> =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<SessionsWire.Query> root
-            let! sessionId = RequestChecks.optionalText "$.session_id" wire.session_id
-            let! query = RequestChecks.optionalText "$.query" wire.query
-            let! directory = RequestChecks.optionalText "$.directory" wire.directory
-            let! state = RequestChecks.optionalText "$.state" wire.state
-            let! cursor = RequestChecks.optionalText "$.cursor" wire.cursor
 
             let! pageSize =
                 wire.page_size
@@ -161,13 +156,13 @@ module SessionsQuery =
                         Ok(int count))
 
             return
-                { session_id = sessionId
-                  query = query
-                  directory = directory
-                  state = state |> Option.map SessionRunState.ofKey
+                { session_id = wire.session_id
+                  query = wire.query
+                  directory = wire.directory
+                  state = wire.state |> Option.map SessionRunState.ofKey
                   include_ended = defaultArg wire.include_ended false
                   attention_only = defaultArg wire.attention_only false
-                  cursor = cursor
+                  cursor = wire.cursor
                   page_size = pageSize }
         }
 
@@ -403,8 +398,8 @@ module HistoryWire =
           view: string
           session_id: string
           record: string
-          entry: JsonElement
-          field: JsonElement
+          entry: string option
+          field: string option
           offset: int64 option
           maximum_bytes: int64 option }
 
@@ -413,10 +408,10 @@ module HistoryWire =
           id: string
           view: string
           session_id: string
-          query: JsonElement
-          around: JsonElement
-          record: JsonElement
-          cursor: JsonElement
+          query: string option
+          around: string option
+          record: string option
+          cursor: string option
           after: int64 option
           through: int64 option
           page_size: int64 option }
@@ -463,29 +458,23 @@ module HistoryRead =
             let! session = session wire.session_id
             let! record = LegacyHistoryIdentity.recordIdentity "$.record" wire.record
             let! range = range wire.offset wire.maximum_bytes
-            let! entry = RequestChecks.optionalText "$.entry" wire.entry
-            let! field = RequestChecks.optionalText "$.field" wire.field
 
             let! field =
-                match field with
+                match wire.field with
                 | None -> Ok RecordField.Text
                 | Some key -> RecordField.tryOfKey key |> Result.mapError (fun reason -> "$.field " + reason)
 
             return
                 { session = session
-                  view = HistoryReadView.RecordText(record, entry, field, range) }
+                  view = HistoryReadView.RecordText(record, wire.entry, field, range) }
         }
 
     let private conversation root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<HistoryWire.Conversation> root
             let! session = session wire.session_id
-            let! query = RequestChecks.optionalText "$.query" wire.query
-            let! cursor = RequestChecks.optionalText "$.cursor" wire.cursor
-            let! around = RequestChecks.optionalText "$.around" wire.around
-            let! around = around |> traverseOption (LegacyHistoryIdentity.anchorIdentity "$.around")
-            let! record = RequestChecks.optionalText "$.record" wire.record
-            let! record = record |> traverseOption (LegacyHistoryIdentity.anchorIdentity "$.record")
+            let! around = wire.around |> traverseOption (LegacyHistoryIdentity.anchorIdentity "$.around")
+            let! record = wire.record |> traverseOption (LegacyHistoryIdentity.anchorIdentity "$.record")
             let! after = RequestChecks.nonnegative "$.after" wire.after
             let! through = RequestChecks.nonnegative "$.through" wire.through
             let! pageSize = RequestChecks.size "$.page_size" 20 32 wire.page_size
@@ -494,10 +483,10 @@ module HistoryRead =
                 { session = session
                   view =
                     HistoryReadView.Conversation
-                        { query = query
+                        { query = wire.query
                           around = around
                           record = record
-                          cursor = cursor
+                          cursor = wire.cursor
                           after = after
                           through = through
                           pageSize = pageSize } }
@@ -610,7 +599,7 @@ module ControlWire =
           control: string
           session: string
           selector: string
-          before_input: JsonElement }
+          before_input: string option }
 
     type Budget =
         { kind: string
@@ -625,9 +614,9 @@ module ControlWire =
           id: string
           control: string
           session: string
-          model: JsonElement
+          model: string option
           reasoning_effort: JsonElement
-          workdir: JsonElement
+          workdir: string option
           tools: string list option }
 
 module ControlRequest =
@@ -644,11 +633,8 @@ module ControlRequest =
         |> Result.map (fun wire -> ControlRequest.Rewind(wire.session, wire.before_input))
 
     let private fork root =
-        result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<ControlWire.Fork> root
-            let! before = RequestChecks.optionalText "$.before_input" wire.before_input
-            return ControlRequest.Fork(wire.session, wire.selector, before)
-        }
+        Galatea.Runtime.StrictJson.decodeElement<ControlWire.Fork> root
+        |> Result.map (fun wire -> ControlRequest.Fork(wire.session, wire.selector, wire.before_input))
 
     let private budget root =
         Galatea.Runtime.StrictJson.decodeElement<ControlWire.Budget> root
@@ -657,8 +643,6 @@ module ControlRequest =
     let private bind root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<ControlWire.Bind> root
-            let! model = RequestChecks.optionalText "$.model" wire.model
-            let! workdir = RequestChecks.optionalText "$.workdir" wire.workdir
 
             let! effort =
                 match wire.reasoning_effort.ValueKind with
@@ -671,9 +655,9 @@ module ControlRequest =
             return
                 ControlRequest.Bind(
                     wire.session,
-                    { model = model
+                    { model = wire.model
                       reasoning_effort = effort
-                      workdir = workdir
+                      workdir = wire.workdir
                       tools = wire.tools }
                 )
         }
