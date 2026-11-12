@@ -100,7 +100,7 @@ let tryRun argv =
             if mode = "detached-child" && Native.createSession () < 0 then
                 failwith "Could not detach the fixture child."
 
-            use held =
+            use _held =
                 new FileStream(
                     Path.Combine(root, mode + ".lock"),
                     FileMode.Create,
@@ -139,30 +139,33 @@ let tryRun argv =
             Some 7
     | _ -> None
 
-let private temporary action =
+let private newTempRoot () =
     let root =
         Path.Combine(Path.GetTempPath(), "galatea-test-infrastructure-" + Guid.NewGuid().ToString("N"))
 
     Directory.CreateDirectory root |> ignore
+    root
+
+let private cleanupRoot root =
+    File.WriteAllText(Path.Combine(root, "release"), "")
+    Directory.Delete(root, true)
+
+let private temporary action =
+    let root = newTempRoot ()
 
     try
         action root
     finally
-        File.WriteAllText(Path.Combine(root, "release"), "")
-        Directory.Delete(root, true)
+        cleanupRoot root
 
 let private temporaryAsync action =
     task {
-        let root =
-            Path.Combine(Path.GetTempPath(), "galatea-test-infrastructure-" + Guid.NewGuid().ToString("N"))
-
-        Directory.CreateDirectory root |> ignore
+        let root = newTempRoot ()
 
         try
             return! action root
         finally
-            File.WriteAllText(Path.Combine(root, "release"), "")
-            Directory.Delete(root, true)
+            cleanupRoot root
     }
 
 let private readLog path =
@@ -172,13 +175,18 @@ let private readLog path =
     use reader = new StreamReader(stream)
     reader.ReadToEnd()
 
+let private assertLockReleased root mode message =
+    use released =
+        new FileStream(Path.Combine(root, mode + ".lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None)
+
+    Expect.isTrue released.CanWrite message
+
 let tests =
     testList
         "test infrastructure"
         [ testList
               "unit"
-              [ testCase "classification rejects focused tests before filtering"
-                <| fun () ->
+              [ testCase "classification rejects focused tests before filtering" (fun () ->
                     for focused in [ ftestCase "one" ignore; ftestList "nested" [ testCase "one" ignore ] ] do
                         let tree = testList "unit" [ focused ]
                         Expect.isError (testKinds tree) "focused tests cannot silently exclude regressions"
@@ -187,9 +195,8 @@ let tests =
                         Expect.equal
                             (runTests [| "--filter-test-list"; "unit" |] tree)
                             2
-                            "filtering cannot hide focused tests"
-                testCase "every case needs exactly one kind from its lists"
-                <| fun () ->
+                            "filtering cannot hide focused tests")
+                testCase "every case needs exactly one kind from its lists" (fun () ->
                     let ordinary = testList "unit" [ testCase "ordinary" ignore ]
 
                     for bad in
@@ -209,9 +216,8 @@ let tests =
                             2
                             "selection cannot hide an unclassified case"
 
-                    Expect.isError (testKinds (testList "unit" [])) "an empty suite is refused"
-                testCase "kind selection preserves hierarchy and sequencing without substring matches"
-                <| fun () ->
+                    Expect.isError (testKinds (testList "unit" [])) "an empty suite is refused")
+                testCase "kind selection preserves hierarchy and sequencing without substring matches" (fun () ->
                     let intended =
                         testList "unit" [ testCase "integration in a case name" ignore ]
                         |> testSequencedGroup "shared"
@@ -234,9 +240,8 @@ let tests =
                     Expect.equal
                         actual.Head.sequenced
                         (SynchronousGroup "shared")
-                        "the resource group remains serialized"
-                testCase "discovery retains all kinds and never executes a test"
-                <| fun () ->
+                        "the resource group remains serialized")
+                testCase "discovery retains all kinds and never executes a test" (fun () ->
                     let failIfRun () = failtest "discovery executed a test"
 
                     let tree =
@@ -249,29 +254,29 @@ let tests =
                     Expect.equal
                         (testKinds tree)
                         (Ok(set [ "unit"; "integration"; "e2e" ]))
-                        "pending cases and separated labels remain discoverable" ]
+                        "pending cases and separated labels remain discoverable") ]
           testList
               "integration"
-              [ testCase "task tests leave workers available for their continuations"
-                <| fun () ->
+              [ testCase "task tests leave workers available for their continuations" (fun () ->
                     temporary (fun root ->
                         let command = start "pool" root
                         command.Environment["DOTNET_PROCESSOR_COUNT"] <- "1"
                         command.Environment["DOTNET_ThreadPool_ForceMinWorkerThreads"] <- "4"
                         command.Environment["DOTNET_ThreadPool_ForceMaxWorkerThreads"] <- "4"
                         let log = Path.Combine(root, "pool.log")
-                        let code = TestSuites.runProcess command (TimeSpan.FromSeconds 10.) log
-                        Expect.equal code 0 (File.ReadAllText log))
 
-                testCase "XML reports preserve complete distinct names after kind selection"
-                <| fun () ->
+                        Expect.equal
+                            (TestSuites.runProcess command (TimeSpan.FromSeconds 10.) log)
+                            0
+                            (File.ReadAllText log)))
+                testCase "XML reports preserve complete distinct names after kind selection" (fun () ->
                     temporary (fun root ->
                         let log = Path.Combine(root, "report.log")
 
-                        let code =
-                            TestSuites.runProcess (start "report" root) (TimeSpan.FromSeconds 10.) log
-
-                        Expect.equal code 0 (File.ReadAllText log)
+                        Expect.equal
+                            (TestSuites.runProcess (start "report" root) (TimeSpan.FromSeconds 10.) log)
+                            0
+                            (File.ReadAllText log)
 
                         let names =
                             XDocument.Load(Path.Combine(root, "report.xml")).Descendants(XName.Get "testcase")
@@ -282,55 +287,47 @@ let tests =
                         Expect.equal
                             names
                             [ "root.unit.nested.one"; "root.unit.nested.two" ]
-                            "deep names remain complete, distinct, and restricted to the selected kind")
-                testCaseTask "process output reaches the log before exit and preserves a failed exit code"
-                <| fun () ->
-                    task {
-                        do!
-                            temporaryAsync (fun root ->
-                                task {
-                                    let log = Path.Combine(root, "output.log")
+                            "deep names remain complete, distinct, and restricted to the selected kind"))
+                testCaseTask "process output reaches the log before exit and preserves a failed exit code" (fun () ->
+                    temporaryAsync (fun root ->
+                        task {
+                            let log = Path.Combine(root, "output.log")
 
-                                    let running =
-                                        Task.Run(fun () ->
-                                            TestSuites.runProcess (start "emit" root) (TimeSpan.FromSeconds 10.) log)
+                            let running =
+                                Task.Run(fun () ->
+                                    TestSuites.runProcess (start "emit" root) (TimeSpan.FromSeconds 10.) log)
 
-                                    do!
-                                        (Galatea.TestSupport.withAsyncCleanup
-                                            (fun () ->
-                                                task {
-                                                    let! awaited1 =
-                                                        Galatea.TestSupport.TestWait.Until(
-                                                            (fun () ->
-                                                                File.Exists log
-                                                                && (let text = readLog log in
+                            do!
+                                withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            let! logged =
+                                                TestWait.Until(
+                                                    (fun () ->
+                                                        File.Exists log
+                                                        && (let text = readLog log in
 
-                                                                    text.Contains "stdout-before-wait"
-                                                                    && text.Contains "stderr-before-wait")),
-                                                            TimeSpan.FromSeconds 5.
-                                                        )
+                                                            text.Contains "stdout-before-wait"
+                                                            && text.Contains "stderr-before-wait")),
+                                                    TimeSpan.FromSeconds 5.
+                                                )
 
-                                                    Expect.isTrue
-                                                        (awaited1)
-                                                        "partial lines are durable while the test is blocked"
+                                            Expect.isTrue
+                                                logged
+                                                "partial lines are durable while the test is blocked"
 
-                                                    return
-                                                        Expect.isFalse
-                                                            running.IsCompleted
-                                                            "the fixture has not exited"
-                                                })
-                                            (fun () ->
-                                                task {
-                                                    File.WriteAllText(Path.Combine(root, "release"), "")
-                                                    let! _ = running.WaitAsync(TimeSpan.FromSeconds 15.)
-                                                    return ()
-                                                }))
+                                            Expect.isFalse running.IsCompleted "the fixture has not exited"
+                                        })
+                                    (fun () ->
+                                        task {
+                                            File.WriteAllText(Path.Combine(root, "release"), "")
+                                            let! _ = running.WaitAsync(TimeSpan.FromSeconds 15.)
+                                            return ()
+                                        })
 
-                                    return Expect.equal running.Result 7 "nonzero exit codes are preserved"
-                                })
-                    }
-                testCase "process deadlines retain logs and terminate descendants"
-                <| fun () ->
+                            Expect.equal running.Result 7 "nonzero exit codes are preserved"
+                        }))
+                testCase "process deadlines retain logs and terminate descendants" (fun () ->
                     temporary (fun root ->
                         let log = Path.Combine(root, "timeout.log")
 
@@ -343,17 +340,8 @@ let tests =
                         Expect.stringContains (File.ReadAllText log) "before-wait" "diagnostics survive the timeout"
 
                         for mode in [ "parent"; "child" ] do
-                            use released =
-                                new FileStream(
-                                    Path.Combine(root, mode + ".lock"),
-                                    FileMode.Open,
-                                    FileAccess.ReadWrite,
-                                    FileShare.None
-                                )
-
-                            Expect.isTrue released.CanWrite "both processes released their exclusive handles")
-                testCase "command exit cleans descendants that retain output pipes"
-                <| fun () ->
+                            assertLockReleased root mode "both processes released their exclusive handles"))
+                testCase "command exit cleans descendants that retain output pipes" (fun () ->
                     let modes =
                         if OperatingSystem.IsLinux() then
                             [ "orphan"; "orphan-detached" ]
@@ -373,23 +361,16 @@ let tests =
                                 else
                                     "child"
 
-                            use released =
-                                new FileStream(
-                                    Path.Combine(root, childMode + ".lock"),
-                                    FileMode.Open,
-                                    FileAccess.ReadWrite,
-                                    FileShare.None
-                                )
-
-                            Expect.isTrue released.CanWrite "the orphan released its exclusive handle before return")
-                testCase "adopted exits are reaped while the command is still running"
-                <| fun () ->
+                            assertLockReleased root childMode "the orphan released its exclusive handle before return"))
+                testCase "adopted exits are reaped while the command is still running" (fun () ->
                     temporary (fun root ->
                         let log = Path.Combine(root, "reap.log")
-                        let code = TestSuites.runProcess (start "reap" root) (TimeSpan.FromSeconds 10.) log
-                        Expect.equal code 0 (File.ReadAllText log))
-                testCase "Git fixtures ignore inherited configuration and repository overrides"
-                <| fun () ->
+
+                        Expect.equal
+                            (TestSuites.runProcess (start "reap" root) (TimeSpan.FromSeconds 10.) log)
+                            0
+                            (File.ReadAllText log)))
+                testCase "Git fixtures ignore inherited configuration and repository overrides" (fun () ->
                     temporary (fun root ->
                         let config = Path.Combine(root, "external.gitconfig")
 
@@ -406,8 +387,11 @@ let tests =
                         info.Environment["GIT_CONFIG_KEY_0"] <- "commit.gpgsign"
                         info.Environment["GIT_CONFIG_VALUE_0"] <- "true"
                         let log = Path.Combine(root, "git.log")
-                        let code = TestSuites.runProcess info (TimeSpan.FromSeconds 10.) log
-                        Expect.equal code 0 (File.ReadAllText log)
+
+                        Expect.equal
+                            (TestSuites.runProcess info (TimeSpan.FromSeconds 10.) log)
+                            0
+                            (File.ReadAllText log)
 
                         Expect.isTrue
                             (Directory.Exists(Path.Combine(root, ".git")))
@@ -415,4 +399,4 @@ let tests =
 
                         Expect.isFalse
                             (Directory.Exists(Path.Combine(root, "wrong-repository")))
-                            "the inherited Git directory was ignored") ] ]
+                            "the inherited Git directory was ignored")) ] ]

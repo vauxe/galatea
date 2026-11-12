@@ -2,42 +2,17 @@ module Galatea.Core.PropertyTests
 
 open Expecto
 open FsCheck
-open Galatea.Core
 open Galatea.Runtime
-
-let private ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%A" error
 
 let private config =
     Config.QuickThrowOnFailure.WithMaxTest(150).WithEndSize(60).WithQuietOnSuccess(true)
 
-let private limits =
-    { maxParts = 8
-      maxInlineUtf8Bytes = 1024L
-      maxReferencedBytes = 4096L
-      maxPreviewUtf8Bytes = 256L }
-
-let private exact value = ExactText.tryCreate 4096L value |> ok
-
-let private tool id name args =
-    { providerCallId = id
-      name = name
-      arguments = exact args }
-
 let private admit calls =
     Admission.items
-        limits
-        [ { name = "sum"
-            description = "sum numbers"
-            inputSchema = exact "{}"
-            contractKey = "sum-v1" } ]
-        { items = List.map ModelItem.ToolCall calls
-          envelope = None
-          visibleReasoning = None
-          stopReason = StopReason.ToolUse
-          usage = ModelUsage.unknown }
+        coreLimits
+        [ sumDecl ]
+        { response (List.map ModelItem.ToolCall calls) with
+            stopReason = StopReason.ToolUse }
 
 let private interleave (schedule: byte list) calls =
     // Append every call so shrinking the schedule cannot remove the scenario.
@@ -56,19 +31,18 @@ let tests =
         "properties"
         [ testList
               "unit"
-              [ testCase "native replay estimates agree with pairwise span validity"
-                <| fun () ->
+              [ testCase "native replay estimates agree with pairwise span validity" (fun () ->
                     Check.One(
                         config,
                         fun (size: byte) (specs: (int16 * int16 * bool * byte) list) ->
-                            let body = Content.text limits "text" |> ok
+                            let textBody = body "text"
 
                             let items =
                                 [ for index in 0 .. int size % 24 ->
                                       if index % 5 = 0 then
-                                          TranscriptItem.Input(InputSource.User, body)
+                                          TranscriptItem.Input(owner, textBody)
                                       else
-                                          TranscriptItem.AssistantText body ]
+                                          TranscriptItem.AssistantText textBody ]
 
                             let envelopes =
                                 specs
@@ -138,29 +112,28 @@ let tests =
                                         Context.estimateItem ImageDetailPolicy.PerImage item)
                                 |> List.sum
 
-                            let request =
-                                { facts =
-                                    { session = SessionId.derive [ "estimate" ] |> ok
-                                      purpose = ModelPurpose.Respond
-                                      binding =
-                                        { model = "test"
-                                          dialect = "test"
-                                          reasoningEffort = None
-                                          workingDirectory = "/"
-                                          tools = Set.empty }
-                                      imageDetailPolicy = ImageDetailPolicy.PerImage
-                                      prefix = body
-                                      prefixDigest = "prefix"
-                                      tools = []
-                                      inputs = [] }
-                                  conversation = items
-                                  envelopes = envelopes }
+                            let actual =
+                                Context.breakdown
+                                    { facts =
+                                        { session = SessionId.derive [ "estimate" ] |> ok
+                                          purpose = ModelPurpose.Respond
+                                          binding =
+                                            { model = "test"
+                                              dialect = "test"
+                                              reasoningEffort = None
+                                              workingDirectory = "/"
+                                              tools = Set.empty }
+                                          imageDetailPolicy = ImageDetailPolicy.PerImage
+                                          prefix = textBody
+                                          prefixDigest = "prefix"
+                                          tools = []
+                                          inputs = [] }
+                                      conversation = items
+                                      envelopes = envelopes }
 
-                            let actual = Context.breakdown request
                             actual.nativeContinuity = nativeCost && actual.conversation = neutralCost
-                    )
-                testCase "retained response indices match admitted transcript items"
-                <| fun () ->
+                    ))
+                testCase "retained response indices match admitted transcript items" (fun () ->
                     Check.One(
                         config,
                         fun (values: byte list) ->
@@ -170,7 +143,7 @@ let tests =
                                     if value % 5uy = 0uy then
                                         ModelItem.Invalid "invalid output"
                                     elif value % 3uy = 0uy then
-                                        ModelItem.Text(Content.text limits (sprintf "reply-%d" index) |> ok)
+                                        ModelItem.Text(body (sprintf "reply-%d" index))
                                     else
                                         ModelItem.ToolCall(
                                             tool
@@ -179,21 +152,8 @@ let tests =
                                                 (sprintf "{\"n\":%d}" value)
                                         ))
 
-                            let output =
-                                { items = items
-                                  envelope = None
-                                  visibleReasoning = None
-                                  stopReason = StopReason.Natural
-                                  usage = ModelUsage.unknown }
-
-                            let admitted =
-                                Admission.items
-                                    limits
-                                    [ { name = "sum"
-                                        description = "sum"
-                                        inputSchema = exact "{}"
-                                        contractKey = "sum-v1" } ]
-                                    output
+                            let output = response items
+                            let admitted = Admission.items coreLimits [ sumDecl ] output
 
                             let retained =
                                 Transcript.responseIndices output admitted
@@ -205,17 +165,16 @@ let tests =
                                         failtest "Invalid output cannot enter retained conversation.")
 
                             retained = Transcript.response admitted
-                    )
-                testCase "identity framing distinguishes field boundaries and empty fields"
-                <| fun () ->
+                    ))
+                testCase "identity framing distinguishes field boundaries and empty fields" (fun () ->
                     Check.One(
                         config,
                         fun (left: byte list) (right: byte list) ->
-                            let text bytes =
-                                let alphabet = "a:\u0000\n\"é界"
+                            let alphabet = "a:\u0000\n\"é界"
 
+                            let text bytes =
                                 bytes
-                                |> List.map (fun b -> alphabet.[int b % alphabet.Length])
+                                |> List.map (fun b -> alphabet[int b % alphabet.Length])
                                 |> List.toArray
                                 |> System.String
 
@@ -224,9 +183,8 @@ let tests =
 
                             derive [ a; ":" + b ] <> derive [ a + ":"; b ]
                             && derive [ a; b ] <> derive [ a + b ]
-                    )
-                testCase "identical redelivery admits each identity once among interleaved siblings"
-                <| fun () ->
+                    ))
+                testCase "identical redelivery admits each identity once among interleaved siblings" (fun () ->
                     Check.One(
                         config,
                         fun (schedule: byte list) (argument: int) ->
@@ -237,9 +195,8 @@ let tests =
 
                             let actual = interleave schedule calls |> admit |> executable
                             actual.Length = calls.Length && Set.ofList actual = Set.ofList calls
-                    )
-                testCase "conflicting identities never become executable or native calls"
-                <| fun () ->
+                    ))
+                testCase "conflicting identities never become executable or native calls" (fun () ->
                     Check.One(
                         config,
                         fun (schedule: byte list) (argument: int) (changeName: bool) ->
@@ -257,4 +214,4 @@ let tests =
 
                             executable actual = [ sibling ]
                             && Transcript.response actual = [ TranscriptItem.ToolCall sibling ]
-                    ) ] ]
+                    )) ] ]

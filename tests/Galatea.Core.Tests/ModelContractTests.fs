@@ -1,114 +1,73 @@
 module Galatea.Core.ModelContractTests
 
 open Expecto
-open Galatea.Core
 
-let private ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%A" error
-
-let private limits =
-    { maxParts = 8
-      maxInlineUtf8Bytes = 1024L
-      maxReferencedBytes = 4096L
-      maxPreviewUtf8Bytes = 256L }
-
-let private exact value = ExactText.tryCreate 4096L value |> ok
-
-let private body value =
-    AgentContent.tryCreate limits [ ContentPart.Text(exact value) ] |> ok
-
-let private tool id name args =
-    { providerCallId = id
-      name = name
-      arguments = exact args }
-
-let private declaration =
-    { name = "sum"
-      description = "sum numbers"
-      inputSchema = exact "{}"
-      contractKey = "sum-v1" }
-
-let private response items =
-    { items = items
-      envelope = None
-      visibleReasoning = None
-      stopReason = StopReason.ToolUse
-      usage = ModelUsage.unknown }
+let private toolResponse items =
+    { response items with
+        stopReason = StopReason.ToolUse }
 
 let tests =
     testList
         "model contracts"
         [ testList
               "unit"
-              [ testCase "response bounds apply to the total neutral output"
-                <| fun () ->
-                    let accepted =
-                        response
-                            [ ModelItem.Text(body (String.replicate 512 "a"))
-                              ModelItem.Text(body (String.replicate 512 "b")) ]
+              [ testCase "response bounds apply to the total neutral output" (fun () ->
+                    let text n c =
+                        ModelItem.Text(body (String.replicate n c))
 
-                    Expect.isOk (Admission.response limits accepted) "exact aggregate byte boundary"
+                    Expect.isOk
+                        (Admission.response coreLimits (toolResponse [ text 512 "a"; text 512 "b" ]))
+                        "exact aggregate byte boundary"
 
-                    let rejected =
-                        [ response (List.replicate 9 (ModelItem.Text(body "a")))
-                          response
-                              [ ModelItem.Text(body (String.replicate 600 "a"))
-                                ModelItem.Text(body (String.replicate 600 "b")) ]
-                          response
-                              [ ModelItem.Text(body (String.replicate 512 "a"))
+                    for value in
+                        [ toolResponse (List.replicate 9 (text 1 "a"))
+                          toolResponse [ text 600 "a"; text 600 "b" ]
+                          toolResponse
+                              [ text 512 "a"
                                 ModelItem.ToolCall(tool "call" "sum" (String.replicate 513 "b")) ]
-                          { response [ ModelItem.Text(body (String.replicate 512 "a")) ] with
+                          { toolResponse [ text 512 "a" ] with
                               visibleReasoning = Some(String.replicate 513 "b") }
-                          response
-                              [ ModelItem.Text(body (String.replicate 300 "界"))
-                                ModelItem.Text(body (String.replicate 300 "界")) ]
-                          response [ ModelItem.Invalid(String.replicate 1025 "x") ]
-                          response [ ModelItem.ToolCall(tool (String.replicate 257 "x") "sum" "{}") ] ]
+                          toolResponse [ text 300 "界"; text 300 "界" ]
+                          toolResponse [ ModelItem.Invalid(String.replicate 1025 "x") ]
+                          toolResponse [ ModelItem.ToolCall(tool (String.replicate 257 "x") "sum" "{}") ] ] do
+                        Expect.isError
+                            (Admission.response coreLimits value)
+                            "every stored neutral component is bounded"
 
-                    for value in rejected do
-                        Expect.isError (Admission.response limits value) "every stored neutral component is bounded"
+                    Expect.isOk (Admission.response coreLimits (toolResponse [])) "an empty natural stop is valid")
+                testCase "response limits sum references and previews across text items" (fun () ->
+                    let item bytes preview =
+                        let reference =
+                            ExactContentRef.tryCreate
+                                (ContentDigest.compute [| 1uy |])
+                                "text/plain"
+                                bytes
+                                (Some(exact preview))
+                            |> ok
 
-                    Expect.isOk (Admission.response limits (response [])) "an empty natural stop is valid"
-                testCase "response limits sum references and previews across text items"
-                <| fun () ->
-                    let reference bytes preview =
-                        ExactContentRef.tryCreate
-                            (ContentDigest.compute [| 1uy |])
-                            "text/plain"
-                            bytes
-                            (Some(exact preview))
-                        |> ok
-
-                    let item reference =
-                        AgentContent.tryCreate limits [ ContentPart.Reference reference ]
+                        AgentContent.tryCreate coreLimits [ ContentPart.Reference reference ]
                         |> ok
                         |> ModelItem.Text
 
                     Expect.isError
-                        (Admission.response limits (response [ item (reference 3000L "a"); item (reference 3000L "b") ]))
+                        (Admission.response coreLimits (toolResponse [ item 3000L "a"; item 3000L "b" ]))
                         "referenced bytes cannot multiply by splitting items"
 
                     Expect.isError
                         (Admission.response
-                            limits
-                            (response
-                                [ item (reference 1L (String.replicate 150 "a"))
-                                  item (reference 1L (String.replicate 150 "b")) ]))
-                        "preview bytes cannot multiply by splitting items"
-                testCase "response part limits include parts inside individual items"
-                <| fun () ->
+                            coreLimits
+                            (toolResponse [ item 1L (String.replicate 150 "a"); item 1L (String.replicate 150 "b") ]))
+                        "preview bytes cannot multiply by splitting items")
+                testCase "response part limits include parts inside individual items" (fun () ->
                     let item =
-                        AgentContent.tryCreate limits (List.replicate 5 (ContentPart.Text(exact "a")))
+                        AgentContent.tryCreate coreLimits (List.replicate 5 (ContentPart.Text(exact "a")))
                         |> ok
                         |> ModelItem.Text
 
                     Expect.isError
-                        (Admission.response limits (response [ item; item ]))
-                        "two items can exceed the total part limit"
-                testCase "tool identity excludes prose but binds name and input schema"
-                <| fun () ->
+                        (Admission.response coreLimits (toolResponse [ item; item ]))
+                        "two items can exceed the total part limit")
+                testCase "tool identity excludes prose but binds name and input schema" (fun () ->
                     let original = ToolDeclaration.create "sum" "sum numbers" (exact "{}")
 
                     let rewritten =
@@ -129,17 +88,15 @@ let tests =
                     Expect.notEqual
                         (ToolDeclaration.create "sum" "sum numbers" (exact "{\"type\":\"object\"}")).contractKey
                         original.contractKey
-                        "schema is binding"
-                testCase "one invalid call does not reject valid sibling actions"
-                <| fun () ->
-                    let valid = tool "a" "sum" "{}"
-                    let unavailable = tool "b" "unoffered" "{}"
+                        "schema is binding")
+                testCase "one invalid call does not reject valid sibling actions" (fun () ->
+                    let valid, unavailable = tool "a" "sum" "{}", tool "b" "unoffered" "{}"
 
                     let actual =
                         Admission.items
-                            limits
-                            [ declaration ]
-                            (response
+                            coreLimits
+                            [ sumDecl ]
+                            (toolResponse
                                 [ ModelItem.ToolCall valid
                                   ModelItem.ToolCall unavailable
                                   ModelItem.Text(body "progress") ])
@@ -149,17 +106,14 @@ let tests =
                         [ ItemAdmission.Tool(0, valid)
                           ItemAdmission.RejectedTool(unavailable, "Tool was not offered in this request.")
                           ItemAdmission.Reply(2, body "progress") ]
-                        "admission is per item"
-                testCase "conflicting identities never produce executable calls or invented native results"
-                <| fun () ->
-                    let first = tool "same" "sum" "{\"n\":1}"
-                    let other = tool "same" "sum" "{\"n\":2}"
+                        "admission is per item")
+                testCase "conflicting identities never produce executable calls or invented native results" (fun () ->
+                    let first, other = tool "same" "sum" "{\"n\":1}", tool "same" "sum" "{\"n\":2}"
 
-                    let actual =
-                        Admission.items
-                            limits
-                            [ declaration ]
-                            (response [ ModelItem.ToolCall first; ModelItem.ToolCall other ])
+                    let admit pair =
+                        Admission.items coreLimits [ sumDecl ] (toolResponse (List.map ModelItem.ToolCall pair))
+
+                    let actual = admit [ first; other ]
 
                     Expect.equal
                         actual
@@ -170,10 +124,7 @@ let tests =
                         (Transcript.response actual)
                         "a diagnostic without a unique call is not a native result"
 
-                    let repeated =
-                        Admission.items
-                            limits
-                            [ declaration ]
-                            (response [ ModelItem.ToolCall first; ModelItem.ToolCall first ])
-
-                    Expect.equal repeated [ ItemAdmission.Tool(0, first) ] "identical redelivery creates one action" ] ]
+                    Expect.equal
+                        (admit [ first; first ])
+                        [ ItemAdmission.Tool(0, first) ]
+                        "identical redelivery creates one action") ] ]

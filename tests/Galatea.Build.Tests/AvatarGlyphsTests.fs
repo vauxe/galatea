@@ -39,20 +39,21 @@ let private writeSource path version width height attribution (glyphs: GlyphAtla
 
     File.WriteAllText(path, JsonSerializer.Serialize value)
 
+let private expectRejected path message =
+    Expect.throws (fun () -> AvatarGlyphs.compile path |> ignore) message
+
 let tests =
     testList
         "unit.avatar glyph generation"
-        [ testCase "source reproduces the shipped atlas byte for byte"
-          <| fun _ ->
+        [ testCase "source reproduces the shipped atlas byte for byte" (fun () ->
               let encoded =
                   AvatarGlyphs.compile (Path.Combine(repo, "tools/Avatar/curated-font-samples.json"))
 
               let shipped =
                   File.ReadAllBytes(Path.Combine(repo, "src/Galatea.App/Avatar/Assets/shaders/glyphs.bin"))
 
-              Expect.sequenceEqual encoded shipped "deterministic atlas"
-          testCase "source admission preserves the selected repertoire and fractional coverage"
-          <| fun _ ->
+              Expect.sequenceEqual encoded shipped "deterministic atlas")
+          testCase "source admission preserves the selected repertoire and fractional coverage" (fun () ->
               withSource (fun path ->
                   let glyphs =
                       [| fixture[0]
@@ -61,23 +62,22 @@ let tests =
                              Coverage = Array.init 128 (fun i -> byte (i * 2)) } |]
 
                   writeSource path 2 8 16 "test-owned raster" glyphs
-                  let loaded = AvatarGlyphs.compile path |> GlyphAtlas.decode
-                  Expect.sequenceEqual loaded glyphs "no filtering or resampling")
-          testCase "source admission rejects old grids missing attribution and unsafe characters"
-          <| fun _ ->
+
+                  Expect.sequenceEqual
+                      (AvatarGlyphs.compile path |> GlyphAtlas.decode)
+                      glyphs
+                      "no filtering or resampling"))
+          testCase "source admission rejects old grids missing attribution and unsafe characters" (fun () ->
               withSource (fun path ->
                   for version, width, height, source in
                       [ 1, 8, 8, "source"; 2, 16, 8, "source"; 2, 8, 8, "source"; 2, 8, 16, "" ] do
                       writeSource path version width height source fixture
-
-                      Expect.throws (fun () -> AvatarGlyphs.compile path |> ignore) "invalid source header"
+                      expectRejected path "invalid source header"
 
                   for cp in [ 0; 0x7f; 0x301; 0x200d; 0xfe0f; 0xd800; 0x110000; 0x4e00; 0xe000; 0x1fb93 ] do
                       writeSource path 2 8 16 "source" [| fixture[0]; { fixture[1] with Codepoint = cp } |]
-
-                      Expect.throws (fun () -> AvatarGlyphs.compile path |> ignore) "invalid scalar or width")
-          testCase "source admission rejects duplicate empty malformed and oversized coverage"
-          <| fun _ ->
+                      expectRejected path "invalid scalar or width"))
+          testCase "source admission rejects duplicate empty malformed and oversized coverage" (fun () ->
               withSource (fun path ->
                   for glyphs in
                       [ [||]
@@ -94,15 +94,14 @@ let tests =
                                Coverage = Array.create 128 1uy }
                            fixture[1] |] ] do
                       writeSource path 2 8 16 "source" glyphs
-
-                      Expect.throws (fun () -> AvatarGlyphs.compile path |> ignore) "invalid source records"
+                      expectRejected path "invalid source records"
 
                   writeSource path 2 8 16 "source" fixture
                   File.WriteAllText(path, (File.ReadAllText path).Replace("255", "256", StringComparison.Ordinal))
-                  Expect.throws (fun () -> AvatarGlyphs.compile path |> ignore) "coverage is byte-valued"
+                  expectRejected path "coverage is byte-valued"
 
                   do
                       use stream = File.Open(path, FileMode.Create)
                       stream.SetLength(int64 GlyphAtlas.MaximumBytes * 8L + 1L)
 
-                  Expect.throws (fun () -> AvatarGlyphs.compile path |> ignore) "source file budget") ]
+                  expectRejected path "source file budget")) ]
