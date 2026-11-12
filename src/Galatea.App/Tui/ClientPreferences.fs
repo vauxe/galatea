@@ -7,6 +7,8 @@ open System.IO
 open System.Text
 open System.Text.Json
 open Galatea.Avatar
+open Galatea.App.ResultWorkflow
+open Galatea.Runtime
 open System.Threading
 
 type ClientAppearance =
@@ -23,11 +25,20 @@ type ClientPreferences =
 /// Local presentation preferences. Callers choose the exact path; this module
 /// neither looks up application data nor changes backend configuration.
 module ClientPreferences =
-    let defaults =
+    let defaults: ClientPreferences =
         { avatar = None
           appearance = Auto
           colorEnabled = true
           simpleSymbols = false }
+
+
+    /// Wire shape of `tui.json`. Field names are the JSON member names.
+    /// `avatar` stays a `JsonElement` because `AvatarOptions.tryParse` owns its shape and accepts null.
+    type File =
+        { avatar: JsonElement
+          appearance: string option
+          color_enabled: bool option
+          simple_symbols: bool option }
 
     let private appearanceName =
         function
@@ -35,245 +46,261 @@ module ClientPreferences =
         | HighContrastDark -> "high_contrast_dark"
         | HighContrastLight -> "high_contrast_light"
 
-    let private parseAppearance (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.String then
-            invalidOp "Appearance must be text."
+    let private parseAppearance (value: string option) =
+        match value with
+        | None -> Ok defaults.appearance
+        | Some "auto" -> Ok Auto
+        | Some "high_contrast_dark" -> Ok HighContrastDark
+        | Some "high_contrast_light" -> Ok HighContrastLight
+        | Some _ -> Error "$.appearance must be auto, high_contrast_dark, or high_contrast_light."
 
-        match value.GetString() with
-        | "auto" -> Auto
-        | "high_contrast_dark" -> HighContrastDark
-        | "high_contrast_light" -> HighContrastLight
-        | _ -> invalidOp "Unknown appearance."
-
-    let validate preferences =
-        try
-            preferences.avatar |> Option.iter (AvatarOptions.validate >> ignore)
-            Ok preferences
-        with failure ->
-            Error failure.Message
+    let validate (preferences: ClientPreferences) =
+        match preferences.avatar with
+        | None -> Ok preferences
+        | Some avatar ->
+            AvatarOptions.tryValidate avatar
+            |> Result.map (fun _ -> preferences)
+            |> Result.mapError (fun reason -> "$.avatar." + reason)
 
     let private requireAbsolute path =
-        if String.IsNullOrWhiteSpace path || not (Path.IsPathFullyQualified path) then
-            invalidOp "Preferences path must be absolute."
+        check
+            (not (String.IsNullOrWhiteSpace path) && Path.IsPathFullyQualified path)
+            "Preferences path must be absolute."
 
-    let load path =
+    let private maximumBytes = 65_536L
+
+    let private strictUtf8 = UTF8Encoding(false, true)
+
+    /// The text of the preferences file, or None when no file exists. Only platform I/O failures are caught.
+    let private readFile path =
         try
-            requireAbsolute path
-
             if not (File.Exists path) then
-                Ok defaults
+                Ok None
+            elif (File.GetAttributes path).HasFlag FileAttributes.ReparsePoint then
+                Error "Preferences file cannot be a link."
             else
-                if (File.GetAttributes path).HasFlag FileAttributes.ReparsePoint then
-                    invalidOp "Preferences file cannot be a link."
-
                 use input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
 
-                if input.Length > 65_536L then
-                    invalidOp "Preferences exceed 64 KiB."
+                if input.Length > maximumBytes then
+                    Error "Preferences exceed 64 KiB."
+                else
+                    let bytes = Array.zeroCreate<byte> (int input.Length)
+                    input.ReadExactly bytes
 
-                let bytes = Array.zeroCreate<byte> (int input.Length)
-                input.ReadExactly bytes
+                    if input.Length <> bytes.LongLength then
+                        Error "Preferences changed while reading."
+                    else
+                        try
+                            Ok(Some(strictUtf8.GetString bytes))
+                        with :? DecoderFallbackException ->
+                            Error "Preferences must be valid UTF-8."
+        with
+        | :? IOException as failure -> Error failure.Message
+        | :? UnauthorizedAccessException as failure -> Error failure.Message
 
-                if input.Length <> bytes.LongLength then
-                    invalidOp "Preferences changed while reading."
+    let private fromFile (file: File) : Result<ClientPreferences, string> =
+        result {
+            let! avatar =
+                AvatarOptions.tryParse file.avatar
+                |> Result.mapError (fun reason -> "$.avatar: " + reason)
 
-                use document = JsonDocument.Parse bytes
-                let root = document.RootElement
+            let! appearance = parseAppearance file.appearance
 
-                if root.ValueKind <> JsonValueKind.Object then
-                    invalidOp "Preferences must be a JSON object."
+            return
+                { avatar = avatar
+                  appearance = appearance
+                  colorEnabled = file.color_enabled |> Option.defaultValue defaults.colorEnabled
+                  simpleSymbols = file.simple_symbols |> Option.defaultValue defaults.simpleSymbols }
+        }
 
-                let seen = HashSet<string>(StringComparer.Ordinal)
+    let load path =
+        result {
+            do! requireAbsolute path
 
-                for field in root.EnumerateObject() do
-                    if not (seen.Add field.Name) then
-                        invalidOp ("Duplicate preference: " + field.Name)
+            match! readFile path with
+            | None -> return defaults
+            | Some text ->
+                let! file = StrictJson.decode<File> text
+                let! preferences = fromFile file
+                return! validate preferences
+        }
 
-                    if not (List.contains field.Name [ "avatar"; "appearance"; "color_enabled"; "simple_symbols" ]) then
-                        invalidOp ("Unknown preference: " + field.Name)
-
-                let field name =
-                    match root.TryGetProperty(name: string) with
-                    | true, value -> Some value
-                    | _ -> None
-
-                { avatar = field "avatar" |> Option.bind AvatarOptions.parse
-                  appearance =
-                    field "appearance"
-                    |> Option.map parseAppearance
-                    |> Option.defaultValue defaults.appearance
-                  colorEnabled =
-                    field "color_enabled"
-                    |> Option.map _.GetBoolean()
-                    |> Option.defaultValue defaults.colorEnabled
-                  simpleSymbols =
-                    field "simple_symbols"
-                    |> Option.map _.GetBoolean()
-                    |> Option.defaultValue defaults.simpleSymbols }
-                |> validate
-        with failure ->
-            Error failure.Message
-
-    let save path preferences =
+    /// Writes the temporary file beside the target, then replaces the target. Only platform I/O failures are caught.
+    let private write parent path (bytes: byte[]) =
         try
-            requireAbsolute path
-            validate preferences |> Result.defaultWith invalidOp |> ignore
-
-            let parent =
-                Path.GetDirectoryName path
-                |> Option.ofObj
-                |> Option.filter Directory.Exists
-                |> Option.defaultWith (fun () -> invalidOp "Preferences directory does not exist.")
-
             if
                 File.Exists path
                 && (File.GetAttributes path).HasFlag FileAttributes.ReparsePoint
             then
-                invalidOp "Preferences file cannot be a link."
+                Error "Preferences file cannot be a link."
+            else
+                let temporary =
+                    Path.Combine(parent, ".preferences-" + Guid.NewGuid().ToString("N") + ".tmp")
+
+                try
+                    do
+                        use output =
+                            new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
+
+                        output.Write bytes
+                        output.Flush(true)
+
+                    if not (OperatingSystem.IsWindows()) then
+                        let mode =
+                            if File.Exists path then
+                                File.GetUnixFileMode path
+                            else
+                                UnixFileMode.UserRead ||| UnixFileMode.UserWrite
+
+                        File.SetUnixFileMode(temporary, mode)
+
+                    File.Move(temporary, path, true)
+                    Ok()
+                finally
+                    if File.Exists temporary then
+                        File.Delete temporary
+        with
+        | :? IOException as failure -> Error failure.Message
+        | :? UnauthorizedAccessException as failure -> Error failure.Message
+
+    let save path (preferences: ClientPreferences) =
+        result {
+            do! requireAbsolute path
+            let! valid = validate preferences
+
+            let! parent =
+                Path.GetDirectoryName path
+                |> Option.ofObj
+                |> Option.filter Directory.Exists
+                |> ofOption "Preferences directory does not exist."
 
             let bytes =
                 JsonSerializer.SerializeToUtf8Bytes
-                    {| avatar = AvatarOptions.toJson preferences.avatar
-                       appearance = appearanceName preferences.appearance
-                       color_enabled = preferences.colorEnabled
-                       simple_symbols = preferences.simpleSymbols |}
+                    {| avatar = AvatarOptions.toJson valid.avatar
+                       appearance = appearanceName valid.appearance
+                       color_enabled = valid.colorEnabled
+                       simple_symbols = valid.simpleSymbols |}
 
-            if bytes.Length > 65_536 then
-                invalidOp "Preferences exceed 64 KiB."
+            do! check (int64 bytes.Length <= maximumBytes) "Preferences exceed 64 KiB."
+            return! write parent path bytes
+        }
 
-            let temporary =
-                Path.Combine(parent, ".preferences-" + Guid.NewGuid().ToString("N") + ".tmp")
+    let private powerShellArguments =
+        [ "-NoProfile"
+          "-NonInteractive"
+          "-Command"
+          "$ErrorActionPreference = 'Stop'; try { $stdinStream = [Console]::OpenStandardInput(); $memory = New-Object System.IO.MemoryStream; $stdinStream.CopyTo($memory); $value = [System.Text.Encoding]::UTF8.GetString($memory.ToArray()); Set-Clipboard -Value $value; exit 0 } catch { [Console]::Error.WriteLine($_.ToString()); exit 1 }" ]
+
+    let private isSet (variable: string) =
+        not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable variable))
+
+    let private clipboardCandidates () =
+        let isWsl = [ "WSL_DISTRO_NAME"; "WSL_INTEROP" ] |> List.exists isSet
+
+        if OperatingSystem.IsWindows() then
+            [ "powershell.exe", powerShellArguments ]
+        elif OperatingSystem.IsMacOS() then
+            [ "pbcopy", [] ]
+        else
+            [ if isSet "WAYLAND_DISPLAY" then
+                  "wl-copy", []
+              if isSet "DISPLAY" then
+                  "xclip", [ "-selection"; "clipboard"; "-i" ]
+              if isWsl then
+                  "powershell.exe", powerShellArguments ]
+
+    let private checkCopyText (text: string) =
+        if text.Contains('\000') then
+            Error "Text containing NUL cannot be copied reliably."
+        elif Encoding.UTF8.GetByteCount text > 1_048_576 then
+            Error "Copy text exceeds 1 MiB."
+        else
+            Ok()
+
+    /// Feeds `text` to one helper. Ok means the helper exited with code 0.
+    let private runHelper (info: ProcessStartInfo) (text: string) (launched: Process option ref) =
+        use helper = new Process(StartInfo = info)
+
+        if not (helper.Start()) then
+            Error "Could not start clipboard helper."
+        else
+            launched.Value <- Some helper
+            use drainCancellation = new CancellationTokenSource()
+
+            let drain (stream: Stream) =
+                stream.CopyToAsync(Stream.Null, drainCancellation.Token) |> ignore
+
+            drain helper.StandardOutput.BaseStream
+            drain helper.StandardError.BaseStream
+
+            let transfer =
+                task {
+                    do! helper.StandardInput.WriteAsync text
+                    helper.StandardInput.Close()
+                    do! helper.WaitForExitAsync()
+                }
 
             try
-                do
-                    use output =
-                        new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None)
-
-                    output.Write bytes
-                    output.Flush(true)
-
-                if not (OperatingSystem.IsWindows()) then
-                    let mode =
-                        if File.Exists path then
-                            File.GetUnixFileMode path
-                        else
-                            UnixFileMode.UserRead ||| UnixFileMode.UserWrite
-
-                    File.SetUnixFileMode(temporary, mode)
-
-                File.Move(temporary, path, true)
-                Ok()
+                if not (transfer.Wait 5000) then
+                    helper.Kill(true)
+                    Error "Clipboard helper timed out."
+                // wl-copy and xclip may leave a background clipboard owner
+                // holding these pipes. The launcher exit reports success;
+                // discarded output need not reach EOF.
+                elif helper.ExitCode = 0 then
+                    Ok()
+                else
+                    Error("exited with code " + helper.ExitCode.ToString())
             finally
-                if File.Exists temporary then
-                    File.Delete temporary
+                drainCancellation.Cancel()
+
+    let private startInfo (executable: string) arguments =
+        let info = ProcessStartInfo(executable, UseShellExecute = false)
+        info.RedirectStandardInput <- true
+        info.RedirectStandardOutput <- true
+        info.RedirectStandardError <- true
+        info.CreateNoWindow <- true
+        info.StandardInputEncoding <- UTF8Encoding(false)
+
+        for argument in arguments do
+            info.ArgumentList.Add argument
+
+        info
+
+    let private stop (launched: Process option ref) =
+        launched.Value
+        |> Option.iter (fun helper ->
+            try
+                if not helper.HasExited then
+                    helper.Kill(true)
+            with _ ->
+                // Best-effort cleanup after a failed helper; the helper failure is already recorded.
+                ())
+
+    /// One helper attempt. An external program can fail in many ways, so every failure is kept as evidence.
+    let private tryHelper text (executable: string, arguments) =
+        let launched = ref None
+
+        try
+            runHelper (startInfo executable arguments) text launched
+            |> Result.mapError (fun reason -> executable + ": " + reason)
         with failure ->
-            Error failure.Message
+            stop launched
+            Error(executable + ": " + failure.Message)
 
     /// Native clipboard helpers use stdin; copied text never enters a shell
     /// command. A failed helper is an explicit failure, not a reported copy.
     let copyText (text: string) =
-        try
-            if text.Contains('\000') then
-                invalidOp "Text containing NUL cannot be copied reliably."
+        match checkCopyText text, clipboardCandidates () with
+        | Error problem, _ -> Error problem
+        | Ok(), [] -> Error "No graphical clipboard session is available."
+        | Ok(), candidates ->
+            let rec attempt failures =
+                function
+                | [] -> Error("System clipboard is unavailable: " + String.concat "; " (List.rev failures))
+                | candidate :: rest ->
+                    match tryHelper text candidate with
+                    | Ok() -> Ok()
+                    | Error failure -> attempt (failure :: failures) rest
 
-            if Encoding.UTF8.GetByteCount text > 1_048_576 then
-                invalidOp "Copy text exceeds 1 MiB."
-
-            let powerShellArguments =
-                [ "-NoProfile"
-                  "-NonInteractive"
-                  "-Command"
-                  "$ErrorActionPreference = 'Stop'; try { $stdinStream = [Console]::OpenStandardInput(); $memory = New-Object System.IO.MemoryStream; $stdinStream.CopyTo($memory); $value = [System.Text.Encoding]::UTF8.GetString($memory.ToArray()); Set-Clipboard -Value $value; exit 0 } catch { [Console]::Error.WriteLine($_.ToString()); exit 1 }" ]
-
-            let isWsl =
-                [ "WSL_DISTRO_NAME"; "WSL_INTEROP" ]
-                |> List.exists (fun variable ->
-                    not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable variable)))
-
-            let candidates =
-                if OperatingSystem.IsWindows() then
-                    [ "powershell.exe", powerShellArguments ]
-                elif OperatingSystem.IsMacOS() then
-                    [ "pbcopy", [] ]
-                else
-                    [ if not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable "WAYLAND_DISPLAY")) then
-                          "wl-copy", []
-                      if not (String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable "DISPLAY")) then
-                          "xclip", [ "-selection"; "clipboard"; "-i" ]
-                      if isWsl then
-                          "powershell.exe", powerShellArguments ]
-
-            if candidates.IsEmpty then
-                invalidOp "No graphical clipboard session is available."
-
-            let failures = ResizeArray<string>()
-            let mutable copied = false
-
-            for executable, arguments in candidates do
-                if not copied then
-                    let mutable launched: Process option = None
-
-                    try
-                        let info = ProcessStartInfo(executable, UseShellExecute = false)
-                        info.RedirectStandardInput <- true
-                        info.RedirectStandardOutput <- true
-                        info.RedirectStandardError <- true
-                        info.CreateNoWindow <- true
-
-                        info.StandardInputEncoding <- UTF8Encoding(false)
-
-                        for argument in arguments do
-                            info.ArgumentList.Add argument
-
-                        use helper = new Process(StartInfo = info)
-
-                        if not (helper.Start()) then
-                            invalidOp "Could not start clipboard helper."
-
-                        launched <- Some helper
-                        use drainCancellation = new CancellationTokenSource()
-
-                        let drain (stream: Stream) =
-                            stream.CopyToAsync(Stream.Null, drainCancellation.Token) |> ignore
-
-                        drain helper.StandardOutput.BaseStream
-                        drain helper.StandardError.BaseStream
-
-                        let transfer =
-                            task {
-                                do! helper.StandardInput.WriteAsync text
-                                helper.StandardInput.Close()
-                                do! helper.WaitForExitAsync()
-                            }
-
-                        try
-                            if not (transfer.Wait 5000) then
-                                helper.Kill(true)
-                                invalidOp "Clipboard helper timed out."
-
-                            // wl-copy and xclip may leave a background clipboard owner
-                            // holding these pipes. The launcher exit reports success;
-                            // discarded output need not reach EOF.
-                            if helper.ExitCode = 0 then
-                                copied <- true
-                            else
-                                failures.Add(executable + " exited with code " + helper.ExitCode.ToString())
-                        finally
-                            drainCancellation.Cancel()
-                    with failure ->
-                        launched
-                        |> Option.iter (fun helper ->
-                            try
-                                if not helper.HasExited then
-                                    helper.Kill(true)
-                            with _ ->
-                                ())
-
-                        failures.Add(executable + ": " + failure.Message)
-
-            if copied then
-                Ok()
-            else
-                Error("System clipboard is unavailable: " + String.concat "; " failures)
-        with failure ->
-            Error failure.Message
+            attempt [] candidates

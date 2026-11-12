@@ -83,6 +83,7 @@ module internal OwnedProcess =
                             detail <- "Owned process cleanup did not finish; effects remain unknown."
                 elif request[0] <> 0uy then
                     invalidOp "Unknown process-owner request."
+            // Process-owner boundary: any failure becomes the status and detail reported to the host.
             with failure ->
                 status <- if observationed then 2 else 3
                 detail <- failure.Message
@@ -93,12 +94,14 @@ module internal OwnedProcess =
                             try
                                 child.Id |> ignore
                                 Some child
+                            // Process.Id throws InvalidOperationException when the process never started.
                             with :? InvalidOperationException ->
                                 None
 
                         let! _ = clearChildren managed
                         ()
                     with _ ->
+                        // Best-effort cleanup; the original failure is already reported.
                         ()
 
             try

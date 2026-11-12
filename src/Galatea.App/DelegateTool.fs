@@ -338,17 +338,19 @@ module internal DelegateTool =
                 |> Result.mapError (ToolContracts.diagnosticText "delegate" "invalid_arguments")
           execute =
             fun context call cancellation ->
-                task {
-                    do! System.Threading.Tasks.Task.Yield()
-                    cancellation.ThrowIfCancellationRequested()
+                ToolContracts.guardExecution limits cancellation (fun () ->
+                    task {
+                        do! System.Threading.Tasks.Task.Yield()
+                        cancellation.ThrowIfCancellationRequested()
 
-                    let! result =
-                        match decode limits call.arguments with
-                        | Ok operation -> execute context operation cancellation
-                        | Error reason -> System.Threading.Tasks.Task.FromResult(Error reason)
+                        let! result =
+                            match decode limits call.arguments with
+                            | Ok operation -> execute context operation cancellation
+                            | Error reason -> System.Threading.Tasks.Task.FromResult(Error reason)
 
-                    return
-                        match result with
-                        | Ok result -> CallOutcome.Returned(Some(Content.resultText result))
-                        | Error reason -> CallOutcome.Refused(ToolContracts.refusal limits "delegate" "refused" reason)
-                } }
+                        return
+                            match result with
+                            | Ok result -> CallOutcome.Returned(Some(Content.resultText result))
+                            | Error reason ->
+                                CallOutcome.Refused(ToolContracts.refusal limits "delegate" "refused" reason)
+                    }) }

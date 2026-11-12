@@ -342,8 +342,11 @@ module internal ChatGptOAuth =
                 let code =
                     try
                         optional "error" (objectOf body) |> Option.defaultValue "unknown_error"
-                    with _ ->
-                        "unknown_error"
+                    // An unparseable or malformed error body is reported only as unknown_error.
+                    with
+                    | :? JsonException
+                    | JsonValue.InvalidJson _
+                    | ProviderErrors.Failure _ -> "unknown_error"
 
                 let safe =
                     if

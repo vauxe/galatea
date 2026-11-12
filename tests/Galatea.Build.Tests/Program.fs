@@ -7,4 +7,11 @@ open Galatea.TestSupport
 let main argv =
     match TestInfrastructureTests.tryRun argv with
     | Some code -> code
-    | None -> runTests argv (testList "Galatea.Build" [ AvatarGlyphsTests.tests; TestInfrastructureTests.tests ])
+    | None ->
+        runTests
+            argv
+            (testList
+                "Galatea.Build"
+                [ AvatarGlyphsTests.tests
+                  TestInfrastructureTests.tests
+                  SourceConventionTests.tests ])

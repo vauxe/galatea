@@ -471,7 +471,6 @@ module Skills =
                             reference "text/plain; charset=utf-8"
                     | None -> reference (mediaType path)
             with
-            | :? InvalidOperationException as failure -> Error failure.Message
             | :? InvalidDataException as failure -> Error failure.Message
             | :? IOException as failure -> Error failure.Message
             | :? UnauthorizedAccessException as failure -> Error failure.Message)
@@ -539,17 +538,18 @@ module Skills =
 
                               execute =
                                 fun _ call cancellation ->
-                                    task {
-                                        cancellation.ThrowIfCancellationRequested()
+                                    cancellation.ThrowIfCancellationRequested()
 
-                                        match invoke maximumBytes limits store skills call.arguments with
-                                        | Ok content -> return CallOutcome.Returned(Some content)
-                                        | Error reason ->
-                                            return
-                                                CallOutcome.Refused(
-                                                    ToolContracts.refusal limits "skill" "refused" reason
-                                                )
-                                    } }
+                                    ToolContracts.guardExecution limits cancellation (fun () ->
+                                        task {
+                                            match invoke maximumBytes limits store skills call.arguments with
+                                            | Ok content -> return CallOutcome.Returned(Some content)
+                                            | Error reason ->
+                                                return
+                                                    CallOutcome.Refused(
+                                                        ToolContracts.refusal limits "skill" "refused" reason
+                                                    )
+                                        }) }
                   catalog =
                     skills
                     |> List.map (fun skill ->

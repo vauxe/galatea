@@ -257,34 +257,26 @@ module internal BackendDiscovery =
             requirePrivate path false
             let bytes = readBytes path
 
-            try
-                let root =
-                    MachineJson.parseObject "Backend discovery record" (Utf8.decode bytes)
-                    |> Result.defaultWith (fun _ -> invalidRecord ())
+            let root =
+                MachineJson.parseObject "Backend discovery record" (Utf8.decode bytes)
+                |> Result.defaultWith (fun _ -> invalidRecord ())
 
-                if
-                    root.EnumerateObject() |> Seq.map _.Name |> Set.ofSeq
-                    <> set [ "instance"; "endpoint"; "access_key" ]
-                then
-                    invalidRecord ()
-
-                Some(
-                    validate
-                        { instance =
-                            root.GetProperty("instance").GetString()
-                            |> Option.ofObj
-                            |> Option.defaultWith invalidRecord
-                          endpoint =
-                            root.GetProperty("endpoint").GetString()
-                            |> Option.ofObj
-                            |> Option.defaultWith invalidRecord
-                          accessKey =
-                            root.GetProperty("access_key").GetString()
-                            |> Option.ofObj
-                            |> Option.defaultWith invalidRecord }
-                )
-            with _ ->
+            if
+                root.EnumerateObject() |> Seq.map _.Name |> Set.ofSeq
+                <> set [ "instance"; "endpoint"; "access_key" ]
+            then
                 invalidRecord ()
+
+            let text name =
+                JsonValue.tryString (root.GetProperty(name: string))
+                |> Option.defaultWith invalidRecord
+
+            Some(
+                validate
+                    { instance = text "instance"
+                      endpoint = text "endpoint"
+                      accessKey = text "access_key" }
+            )
         with
         | :? FileNotFoundException
         | :? DirectoryNotFoundException -> None

@@ -144,6 +144,7 @@ module MachineJson =
             with
             | :? JsonException
             | :? ArgumentException
+            // JsonProperty.Name throws InvalidOperationException for a member name with a lone surrogate escape.
             | :? InvalidOperationException -> Error(kind + " must be valid JSON")
 
 module Json =

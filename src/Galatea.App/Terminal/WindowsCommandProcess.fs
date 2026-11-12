@@ -490,6 +490,7 @@ type WindowsCommandProcess
                 |> Option.iter (fun connection ->
                     try
                         connection.GetAwaiter().GetResult()
+                    // Best-effort join of a pipe connection after disposal.
                     with _ ->
                         ())
 
@@ -497,5 +498,6 @@ type WindowsCommandProcess
                 |> Option.iter (fun connection ->
                     try
                         connection.GetAwaiter().GetResult()
+                    // Best-effort join of a pipe connection after disposal.
                     with _ ->
                         ())

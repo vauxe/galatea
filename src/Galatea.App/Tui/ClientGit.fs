@@ -32,12 +32,9 @@ module ClientGit =
     let readBranch (workdir: string) (cancellation: CancellationToken) : Task<string option> =
         task {
             let usableDirectory =
-                try
-                    not (String.IsNullOrWhiteSpace workdir)
-                    && Path.IsPathFullyQualified workdir
-                    && Directory.Exists workdir
-                with _ ->
-                    false
+                not (String.IsNullOrWhiteSpace workdir)
+                && Path.IsPathFullyQualified workdir
+                && Directory.Exists workdir
 
             if not usableDirectory then
                 return None
@@ -91,16 +88,19 @@ module ClientGit =
                                 return Some "detached"
                             else
                                 return None
+                        // The branch label is best effort; stop the helper and show no branch.
                         with _ ->
                             try
                                 if not child.HasExited then
                                     child.Kill(true)
 
                                 do! child.WaitForExitAsync().WaitAsync(TimeSpan.FromMilliseconds 500.)
+                            // Best-effort termination of a helper that already failed.
                             with _ ->
                                 ()
 
                             return None
+                // The branch label is best effort; any failure shows no branch.
                 with _ ->
                     return None
         }

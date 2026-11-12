@@ -334,47 +334,49 @@ module TerminalClient =
                                 try
                                     let awaitingAdmission () =
                                         lock gate (fun () ->
-                                            if exitRejected then
-                                                invalidOp
-                                                    "A pending message was rejected; its draft has been recovered."
-
                                             if
-                                                not state.connected || not (obj.ReferenceEquals(source, connection))
+                                                not exitRejected
+                                                && (not state.connected
+                                                    || not (obj.ReferenceEquals(source, connection)))
                                             then
                                                 raise (
                                                     IOException
                                                         "Connection changed before pending admission was confirmed."
                                                 )
 
-                                            not state.queued.IsEmpty
-                                            || (state.pending
-                                                |> Map.exists (fun id pending ->
-                                                    match pending.request with
-                                                    | Request.Message _ -> not (ClientState.isRestored id state)
-                                                    | _ -> false)))
+                                            not exitRejected
+                                            && (not state.queued.IsEmpty
+                                                || (state.pending
+                                                    |> Map.exists (fun id pending ->
+                                                        match pending.request with
+                                                        | Request.Message _ -> not (ClientState.isRestored id state)
+                                                        | _ -> false))))
 
                                     while awaitingAdmission () do
                                         do! pendingChanged.WaitAsync deadline.Token
 
-                                    let writer = lock gate (fun () -> sender)
+                                    if lock gate (fun () -> exitRejected) then
+                                        act (
+                                            ClientAction.Notice
+                                                "Exit postponed: a message was rejected. Inspect the recovered draft before leaving."
+                                        )
+                                    else
+                                        let writer = lock gate (fun () -> sender)
 
-                                    match writer with
-                                    | Some value -> do! value.Finish().WaitAsync deadline.Token
-                                    | None -> ()
+                                        match writer with
+                                        | Some value -> do! value.Finish().WaitAsync deadline.Token
+                                        | None -> ()
 
-                                    lock gate (fun () ->
-                                        if
-                                            not stopped && state.connected && obj.ReferenceEquals(source, connection)
-                                        then
-                                            stopped <- true
-                                            app |> Option.iter _.Stop())
+                                        lock gate (fun () ->
+                                            if
+                                                not stopped
+                                                && state.connected
+                                                && obj.ReferenceEquals(source, connection)
+                                            then
+                                                stopped <- true
+                                                app |> Option.iter _.Stop())
                                 with
                                 | :? OperationCanceledException when lifetime.IsCancellationRequested -> ()
-                                | :? InvalidOperationException when exitRejected ->
-                                    act (
-                                        ClientAction.Notice
-                                            "Exit postponed: a message was rejected. Inspect the recovered draft before leaving."
-                                    )
                                 | error ->
                                     lock gate (fun () ->
                                         if not stopped && not lifetime.IsCancellationRequested then

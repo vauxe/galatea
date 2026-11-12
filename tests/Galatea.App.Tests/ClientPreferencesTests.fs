@@ -75,7 +75,7 @@ let tests =
                       File.WriteAllText(path, "{\"" + removed + "\":null}")
 
                       match ClientPreferences.load path with
-                      | Error reason -> Expect.stringContains reason ("Unknown preference: " + removed) removed
+                      | Error reason -> Expect.stringContains reason ("$." + removed + " is not a known field") removed
                       | Ok _ -> failtestf "Removed preference %s was accepted." removed
 
                   for invalid in [ "null"; "42"; "\"dark\""; "{}" ] do

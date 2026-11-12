@@ -2,8 +2,11 @@ namespace Galatea.App
 
 open Galatea.Core
 open Galatea.Runtime
+open System
 open System.Text.Json
 open System.Text.Json.Nodes
+open System.Threading
+open System.Threading.Tasks
 
 /// Shared declaration construction for built-in tools.
 module internal ToolContracts =
@@ -67,3 +70,28 @@ module internal ToolContracts =
         |> Content.text limits
         |> Result.defaultWith (fun _ -> Content.text limits "{\"status\":\"refused\"}" |> Result.defaultWith invalidOp)
         |> Problem.create
+
+    /// Content of a `Failed` outcome that reports an unexpected exception message.
+    let failure limits (reason: string) =
+        UnicodeText.prefixUtf8Bytes 1024L reason
+        |> Content.text limits
+        |> Result.defaultWith invalidOp
+        |> Problem.create
+
+    /// Runs a tool body. A deliberate refusal is a returned `Refused`; an unexpected exception is `Failed`.
+    /// Cancellation of the call token and `StoreFailure` keep propagating to the Runtime.
+    let guardExecution
+        limits
+        (cancellation: CancellationToken)
+        (body: unit -> Task<CallOutcome<AgentContent option>>)
+        : Task<CallOutcome<AgentContent option>> =
+        task {
+            try
+                return! body ()
+            with
+            | :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                return raise (OperationCanceledException(cancellation))
+            | :? StoreFailure as storeFailure -> return raise storeFailure
+            // Tool bodies are an exception boundary: any other failure is reported to the model as Failed.
+            | unexpected -> return CallOutcome.Failed(failure limits unexpected.Message)
+        }

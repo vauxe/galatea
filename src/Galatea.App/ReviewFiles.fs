@@ -9,6 +9,7 @@ open System.Text.Json
 open System.Threading
 open Galatea.Core
 open Galatea.Runtime
+open Galatea.App.ResultWorkflow
 
 /// Descriptor-bound reads for reviewer evidence; this module never launches commands.
 module private ReviewWorkspace =
@@ -39,62 +40,60 @@ module private ReviewWorkspace =
         let pointer = Native.realpath (path, 0n)
 
         if pointer = 0n then
-            invalidOp ("Cannot resolve protected path: " + path)
-
-        try
-            Marshal.PtrToStringUTF8 pointer |> nonNull |> canonical
-        finally
-            Native.free pointer
+            Error("Cannot resolve protected path: " + path)
+        else
+            try
+                Ok(Marshal.PtrToStringUTF8 pointer |> nonNull |> canonical)
+            finally
+                Native.free pointer
 
     let private validate dataRoot path =
-        if not (OperatingSystem.IsLinux()) then
-            invalidOp "Reviewer file inspection requires Linux."
+        result {
+            do! check (OperatingSystem.IsLinux()) "Reviewer file inspection requires Linux."
+            let! dataRoot = physical dataRoot
+            let path = canonical path
 
-        let path = canonical path
-        let dataRoot = physical dataRoot
-
-        if overlap path dataRoot then
-            invalidOp "Reviewer workspace must not overlap backend application data."
-
-        path
+            do! check (not (overlap path dataRoot)) "Reviewer workspace must not overlap backend application data."
+            return path
+        }
 
     let private openHandle directory path flags resolve =
         let fd = Native.openPath (437n, directory, path, [| flags; 0UL; resolve |], 24un)
 
         if fd < 0n then
-            invalidOp (sprintf "Cannot open resource path (errno %d)." (Marshal.GetLastPInvokeError()))
-
-        new SafeFileHandle(fd, true)
+            Error(sprintf "Cannot open resource path (errno %d)." (Marshal.GetLastPInvokeError()))
+        else
+            Ok(new SafeFileHandle(fd, true))
 
     let private kind (handle: SafeFileHandle) =
         let status = Array.zeroCreate<byte> 256
 
         if Native.statx (int (handle.DangerousGetHandle()), "", 0x1000, 1u, status) <> 0 then
-            invalidOp "Cannot inspect resource type."
-
-        BinaryPrimitives.ReadUInt16LittleEndian(status.AsSpan(28, 2)) &&& 0xf000us
+            Error "Cannot inspect resource type."
+        else
+            Ok(BinaryPrimitives.ReadUInt16LittleEndian(status.AsSpan(28, 2)) &&& 0xf000us)
 
     /// BENEATH + NO_SYMLINKS binds every lookup to the pinned workspace, including across renames.
     let openRead dataRoot workspace path directory =
-        let workspace = validate dataRoot workspace
-        let path = canonical path
+        result {
+            let! workspace = validate dataRoot workspace
+            let path = canonical path
+            do! check (within workspace path) "Inspection is limited to the session workspace."
 
-        if not (within workspace path) then
-            invalidOp "Inspection is limited to the session workspace."
+            use! root = openHandle -100 workspace 0x290000UL 0x06UL // O_PATH | O_DIRECTORY | O_CLOEXEC
+            let relative = Path.GetRelativePath(workspace, path)
+            let flags = 0x80800UL ||| (if directory then 0x10000UL else 0UL) // RDONLY | CLOEXEC | NONBLOCK
+            let! handle = openHandle (int (root.DangerousGetHandle())) relative flags 0x0eUL
 
-        use root = openHandle -100 workspace 0x290000UL 0x06UL // O_PATH | O_DIRECTORY | O_CLOEXEC
-        let relative = Path.GetRelativePath(workspace, path)
-        let flags = 0x80800UL ||| (if directory then 0x10000UL else 0UL) // RDONLY | CLOEXEC | NONBLOCK
-        let handle = openHandle (int (root.DangerousGetHandle())) relative flags 0x0eUL
-
-        try
-            if kind handle <> (if directory then 0x4000us else 0x8000us) then
-                invalidOp "Unexpected inspection resource type."
-
-            handle
-        with _ ->
-            handle.Dispose()
-            reraise ()
+            match kind handle with
+            | Ok found when found = (if directory then 0x4000us else 0x8000us) -> return handle
+            | Ok _ ->
+                handle.Dispose()
+                return! Error "Unexpected inspection resource type."
+            | Error reason ->
+                handle.Dispose()
+                return! Error reason
+        }
 
 /// Shape of the `review_files` arguments. Field names are the JSON member names.
 module ReviewFilesArguments =
@@ -127,97 +126,115 @@ module internal ReviewFiles =
             else
                 Ok(dto.operation, dto.path, offset))
 
-    let execute limits (store: Store) (workspace: string) (arguments: ExactText) (cancellation: CancellationToken) =
-        task {
-            let content text =
-                Content.text limits text |> Result.defaultWith invalidOp
+    let private listing (handle: SafeFileHandle) (cancellation: CancellationToken) =
+        use output = new MemoryStream()
+        let descriptor = "/proc/self/fd/" + string (int (handle.DangerousGetHandle()))
+        use entries = Directory.EnumerateFileSystemEntries(descriptor).GetEnumerator()
 
-            let refuse reason =
-                Problem.create (content ("Inspection refused: " + UnicodeText.prefixUtf8Bytes 512L reason))
+        while output.Length <= 4096L && entries.MoveNext() do
+            cancellation.ThrowIfCancellationRequested()
+            let name = Path.GetFileName(entries.Current) |> nonNull |> Utf8.encode
+            output.Write(name)
+            output.WriteByte 0uy
 
-            try
-                match parse arguments with
-                | Error message -> return CallOutcome.Refused(refuse message)
-                | Ok(operation, requested, offset) ->
-                    let path = Path.GetFullPath(requested, workspace)
-                    let workspace = Path.GetFullPath(workspace).TrimEnd('/')
+        let bytes = output.ToArray()
+        if bytes.Length > 4097 then bytes[..4096] else bytes
 
-                    cancellation.ThrowIfCancellationRequested()
-                    let directory = operation = "list"
+    let private fileBytes (handle: SafeFileHandle) offset (cancellation: CancellationToken) =
+        use stream = new FileStream(handle, FileAccess.Read)
+        stream.Seek(int64 offset, SeekOrigin.Begin) |> ignore
+        let bytes = Array.zeroCreate<byte> 4097
+        let mutable count = 0
+        let mutable ended = false
 
-                    use handle =
-                        ReviewWorkspace.openRead
-                            ((Directory.GetParent(store.Directory) |> nonNull).FullName)
-                            workspace
-                            path
-                            directory
+        while count < bytes.Length && not ended do
+            cancellation.ThrowIfCancellationRequested()
+            let read = stream.Read(bytes, count, bytes.Length - count)
+            count <- count + read
+            ended <- read = 0
 
-                    let bytes =
-                        if directory then
-                            use output = new MemoryStream()
-                            let descriptor = "/proc/self/fd/" + string (int (handle.DangerousGetHandle()))
-                            use entries = Directory.EnumerateFileSystemEntries(descriptor).GetEnumerator()
+        bytes[.. count - 1]
 
-                            while output.Length <= 4096L && entries.MoveNext() do
-                                cancellation.ThrowIfCancellationRequested()
-                                let name = Path.GetFileName(entries.Current) |> nonNull |> Utf8.encode
-                                output.Write(name)
-                                output.WriteByte 0uy
+    /// Length of the longest whole-code-point prefix within the output bound.
+    let private textLength (bytes: byte[]) truncated =
+        let maximum = min 4096 bytes.Length
+        let mutable length = 0
+        let mutable reading = true
+        let mutable valid = true
 
-                            let bytes = output.ToArray()
-                            if bytes.Length > 4097 then bytes[..4096] else bytes
-                        else
-                            use stream = new FileStream(handle, FileAccess.Read)
-                            stream.Seek(int64 offset, SeekOrigin.Begin) |> ignore
-                            let bytes = Array.zeroCreate<byte> 4097
-                            let mutable count = 0
-                            let mutable ended = false
+        while length < maximum && reading && valid do
+            let mutable rune = Unchecked.defaultof<Text.Rune>
+            let mutable consumed = 0
 
-                            while count < bytes.Length && not ended do
-                                cancellation.ThrowIfCancellationRequested()
-                                let read = stream.Read(bytes, count, bytes.Length - count)
-                                count <- count + read
-                                ended <- read = 0
+            match Text.Rune.DecodeFromUtf8(bytes.AsSpan(length, maximum - length), &rune, &consumed) with
+            | Buffers.OperationStatus.Done -> length <- length + consumed
+            | Buffers.OperationStatus.NeedMoreData when truncated -> reading <- false
+            | _ -> valid <- false
 
-                            bytes[.. count - 1]
+        if valid then
+            Ok length
+        else
+            Error "Inspection requires UTF-8 text and a code-point-aligned offset."
 
-                    let truncated = bytes.Length > 4096
-                    let maximum = min 4096 bytes.Length
-                    let mutable length = 0
-                    let mutable reading = true
+    let private inspect dataRoot workspace operation requested offset cancellation =
+        result {
+            let path = Path.GetFullPath(requested, workspace)
+            let workspace = Path.GetFullPath(workspace).TrimEnd('/')
+            let directory = operation = "list"
+            use! handle = ReviewWorkspace.openRead dataRoot workspace path directory
 
-                    while length < maximum && reading do
-                        let mutable rune = Unchecked.defaultof<Text.Rune>
-                        let mutable consumed = 0
+            let bytes =
+                if directory then
+                    listing handle cancellation
+                else
+                    fileBytes handle offset cancellation
 
-                        match Text.Rune.DecodeFromUtf8(bytes.AsSpan(length, maximum - length), &rune, &consumed) with
-                        | Buffers.OperationStatus.Done -> length <- length + consumed
-                        | Buffers.OperationStatus.NeedMoreData when truncated -> reading <- false
-                        | _ -> invalidOp "Inspection requires UTF-8 text and a code-point-aligned offset."
+            let truncated = bytes.Length > 4096
+            let! length = textLength bytes truncated
 
-                    if operation = "list" && truncated then
-                        length <- Array.LastIndexOf(bytes, 0uy, max 0 (length - 1), length) + 1
+            let length =
+                if directory && truncated then
+                    Array.LastIndexOf(bytes, 0uy, max 0 (length - 1), length) + 1
+                else
+                    length
 
-                    let bytes = bytes[.. length - 1]
-                    let text = Utf8.decode bytes
+            let bytes = bytes[.. length - 1]
+            let text = Utf8.decode bytes
 
-                    let output =
-                        if operation = "list" then
-                            JsonSerializer.Serialize
-                                {| path = path
-                                   entries = text.Split('\000', StringSplitOptions.RemoveEmptyEntries)
-                                   truncated = truncated |}
-                        else
-                            JsonSerializer.Serialize
-                                {| path = path
-                                   offset = offset
-                                   next_offset = offset + bytes.Length
-                                   text = text
-                                   truncated = truncated |}
-
-                    return CallOutcome.Returned(Some(content output))
-            with
-            | :? StoreFailure as error -> return raise error
-            | :? OperationCanceledException -> return raise (OperationCanceledException(cancellation))
-            | error -> return CallOutcome.Refused(refuse error.Message)
+            if directory then
+                return
+                    JsonSerializer.Serialize
+                        {| path = path
+                           entries = text.Split('\000', StringSplitOptions.RemoveEmptyEntries)
+                           truncated = truncated |}
+            else
+                return
+                    JsonSerializer.Serialize
+                        {| path = path
+                           offset = offset
+                           next_offset = offset + bytes.Length
+                           text = text
+                           truncated = truncated |}
         }
+
+    let execute limits (store: Store) (workspace: string) (arguments: ExactText) (cancellation: CancellationToken) =
+        let content text =
+            Content.text limits text |> Result.defaultWith invalidOp
+
+        let refuse reason =
+            Problem.create (content ("Inspection refused: " + UnicodeText.prefixUtf8Bytes 512L reason))
+
+        ToolContracts.guardExecution limits cancellation (fun () ->
+            task {
+                cancellation.ThrowIfCancellationRequested()
+
+                let inspected =
+                    parse arguments
+                    |> Result.bind (fun (operation, requested, offset) ->
+                        let dataRoot = (Directory.GetParent(store.Directory) |> nonNull).FullName
+                        inspect dataRoot workspace operation requested offset cancellation)
+
+                match inspected with
+                | Ok output -> return CallOutcome.Returned(Some(content output))
+                | Error reason -> return CallOutcome.Refused(refuse reason)
+            })

@@ -1570,6 +1570,7 @@ type UiApp
                     // Input must stop before a handoff or a later run can reuse the device.
                     try
                         do! reader
+                    // The reader failure surfaces through the captured failure; shutdown only joins the reader.
                     with _ ->
                         ()
 
@@ -1596,6 +1597,7 @@ type UiApp
                         if entered then
                             try
                                 writer.WriteAsync(restore, cleanup.Token).GetAwaiter().GetResult() |> ignore
+                            // Best-effort terminal restore; the device may already be gone.
                             with _ ->
                                 ()
 

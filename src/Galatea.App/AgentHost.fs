@@ -100,9 +100,16 @@ module internal AgentHost =
             let fatal =
                 TaskCompletionSource<exn>(TaskCreationOptions.RunContinuationsAsynchronously)
 
+            // This is the host lifecycle boundary. It joins every owner, then reports the first failure,
+            // including a StoreFailure from a request handler, as text for the host exit.
             let recordFailure (failure: exn) =
                 match result with
                 | Ok() -> result <- Error failure.Message
+                | Error _ -> ()
+
+            let recordError message =
+                match result with
+                | Ok() -> result <- Error message
                 | Error _ -> ()
 
             try
@@ -114,7 +121,7 @@ module internal AgentHost =
                     do! scheduled
 
                     if not cancellation.IsCancellationRequested then
-                        invalidOp "Execution stopped before accepting clients."
+                        recordError "Execution stopped before accepting clients."
                 elif not cancellation.IsCancellationRequested then
                     let serving =
                         startTransport (fun error -> fatal.TrySetResult error |> ignore) transportStop.Token
@@ -128,7 +135,7 @@ module internal AgentHost =
                         do! scheduled
 
                         if not cancellation.IsCancellationRequested then
-                            invalidOp "Execution stopped while accepting clients."
+                            recordError "Execution stopped while accepting clients."
                     else
                         try
                             do! serving
@@ -149,7 +156,7 @@ module internal AgentHost =
                             do! scheduled
 
                             if not cancellation.IsCancellationRequested then
-                                invalidOp "Execution stopped before client work finished."
+                                recordError "Execution stopped before client work finished."
 
             with failure ->
                 recordFailure failure
@@ -220,6 +227,15 @@ module internal AgentHost =
             let cancellation = shutdown.Token
 
             let resources = ResizeArray<string * (unit -> unit)>()
+            // Host boundary: failures become text so resources still close. A StoreFailure is rethrown afterwards.
+            let storeFailure: exn option ref = ref None
+
+            let boundary (failure: exn) =
+                match failure with
+                | :? StoreFailure -> storeFailure.Value <- Some failure
+                | _ -> ()
+
+                failure.Message
 
             let! outcome =
                 task {
@@ -657,7 +673,7 @@ module internal AgentHost =
                         cancellation.IsCancellationRequested && failure.CancellationToken = cancellation
                         ->
                         return Ok()
-                    | failure -> return Error failure.Message
+                    | failure -> return Error(boundary failure)
                 }
 
             let! cancellationFailure =
@@ -667,11 +683,14 @@ module internal AgentHost =
                         do! pending.WaitAsync ResourceCleanup.timeout
                         return []
                     with failure ->
-                        return [ "Host cancellation: " + failure.Message ]
+                        return [ "Host cancellation: " + boundary failure ]
                 }
 
             let! failures = ResourceCleanup.close ResourceCleanup.timeout (List.ofSeq resources)
-            return ResourceCleanup.combine outcome (cancellationFailure @ failures)
+
+            match storeFailure.Value with
+            | Some failure -> return raise failure
+            | None -> return ResourceCleanup.combine outcome (cancellationFailure @ failures)
         }
 
     let private withTransportCore directory drainAfterClientExit create cancellation =
@@ -694,14 +713,18 @@ module internal AgentHost =
 
                     try
                         do! transport.Complete()
-                    with failure ->
+                    with
+                    | :? StoreFailure as failure -> raise failure
+                    | failure ->
                         match result with
                         | Ok() -> result <- Error failure.Message
                         | Error _ -> ()
 
                     return result |> Result.map (fun () -> true)
-            with failure ->
-                return Error failure.Message
+            with
+            | :? StoreFailure as failure -> return raise failure
+            // Entry point of the host: every other failure becomes the text that Program reports.
+            | failure -> return Error failure.Message
         }
 
     let internal withTransport directory create cancellation =

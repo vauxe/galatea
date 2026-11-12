@@ -185,6 +185,7 @@ module internal McpHttpClient =
                             task {
                                 try
                                     return! HttpBody.readUtf8 maxResponseBytes response.Content ct
+                                // The body only enriches the expiry message; reading it is best effort.
                                 with _ ->
                                     return ""
                             }

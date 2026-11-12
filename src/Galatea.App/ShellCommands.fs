@@ -75,6 +75,7 @@ module internal ShellProcess =
                     try
                         let! code = owner.completion
                         return Ok code
+                    // The completion task carries any wait failure as its error value.
                     with failure ->
                         return Error failure.Message
                 }
@@ -101,6 +102,7 @@ module internal ShellProcess =
                     try
                         do! child.WaitForExitAsync()
                         return Ok child.ExitCode
+                    // The completion task carries any wait failure as its error value.
                     with failure ->
                         return Error failure.Message
                 }
@@ -203,6 +205,7 @@ type internal ShellCommand
 
             try
                 launched.stdin.Dispose()
+            // Best-effort disposal of a stream that may already be closed.
             with _ ->
                 ()
 
@@ -277,6 +280,7 @@ type internal ShellCommand
 
                             if count = 0 then
                                 reading <- false
+                // Capture boundary: an unexpected pump failure is recorded as capture loss for the observation.
                 with failure when
                     not (
                         pumpCancellation.IsCancellationRequested
@@ -294,6 +298,7 @@ type internal ShellCommand
         for stream in [ launched.stdout; launched.stderr ] do
             try
                 stream.Dispose()
+            // Best-effort disposal of a stream that may already be closed.
             with _ ->
                 ()
 
@@ -377,6 +382,7 @@ type internal ShellCommand
                         finish (ShellCommandState.Exited code) true
                     else
                         finish (ShellCommandState.Terminated(Some code)) true
+            // Supervision boundary: any failure marks the command Lost instead of crashing the backend.
             with failure ->
                 abandonPumps ()
                 lock gate (fun () -> cleanupUnconfirmed <- true)
@@ -384,6 +390,7 @@ type internal ShellCommand
 
             try
                 launched.release ()
+            // Best-effort cleanup: the command has already ended.
             with _ ->
                 ()
         }
@@ -435,12 +442,14 @@ type internal ShellCommand
         | Some request ->
             try
                 closeInput ()
+            // Best-effort cleanup: the command is already being stopped.
             with _ ->
                 ()
 
             if not request.exitedBeforeRequest then
                 try
                     launched.stop ()
+                // Best-effort cleanup: the command is already being stopped.
                 with _ ->
                     ()
 
@@ -505,7 +514,11 @@ type internal ShellCommand
                                 closeInput ()
 
                             return Ok()
-                        with failure ->
+                        with
+                        | :? IOException
+                        | :? ObjectDisposedException
+                        | :? NotSupportedException
+                        | :? OperationCanceledException as failure ->
                             cancellation.ThrowIfCancellationRequested()
 
                             return
@@ -630,6 +643,7 @@ type internal ShellCommands
                         started.Run()
                         ensureLoop ()
                         Ok started
+                    // Launching an external program can fail in many ways; the cause is returned as evidence.
                     with failure ->
                         Error(CommandFailure.Indeterminate("shell launch failed: " + failure.Message)))
 

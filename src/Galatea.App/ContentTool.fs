@@ -6,6 +6,7 @@ open System.Text.Json.Nodes
 open System.Threading
 open Galatea.Core
 open Galatea.Runtime
+open Galatea.App.ResultWorkflow
 
 /// Shape of the `open` arguments. Field names are the JSON member names.
 module ContentArguments =
@@ -124,90 +125,69 @@ module internal ContentTool =
 
             AgentContent.tryCreate contentLimits (AgentContent.parts (json metadata) @ [ part ])
             |> Result.mapError _.Message
-            |> Result.defaultWith invalidOp
-            |> Some
-            |> CallOutcome.Returned
+            |> Result.map (Some >> CallOutcome.Returned)
 
-        let read (dto: ContentArguments.Open, offset: int64, count: int64) =
-            match dto.digest, dto.entry_id with
-            | Some digest, None ->
-                let parsedDigest =
-                    ContentDigest.tryParse digest
-                    |> Result.mapError _.Message
-                    |> Result.defaultWith invalidOp
+        let readDigest (digest: string) offset count =
+            result {
+                let! parsedDigest = ContentDigest.tryParse digest |> Result.mapError _.Message
+                let! found = store.ContentReference parsedDigest
+                let! reference = found |> ofOption "Content is unavailable."
+                let! bytes = store.ReadContent(reference, offset, int count, 262_144)
 
-                let reference =
-                    store.ContentReference parsedDigest
-                    |> Result.defaultWith invalidOp
-                    |> Option.defaultWith (fun () -> invalidOp "Content is unavailable.")
+                return!
+                    observed
+                        (JsonSerializer.SerializeToNode {| digest = digest |} |> nonNull |> _.AsObject())
+                        count
+                        offset
+                        (ExactContentRef.byteLength reference)
+                        (ExactContentRef.mediaType reference)
+                        bytes
+            }
 
-                let bytes =
-                    store.ReadContent(reference, offset, int count, 262_144)
-                    |> Result.defaultWith invalidOp
+        let partLength =
+            function
+            | ContentPart.Text value -> int64 (Utf8.byteCount (ExactText.value value))
+            | ContentPart.Image(reference, _)
+            | ContentPart.Media reference
+            | ContentPart.Reference reference -> ExactContentRef.byteLength reference
 
-                observed
-                    (JsonSerializer.SerializeToNode {| digest = digest |} |> nonNull |> _.AsObject())
-                    count
-                    offset
-                    (ExactContentRef.byteLength reference)
-                    (ExactContentRef.mediaType reference)
-                    bytes
-            | None, Some identity ->
-                let parts = store.RetainedEntryParts(identity) |> Result.defaultWith invalidOp
+        let partMediaType =
+            function
+            | ContentPart.Text _ -> "text/plain; charset=utf-8"
+            | ContentPart.Image(reference, _)
+            | ContentPart.Media reference
+            | ContentPart.Reference reference -> ExactContentRef.mediaType reference
 
-                let length =
-                    function
-                    | ContentPart.Text value -> int64 (Utf8.byteCount (ExactText.value value))
+        let partMetadata identity (parts: ContentPart list) =
+            returned
+                {| entry_id = identity
+                   available = true
+                   part_count = parts.Length
+                   parts =
+                    parts
+                    |> List.truncate 32
+                    |> List.mapi (fun index value ->
+                        {| part = index
+                           byte_length = partLength value
+                           media_type = partMediaType value |}) |}
+
+        let readPart identity (selected: ContentPart) part offset count =
+            result {
+                let total = partLength selected
+                do! check (offset >= 0L && offset <= total) "Entry range is outside the retained part."
+
+                let! bytes =
+                    match selected with
+                    | ContentPart.Text value ->
+                        Utf8.encode (ExactText.value value)
+                        |> Array.skip (int offset)
+                        |> Array.truncate (int count)
+                        |> Ok
                     | ContentPart.Image(reference, _)
                     | ContentPart.Media reference
-                    | ContentPart.Reference reference -> ExactContentRef.byteLength reference
+                    | ContentPart.Reference reference -> store.ReadContent(reference, offset, int count, 262_144)
 
-                let part = Option.defaultValue -1L dto.part
-
-                if part < -1L || part >= int64 parts.Length then
-                    invalidOp "Entry part is outside the retained content."
-
-                if part = -1L then
-                    let metadata =
-                        parts
-                        |> List.truncate 32
-                        |> List.mapi (fun index value ->
-                            let media =
-                                match value with
-                                | ContentPart.Text _ -> "text/plain; charset=utf-8"
-                                | ContentPart.Image(reference, _)
-                                | ContentPart.Media reference
-                                | ContentPart.Reference reference -> ExactContentRef.mediaType reference
-
-                            {| part = index
-                               byte_length = length value
-                               media_type = media |})
-
-                    returned
-                        {| entry_id = identity
-                           available = true
-                           part_count = parts.Length
-                           parts = metadata |}
-                else
-                    let selected = parts[int part]
-                    let total = length selected
-
-                    if offset < 0L || offset > total then
-                        invalidOp "Entry range is outside the retained part."
-
-                    let bytes, media =
-                        match selected with
-                        | ContentPart.Text value ->
-                            let all = Utf8.encode (ExactText.value value)
-
-                            all |> Array.skip (int offset) |> Array.truncate (int count), "text/plain; charset=utf-8"
-                        | ContentPart.Image(reference, _)
-                        | ContentPart.Media reference
-                        | ContentPart.Reference reference ->
-                            store.ReadContent(reference, offset, int count, 262_144)
-                            |> Result.defaultWith invalidOp,
-                            ExactContentRef.mediaType reference
-
+                return!
                     observed
                         (JsonSerializer.SerializeToNode {| entry_id = identity; part = part |}
                          |> nonNull
@@ -215,24 +195,38 @@ module internal ContentTool =
                         count
                         offset
                         total
-                        media
+                        (partMediaType selected)
                         bytes
-            | _ -> invalidOp "Specify exactly one of digest or entry_id."
+            }
+
+        let readEntry identity (dto: ContentArguments.Open) offset count =
+            result {
+                let! parts = store.RetainedEntryParts identity
+                let part = Option.defaultValue -1L dto.part
+                do! check (part >= -1L && part < int64 parts.Length) "Entry part is outside the retained content."
+
+                if part = -1L then
+                    return partMetadata identity parts
+                else
+                    return! readPart identity parts[int part] part offset count
+            }
+
+        let read (dto: ContentArguments.Open, offset: int64, count: int64) =
+            match dto.digest, dto.entry_id with
+            | Some digest, None -> readDigest digest offset count
+            | None, Some identity -> readEntry identity dto offset count
+            | _ -> Error "Specify exactly one of digest or entry_id."
 
         { declaration = declaration
           resources = ((fun _ _ -> Ok(CallResources.execution None)))
 
           execute =
             fun _ call cancellation ->
-                task {
-                    cancellation.ThrowIfCancellationRequested()
+                cancellation.ThrowIfCancellationRequested()
 
-                    try
-                        match parse call.arguments with
-                        | Ok request -> return read request
+                ToolContracts.guardExecution contentLimits cancellation (fun () ->
+                    task {
+                        match parse call.arguments |> Result.bind read with
+                        | Ok outcome -> return outcome
                         | Error message -> return CallOutcome.Refused(problem message)
-                    with
-                    | :? OperationCanceledException -> return raise (OperationCanceledException(cancellation))
-                    | :? StoreFailure as failure -> return raise failure
-                    | :? InvalidOperationException as failure -> return CallOutcome.Refused(problem failure.Message)
-                } }
+                    }) }

@@ -49,39 +49,61 @@ module internal ImagePreparation =
                 let scale = areaScale * min (floor columns / columns) (floor rows / rows)
                 max 1 (int (floor (float w * scale))), max 1 (int (floor (float h * scale)))
 
-    let private decode (bytes: byte[]) action =
+    [<RequireQualifiedAccess>]
+    type private DecodeFailure =
+        | Invalid of string
+        | TooLarge of string
+
+    let private encodedMedia (format: SKEncodedImageFormat) =
+        match format with
+        | SKEncodedImageFormat.Png -> Ok "image/png"
+        | SKEncodedImageFormat.Jpeg -> Ok "image/jpeg"
+        | SKEncodedImageFormat.Gif -> Ok "image/gif"
+        | SKEncodedImageFormat.Webp -> Ok "image/webp"
+        | _ -> Error(DecodeFailure.Invalid "Unsupported image format; use PNG, JPEG, GIF, or WebP.")
+
+    let private checkedInfo (info: SKImageInfo) =
+        if info.Width < 1 || info.Height < 1 then
+            Error(DecodeFailure.Invalid "Image dimensions must be positive.")
+        elif int64 info.Width * int64 info.Height > 67_108_864L then
+            Error(DecodeFailure.TooLarge "Image exceeds the 64 Mi-pixel decode limit.")
+        else
+            Ok info
+
+    let private tryDecode (bytes: byte[]) action =
         use data = SKData.CreateCopy bytes
         use codec = SKCodec.Create data
 
         if isNull codec then
-            invalidOp "Unable to process image: invalid or unsupported image data."
+            Error(DecodeFailure.Invalid "Unable to process image: invalid or unsupported image data.")
+        else
+            match encodedMedia codec.EncodedFormat, checkedInfo codec.Info with
+            | Error failure, _
+            | _, Error failure -> Error failure
+            | Ok media, Ok info ->
+                // A null destination color space disables ICC conversion, including Skia's sRGB fallback.
+                let decodedInfo =
+                    SKImageInfo(info.Width, info.Height, SKColorType.Rgba8888, SKAlphaType.Premul)
 
-        let media =
-            match codec.EncodedFormat with
-            | SKEncodedImageFormat.Png -> "image/png"
-            | SKEncodedImageFormat.Jpeg -> "image/jpeg"
-            | SKEncodedImageFormat.Gif -> "image/gif"
-            | SKEncodedImageFormat.Webp -> "image/webp"
-            | _ -> invalidOp "Unsupported image format; use PNG, JPEG, GIF, or WebP."
+                use bitmap = new SKBitmap(decodedInfo)
 
-        let info = codec.Info
+                if codec.GetPixels(decodedInfo, bitmap.GetPixels()) <> SKCodecResult.Success then
+                    Error(DecodeFailure.Invalid "Unable to process image: invalid or incomplete image data.")
+                else
+                    Ok(action codec.EncodedOrigin media bitmap)
 
-        if info.Width < 1 || info.Height < 1 then
-            invalidOp "Image dimensions must be positive."
+    let private decode bytes action =
+        match tryDecode bytes action with
+        | Ok value -> value
+        | Error(DecodeFailure.Invalid reason) -> invalidOp reason
+        | Error(DecodeFailure.TooLarge reason) -> raise (SizeLimitExceeded reason)
 
-        if int64 info.Width * int64 info.Height > 67_108_864L then
-            raise (SizeLimitExceeded "Image exceeds the 64 Mi-pixel decode limit.")
-
-        // A null destination color space disables ICC conversion, including Skia's sRGB fallback.
-        let decodedInfo =
-            SKImageInfo(info.Width, info.Height, SKColorType.Rgba8888, SKAlphaType.Premul)
-
-        use bitmap = new SKBitmap(decodedInfo)
-
-        if codec.GetPixels(decodedInfo, bitmap.GetPixels()) <> SKCodecResult.Success then
-            invalidOp "Unable to process image: invalid or incomplete image data."
-
-        action codec.EncodedOrigin media bitmap
+    /// The media type of a decodable image, or the reason it cannot be processed.
+    let tryValidate bytes =
+        tryDecode bytes (fun _ media _ -> media)
+        |> Result.mapError (function
+            | DecodeFailure.Invalid reason
+            | DecodeFailure.TooLarge reason -> reason)
 
     let validate bytes = decode bytes (fun _ media _ -> media)
 

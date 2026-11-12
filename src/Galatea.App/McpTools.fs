@@ -175,6 +175,7 @@ module McpTools =
                  let dispose client =
                      try
                          client.dispose ()
+                     // Disposal boundary: every failure is collected and reported together.
                      with failure ->
                          failures.Add failure
 

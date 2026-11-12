@@ -4,40 +4,48 @@ open System
 open System.IO
 open Galatea.Core
 open Galatea.Runtime
+open Galatea.App.ResultWorkflow
 
 module internal Maintenance =
 
-    let backup directory destination =
+    /// Failures of path and file operations; everything else is a defect and propagates.
+    let private guardIO (body: unit -> Result<'a, string>) =
         try
-            if not (File.Exists(Path.Combine(directory, "store", "agent.sqlite"))) then
-                invalidOp "There is no store to back up."
+            body ()
+        with
+        | :? IOException as failure -> Error failure.Message
+        | :? UnauthorizedAccessException as failure -> Error failure.Message
+        | :? ArgumentException as failure -> Error failure.Message
+        | :? NotSupportedException as failure -> Error failure.Message
 
-            let config = Config.load directory |> Result.defaultWith invalidOp
+    let backup directory destination =
+        guardIO (fun () ->
+            result {
+                do!
+                    check
+                        (File.Exists(Path.Combine(directory, "store", "agent.sqlite")))
+                        "There is no store to back up."
 
-            use store =
-                Store.openDirectory (Path.Combine(directory, "store"))
-                |> Result.defaultWith invalidOp
+                let! config = Config.load directory
+                use! store = Store.openDirectory (Path.Combine(directory, "store"))
 
-            let notes =
-                config.notesRoot |> Option.defaultValue (Path.Combine(directory, "notes"))
+                let notes =
+                    config.notesRoot |> Option.defaultValue (Path.Combine(directory, "notes"))
 
-            Backup.create store notes (Path.GetFullPath destination)
-        with failure ->
-            Error failure.Message
+                return! Backup.create store notes (Path.GetFullPath destination)
+            })
 
     let restore directory source =
-        try
-            let limits =
-                { maxParts = 32
-                  maxInlineUtf8Bytes = 65_536L
-                  maxReferencedBytes = 64L * 1024L * 1024L
-                  maxPreviewUtf8Bytes = 4096L }
+        guardIO (fun () ->
+            result {
+                let limits =
+                    { maxParts = 32
+                      maxInlineUtf8Bytes = 65_536L
+                      maxReferencedBytes = 64L * 1024L * 1024L
+                      maxPreviewUtf8Bytes = 4096L }
 
-            Backup.restore limits (Path.GetFullPath source) directory
-            |> Result.defaultWith invalidOp
-            // A restore is an explicit new installation. Use the credential-free
-            // profile until the operator configures providers and integrations.
-            AgentDirectory.installDefaults directory
-            Ok()
-        with failure ->
-            Error failure.Message
+                do! Backup.restore limits (Path.GetFullPath source) directory
+                // A restore is an explicit new installation. Use the credential-free
+                // profile until the operator configures providers and integrations.
+                AgentDirectory.installDefaults directory
+            })

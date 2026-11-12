@@ -30,6 +30,11 @@ type internal ToolAuthorizationCoordinator(store: Store, reviewer: ToolApprovalR
             | Ok needsReview ->
                 changed action
 
+                let finish decision =
+                    let finished = store.FinishToolApproval(action, decision)
+                    changed action
+                    finished
+
                 try
                     let! decision =
                         task {
@@ -48,38 +53,48 @@ type internal ToolAuthorizationCoordinator(store: Store, reviewer: ToolApprovalR
                                           rationale = "User answer received." }
                         }
 
-                    if needsReview && reviewer.IsSome then
-                        store.FinishToolApproval(action, decision) |> Result.defaultWith invalidOp
+                    let recorded =
+                        if needsReview && reviewer.IsSome then
+                            store.FinishToolApproval(action, decision)
+                        else
+                            Ok()
 
                     changed action
                     cancellation.ThrowIfCancellationRequested()
 
-                    if not decision.allowed then
+                    match recorded with
+                    | Error reason -> return Error reason
+                    | Ok() when not decision.allowed ->
                         return Error("Authorization " + decision.status + ": " + decision.rationale)
-                    else
+                    | Ok() ->
                         let! result = store.WaitForToolExecution(context.session, action, instance, cancellation)
 
                         match result with
                         | Error reason ->
-                            store.FinishToolApproval(action, ApprovalDecision.deny reason)
-                            |> Result.defaultWith invalidOp
-                        | Ok _ -> ()
-
-                        changed action
-                        return result
+                            match finish (ApprovalDecision.deny reason) with
+                            | Error closing -> return Error closing
+                            | Ok() -> return result
+                        | Ok _ ->
+                            changed action
+                            return result
                 with
                 | :? OperationCanceledException ->
-                    store.FinishToolApproval(action, ApprovalDecision.cancelled "Action cancelled before execution.")
-                    |> Result.defaultWith invalidOp
+                    finish (ApprovalDecision.cancelled "Action cancelled before execution.")
+                    |> ignore
 
-                    changed action
                     return raise (OperationCanceledException(cancellation))
-                | :? InvalidOperationException as error ->
-                    store.FinishToolApproval(action, ApprovalDecision.cancelled error.Message)
-                    |> Result.defaultWith invalidOp
-
-                    changed action
-                    return Error error.Message
+                | :? StoreFailure as failure -> return raise failure
+                // Store.WaitForApprovalAnswer throws it for an action that is no longer active; the Store has no
+                // Result form of that wait yet.
+                | :? InvalidOperationException as failure ->
+                    return
+                        match finish (ApprovalDecision.cancelled failure.Message) with
+                        | Ok() -> Error failure.Message
+                        | Error closing -> Error closing
+                | failure ->
+                    // Close the approval record so the Call cannot wait on it, then report the original failure.
+                    finish (ApprovalDecision.cancelled failure.Message) |> ignore
+                    return raise failure
         }
 
 [<RequireQualifiedAccess>]

@@ -279,8 +279,10 @@ type WindowsTerminalDevice() =
     let size () =
         try
             struct (max 1 Console.WindowWidth, max 1 Console.WindowHeight)
-        with _ ->
-            struct (80, 24)
+        // Console.WindowWidth throws IOException or PlatformNotSupportedException without a console window.
+        with
+        | :? IOException
+        | :? PlatformNotSupportedException -> struct (80, 24)
 
     interface ITerminalDevice with
         member _.Size = size ()

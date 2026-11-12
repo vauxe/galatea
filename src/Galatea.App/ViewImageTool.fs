@@ -38,57 +38,55 @@ module internal ViewImageTool =
 
         let maximumImageBytes = int (min 8_388_608L limits.maxReferencedBytes)
 
+        let retain detail bytes =
+            let retained =
+                ImagePreparation.tryValidate bytes
+                |> Result.mapError (fun reason -> CallOutcome.Refused(problem reason))
+                |> Result.bind (fun media ->
+                    store.RetainContent(limits.maxReferencedBytes, media, None, bytes)
+                    |> Result.mapError (fun reason -> CallOutcome.Failed(problem reason)))
+                |> Result.bind (fun reference ->
+                    AgentContent.tryCreate limits [ ContentPart.Image(reference, detail) ]
+                    |> Result.mapError (fun error -> CallOutcome.Failed(problem error.Message)))
+
+            match retained with
+            | Ok content -> CallOutcome.Returned(Some content)
+            | Error outcome -> outcome
+
         { declaration = declaration
           resources = fun _ _ -> Ok(CallResources.execution None)
           execute =
             fun (context: OperationContext) call cancellation ->
-                task {
-                    try
+                ToolContracts.guardExecution limits cancellation (fun () ->
+                    task {
                         let imageInput, _ = ModelCapabilities.image configuration context.binding.model
 
                         if not imageInput then
-                            invalidOp
-                                "view_image is not allowed because the selected model does not support image inputs."
+                            return
+                                CallOutcome.Refused(
+                                    problem
+                                        "view_image is not allowed because the selected model does not support image inputs."
+                                )
+                        else
+                            match parse call with
+                            | Error message -> return CallOutcome.Refused(problem message)
+                            | Ok(requested, requestedDetail) ->
+                                let detail =
+                                    ImageDetailPolicy.resolve
+                                        (ModelCapabilities.imageDetailPolicy configuration context.binding.model)
+                                        requestedDetail
 
-                        match parse call with
-                        | Error message -> return CallOutcome.Refused(problem message)
-                        | Ok(requested, requestedDetail) ->
-                            let detail =
-                                ImageDetailPolicy.resolve
-                                    (ModelCapabilities.imageDetailPolicy configuration context.binding.model)
-                                    requestedDetail
+                                let! result =
+                                    ExecutionEnvironment.readFile
+                                        environment
+                                        context.binding.workingDirectory
+                                        requested
+                                        maximumImageBytes
+                                        cancellation
 
-                            let! result =
-                                ExecutionEnvironment.readFile
-                                    environment
-                                    context.binding.workingDirectory
-                                    requested
-                                    maximumImageBytes
-                                    cancellation
-
-                            match result with
-                            | Error(CommandFailure.Refused message) -> return CallOutcome.Refused(problem message)
-                            | Error(CommandFailure.Indeterminate message) -> return CallOutcome.Failed(problem message)
-                            | Ok bytes ->
-                                try
-                                    let media = ImagePreparation.validate bytes
-
-                                    let reference =
-                                        store.RetainContent(limits.maxReferencedBytes, media, None, bytes)
-                                        |> Result.defaultWith invalidOp
-
-                                    let content =
-                                        AgentContent.tryCreate limits [ ContentPart.Image(reference, detail) ]
-                                        |> Result.mapError _.Message
-                                        |> Result.defaultWith invalidOp
-
-                                    return CallOutcome.Returned(Some content)
-                                with
-                                | :? StoreFailure as failure -> return raise failure
-                                | failure -> return CallOutcome.Failed(problem failure.Message)
-                    with
-                    | :? OperationCanceledException when cancellation.IsCancellationRequested ->
-                        return raise (OperationCanceledException(cancellation))
-                    | :? StoreFailure as failure -> return raise failure
-                    | failure -> return CallOutcome.Refused(problem failure.Message)
-                } }
+                                match result with
+                                | Error(CommandFailure.Refused message) -> return CallOutcome.Refused(problem message)
+                                | Error(CommandFailure.Indeterminate message) ->
+                                    return CallOutcome.Failed(problem message)
+                                | Ok bytes -> return retain detail bytes
+                    }) }

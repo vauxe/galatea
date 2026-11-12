@@ -87,6 +87,7 @@ module internal WorkerProcess =
 
                     WorkerProtocol.write pipe WorkerProtocol.error (Encoding.UTF8.GetBytes detail) timeout.Token
                     |> fun work -> work.GetAwaiter().GetResult()
+                // Best-effort report to the parent; the original failure still ends the worker.
                 with _ ->
                     ()
 
@@ -206,6 +207,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                                             do! WorkerProtocol.write connection WorkerProtocol.stop [||] timeout.Token
                                             do! workerProcess.WaitForExitAsync(timeout.Token)
                                             stopped <- true
+                                        // Best-effort graceful stop; the caller escalates when the worker did not stop.
                                         with _ ->
                                             ()
 

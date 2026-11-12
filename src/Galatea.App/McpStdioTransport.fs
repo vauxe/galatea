@@ -52,6 +52,7 @@ module internal McpStdioTransport =
         task {
             try
                 do! proc.StandardError.BaseStream.CopyToAsync Stream.Null
+            // Diagnostics are discarded; a failed drain needs no report.
             with _ ->
                 ()
         }

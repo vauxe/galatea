@@ -174,6 +174,7 @@ module internal ScriptClient =
                                 try
                                     let! _ = sending
                                     ()
+                                // The transport reports a failed send; draining only needs the send to finish.
                                 with _ ->
                                     ()
 
