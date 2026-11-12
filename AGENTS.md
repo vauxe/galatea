@@ -35,15 +35,11 @@ The [source maps](README.md#documentation) identify implementation files.
 - Give each document one primary job.
   README owns first launch and navigation; AGENTS owns development workflow; CONTRIBUTING owns contribution procedure; SECURITY owns security policy.
   Architecture explains design choices. Subsystem documents own exact contracts and procedures.
-- Apply the writing rules in [ASD-STE100 Issue 9](https://www.asd-ste100.org/assets/files/ASD-STE100_ISSUE9.pdf).
-  Limit procedural sentences to 20 words and descriptive sentences to 25 words.
-  Give one instruction per sentence. Put a necessary condition before the instruction.
-  Use active voice and complete sentences.
-  Keep each paragraph on one topic, with no more than six sentences.
+- Write plain, direct English.
+  Prefer short sentences and active voice.
+  Use a longer sentence when it explains a cause or trade-off more clearly.
+  Keep each paragraph on one topic.
 - Use established technical terms consistently.
-  Preserve technical detail when dividing long sentences.
-  Before claiming full STE compliance, check general words for their approved meaning and part of speech.
-  Sentence-length checks alone do not establish compliance.
   Chinese translations use the same clarity principles, with natural Chinese grammar.
 - State what happens before explaining why.
   Explain technical details where readers need them. Use sentence-case English headings.
