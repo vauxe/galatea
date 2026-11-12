@@ -323,6 +323,22 @@ module Skills =
             [ "catalog", decodeCatalog; "load", decodeLoad; "resource", decodeResource ]
             (ExactText.value input)
 
+    let summarize (request: ToolRequest) (returned: string option) =
+        let generic = CallSummary.generic request returned
+
+        match parse request.arguments with
+        | Ok operation ->
+            let subject =
+                match operation with
+                | Catalog _ -> "catalog"
+                | Load name -> "load " + name
+                | Resource(name, path) -> sprintf "resource %s %s" name path
+
+            { generic with
+                action = "Skill"
+                subject = Some subject }
+        | Error _ -> generic
+
     let private catalog limits skills offset pageSize =
         let page = skills |> List.skip (min offset skills.Length) |> List.truncate pageSize
         let items = JsonArray()
@@ -529,6 +545,7 @@ module Skills =
 
                         Some
                             { declaration = declaration
+                              summarize = summarize
                               prepare =
                                 fun _ call ->
                                     parse call.arguments

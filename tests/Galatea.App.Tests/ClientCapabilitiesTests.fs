@@ -62,6 +62,7 @@ let private fixture action =
 
 let private tool name =
     { declaration = ToolContracts.declaration name ("Description of " + name) "{\"type\":\"object\"}"
+      summarize = CallSummary.generic
       prepare = fun _ _ -> failtest "Inspection must not bind a Call." }
 
 let private catalog: ClientCapabilities.Catalog =
@@ -231,7 +232,11 @@ let tests =
                         Expect.equal (store.ActiveCalls() |> ok) [] "inspection records no Calls"
 
                         let snapshot =
-                            ClientProjection.session limits 4096L (store.SessionStatus session |> ok |> Option.get)
+                            ClientProjection.session
+                                limits
+                                CallSummary.generic
+                                4096L
+                                (store.SessionStatus session |> ok |> Option.get)
 
                         Expect.equal
                             snapshot.budget_owner
@@ -245,7 +250,11 @@ let tests =
                         |> ignore
 
                         let snapshot =
-                            { ClientProjection.session limits 4096L (store.SessionStatus session |> ok |> Option.get) with
+                            { ClientProjection.session
+                                  limits
+                                  CallSummary.generic
+                                  4096L
+                                  (store.SessionStatus session |> ok |> Option.get) with
                                 instance = "fixture" }
 
                         Expect.equal snapshot.budget_limit (Some 100L) "configured total is explicit"

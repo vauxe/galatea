@@ -67,6 +67,7 @@ let private tool name execute =
           description = name
           inputSchema = exact "{}"
           contractKey = name }
+      summarize = CallSummary.generic
       prepare =
         fun _ request ->
             Ok

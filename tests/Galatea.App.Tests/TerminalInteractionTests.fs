@@ -602,6 +602,7 @@ let tests =
                                   parts = []
                                   part_count = 0
                                   arguments = None
+                                  summary = None
                                   metadata = Some(JsonSerializer.SerializeToElement {| starts_turn = true |})
                                   availability = ContentAvailability.Exact }
 
@@ -3325,6 +3326,7 @@ let tests =
 
                                   arguments = Some "inspection argument marker"
                                   result = None
+                                  summary = None
                                   approval = None
                                   problem = None }
 

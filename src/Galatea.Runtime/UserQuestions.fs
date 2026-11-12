@@ -46,16 +46,21 @@ module UserQuestions =
             else
                 Ok items)
 
-    let decode id (arguments: ExactText) =
+    /// The validated question text and choices.
+    let parse (arguments: ExactText) =
         StrictJson.decode<QuestionArguments> (ExactText.value arguments)
         |> Result.bind (fun dto ->
             validateText "$.question" 4096 dto.question
             |> Result.bind (fun question ->
                 validateOptions (Option.defaultValue [] dto.options)
-                |> Result.map (fun options ->
-                    { id = id
-                      text = question
-                      options = options })))
+                |> Result.map (fun options -> question, options)))
+
+    let decode id (arguments: ExactText) =
+        parse arguments
+        |> Result.map (fun (question, options) ->
+            { id = id
+              text = question
+              options = options })
 
     /// Only recognized, validated tool requests can become user questions.
     let decodeTool id (tool: ToolRequest) =

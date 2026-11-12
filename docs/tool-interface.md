@@ -27,6 +27,9 @@ Keep specialized operations small enough for the model to choose and use correct
 Common handling covers invocation identity, validation, current authority, capacity, cancellation, and recorded observations.
 Each tool implementation owns its argument schema, resource checks, output bounds, and concrete operation handles.
 An adapter translates an external interface when needed; ordinary tools can use direct functions.
+Each tool also provides the summary of its Calls: a short action, an optional subject and outcome, and optional Markdown request text such as a host command under review.
+The tool derives the summary from its own parsed arguments and its latest returned text, and returns a generic summary for arguments it cannot parse.
+Clients render the summary without knowing tool names or argument shapes; [Client protocol](client.md#outbound-objects) defines how it reaches them.
 Short operations return observations directly.
 Only operations that continue beyond their initial response need inspection or cancellation handles.
 Do not require every operation to implement retries, progress polling, or recovery callbacks.

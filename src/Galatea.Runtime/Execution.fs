@@ -19,9 +19,52 @@ type PreparedCall =
     { resources: CallResources
       run: OperationContext -> CancellationToken -> Task<CallOutcome<AgentContent option>> }
 
+/// What a client shows for a tool Call. The tool derives it from its own arguments and latest returned text.
+type CallSummary =
+    {
+        /// Short verb phrase, for example "Run" or "Read".
+        action: string
+        /// What the Call acts on, for example a command or a content digest.
+        subject: string option
+        /// Short result once the Call returned, for example "exit 1".
+        outcome: string option
+        /// Markdown request text shown with the Call, for example a host command under review.
+        detail: string option
+    }
+
+module CallSummary =
+    /// The first non-blank line of a text, trimmed.
+    let firstLine (text: string) =
+        text.Split([| '\n'; '\r' |], StringSplitOptions.RemoveEmptyEntries)
+        |> Array.tryPick (fun line ->
+            let line = line.Trim()
+            if line = "" then None else Some line)
+
+    /// A tool that adds nothing: its name, and the first non-blank line of its returned text.
+    let generic (request: ToolRequest) (returned: string option) =
+        { action = request.name
+          subject = None
+          outcome = returned |> Option.bind firstLine
+          detail = None }
+
+module internal GoalSummary =
+    /// The `goal_decide` summary: its action.
+    let summarize (request: ToolRequest) (returned: string option) =
+        match StrictJson.decode<GoalToolArguments.Decision> (ExactText.value request.arguments) with
+        | Ok decision ->
+            { CallSummary.generic request returned with
+                action = "Goal"
+                subject = Some decision.action }
+        | Error _ -> CallSummary.generic request returned
+
 type ToolAdapter =
-    { declaration: ToolDeclaration
-      prepare: CallId -> ToolRequest -> Result<PreparedCall, string> }
+    {
+        declaration: ToolDeclaration
+        prepare: CallId -> ToolRequest -> Result<PreparedCall, string>
+        /// Total: invalid or unexpected arguments give `CallSummary.generic`.
+        /// The second argument is the returned text, `None` before the Call returns or when it did not return.
+        summarize: ToolRequest -> string option -> CallSummary
+    }
 
 module ToolAdapter =
     let available (session: Session) (adapter: ToolAdapter) =
@@ -38,6 +81,19 @@ module ToolAdapter =
             GoalTool.declaration :: declarations
         else
             declarations
+
+    /// Summaries by tool name for a client projection; unknown tools get `CallSummary.generic`.
+    let summarizer (adapters: ToolAdapter list) =
+        let summaries =
+            (GoalTool.toolName, GoalSummary.summarize)
+            :: (adapters
+                |> List.map (fun adapter -> adapter.declaration.name, adapter.summarize))
+            |> Map.ofList
+
+        fun (request: ToolRequest) returned ->
+            match Map.tryFind request.name summaries with
+            | Some summarize -> summarize request returned
+            | None -> CallSummary.generic request returned
 
     let prepare id call adapter =
         try
@@ -399,6 +455,7 @@ type Execution
 
     let goalTool =
         { declaration = GoalTool.declaration
+          summarize = GoalSummary.summarize
           prepare =
             fun _ _ ->
                 Ok

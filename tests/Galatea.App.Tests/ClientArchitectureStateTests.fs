@@ -76,6 +76,7 @@ let private historyItem position : HistoryItem =
       parts = []
       part_count = 0
       arguments = None
+      summary = None
       metadata = None
       availability = ContentAvailability.Exact }
 
@@ -1003,6 +1004,7 @@ let tests =
                           arguments = Some "{}"
                           result = None
                           approval = None
+                          summary = None
                           problem = None }
 
                     let running =
@@ -1154,6 +1156,7 @@ let tests =
                                 preview = Some "preview" } ]
                           part_count = 2
                           arguments = None
+                          summary = None
                           metadata = Some metadata.RootElement
                           availability = ContentAvailability.Exact }
 

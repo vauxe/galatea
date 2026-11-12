@@ -60,13 +60,13 @@ module internal ClientHistory =
             return page
         }
 
-    let private recordText (store: Store) session (identity: RecordId) entry field offset maximum =
+    let private recordText (store: Store) summarize session (identity: RecordId) entry field offset maximum =
         result {
             let! record = store.ConversationRecord(identity.value, session = session)
             let! record = record |> ofOption "Conversation record is unavailable."
 
             let! selected =
-                ClientProjection.conversationEntry session entry record
+                ClientProjection.conversationEntry summarize session entry record
                 |> ofOption "Conversation entry is unavailable."
 
             let readReference (part: Galatea.Protocol.HistoryPart) offset count =
@@ -87,6 +87,7 @@ module internal ClientHistory =
 
     let private conversation
         (store: Store)
+        summarize
         session
         query
         (anchor: RecordId option)
@@ -99,7 +100,7 @@ module internal ClientHistory =
         let rec fit (page: ConversationPage) =
             let entries =
                 page.entries
-                |> List.collect (ClientProjection.conversationEntries session (Option.isSome identity))
+                |> List.collect (ClientProjection.conversationEntries summarize session (Option.isSome identity))
 
             let encode entries =
                 { snapshot = Some page.snapshot
@@ -136,7 +137,7 @@ module internal ClientHistory =
         )
         |> Result.bind fit
 
-    let read (store: Store) (request: HistoryRead) =
+    let read (store: Store) summarize (request: HistoryRead) =
         result {
             let! session = SessionId.tryParse request.session |> Result.mapError _.Message
             let! retained = store.Session session
@@ -230,12 +231,13 @@ module internal ClientHistory =
                     |> Result.map HistoryReply.ContentBytes
             | HistoryReadView.RecordText(record, entry, field, range) ->
                 return!
-                    recordText store session record entry field range.offset range.maximumBytes
+                    recordText store summarize session record entry field range.offset range.maximumBytes
                     |> Result.map HistoryReply.RecordText
             | HistoryReadView.Conversation query ->
                 return!
                     conversation
                         store
+                        summarize
                         session
                         query.query
                         query.around

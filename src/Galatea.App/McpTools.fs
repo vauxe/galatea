@@ -243,6 +243,7 @@ module McpTools =
             ToolContracts.declaration declaration.publicName declaration.description declaration.schema
 
         { declaration = definition
+          summarize = CallSummary.generic
           prepare =
             fun _ call ->
                 Ok

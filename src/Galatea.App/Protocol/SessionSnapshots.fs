@@ -58,6 +58,7 @@ module SnapshotWire =
           arguments: string option
           result: string option
           problem: string option
+          summary: ToolSummary option
           approval: Approval option }
 
     type Goal =
@@ -121,6 +122,7 @@ type CallSnapshot =
       arguments: string option
       result: string option
       problem: string option
+      summary: ToolSummary option
       approval: ApprovalSnapshot option }
 
 and CallSnapshotConverter() =
@@ -158,6 +160,7 @@ and CallSnapshotConverter() =
                arguments = value.arguments
                result = value.result
                problem = value.problem
+               summary = value.summary
                approval = value.approval |},
             HostJson.options
         )
@@ -212,6 +215,7 @@ and CallSnapshotDecoder private () =
                   arguments = wire.arguments
                   result = wire.result
                   problem = wire.problem
+                  summary = wire.summary
                   approval = approval }
         }
 

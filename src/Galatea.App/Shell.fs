@@ -158,6 +158,96 @@ module Shell =
               "terminate", decodeTerminate ]
             (ExactText.value input)
 
+    /// Longest backtick run in the text plus one, at least `minimum`.
+    let private delimiter minimum (value: string) =
+        let mutable longest = 0
+        let mutable run = 0
+
+        for character in value do
+            if character = '`' then
+                run <- run + 1
+                longest <- max longest run
+            else
+                run <- 0
+
+        String.replicate (max minimum (longest + 1)) "`"
+
+    let private fence (value: string) =
+        let mark = delimiter 3 value
+        mark + "text\n" + value + (if value.EndsWith '\n' then "" else "\n") + mark
+
+    let private labelled (label: string) (value: string) =
+        if value.Contains '\n' || value.Contains '\r' then
+            label + ":\n" + fence value
+        else
+            let mark = delimiter 1 value
+
+            let padding =
+                if value.StartsWith '`' || value.EndsWith '`' then
+                    " "
+                else
+                    ""
+
+            label + ": " + mark + padding + value + padding + mark
+
+    let summarize (request: ToolRequest) (returned: string option) =
+        let generic = CallSummary.generic request returned
+
+        let outcome () =
+            ToolContracts.returnedObject returned
+            |> Option.bind (fun value ->
+                match ToolContracts.integerMember "exit_code" value with
+                | Some code -> Some(sprintf "exit %d" code)
+                | None -> ToolContracts.stringMember "command_state" value)
+
+        match parse request.arguments with
+        | Ok(RunHost(host, _)) ->
+            let detail =
+                [ "Backend host · unrestricted account access · outside Docker."
+                  labelled "Directory" host.workingDirectory
+                  labelled "Request reason" host.reason
+                  "Command:\n" + fence host.command ]
+                |> String.concat "\n"
+
+            { generic with
+                action = "Run on host"
+                subject = Some host.command
+                outcome = outcome ()
+                detail = Some detail }
+        | Ok(Run(command, _, _)) ->
+            { generic with
+                action = "Run"
+                subject = Some command
+                outcome = outcome () }
+        | Ok(Interact(session, _, _, _)) ->
+            let detail =
+                match HostExecutionRequest.decodeInput request.arguments with
+                | Ok(input, reason) ->
+                    [ yield "Backend host · separately reviewed input · existing process scope."
+                      yield labelled "Process" input.session
+                      yield labelled "Request reason" reason
+
+                      if input.text <> "" then
+                          yield labelled "Input" input.text
+
+                      if input.eof then
+                          yield "Close stdin after input." ]
+                    |> String.concat "\n"
+                    |> Some
+                | Error _ -> None
+
+            { generic with
+                action = "Interact"
+                subject = Some session
+                outcome = outcome ()
+                detail = detail }
+        | Ok(Terminate(session, _)) ->
+            { generic with
+                action = "Terminate"
+                subject = Some session
+                outcome = outcome () }
+        | Error _ -> generic
+
     let private commandState =
         function
         | ShellCommandState.Running -> "running"
@@ -446,6 +536,7 @@ module Shell =
                 availableOperations
 
         { declaration = declaration
+          summarize = summarize
           prepare =
             fun callId call ->
                 parse call.arguments

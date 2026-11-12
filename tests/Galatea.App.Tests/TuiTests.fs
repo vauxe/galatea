@@ -100,6 +100,7 @@ let private call state _observation sequence =
 
       arguments = None
       result = None
+      summary = None
       approval = None
       problem = None }
 

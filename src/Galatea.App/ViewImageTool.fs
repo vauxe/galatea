@@ -30,6 +30,17 @@ module internal ViewImageTool =
 
     let declaration = ToolContracts.declaration "view_image" description schema
 
+    let summarize (request: ToolRequest) (returned: string option) =
+        let generic = CallSummary.generic request returned
+
+        match parse request with
+        | Ok(path, _) ->
+            { generic with
+                action = "View image"
+                subject = Some path
+                outcome = None }
+        | Error _ -> generic
+
     let create (limits: ContentLimits) (store: Store) environment (configuration: ProviderConfiguration) =
         let problem message =
             Content.text limits (UnicodeText.prefixUtf8Bytes 1024L message)
@@ -55,6 +66,7 @@ module internal ViewImageTool =
             | Error outcome -> outcome
 
         { declaration = declaration
+          summarize = summarize
           prepare =
             fun _ call ->
                 Ok

@@ -73,6 +73,7 @@ let private run argv =
               ResponsesConnectionTests.tests
               ContentToolTests.tests
               ViewImageToolTests.tests
+              ToolSummaryTests.tests
               ImagePreparationTests.tests
               OwnedProcessTests.tests
               McpTests.tests

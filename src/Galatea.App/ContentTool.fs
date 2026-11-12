@@ -41,6 +41,19 @@ module internal ContentTool =
         StrictJson.decode<ContentArguments.Open> (ExactText.value arguments)
         |> Result.bind validate
 
+    let summarize (request: ToolRequest) (returned: string option) =
+        let generic = CallSummary.generic request returned
+
+        match parse request.arguments with
+        | Ok(dto, _, _) ->
+            { generic with
+                action = "Read"
+                subject = Option.orElse dto.entry_id dto.digest
+                outcome =
+                    ToolContracts.returnedObject returned
+                    |> Option.bind (ToolContracts.stringMember "problem") }
+        | Error _ -> generic
+
     let declaration =
         ToolContracts.declaration
             "open"
@@ -218,6 +231,7 @@ module internal ContentTool =
             | _ -> Error "Specify exactly one of digest or entry_id."
 
         { declaration = declaration
+          summarize = summarize
           prepare =
             fun _ call ->
                 Ok

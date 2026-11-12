@@ -207,6 +207,30 @@ module internal DelegateTool =
               "cancel", decodeTarget Cancel ]
             (ExactText.value input)
 
+    let summarize limits (request: ToolRequest) (returned: string option) =
+        let generic = CallSummary.generic request returned
+
+        let subject operation (target: SessionId option) =
+            match target with
+            | Some target -> operation + " " + SessionId.toText target
+            | None -> operation
+
+        match decode limits request.arguments with
+        | Ok operation ->
+            let text =
+                match operation with
+                | Start start -> "start " + ExactText.value start.definition
+                | Send(target, _) -> subject "send" (Some target)
+                | Followup(target, _, _) -> subject "followup" (Some target)
+                | Status target -> subject "status" (Some target)
+                | Wait(target, _) -> subject "wait" target
+                | Cancel target -> subject "cancel" (Some target)
+
+            { generic with
+                action = "Delegate"
+                subject = Some text }
+        | Error _ -> generic
+
     let create limits (store: Store) (presets: Map<string, DelegationPreset>) =
         let declaration =
             ToolContracts.operationDeclaration
@@ -329,6 +353,7 @@ module internal DelegateTool =
             }
 
         { declaration = declaration
+          summarize = summarize limits
           prepare =
             fun _ call ->
                 decode limits call.arguments

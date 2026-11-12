@@ -21,6 +21,7 @@ module internal BackendRequests =
           store: Store
           execution: Execution
           tools: ToolAdapter list
+          summarize: ToolRequest -> string option -> CallSummary
           capabilities: ClientCapabilities.Catalog
           fileAccess: HostFileAccess
           validateBinding: SessionBinding -> Result<SessionBinding, string>
@@ -271,7 +272,7 @@ module internal BackendRequests =
             | Request.Sessions(id, request) -> return! sessions backend id request
             | Request.ReadHistory(id, request) ->
                 return!
-                    ClientHistory.read backend.store request
+                    ClientHistory.read backend.store backend.summarize request
                     |> Result.map (fun output -> Notification.History(id, output))
             | Request.Workspace(id, request) -> return! workspace backend id request cancellation
             | Request.Settings(id, SettingsRequest.Capabilities request) ->

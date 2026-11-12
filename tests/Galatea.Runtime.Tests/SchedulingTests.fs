@@ -125,6 +125,7 @@ let private emptyModel =
 
 let private tool key execute =
     { declaration = declaration
+      summarize = CallSummary.generic
       prepare =
         fun id request ->
             key id request

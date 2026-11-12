@@ -234,6 +234,7 @@ let tests =
 
                         let adapter =
                             { declaration = declaration
+                              summarize = CallSummary.generic
                               prepare =
                                 fun _ _ ->
                                     Ok

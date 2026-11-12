@@ -20,6 +20,12 @@ let private call target state sequence : CallSnapshot =
       arguments = Some "{}"
       result = None
       problem = Some "failed"
+      summary =
+        Some
+            { action = "Run"
+              subject = Some "ls"
+              outcome = Some "exit 1"
+              detail = Some "Reviewed command" }
       approval =
         Some
             { reviewer = "user"
@@ -85,6 +91,12 @@ let private item: HistoryItem =
             preview = Some "preview" } ]
       part_count = 2
       arguments = Some "{}"
+      summary =
+        Some
+            { action = "Run"
+              subject = Some "ls"
+              outcome = Some "exit 1"
+              detail = Some "Reviewed command" }
       metadata = None
       availability = ContentAvailability.Exact }
 
@@ -519,9 +531,11 @@ let tests =
                       arguments = None
                       result = None
                       problem = None
+                      summary = None
                       approval = None }
 
-              let optional = [ "target_kind"; "arguments"; "result"; "problem"; "approval" ]
+              let optional =
+                  [ "target_kind"; "arguments"; "result"; "problem"; "summary"; "approval" ]
 
               let absent (root: JsonObject) =
                   for name in optional do
@@ -576,6 +590,45 @@ let tests =
                       "calls without a category stay unclassified"
               | other -> failtestf "%A" other
 
+          testCase "a tool summary decodes absent members and rejects null, unknown, and missing members"
+          <| fun () ->
+              let original =
+                  Notification.Call(call (CallTargetView.Tool "shell") CallRunState.Running 1L)
+
+              let summary (root: JsonObject) = child root "summary"
+
+              let minimal =
+                  mutate original (fun root ->
+                      for name in [ "subject"; "outcome"; "detail" ] do
+                          (summary root).Remove name |> ignore)
+
+              match decode minimal with
+              | Ok(Notification.Call value) ->
+                  Expect.equal
+                      value.summary
+                      (Some
+                          { action = "Run"
+                            subject = None
+                            outcome = None
+                            detail = None })
+                      "only the action is required"
+              | other -> failtestf "%A" other
+
+              for name in [ "subject"; "outcome"; "detail" ] do
+                  Expect.equal
+                      (decode (mutate original (fun root -> (summary root)[name] <- null)))
+                      (Error("$.summary." + name + " cannot be null"))
+                      (name + " null")
+
+              Expect.equal
+                  (decode (mutate original (fun root -> (summary root).Remove "action" |> ignore)))
+                  (Error "$.summary.action is required")
+                  "action required"
+
+              Expect.isError
+                  (decode (mutate original (fun root -> (summary root)["future"] <- JsonValue.Create 1)))
+                  "unknown summary members are rejected"
+
           testCase "a history item decodes absent optional members, rejects null, and requires the others"
           <| fun () ->
               let page =
@@ -592,7 +645,15 @@ let tests =
                   (first |> nonNull).AsObject()
 
               let optional =
-                  [ "record"; "tool"; "text"; "state"; "call"; "turn"; "source"; "arguments" ]
+                  [ "record"
+                    "tool"
+                    "text"
+                    "state"
+                    "call"
+                    "turn"
+                    "source"
+                    "arguments"
+                    "summary" ]
 
               let bare =
                   { item with
@@ -603,7 +664,8 @@ let tests =
                       call = None
                       turn = None
                       source = None
-                      arguments = None }
+                      arguments = None
+                      summary = None }
 
               let bareItem =
                   decode (

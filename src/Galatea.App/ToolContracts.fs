@@ -53,6 +53,33 @@ module internal ToolContracts =
         root["oneOf"] <- variants
         declaration name description (root.ToJsonString())
 
+    /// The members of a returned JSON object, or `None` for other text.
+    let returnedObject (returned: string option) =
+        returned
+        |> Option.bind (fun text ->
+            try
+                use document = JsonDocument.Parse text
+
+                if document.RootElement.ValueKind = JsonValueKind.Object then
+                    Some(document.RootElement.Clone())
+                else
+                    None
+            with :? JsonException ->
+                None)
+
+    let stringMember (name: string) (value: JsonElement) =
+        match value.TryGetProperty name with
+        | true, item when item.ValueKind = JsonValueKind.String -> Option.ofObj (item.GetString())
+        | _ -> None
+
+    let integerMember (name: string) (value: JsonElement) =
+        match value.TryGetProperty name with
+        | true, item when item.ValueKind = JsonValueKind.Number ->
+            match item.TryGetInt64() with
+            | true, number -> Some number
+            | _ -> None
+        | _ -> None
+
     let diagnosticText tool code reason =
         JsonSerializer.Serialize
             {| status = "refused"

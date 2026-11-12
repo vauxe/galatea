@@ -425,6 +425,7 @@ let private withAuthorizedService fixture access respond test =
                 "service_write"
                 "Write fixture data."
                 """{"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}"""
+          summarize = CallSummary.generic
           prepare =
             fun _ request ->
                 Ok
@@ -656,15 +657,24 @@ let tests =
                                 Expect.equal record.purpose (Some CallPurpose.HostReview) "explicit purpose persisted"
 
                                 Expect.isEmpty
-                                    (ClientProjection.conversationEntries fixture.session false record)
+                                    (ClientProjection.conversationEntries
+                                        CallSummary.generic
+                                        fixture.session
+                                        false
+                                        record)
                                     "review is not assistant speech"
 
                                 Expect.isNonEmpty
-                                    (ClientProjection.conversationEntries fixture.session true record)
+                                    (ClientProjection.conversationEntries
+                                        CallSummary.generic
+                                        fixture.session
+                                        true
+                                        record)
                                     "diagnostics remain"
 
                                 Expect.isNonEmpty
                                     (ClientProjection.conversationEntries
+                                        CallSummary.generic
                                         fixture.session
                                         false
                                         { record with purpose = None })
@@ -1053,7 +1063,7 @@ let tests =
                             fixture.store.SessionStatus fixture.session
                             |> ok
                             |> Option.get
-                            |> ClientProjection.session limits 128_000L
+                            |> ClientProjection.session limits CallSummary.generic 128_000L
 
                         Expect.equal snapshot.question.Value.id (CallId.toText call.id) "question belongs to command"
                         Expect.equal snapshot.active_calls.Head.approval.Value.status "awaiting_user" "reconnect state"
@@ -1214,6 +1224,7 @@ let tests =
                                         { fixture.mount with
                                             adapter =
                                                 { fixture.mount.adapter with
+                                                    summarize = CallSummary.generic
                                                     prepare =
                                                         fun _ _ ->
                                                             Ok
@@ -1265,7 +1276,7 @@ let tests =
                                         fixture.store.SessionStatus fixture.session
                                         |> ok
                                         |> Option.get
-                                        |> ClientProjection.session limits 128_000L
+                                        |> ClientProjection.session limits CallSummary.generic 128_000L
 
                                     let question = snapshot.question |> Option.get
                                     Expect.isGreaterThan (Utf8.byteCount question.text) 4096 "complete launch question"
@@ -1294,7 +1305,7 @@ let tests =
                                         fixture.store.SessionStatus fixture.session
                                         |> ok
                                         |> Option.get
-                                        |> ClientProjection.session limits 128_000L
+                                        |> ClientProjection.session limits CallSummary.generic 128_000L
 
                                     let question = snapshot.question |> Option.get
                                     Expect.stringContains question.text command "command retained"
@@ -1620,7 +1631,11 @@ let tests =
 
                                     if record.purpose = Some CallPurpose.HostReview then
                                         Expect.isEmpty
-                                            (ClientProjection.conversationEntries fixture.session false record)
+                                            (ClientProjection.conversationEntries
+                                                CallSummary.generic
+                                                fixture.session
+                                                false
+                                                record)
                                             "private review records hidden"
 
                                 Expect.equal

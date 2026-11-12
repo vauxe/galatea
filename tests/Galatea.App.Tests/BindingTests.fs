@@ -169,6 +169,7 @@ let tests =
 
                         let writer =
                             { declaration = ToolContracts.declaration "mcp_write" "External writer" "{}"
+                              summarize = CallSummary.generic
                               prepare =
                                 fun _ _ ->
                                     Ok

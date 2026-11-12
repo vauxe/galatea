@@ -553,6 +553,7 @@ let tests =
                                   description = "Observe the next result."
                                   inputSchema = text "{}"
                                   contractKey = "job" }
+                              summarize = CallSummary.generic
                               prepare =
                                 fun _ _ ->
                                     Ok

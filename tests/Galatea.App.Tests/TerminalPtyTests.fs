@@ -1599,6 +1599,7 @@ let private runKeyboardWorkflow () =
 
               arguments = Some "inspection argument marker"
               result = None
+              summary = None
               approval = None
               problem = None }
 

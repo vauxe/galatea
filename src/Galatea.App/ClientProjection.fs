@@ -82,6 +82,48 @@ module ClientProjection =
         | SessionControl.Bind _ -> "Change binding"
         | SessionControl.Goal(revision, definition) -> goalControlText revision definition
 
+    /// The preview limit of summary detail in retained history, matching the history argument cap.
+    let private historyPreviewBytes = 4096L
+
+    /// Bounds each field of a host summary once, for every projection.
+    let private bounded previewBytes (summary: CallSummary) : ToolSummary =
+        let line (value: string) =
+            let collapsed = Text.RegularExpressions.Regex.Replace(value, @"\s+", " ").Trim()
+
+            UnicodeText.prefixUtf8Bytes 512L collapsed
+
+        { action = line summary.action
+          subject = summary.subject |> Option.map line
+          outcome = summary.outcome |> Option.map line
+          detail = summary.detail |> Option.map (ContentPreview.text previewBytes) }
+
+    /// The summary of a tool Call from its latest outcome. A problem text replaces the tool's outcome.
+    let private toolSummary
+        previewBytes
+        (summarize: ToolRequest -> string option -> CallSummary)
+        (tool: ToolRequest)
+        (outcome: CallOutcome<InvocationOutput> option)
+        =
+        let returned, problem =
+            match outcome with
+            | Some(CallOutcome.Returned(InvocationOutput.Tool(Some body))) ->
+                AgentContent.parts body
+                |> List.tryPick (function
+                    | ContentPart.Text value -> Some(ExactText.value value)
+                    | _ -> None),
+                None
+            | Some(CallOutcome.Refused detail)
+            | Some(CallOutcome.Failed detail)
+            | Some(CallOutcome.Indeterminate detail) -> None, CallSummary.firstLine (Content.preview detail.detail)
+            | _ -> None, None
+
+        let summary = summarize tool returned
+
+        bounded
+            previewBytes
+            { summary with
+                outcome = problem |> Option.orElse summary.outcome }
+
     let conversation (session: SessionId) (record: ConversationRecord) =
         let baseItem kind label body =
             let contentParts = body |> Option.map parts |> Option.defaultValue []
@@ -108,6 +150,7 @@ module ClientProjection =
               parts = contentParts
               part_count = contentParts.Length
               arguments = None
+              summary = None
               metadata = None
               availability =
                 if body.IsSome then
@@ -304,23 +347,41 @@ module ClientProjection =
             | _ -> [ entry ]
         | _ -> [ entry ]
 
-    let conversationEntries session detail (record: ConversationRecord) =
+    /// Adds the tool summary to the history item of a tool Call.
+    let private summarized summarize (record: ConversationRecord) (entry: HistoryItem) =
+        match record.payload with
+        | ConversationPayload.Call({ target = CallTarget.Tool(tool, _) }, _) ->
+            { entry with
+                summary = Some(toolSummary historyPreviewBytes summarize tool None) }
+        | ConversationPayload.CallObservation observation when entry.kind = ItemKind.Tool ->
+            match record.call with
+            | Some { target = CallTarget.Tool(tool, _) } ->
+                { entry with
+                    summary = Some(toolSummary historyPreviewBytes summarize tool observation.outcome) }
+            | _ -> entry
+        | _ -> entry
+
+    let conversationEntries summarize session detail (record: ConversationRecord) =
         if not detail && (record.purpose = Some CallPurpose.HostReview) then
             []
         else
-            conversation session record |> projectEntries detail record
+            conversation session record
+            |> projectEntries detail record
+            |> List.map (summarized summarize record)
 
-    let conversationEntry session identity record =
+    let conversationEntry summarize session identity record =
         let entry = conversation session record
 
         match identity with
-        | None -> Some entry
+        | None -> Some(summarized summarize record entry)
         | Some identity ->
             let find detail =
                 projectEntries detail record entry
                 |> List.tryFind (fun item -> item.id = identity)
 
-            find true |> Option.orElseWith (fun () -> find false)
+            find true
+            |> Option.orElseWith (fun () -> find false)
+            |> Option.map (summarized summarize record)
 
     let compactConversation (item: HistoryItem) =
         let cap maximum =
@@ -441,7 +502,7 @@ module ClientProjection =
                   text = text.Value }
         }
 
-    let call limits (call: Call) (observation: CallObservation option) state =
+    let call limits summarize (call: Call) (observation: CallObservation option) state =
         let preview body =
             Content.preview body |> ContentPreview.text limits.maxPreviewUtf8Bytes
 
@@ -479,6 +540,11 @@ module ClientProjection =
             | _ -> None
           result = result
           problem = problem
+          summary =
+            match call.target with
+            | CallTarget.Tool(tool, _) ->
+                Some(toolSummary limits.maxPreviewUtf8Bytes summarize tool (observation |> Option.bind _.outcome))
+            | _ -> None
           approval = None }
 
     let withApproval (approval: ToolApproval option) (snapshot: CallSnapshot) =
@@ -486,7 +552,7 @@ module ClientProjection =
             approval = approval |> Option.map approvalSnapshot
             sequence = max snapshot.sequence (approval |> Option.map _.position |> Option.defaultValue 0L) }
 
-    let session limits window (status: SessionStatus) =
+    let session limits summarize window (status: SessionStatus) =
         let session = status.session
 
         { session = SessionId.toText session.id
@@ -519,7 +585,7 @@ module ClientProjection =
           active_calls =
             status.activeCalls
             |> List.map (fun (operation, observation, state) ->
-                call limits operation observation state
+                call limits summarize operation observation state
                 |> withApproval (status.approvals.TryFind operation.id))
           history_position = status.historyPosition
           path_position = status.pathPosition

@@ -269,6 +269,9 @@ module internal AgentHost =
 
                         let mutable publishSession: SessionId -> unit = ignore
 
+                        let mutable summarize: ToolRequest -> string option -> CallSummary =
+                            CallSummary.generic
+
                         let notify =
                             function
                             | RuntimeEvent.HistoryLimit report -> publish (historyLimit report)
@@ -298,7 +301,7 @@ module internal AgentHost =
                             | RuntimeEvent.CallChanged(call, observation, state) ->
                                 publish (
                                     Notification.Call(
-                                        ClientProjection.call limits call observation state
+                                        ClientProjection.call limits summarize call observation state
                                         |> ClientProjection.withApproval (
                                             store.ToolApproval call.id |> Result.defaultWith invalidOp
                                         )
@@ -409,7 +412,7 @@ module internal AgentHost =
 
                             publish (
                                 Notification.Call(
-                                    ClientProjection.call limits call (Some observation) state
+                                    ClientProjection.call limits summarize call (Some observation) state
                                     |> ClientProjection.withApproval approval
                                 )
                             )
@@ -539,6 +542,7 @@ module internal AgentHost =
                                 (Seq.toList unavailableMounts)
 
                         let validateBinding = BindingValidation.validate config.model tools
+                        summarize <- ToolAdapter.summarizer tools
 
                         store.ConfigureContent config.contentBytes
 
@@ -574,7 +578,9 @@ module internal AgentHost =
                                 // client changed it. Read the current projection before stamping it.
                                 let status = store.SessionStatus id |> Result.defaultWith invalidOp |> Option.get
 
-                                let basic = ClientProjection.session limits config.context.windowTokens status
+                                let basic =
+                                    ClientProjection.session limits summarize config.context.windowTokens status
+
                                 let estimate = execution.EstimateContext status.session.id
                                 snapshotRevision <- snapshotRevision + 1L
 
@@ -617,6 +623,7 @@ module internal AgentHost =
                               store = store
                               execution = execution
                               tools = tools
+                              summarize = summarize
                               capabilities = capabilities
                               fileAccess = fileAccess
                               validateBinding = validateBinding

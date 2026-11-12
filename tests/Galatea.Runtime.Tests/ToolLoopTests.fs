@@ -111,6 +111,7 @@ let tests =
 
                         let tool =
                             { declaration = declaration
+                              summarize = CallSummary.generic
                               prepare =
                                 fun _ _ ->
                                     Ok
@@ -222,6 +223,7 @@ let tests =
 
                         let tool =
                             { declaration = declaration
+                              summarize = CallSummary.generic
                               prepare = fun _ _ -> Error huge }
 
                         let execution =
@@ -286,6 +288,7 @@ let tests =
                         // Admission succeeds; by execution the backend no longer permits the tool.
                         let tool =
                             { declaration = declaration
+                              summarize = CallSummary.generic
                               prepare =
                                 fun _ _ ->
                                     preparations <- preparations + 1

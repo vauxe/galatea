@@ -357,6 +357,15 @@ Standalone Tui calls in-process operations; attached clients receive serialized 
 | problem | A correlated refusal, execution problem, or application failure. |
 | query result | Requested history, content, workspace, settings, or Session data. |
 
+Tool Call snapshots and retained tool items carry `summary`, which tells a client what to show for the Call without knowing the tool.
+Its `action` is a short verb phrase; `subject`, `outcome`, and `detail` are optional.
+`subject` names what the Call acts on, `outcome` is a one-line result once the Call returned, and `detail` is Markdown request text, such as a host command under review.
+The host derives the summary from the tool: the tool supplies action, subject, and detail from its arguments and its outcome from its returned text.
+When the latest outcome is a refusal, failure, or unresolved result, the first non-blank line of its problem text replaces the outcome.
+The host bounds `action`, `subject`, and `outcome` to one line of at most 512 UTF-8 bytes and `detail` to the preview limit.
+The member is absent for model and compaction Calls, for detailed observation items, and for items that are not tool Calls.
+A Call snapshot shows the summary of its latest observation; a client treats the text as display text and never parses it.
+
 Host command snapshots can include `approval` with `reviewer`, `status`, and `rationale`.
 The field is absent for unrelated Calls.
 Approval changes advance the Call sequence and appear in reconnect snapshots.

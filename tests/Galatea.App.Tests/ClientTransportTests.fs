@@ -397,6 +397,7 @@ let tests =
                               sequence = 1L
                               arguments = None
                               result = None
+                              summary = None
                               approval = None
                               problem = None }
 
@@ -459,6 +460,7 @@ let tests =
                                         sequence = 0L
                                         arguments = None
                                         result = None
+                                        summary = None
                                         approval = None
                                         problem = None } ] }
 
@@ -802,6 +804,7 @@ let tests =
                         let read session =
                             ClientHistory.read
                                 store
+                                CallSummary.generic
                                 { session = SessionId.toText session
                                   view = HistoryReadView.InputDraft(RecordId.create (EntryId.toText input.id)) }
                             |> ok
@@ -879,6 +882,7 @@ let tests =
                         Expect.isError
                             (ClientHistory.read
                                 store
+                                CallSummary.generic
                                 { session = SessionId.toText fork.session
                                   view = HistoryReadView.InputDraft(RecordId.create (EntryId.toText input.id)) })
                             "missing attachment refuses preparation before a rewind")
@@ -1157,7 +1161,7 @@ let tests =
                           Some detailedId, detailedId
                           Some conversationId, conversationId ] do
                         let item =
-                            Galatea.App.ClientProjection.conversationEntry session identity record
+                            Galatea.App.ClientProjection.conversationEntry CallSummary.generic session identity record
                             |> Option.get
 
                         Expect.equal item.id expected "requested identity is retained"
@@ -1166,7 +1170,11 @@ let tests =
                         Expect.equal item.parts.Head.text item.text "part text matches source"
 
                     Expect.isNone
-                        (Galatea.App.ClientProjection.conversationEntry session (Some "missing") record)
+                        (Galatea.App.ClientProjection.conversationEntry
+                            CallSummary.generic
+                            session
+                            (Some "missing")
+                            record)
                         "unknown identity cannot select another record"
 
                 testCase "history requests use typed views and reject the removed recall operation"

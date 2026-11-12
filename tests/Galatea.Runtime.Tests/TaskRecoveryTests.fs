@@ -211,6 +211,7 @@ let tests =
 
                             let writer =
                                 { declaration = declaration "write"
+                                  summarize = CallSummary.generic
                                   prepare =
                                     fun _ _ ->
                                         Ok
@@ -310,6 +311,7 @@ let tests =
 
                         let merge =
                             { declaration = declaration "merge"
+                              summarize = CallSummary.generic
                               prepare =
                                 fun _ _ ->
                                     Ok
@@ -341,6 +343,7 @@ let tests =
 
                         let check =
                             { declaration = declaration "check"
+                              summarize = CallSummary.generic
                               prepare =
                                 fun _ _ ->
                                     Ok

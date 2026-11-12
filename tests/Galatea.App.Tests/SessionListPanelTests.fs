@@ -456,6 +456,7 @@ let tests =
 
                           arguments = None
                           result = None
+                          summary = None
                           approval = None
                           problem = None }
 

@@ -194,6 +194,13 @@ type HistoryPart =
       byte_length: int64 option
       preview: string option }
 
+/// What a client shows for a tool Call. The host derives it from the tool; absent members have no value.
+type ToolSummary =
+    { action: string
+      subject: string option
+      outcome: string option
+      detail: string option }
+
 /// A neutral retained conversation item; metadata remains an operation-specific payload.
 type HistoryItem =
     { id: string
@@ -213,6 +220,7 @@ type HistoryItem =
       parts: HistoryPart list
       part_count: int
       arguments: string option
+      summary: ToolSummary option
       metadata: JsonElement option
       availability: ContentAvailability }
 
@@ -243,6 +251,7 @@ module HistoryItemWire =
           parts: Part list
           part_count: int
           arguments: string option
+          summary: ToolSummary option
           metadata: JsonElement option
           availability: string }
 
@@ -286,6 +295,7 @@ module HistoryItem =
                   parts = parts
                   part_count = wire.part_count
                   arguments = wire.arguments
+                  summary = wire.summary
                   metadata = wire.metadata
                   availability = ContentAvailability.ofKey wire.availability }
         }

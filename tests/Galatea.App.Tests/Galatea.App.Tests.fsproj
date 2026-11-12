@@ -29,6 +29,7 @@
     <Compile Include="ResponsesConnectionTests.fs" />
     <Compile Include="ContentToolTests.fs" />
     <Compile Include="ViewImageToolTests.fs" />
+    <Compile Include="ToolSummaryTests.fs" />
     <Compile Include="ImagePreparationTests.fs" />
     <Compile Include="OwnedProcessTests.fs" />
     <Compile Include="McpTests.fs" />
