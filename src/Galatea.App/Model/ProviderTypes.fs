@@ -390,7 +390,7 @@ module internal ProviderJson =
                     items =
                         response.items
                         @ [ ModelItem.Invalid
-                                "Provider continuity exceeds max_model_envelope_bytes; native replay data was not retained." ] }
+                                "Provider continuity exceeds the retained envelope limit; native replay data was not retained." ] }
 
     let reusable (configuration: ProviderConfiguration) (request: TurnRequest) =
         let length = request.conversation.Length

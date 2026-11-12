@@ -2313,7 +2313,7 @@ let tests =
                     | [ ItemAdmission.Reply(_, text); ItemAdmission.Tool(_, call); ItemAdmission.Diagnostic detail ] ->
                         Expect.equal (Content.preview text) "Checking" "valid text is retained"
                         Expect.equal call.providerCallId "native-call" "valid tool remains admitted"
-                        Expect.stringContains detail "max_model_envelope_bytes" "omission is reported explicitly"
+                        Expect.stringContains detail "retained envelope limit" "omission is reported explicitly"
                     | other -> failtestf "Unexpected admissions %A" other
                 testCase "ChatGPT subscriptions use namespaced tools with stable developer input items"
                 <| fun () ->

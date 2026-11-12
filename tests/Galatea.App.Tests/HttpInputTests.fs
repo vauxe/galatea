@@ -43,17 +43,10 @@ let private withBackend maximum action =
     Directory.CreateDirectory root |> ignore
     AgentDirectory.initialize directory
 
-    let configPath = Path.Combine(directory, "config.json")
-
-    let configuration =
-        System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText configPath)
-        |> Option.ofObj
-        |> Option.get
-
-    configuration["limits"] <- JsonSerializer.SerializeToNode {| max_clients = maximum |}
-    File.WriteAllText(configPath, configuration.ToJsonString())
     use stop = new CancellationTokenSource()
-    let server = AgentHost.start directory ignore stop.Token
+
+    let server =
+        AgentHost.standalone directory (fun _ -> HttpInput.create directory maximum ignore) stop.Token
 
     try
         action root directory (ready directory server) server stop

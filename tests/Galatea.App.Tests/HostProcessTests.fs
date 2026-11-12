@@ -589,8 +589,7 @@ let tests =
                                     {| prefix = prefix
                                        required = true
                                        command = "/bin/sh"
-                                       args = [ fixture; pid; mode; pid + ".escaped" ]
-                                       discovery_timeout_ms = 30_000 |})
+                                       args = [ fixture; pid; mode; pid + ".escaped" ] |})
 
                             File.WriteAllText(
                                 Path.Combine(data, "config.json"),
@@ -688,8 +687,7 @@ let tests =
                                     [ {| prefix = "offline"
                                          required = false
                                          command = "/bin/sh"
-                                         args = [ fixture; owner; "bad"; owner + ".escaped" ]
-                                         discovery_timeout_ms = 1000 |} ] |}
+                                         args = [ fixture; owner; "bad"; owner + ".escaped" ] |} ] |}
                         )
 
                         use host = start data root [ "serve" ]
@@ -742,8 +740,7 @@ let tests =
                                    mcp =
                                     [ {| prefix = "owned"
                                          command = "/bin/sh"
-                                         args = [ script; serverPid; "busy"; escapedPid ]
-                                         discovery_timeout_ms = 5000 |} ] |}
+                                         args = [ script; serverPid; "busy"; escapedPid ] |} ] |}
                         )
 
                         use host = start data root [ "serve" ]

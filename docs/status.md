@@ -20,7 +20,6 @@ Session bindings and settings have no path-scope fields.
 `read_scope`, `write_scope`, and MCP mount `writes` are rejected in controls, delegation arguments, and configuration where applicable.
 Use explicit tool selections for restricted tasks; selecting shell grants commands under the configured sandbox policy.
 
-`operation_timeout_ms` replaces `attempt_timeout_ms`.
 Obsolete retry, completion-requirement, detachment, and idle-exit settings are rejected.
 The `check` and `tools` model tools, configured snapshot reviews, and `tools.checks` configuration have been removed.
 Remove `tools.checks` from existing configuration.
@@ -58,7 +57,7 @@ See [layout and configuration](layout-and-config.md) for supported settings and 
 - Backups preserve saved evidence, not workspace contents or external process state.
   Active local writers can prevent a consistent backup; restore grants no authority over copied process handles.
 - Compaction uses actual summary size to retain complete user originals within the retention target at the latest eligible complete boundary.
-  Summaries use model output and content limits; `compaction.max_summary_bytes` is rejected.
+  Summaries use model output and content limits.
   Diagnostics expose planned sizes, installed retention counts, completion status, and invocation duration.
   Scripted fixtures check budget accounting and preservation; real-model task quality and cost improvements remain unqualified.
 - Goal completion records model judgment. Checks and reviews do not lock shared files or certify their future state.

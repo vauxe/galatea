@@ -12,39 +12,47 @@ let tests =
         "host configuration"
         [ testList
               "unit"
-              [ testCase "inline result configuration has a working default and positive override"
+              [ testCase "fixed host limits use their constants"
                 <| fun () ->
-                    Expect.equal (Config.parse """{"model":{"kind":"stub"}}""" |> ok).inlineResultBytes 16384L "default"
-
-                    Expect.equal
-                        (Config.parse """{"model":{"kind":"stub"},"tools":{"inline_result_bytes":4096}}"""
-                         |> ok)
-                            .inlineResultBytes
-                        4096L
-                        "override"
-
-                    Expect.isError
-                        (Config.parse """{"model":{"kind":"stub"},"tools":{"inline_result_bytes":0}}""")
-                        "positive bound"
-                testCase "configuration rejects removed named checks"
+                    let config = Config.parse """{"model":{"kind":"stub"}}""" |> ok
+                    Expect.equal config.inlineResultBytes HostLimits.inlineResultBytes "inline result bound"
+                    Expect.equal config.maxClients HostLimits.maxClients "client bound"
+                    Expect.equal config.operationTimeout HostLimits.operationTimeout "operation deadline"
+                testCase "configuration rejects removed fields as unknown"
                 <| fun () ->
-                    for checks in
-                        [ "{}"
-                          """{"tests":{"command":"./verify"}}"""
-                          """{"quality":{"review":{"rubric":"Review","files":["a.fs"]}}}""" ] do
-                        match
-                            Config.parse ("{\"model\":{\"kind\":\"stub\"},\"tools\":{\"checks\":" + checks + "}}")
-                        with
+                    for section, field in
+                        [ "tools", "checks"
+                          "tools", "result_window_ms"
+                          "tools", "inline_result_bytes"
+                          "tools", "host_approval"
+                          "tools", "host_review"
+                          "tools", "review"
+                          "limits", "max_attempts"
+                          "limits", "max_running_calls"
+                          "limits", "operation_timeout_ms"
+                          "model", "max_concurrent_turns" ] do
+                        let model =
+                            if section = "model" then
+                                "{\"kind\":\"stub\","
+                            else
+                                "{\"kind\":\"stub\"},\"" + section + "\":{"
+
+                        match Config.parse ("{\"model\":" + model + "\"" + field + "\":1}}") with
                         | Error reason ->
-                            Expect.stringContains reason "checks" "removed configuration is rejected explicitly"
-                        | Ok _ -> failtest "Removed named checks were accepted."
-                testCase "configuration rejects the removed generic result window"
-                <| fun () ->
-                    match Config.parse """{"model":{"kind":"stub"},"tools":{"result_window_ms":1000}}""" with
-                    | Error reason ->
-                        Expect.stringContains reason "no longer supported" "obsolete settings fail explicitly"
-                        Expect.stringContains reason "adapter handle" "the error describes the replacement"
-                    | Ok _ -> failtest "removed result window must not be ignored"
+                            Expect.stringContains
+                                reason
+                                ("Unknown configuration field: " + field)
+                                "removed fields are unknown"
+                        | Ok _ -> failtestf "Removed field %s.%s was accepted." section field
+
+                    for field in [ "inputs"; "compaction" ] do
+                        match Config.parse ("{\"model\":{\"kind\":\"stub\"},\"" + field + "\":{}}") with
+                        | Error reason ->
+                            Expect.stringContains
+                                reason
+                                ("Unknown configuration field: " + field)
+                                "removed sections are unknown"
+                        | Ok _ -> failtestf "Removed section %s was accepted." field
                 testCase "content capacity is independent from history capacity"
                 <| fun () ->
                     let config =
@@ -60,34 +68,7 @@ let tests =
                     Expect.isError
                         (Config.parse """{"model":{"kind":"stub"},"limits":{"max_content_bytes":-1}}""")
                         "negative capacity refused"
-                testCase "configuration rejects the removed automatic observation limit"
-                <| fun () ->
-                    match Config.parse """{"model":{"kind":"stub"},"limits":{"max_attempts":3}}""" with
-                    | Error reason ->
-                        Expect.stringContains reason "no longer supported" "obsolete settings fail explicitly"
-
-                        Expect.stringContains
-                            reason
-                            "resume the Session explicitly"
-                            "the error describes the replacement"
-                    | Ok _ -> failtest "removed observation limit must not be ignored"
-                testCase "configuration rejects removed input adapter settings"
-                <| fun () ->
-                    for inputs in
-                        [ "null"
-                          "{}"
-                          """{"http":{"listen":"http://127.0.0.1:7341/","principals":{"automation":"TOKEN_ENV"}}}""" ] do
-                        let parsed =
-                            Config.parse ("{\"model\":{\"kind\":\"stub\"},\"inputs\":" + inputs + "}")
-
-                        match parsed with
-                        | Error reason ->
-                            Expect.stringContains
-                                reason
-                                "Unknown configuration field: inputs"
-                                "legacy fields fail explicitly"
-                        | Ok _ -> failtest "Removed input configuration was accepted."
-                testCase "compaction bounds reserve output space and use the default headroom"
+                testCase "compaction threshold reserves output space and uses the default headroom"
                 <| fun () ->
                     for output, expected in [ 1000, 15000L; 8000, 12000L ] do
                         let config =
@@ -97,14 +78,6 @@ let tests =
                             |> ok
 
                         Expect.equal config.context.thresholdTokens expected "default threshold reserves output"
-
-                    for threshold, accepted in [ 19000, true; 19001, false ] do
-                        let result =
-                            Config.parse (
-                                $"""{{"model":{{"kind":"stub","context_window":20000,"max_tokens":1000}},"compaction":{{"threshold_tokens":{threshold}}}}}"""
-                            )
-
-                        Expect.equal (Result.isOk result) accepted "threshold can reach the input allowance"
                 testCase "delegation presets accept named defaults and reject invalid authority configuration"
                 <| fun () ->
                     let config =
@@ -125,16 +98,4 @@ let tests =
                           """{"isolated":false}""" ] do
                         Expect.isError
                             (Config.parse ("{\"model\":{\"kind\":\"stub\"},\"presets\":{\"review\":" + preset + "}}"))
-                            "bad preset refused"
-                testCase "obsolete compaction settings fail with a replacement instruction"
-                <| fun () ->
-                    for field in
-                        [ "\"model\":\"summary-model\""
-                          "\"context_window\":64000"
-                          "\"keep_recent_turns\":0"
-                          "\"max_summary_bytes\":4096" ] do
-                        match Config.parse ("{\"model\":{\"kind\":\"stub\"},\"compaction\":{" + field + "}}") with
-                        | Ok _ -> failtest "obsolete settings must not be ignored"
-                        | Error reason ->
-                            Expect.stringContains reason "no longer supported" "migration is explicit"
-                            Expect.stringContains reason "Session model" "error explains the replacement" ] ]
+                            "bad preset refused" ] ]

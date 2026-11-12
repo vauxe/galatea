@@ -103,9 +103,6 @@ The default input threshold is `min(floor(0.75 * C), C - O)`.
 Automatic compaction is requested when `P` exceeds that threshold.
 The threshold is an early trigger; `P + O <= C` remains the hard fit condition.
 
-`compaction.threshold_tokens` can lower or raise it within `0 < threshold <= C - O`.
-Reject settings that leave no input space.
-
 Summaries use the model output allowance and the content limits, without a separate summary-length setting.
 The returned text and its summary header must fit the inline content limit together.
 Reject oversized text without truncation.

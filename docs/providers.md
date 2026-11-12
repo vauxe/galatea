@@ -488,7 +488,7 @@ The [stop-reason contract](https://platform.claude.com/docs/en/build-with-claude
 The host owns and closes one Responses connection pool for public and subscription adapters.
 Connections belong to the provider kind, endpoint, credential selector, and durable Session identity.
 Concurrent requests lease separate connections. They cannot interleave frames on one socket.
-Idle connections are retained up to `model.max_concurrent_turns`, with the least recently used connection evicted first.
+Idle connections are retained up to the host's concurrent model request limit, with the least recently used connection evicted first.
 An ended Session releases its cached connection and fallback decision.
 A released active lease cannot return to the idle cache.
 Host shutdown aborts active and idle connections.
@@ -541,8 +541,7 @@ If a dialect omits a field, the adapter reports it as unknown.
 
 ## Response limits
 
-`max_provider_response_bytes` bounds provider bytes.
-`max_model_envelope_bytes` bounds each turn's retained envelope.
+The host bounds each provider response to 4 MiB and each turn's retained envelope to 256 KiB.
 
 Before admission, Runtime applies content limits to the complete neutral response.
 The item count and total content part count each obey the part limit.

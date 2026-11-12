@@ -116,7 +116,7 @@ After you change configuration or the launch environment, restart the host.
 
 Clients can reconnect to saved Session snapshots.
 
-`limits.max_clients` defaults to 32 for requests and separately for event streams.
+The host accepts at most 32 request connections and, separately, 32 event streams.
 The backend listens on a loopback address with an automatically selected port.
 It publishes `backend.json` after recovery and listener readiness, while holding the store lock.
 The record contains its endpoint, instance identity, and generated access key.
@@ -160,7 +160,9 @@ Changing a Session binding takes effect for that Session without restarting the 
 `config.json` is a UTF-8 JSON object with a 1 MiB limit.
 App rejects duplicate and unknown fields.
 `model` is required.
-`limits`, `tools`, `sandbox`, `mcp`, `plugins`, `presets`, and `compaction` are optional.
+`limits`, `tools`, `sandbox`, `mcp`, `plugins`, and `presets` are optional.
+Configuration holds only facts that differ between users and deployments.
+Resource bounds that protect the host are fixed in code.
 After you change configuration, restart the backend.
 
 ```json
@@ -254,8 +256,9 @@ Every real provider requires `model.model`.
 The stub uses the fixed model name `stub`.
 Only subscription providers accept `auth_file`; only API providers accept `key_env`.
 
-Optional model fields are `max_tokens` (8,192), `context_window` (128,000), `max_concurrent_turns` (4), and `reasoning_effort`.
-Token and turn limits must be positive integers.
+Optional model fields are `max_tokens` (8,192), `context_window` (128,000), and `reasoning_effort`.
+Token limits must be positive integers.
+The host runs at most four model requests at once.
 `max_tokens` must leave room for input in the context window.
 
 Runtime uses it to reserve output tokens before each model request.
@@ -314,18 +317,10 @@ Image allowances follow [Context and memory](memory.md#content).
 These estimates do not give exact input tokenization.
 Reported input usage replaces the reservation.
 
-The optional `compaction` object accepts:
-
-| field | default | accepted values |
-|---|---|---|
-| `threshold_tokens` | `min(floor(0.75 × C), C − O)` | positive and at most `C − O` |
-
+Automatic compaction starts at `min(floor(0.75 × C), C − O)` input tokens.
 Here, `C` is `model.context_window`, and `O` is `model.max_tokens`.
-Summaries use model output and content limits; no separate summary-length setting applies.
+Summaries use the Session model, its request settings, and the model output and content limits.
 [Request fit](memory.md#request-fit) defines summary bounds and original-message retention.
-Remove obsolete `compaction` fields: `model`, `context_window`, `keep_recent_turns`, and `max_summary_bytes`.
-Configuration loading rejects these fields with a replacement instruction.
-Summaries use the Session model and its request settings.
 
 Runtime summarizes the latest complete history prefix before unconsumed guidance and tool results.
 After generating the summary, Runtime retains complete original user messages from that prefix within the remaining retention target.
@@ -475,19 +470,13 @@ See [tool authority](tool-interface.md#tool-authorization) for scope, inheritanc
 }
 ```
 
-`tools.host_approval` and `tools.host_review` remain aliases for `tools.approval` and `tools.review`.
-Specifying an alias together with its current setting is rejected.
 These settings are backend-only; workspace configuration cannot grant authority.
 
-`tools.review` configures model-review budgets; manual approval does not use these settings.
-All fields require positive integers. Unknown fields are rejected.
-
-| field | default | meaning |
-|---|---|---|
-| `max_attempts` | `3` | Initial review plus evidence refreshes; ordinary inspections do not consume attempts. |
-| `timeout_ms` | `90000` | Shared review duration, also bounded by the invocation deadline. |
-| `max_tokens` | `262144` | Sum of estimated input tokens plus maximum output allowances reserved before provider requests. |
-
+Model review has fixed budgets: three attempts, 90 seconds, and 262,144 tokens.
+Attempts count the initial review and evidence refreshes; ordinary inspections do not consume them.
+The duration is also bounded by the invocation deadline.
+The token budget sums estimated input tokens and the output allowances reserved before provider requests.
+Manual approval does not use these budgets.
 Time and token budgets do not reset on retries.
 Budget exhaustion reports an incomplete review and prevents execution.
 
@@ -515,14 +504,11 @@ Without Docker, only approved host commands can start; ordinary `run` remains un
 A Docker error never triggers automatic host execution.
 See [host execution](shell.md#host-execution) for request fields, approval expiration, and control restrictions.
 
-Remove `tools.result_window_ms` from configuration.
-Loading rejects this obsolete field.
 Runtime waits for every tool invocation from the response to have an initial result before the next model request.
 New messages remain accepted and saved during that wait.
 [Long operations](tool-interface.md#long-operations) defines explicit operation handles.
 
-`tools.inline_result_bytes` defaults to 16,384 and must be positive.
-App saves larger text results by reference.
+App saves text results larger than 16,384 bytes by reference.
 `open` reads their full content.
 
 ## Session execution settings
@@ -554,7 +540,7 @@ Optional `inputs` is text or an object with `text` and `references` (shared reta
 
 Unless a preset selects another model, children inherit the parent's model.
 Children share the root's token budget.
-`limits.max_subagents` bounds active children.
+At most eight child Sessions can be active.
 Root Session capacity does not count children.
 
 An optional `presets` object supplies named defaults for `delegate.start`:
@@ -675,8 +661,7 @@ Their HTTP(S) URLs cannot contain embedded credentials or fragments.
 Prefixes are unique and contain 1–32 ASCII letters, digits, or underscores.
 Tool names become `<prefix>_<server-name>`.
 
-Optional `max_message_bytes` defaults to 4 MiB, `discovery_timeout_ms` to 30,000, and `call_timeout_ms` to 120,000.
-These three bounds must be positive integers.
+Each mount allows 4 MiB messages, 30 seconds for discovery, and 120 seconds per call.
 
 MCP setup responds to host cancellation.
 Failed setup waits up to five seconds for its client cleanup.
@@ -712,20 +697,21 @@ Tool declarations count toward request size and provider limits.
 
 ## Limits
 
-The optional `limits` object accepts positive integers:
+The optional `limits` object accepts only the storage limits `max_history_bytes` and `max_content_bytes`.
+The host fixes its other bounds in code:
 
-| field | default |
+| bound | value |
 |---|---|
-| `max_running_calls` | 16 |
-| `max_pending_inputs` | 128 |
-| `max_root_sessions` | 128 |
-| `max_clients` | 32 |
-| `max_subagents` | 8 |
-| `max_output_repairs` | 3 |
-| `max_goal_continuations` | 5 |
-| `operation_timeout_ms` | 120,000 |
-| `max_provider_response_bytes` | 4,194,304 |
-| `max_model_envelope_bytes` | 262,144 |
+| running tool and model invocations | 16 |
+| concurrent model requests | 4 |
+| pending inputs | 128 |
+| root Sessions | 128 |
+| active child Sessions | 8 |
+| output repairs | 3 |
+| automatic Goal continuations | 5 |
+| operation deadline | 120 seconds |
+| provider response | 4 MiB |
+| retained native envelope per turn | 256 KiB |
 
 Each parsed model response permits at most 32 items and 32 content parts in total.
 Its aggregate limits are 65,536 inline UTF-8 bytes, 64 MiB of referenced content, and 4,096 preview bytes.
@@ -737,7 +723,7 @@ Unknown model usage retains its reservation.
 An authorized `budget` control can raise a Session's token budget.
 `resume` does not bypass that budget.
 
-`max_goal_continuations` bounds automatic continuations after a model turn stops and invalid decisions from current requests with one shared allowance.
+The Goal continuation bound limits automatic continuations after a model turn stops and invalid decisions from current requests with one shared allowance.
 Each consumes one unit.
 Ordinary tool-result turns and waiting do not consume or replenish it.
 When the limit is reached, Runtime pauses work.

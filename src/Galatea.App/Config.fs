@@ -34,6 +34,17 @@ type HostConfiguration =
       reviewLimits: ApprovalLimits
       plugins: string list }
 
+/// Fixed host bounds. They protect memory, storage, and responsiveness and are not user configuration.
+module HostLimits =
+    let maxClients = 32
+    let operationTimeout = TimeSpan.FromMinutes 2.
+    let inlineResultBytes = 16_384L
+    let providerResponseBytes = 4_194_304
+    let modelEnvelopeBytes = 262_144
+    let mcpMessageBytes = 4_194_304
+    let mcpDiscoveryTimeout = TimeSpan.FromSeconds 30.
+    let mcpCallTimeout = TimeSpan.FromMinutes 2.
+
 module Config =
 
     let private fields names (value: JsonElement) =
@@ -55,14 +66,6 @@ module Config =
             | true, number when number > 0L -> number
             | _ -> invalidOp (name + " must be a positive integer.")
 
-    let private integer root name fallback =
-        let number = number root name (int64 fallback)
-
-        if number > int64 Int32.MaxValue then
-            invalidOp (name + " exceeds the supported integer range.")
-
-        int number
-
     let private flag root name fallback =
         optional root name |> Option.map _.GetBoolean() |> Option.defaultValue fallback
 
@@ -76,16 +79,7 @@ module Config =
             let root =
                 MachineJson.parseObject "configuration" raw |> Result.defaultWith invalidOp
 
-            fields
-                [ "model"
-                  "limits"
-                  "tools"
-                  "mcp"
-                  "sandbox"
-                  "plugins"
-                  "compaction"
-                  "presets" ]
-                root
+            fields [ "model"; "limits"; "tools"; "mcp"; "sandbox"; "plugins"; "presets" ] root
 
             let model = root.GetProperty("model")
 
@@ -98,7 +92,6 @@ module Config =
                   "max_tokens"
                   "context_window"
                   "reasoning_effort"
-                  "max_concurrent_turns"
                   "capabilities" ]
                 model
 
@@ -260,24 +253,7 @@ module Config =
             use emptyDocument = JsonDocument.Parse "{}"
             let limits = optional root "limits" |> Option.defaultValue emptyDocument.RootElement
 
-            if optional limits "max_attempts" |> Option.isSome then
-                invalidOp
-                    "limits.max_attempts is no longer supported. Interrupted operations are not replayed; resume the Session explicitly."
-
-            fields
-                [ "max_running_calls"
-                  "max_pending_inputs"
-                  "max_root_sessions"
-                  "max_clients"
-                  "max_subagents"
-                  "max_output_repairs"
-                  "max_goal_continuations"
-                  "operation_timeout_ms"
-                  "max_provider_response_bytes"
-                  "max_model_envelope_bytes"
-                  "max_history_bytes"
-                  "max_content_bytes" ]
-                limits
+            fields [ "max_history_bytes"; "max_content_bytes" ] limits
 
             let byteLimit name =
                 optional limits name
@@ -289,43 +265,15 @@ module Config =
 
                     amount)
 
-            let execution = ExecutionLimits.defaults
             let outputTokens = number model "max_tokens" 8192L
 
             let execution =
-                { execution with
-                    maxRunningCalls = integer limits "max_running_calls" execution.maxRunningCalls
-                    maxProviderTurns = integer model "max_concurrent_turns" execution.maxProviderTurns
-                    maxPendingInputs = integer limits "max_pending_inputs" execution.maxPendingInputs
-                    maxRootSessions = integer limits "max_root_sessions" execution.maxRootSessions
-                    maxSubagents = integer limits "max_subagents" execution.maxSubagents
-                    maxOutputRepairs = integer limits "max_output_repairs" execution.maxOutputRepairs
-                    maxGoalContinuations = integer limits "max_goal_continuations" execution.maxGoalContinuations
+                { ExecutionLimits.defaults with
                     maxOutputTokens = outputTokens }
 
             let tools = optional root "tools" |> Option.defaultValue emptyDocument.RootElement
 
-            if optional tools "result_window_ms" |> Option.isSome then
-                invalidOp
-                    "tools.result_window_ms is no longer supported. Tools return an initial result before the next model request; long operations need an adapter handle."
-
-            fields
-                [ "inline_result_bytes"
-                  "local"
-                  "host_execution"
-                  "host_approval"
-                  "host_review"
-                  "approval"
-                  "review"
-                  "authorization" ]
-                tools
-
-            let approvalSetting current legacy =
-                match optional tools current, optional tools legacy with
-                | Some _, Some _ -> invalidOp ("Specify tools." + current + " or its legacy alias, not both.")
-                | Some value, _
-                | _, Some value -> Some value
-                | _ -> None
+            fields [ "local"; "host_execution"; "approval"; "authorization" ] tools
 
             let access =
                 optional tools "authorization"
@@ -354,20 +302,6 @@ module Config =
                         entry.Name, mode)
                     |> Map.ofSeq)
                 |> Option.defaultValue Map.empty
-
-            let review =
-                approvalSetting "review" "host_review"
-                |> Option.defaultValue emptyDocument.RootElement
-
-            fields [ "max_attempts"; "timeout_ms"; "max_tokens" ] review
-
-            let reviewLimits =
-                { maxAttempts = integer review "max_attempts" ApprovalLimits.defaults.maxAttempts
-                  timeout =
-                    TimeSpan.FromMilliseconds(
-                        float (integer review "timeout_ms" (int ApprovalLimits.defaults.timeout.TotalMilliseconds))
-                    )
-                  maxTokens = number review "max_tokens" ApprovalLimits.defaults.maxTokens }
 
             let local = optional tools "local" |> Option.defaultValue emptyDocument.RootElement
             fields [ "enabled"; "root"; "excluded"; "notes" ] local
@@ -439,17 +373,7 @@ module Config =
             let mounts =
                 mounts
                 |> List.map (fun mount ->
-                    fields
-                        [ "prefix"
-                          "required"
-                          "auth"
-                          "command"
-                          "args"
-                          "url"
-                          "max_message_bytes"
-                          "discovery_timeout_ms"
-                          "call_timeout_ms" ]
-                        mount
+                    fields [ "prefix"; "required"; "auth"; "command"; "args"; "url" ] mount
 
                     let prefix = required mount "prefix"
 
@@ -460,7 +384,7 @@ module Config =
                     then
                         invalidOp "MCP prefix must use 1 to 32 ASCII letters, digits, or underscores."
 
-                    let maximum = integer mount "max_message_bytes" 4_194_304
+                    let maximum = HostLimits.mcpMessageBytes
 
                     let transport =
                         match text mount "command", text mount "url" with
@@ -511,8 +435,8 @@ module Config =
                       required = flag mount "required" false
                       auth = auth
                       transport = transport
-                      discoveryTimeout = TimeSpan.FromMilliseconds(float (integer mount "discovery_timeout_ms" 30_000))
-                      callTimeout = TimeSpan.FromMilliseconds(float (integer mount "call_timeout_ms" 120_000)) })
+                      discoveryTimeout = HostLimits.mcpDiscoveryTimeout
+                      callTimeout = HostLimits.mcpCallTimeout })
 
             if (mounts |> List.map _.prefix |> Set.ofList |> Set.count) <> mounts.Length then
                 invalidOp "MCP mount prefixes must be unique."
@@ -527,8 +451,8 @@ module Config =
                   contextWindow = number model "context_window" 128_000L
                   reasoningEffort = text model "reasoning_effort"
                   capabilities = capabilities
-                  maxResponseBytes = integer limits "max_provider_response_bytes" 4_194_304
-                  maxEnvelopeBytes = integer limits "max_model_envelope_bytes" 262_144 }
+                  maxResponseBytes = HostLimits.providerResponseBytes
+                  maxEnvelopeBytes = HostLimits.modelEnvelopeBytes }
 
             if provider.maxOutputTokens >= provider.contextWindow then
                 invalidOp "max_tokens must leave room for input within context_window."
@@ -572,44 +496,27 @@ module Config =
                     |> Map.ofSeq)
                 |> Option.defaultValue Map.empty
 
-            let compaction =
-                optional root "compaction" |> Option.defaultValue emptyDocument.RootElement
-
-            for obsolete in [ "model"; "context_window"; "keep_recent_turns"; "max_summary_bytes" ] do
-                if (optional compaction obsolete).IsSome then
-                    invalidOp (
-                        $"compaction.%s{obsolete} is no longer supported. Remove this field. Summaries use the Session model, content limits, and available request space."
-                    )
-
-            fields [ "threshold_tokens" ] compaction
-
             let context =
                 { windowTokens = provider.contextWindow
                   thresholdTokens =
-                    number
-                        compaction
-                        "threshold_tokens"
-                        (min
-                            (provider.contextWindow / 4L * 3L + provider.contextWindow % 4L * 3L / 4L)
-                            (provider.contextWindow - outputTokens)) }
-
-            if context.thresholdTokens > context.windowTokens - outputTokens then
-                invalidOp "Compaction threshold must leave room for max_tokens."
+                    min
+                        (provider.contextWindow / 4L * 3L + provider.contextWindow % 4L * 3L / 4L)
+                        (provider.contextWindow - outputTokens) }
 
             Ok
                 { context = context
                   model = provider
                   presets = presets
-                  maxClients = integer limits "max_clients" 32
+                  maxClients = HostLimits.maxClients
                   limits = execution
                   plugins = plugins
                   sandbox = sandbox
                   toolAccess = access
                   hostExecution = flag tools "host_execution" false
-                  reviewLimits = reviewLimits
+                  reviewLimits = ApprovalLimits.defaults
                   approvalMode =
                     match
-                        approvalSetting "approval" "host_approval"
+                        optional tools "approval"
                         |> Option.map _.GetString()
                         |> Option.defaultValue "model"
                     with
@@ -623,8 +530,8 @@ module Config =
                   localExcluded = localExcluded
                   historyBytes = byteLimit "max_history_bytes"
                   contentBytes = byteLimit "max_content_bytes"
-                  operationTimeout = TimeSpan.FromMilliseconds(float (integer limits "operation_timeout_ms" 120_000))
-                  inlineResultBytes = number tools "inline_result_bytes" 16_384L }
+                  operationTimeout = HostLimits.operationTimeout
+                  inlineResultBytes = HostLimits.inlineResultBytes }
 
         with failure ->
             Error failure.Message

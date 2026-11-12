@@ -477,14 +477,12 @@ let tests =
                         "model review by default"
 
                     Expect.equal
-                        (Config.parse """{"model":{"kind":"stub"},"tools":{"host_approval":"user"}}"""
-                         |> ok)
-                            .approvalMode
+                        (Config.parse """{"model":{"kind":"stub"},"tools":{"approval":"user"}}""" |> ok).approvalMode
                         ApprovalMode.User
                         "explicit user mode"
 
                     Expect.isError
-                        (Config.parse """{"model":{"kind":"stub"},"tools":{"host_approval":"allow"}}""")
+                        (Config.parse """{"model":{"kind":"stub"},"tools":{"approval":"allow"}}""")
                         "unknown mode refused"
 
                     Expect.isFalse (Config.parse """{"model":{"kind":"stub"}}""" |> ok).hostExecution "default off"
@@ -502,11 +500,11 @@ let tests =
                 <| fun () ->
                     let configured =
                         Config.parse
-                            """{"model":{"kind":"stub"},"tools":{"approval":"user","review":{"max_attempts":2},"authorization":{"service_write":"task","service_read":"call","shell":"deny","content":"allow"}}}"""
+                            """{"model":{"kind":"stub"},"tools":{"approval":"user","authorization":{"service_write":"task","service_read":"call","shell":"deny","content":"allow"}}}"""
                         |> ok
 
                     Expect.equal configured.approvalMode ApprovalMode.User "shared reviewer"
-                    Expect.equal configured.reviewLimits.maxAttempts 2 "shared budgets"
+                    Expect.equal configured.reviewLimits ApprovalLimits.defaults "fixed review budgets"
 
                     Expect.equal
                         configured.toolAccess
@@ -518,9 +516,7 @@ let tests =
                         "explicit policies"
 
                     for settings in
-                        [ "\"approval\":\"user\",\"host_approval\":\"user\""
-                          "\"review\":{},\"host_review\":{}"
-                          "\"authorization\":{\"shell\":\"task\"}"
+                        [ "\"authorization\":{\"shell\":\"task\"}"
                           "\"authorization\":{\"shell\":\"call\"}"
                           "\"authorization\":{\"ask_user\":\"call\"}"
                           "\"authorization\":{\"ask_user\":\"task\"}"
@@ -530,40 +526,6 @@ let tests =
                         Expect.isError
                             (Config.parse ("""{"model":{"kind":"stub"},"tools":{""" + settings + "}}"))
                             "invalid authority rejected"
-                testCase "host review budgets have positive independently configurable limits"
-                <| fun () ->
-                    Expect.equal
-                        (Config.parse """{"model":{"kind":"stub"}}""" |> ok).reviewLimits
-                        ApprovalLimits.defaults
-                        "defaults"
-
-                    let configured =
-                        Config.parse
-                            """{"model":{"kind":"stub"},"tools":{"host_review":{"max_attempts":2,"timeout_ms":1234,"max_tokens":5678}}}"""
-                        |> ok
-
-                    Expect.equal
-                        configured.reviewLimits
-                        { maxAttempts = 2
-                          timeout = TimeSpan.FromMilliseconds 1234.
-                          maxTokens = 5678L }
-                        "independent limits"
-
-                    for field in [ "max_attempts"; "timeout_ms"; "max_tokens" ] do
-                        for invalid in [ "0"; "-1"; "1.5"; "\"3\"" ] do
-                            let config =
-                                """{"model":{"kind":"stub"},"tools":{"host_review":{"""
-                                + "\""
-                                + field
-                                + "\":"
-                                + invalid
-                                + "}}}"
-
-                            Expect.isError (Config.parse config) "invalid budget rejected"
-
-                    Expect.isError
-                        (Config.parse """{"model":{"kind":"stub"},"tools":{"host_review":{"rounds":4}}}""")
-                        "unknown fields rejected"
                 testCase "approval snapshots round-trip and older wire messages remain valid"
                 <| fun () ->
                     let old =
