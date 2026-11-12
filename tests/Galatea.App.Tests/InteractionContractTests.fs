@@ -29,14 +29,16 @@ let private json text =
     doc.RootElement.Clone()
 
 let private temporary action =
-    let root =
-        Path.Combine(Path.GetTempPath(), "galatea-questions-" + Guid.NewGuid().ToString("N"))
+    task {
+        let root =
+            Path.Combine(Path.GetTempPath(), "galatea-questions-" + Guid.NewGuid().ToString("N"))
 
-    try
-        action root
-    finally
-        if Directory.Exists root then
-            Directory.Delete(root, true)
+        try
+            return! action root
+        finally
+            if Directory.Exists root then
+                Directory.Delete(root, true)
+    }
 
 let private binding root =
     { model = "fixture"
@@ -57,82 +59,84 @@ let private admit (store: Store) root selector =
     |> ok
 
 let private ask (store: Store) session =
-    let tool = QuestionTool.create limits store
-    let mutable turns = 0
-    let mutable captured = None
+    task {
+        let tool = QuestionTool.create limits store
+        let mutable turns = 0
+        let mutable captured = None
 
-    let execution =
-        Execution(
-            store,
-            { context = ContextPolicy.defaults
-              contentLimits = limits
-              model =
-                fun _ ->
-                    { imageDetailPolicy = ImageDetailPolicy.PerImage
-                      turn =
-                        fun context request _ ->
-                            task {
-                                turns <- turns + 1
+        let execution =
+            Execution(
+                store,
+                { context = ContextPolicy.defaults
+                  contentLimits = limits
+                  model =
+                    fun _ ->
+                        { imageDetailPolicy = ImageDetailPolicy.PerImage
+                          turn =
+                            fun context request _ ->
+                                task {
+                                    turns <- turns + 1
 
-                                if captured.IsNone then
-                                    captured <- Some(Context.breakdown request)
+                                    if captured.IsNone then
+                                        captured <- Some(Context.breakdown request)
 
-                                if turns = 2 then
-                                    let notices =
-                                        request.conversation
-                                        |> List.choose (function
-                                            | TranscriptItem.Input(InputSource.Runtime "context", content) ->
-                                                Some(Content.preview content)
-                                            | _ -> None)
-                                        |> String.concat "\n"
+                                    if turns = 2 then
+                                        let notices =
+                                            request.conversation
+                                            |> List.choose (function
+                                                | TranscriptItem.Input(InputSource.Runtime "context", content) ->
+                                                    Some(Content.preview content)
+                                                | _ -> None)
+                                            |> String.concat "\n"
 
-                                    Expect.stringContains
-                                        notices
-                                        "Which implementation?"
-                                        "Runtime supplies question content without a status call"
+                                        Expect.stringContains
+                                            notices
+                                            "Which implementation?"
+                                            "Runtime supplies question content without a status call"
 
-                                    Expect.isFalse
-                                        (request.tools |> List.exists (fun tool -> tool.name = "status"))
-                                        "status is not needed for recovery"
+                                        Expect.isFalse
+                                            (request.tools |> List.exists (fun tool -> tool.name = "status"))
+                                            "status is not needed for recovery"
 
-                                context.observeUsage
-                                    { ModelUsage.unknown with
-                                        inputTokens = Some 17L }
+                                    context.observeUsage
+                                        { ModelUsage.unknown with
+                                            inputTokens = Some 17L }
 
-                                return
-                                    CallOutcome.Returned
-                                        { items =
-                                            if turns = 1 then
-                                                [ ModelItem.ToolCall
-                                                      { name = "ask_user"
-                                                        providerCallId = "question"
-                                                        arguments =
-                                                          exact
-                                                              """{"question":"Which implementation?","options":["Small","Full"]}""" } ]
-                                            else
-                                                [ ModelItem.Text(body "Waiting for your answer.") ]
-                                          envelope = None
-                                          visibleReasoning = None
-                                          stopReason = if turns = 1 then StopReason.ToolUse else StopReason.Natural
-                                          usage =
-                                            { ModelUsage.unknown with
-                                                inputTokens = Some 17L
-                                                outputTokens = Some 3L } }
-                            } }
-              tools = [ tool ]
-              prefix = fun _ -> body "Ask and wait."
-              notify = ignore
-              clock = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
-              operationTimeout = TimeSpan.FromSeconds 5.
-              inlineResultBytes = 4096L
-              limits = ExecutionLimits.defaults }
-        )
+                                    return
+                                        CallOutcome.Returned
+                                            { items =
+                                                if turns = 1 then
+                                                    [ ModelItem.ToolCall
+                                                          { name = "ask_user"
+                                                            providerCallId = "question"
+                                                            arguments =
+                                                              exact
+                                                                  """{"question":"Which implementation?","options":["Small","Full"]}""" } ]
+                                                else
+                                                    [ ModelItem.Text(body "Waiting for your answer.") ]
+                                              envelope = None
+                                              visibleReasoning = None
+                                              stopReason = if turns = 1 then StopReason.ToolUse else StopReason.Natural
+                                              usage =
+                                                { ModelUsage.unknown with
+                                                    inputTokens = Some 17L
+                                                    outputTokens = Some 3L } }
+                                } }
+                  tools = [ tool ]
+                  prefix = fun _ -> body "Ask and wait."
+                  notify = ignore
+                  clock = fun () -> Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+                  operationTimeout = TimeSpan.FromSeconds 5.
+                  inlineResultBytes = 4096L
+                  limits = ExecutionLimits.defaults }
+            )
 
-    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-    execution.RunUntilIdle(session, timeout.Token).GetAwaiter().GetResult()
-    Expect.equal turns 2 "question returns once and the model can end its turn"
-    let question = store.PendingQuestions session |> ok |> List.exactlyOne
-    CallId.tryParse question.question_id |> ok, Option.get captured
+        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+        do! execution.RunUntilIdle(session, timeout.Token)
+        Expect.equal turns 2 "question returns once and the model can end its turn"
+        let question = store.PendingQuestions session |> ok |> List.exactlyOne
+        return CallId.tryParse question.question_id |> ok, Option.get captured
+    }
 
 let private control (store: Store) session action =
     store.ApplyControl(limits, session, string action, InputSource.User, action, Instant 100L)
@@ -378,364 +382,463 @@ let tests =
                         "diagnostic replies must identify the selected call" ]
           testList
               "integration"
-              [ testCase "shell and delegate arguments name the JSON path of structural and semantic failures"
+              [ testCaseTask "shell and delegate arguments name the JSON path of structural and semantic failures"
                 <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    use store = Store.openDirectory root |> ok
 
-                        use mount =
-                            Shell.createWithHost ShellLimits.defaults limits None false None store |> ok
+                                    use mount =
+                                        Shell.createWithHost ShellLimits.defaults limits None false None store |> ok
 
-                        let delegateTool = DelegateTool.create limits store Map.empty
-                        let callId = CallId.derive [ "arguments" ] |> ok
+                                    let delegateTool = DelegateTool.create limits store Map.empty
+                                    let callId = CallId.derive [ "arguments" ] |> ok
 
-                        let reason (adapter: ToolAdapter) (tool: string) (raw: string) =
-                            match adapter.prepare callId { name = tool; arguments = exact raw } with
-                            | Error diagnostic -> JsonValue.stringField (json diagnostic) "reason"
-                            | Ok _ -> failtestf "Expected argument rejection: %s" raw
+                                    let reason (adapter: ToolAdapter) (tool: string) (raw: string) =
+                                        match adapter.prepare callId { name = tool; arguments = exact raw } with
+                                        | Error diagnostic -> JsonValue.stringField (json diagnostic) "reason"
+                                        | Ok _ -> failtestf "Expected argument rejection: %s" raw
 
-                        for raw, expected in
-                            [ """{"command":"true"}""", "$.operation is required"
-                              """{"operation":"run"}""", "$.command is required"
-                              """{"operation":"run","command":"true","extra":1}""", "$.extra is not a known field"
-                              """{"operation":"run","command":"true","cwd":null}""", "$.cwd cannot be null"
-                              """{"operation":"run","command":"true","wait_ms":60001}""", "$.wait_ms must be"
-                              """{"operation":"run","command":"true","reason":"why"}""", "$.reason and $.permissions"
-                              """{"operation":"run","command":"true","target":"cloud"}""", "$.target must be"
-                              """{"operation":"interact"}""", "$.session is required"
-                              """{"operation":"interact","session":"x","input":"\ud800"}""", "$.input"
-                              """{"operation":"terminate","session":"not-a-handle"}""", "$.session is not a shell"
-                              """{"operation":"other"}""", "$.operation must be one of" ] do
-                            expectPath (reason mount.adapter "shell" raw) expected
+                                    for raw, expected in
+                                        [ """{"command":"true"}""", "$.operation is required"
+                                          """{"operation":"run"}""", "$.command is required"
+                                          """{"operation":"run","command":"true","extra":1}""",
+                                          "$.extra is not a known field"
+                                          """{"operation":"run","command":"true","cwd":null}""", "$.cwd cannot be null"
+                                          """{"operation":"run","command":"true","wait_ms":60001}""",
+                                          "$.wait_ms must be"
+                                          """{"operation":"run","command":"true","reason":"why"}""",
+                                          "$.reason and $.permissions"
+                                          """{"operation":"run","command":"true","target":"cloud"}""",
+                                          "$.target must be"
+                                          """{"operation":"interact"}""", "$.session is required"
+                                          """{"operation":"interact","session":"x","input":"\ud800"}""", "$.input"
+                                          """{"operation":"terminate","session":"not-a-handle"}""",
+                                          "$.session is not a shell"
+                                          """{"operation":"other"}""", "$.operation must be one of" ] do
+                                        expectPath (reason mount.adapter "shell" raw) expected
 
-                        for raw, expected in
-                            [ """{"operation":"send","target":"main"}""", "$.message is required"
-                              """{"operation":"start","objective":"Review","extra":1}""",
-                              "$.extra is not a known field"
-                              """{"operation":"start","objective":"Review","inputs":null}""", "$.inputs cannot be null"
-                              """{"operation":"start","objective":"Review","inputs":{"unknown":true}}""",
-                              "$.inputs.unknown is not a known field"
-                              """{"operation":"wait","timeout_ms":0}""", "$.timeout_ms must be between"
-                              """{"operation":"status","target":"missing"}""", "$.target"
-                              """{"operation":"followup","target":"main","message":"m","goal_change":{"action":"clear"}}""",
-                              "$.goal_change.expected_revision is required" ] do
-                            let target =
-                                JsonSerializer.Serialize(SessionId.toText (SessionId.ofSelector "main" |> ok))
+                                    for raw, expected in
+                                        [ """{"operation":"send","target":"main"}""", "$.message is required"
+                                          """{"operation":"start","objective":"Review","extra":1}""",
+                                          "$.extra is not a known field"
+                                          """{"operation":"start","objective":"Review","inputs":null}""",
+                                          "$.inputs cannot be null"
+                                          """{"operation":"start","objective":"Review","inputs":{"unknown":true}}""",
+                                          "$.inputs.unknown is not a known field"
+                                          """{"operation":"wait","timeout_ms":0}""", "$.timeout_ms must be between"
+                                          """{"operation":"status","target":"missing"}""", "$.target"
+                                          """{"operation":"followup","target":"main","message":"m","goal_change":{"action":"clear"}}""",
+                                          "$.goal_change.expected_revision is required" ] do
+                                        let target =
+                                            JsonSerializer.Serialize(
+                                                SessionId.toText (SessionId.ofSelector "main" |> ok)
+                                            )
 
-                            expectPath (reason delegateTool "delegate" (raw.Replace("\"main\"", target))) expected)
-                testCase "delegate validates operation arguments before dispatch and preserves cancellation"
+                                        expectPath
+                                            (reason delegateTool "delegate" (raw.Replace("\"main\"", target)))
+                                            expected
+
+                                    return ()
+                                })
+
+                    }
+                testCaseTask "delegate validates operation arguments before dispatch and preserves cancellation"
                 <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        let tool = DelegateTool.create limits store Map.empty
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    use store = Store.openDirectory root |> ok
+                                    let tool = DelegateTool.create limits store Map.empty
 
-                        let context =
-                            { session = SessionId.ofSelector "main" |> ok
-                              binding = binding root
-                              callId = CallId.derive [ "delegate" ] |> ok
-                              deadline = Instant Int64.MaxValue
-                              stream = ignore
-                              observeUsage = ignore }
+                                    let context =
+                                        { session = SessionId.ofSelector "main" |> ok
+                                          binding = binding root
+                                          callId = CallId.derive [ "delegate" ] |> ok
+                                          deadline = Instant Int64.MaxValue
+                                          stream = ignore
+                                          observeUsage = ignore }
 
-                        let request raw =
-                            { name = "delegate"
-                              arguments = exact raw }
+                                    let request raw =
+                                        { name = "delegate"
+                                          arguments = exact raw }
 
-                        for raw in
-                            [ """{"operation":"start","objective":"Review","goal":"yes"}"""
-                              """{"operation":"start","objective":"Review","inputs":{"references":["invalid"]}}"""
-                              """{"operation":"start","objective":"Review","inputs":{"unknown":true}}"""
-                              """{"operation":"start","objective":"Review","tools":[false]}"""
-                              """{"operation":"send","target":"main","message":7}"""
-                              """{"operation":"followup","target":"main","message":"Review","goal_change":{"action":"clear","expected_revision":-1}}"""
-                              """{"operation":"followup","target":"main","message":"Review","goal_change":{"action":"clear","expected_revision":0,"objective":"Extra"}}"""
-                              """{"operation":"wait","timeout_ms":0}"""
-                              """{"operation":"wait","timeout_ms":60001}"""
-                              """{"operation":"wait","timeout_ms":1.5}""" ] do
-                            let call =
-                                request (
-                                    raw.Replace("\"main\"", JsonSerializer.Serialize(SessionId.toText context.session))
-                                )
+                                    for raw in
+                                        [ """{"operation":"start","objective":"Review","goal":"yes"}"""
+                                          """{"operation":"start","objective":"Review","inputs":{"references":["invalid"]}}"""
+                                          """{"operation":"start","objective":"Review","inputs":{"unknown":true}}"""
+                                          """{"operation":"start","objective":"Review","tools":[false]}"""
+                                          """{"operation":"send","target":"main","message":7}"""
+                                          """{"operation":"followup","target":"main","message":"Review","goal_change":{"action":"clear","expected_revision":-1}}"""
+                                          """{"operation":"followup","target":"main","message":"Review","goal_change":{"action":"clear","expected_revision":0,"objective":"Extra"}}"""
+                                          """{"operation":"wait","timeout_ms":0}"""
+                                          """{"operation":"wait","timeout_ms":60001}"""
+                                          """{"operation":"wait","timeout_ms":1.5}""" ] do
+                                        let call =
+                                            request (
+                                                raw.Replace(
+                                                    "\"main\"",
+                                                    JsonSerializer.Serialize(SessionId.toText context.session)
+                                                )
+                                            )
 
-                            let reason =
-                                match tool.prepare context.callId call with
-                                | Error diagnostic -> JsonValue.stringField (json diagnostic) "reason"
-                                | Ok _ -> failtestf "Expected argument rejection: %s" raw
+                                        let reason =
+                                            match tool.prepare context.callId call with
+                                            | Error diagnostic -> JsonValue.stringField (json diagnostic) "reason"
+                                            | Ok _ -> failtestf "Expected argument rejection: %s" raw
 
-                            match
-                                executePrepared tool context call CancellationToken.None
-                                |> fun task -> task.GetAwaiter().GetResult()
-                            with
-                            | CallOutcome.Refused problem ->
-                                Expect.equal
-                                    (JsonValue.stringField (json (Content.preview problem.detail)) "reason")
-                                    reason
-                                    "execution must report the argument error before invocation lookup"
-                            | other -> failtestf "Expected argument refusal for %s: %A" raw other
+                                        let! awaited2 = (executePrepared tool context call CancellationToken.None)
 
-                        let wait = request """{"operation":"wait","timeout_ms":1}"""
+                                        match awaited2 with
+                                        | CallOutcome.Refused problem ->
+                                            Expect.equal
+                                                (JsonValue.stringField (json (Content.preview problem.detail)) "reason")
+                                                reason
+                                                "execution must report the argument error before invocation lookup"
+                                        | other -> failtestf "Expected argument refusal for %s: %A" raw other
 
-                        Expect.equal
-                            (tool.prepare context.callId wait |> ok).resources
-                            CallResources.subscription
-                            "wait uses subscription capacity"
+                                    let wait = request """{"operation":"wait","timeout_ms":1}"""
 
-                        use cancellation = new CancellationTokenSource()
-                        cancellation.Cancel()
+                                    Expect.equal
+                                        (tool.prepare context.callId wait |> ok).resources
+                                        CallResources.subscription
+                                        "wait uses subscription capacity"
 
-                        Expect.throwsT<OperationCanceledException>
-                            (fun () ->
-                                executePrepared tool context wait cancellation.Token
-                                |> fun task -> task.GetAwaiter().GetResult() |> ignore)
-                            "cancellation must not become a tool refusal") ]
+                                    use cancellation = new CancellationTokenSource()
+                                    cancellation.Cancel()
+
+                                    do!
+
+                                        Galatea.TestSupport.throwsTask<OperationCanceledException>
+
+                                            (fun () ->
+                                                task {
+                                                    let! _ = executePrepared tool context wait cancellation.Token
+                                                    return ()
+                                                })
+
+                                            "cancellation must not become a tool refusal"
+                                })
+
+                    } ]
           testList
               "e2e"
-              [ testCase "standalone completion includes unanswered questions only in accepted Sessions"
+              [ testCaseTask "standalone completion includes unanswered questions only in accepted Sessions"
                 <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        let receipt = admit store root "main"
-                        let question, _ = ask store receipt.session
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    use store = Store.openDirectory root |> ok
+                                    let receipt = admit store root "main"
+                                    let! question, _ = ask store receipt.session
 
-                        let status () =
-                            store.SessionStatus receipt.session |> ok |> Option.get
+                                    let status () =
+                                        store.SessionStatus receipt.session |> ok |> Option.get
 
-                        let accepted = Set.singleton (SessionId.toText receipt.session)
-                        Expect.equal (status ()).state SessionState.Idle "model ended without a Goal"
-                        Expect.isNone (status ()).goal "question alone requires user input"
+                                    let accepted = Set.singleton (SessionId.toText receipt.session)
+                                    Expect.equal (status ()).state SessionState.Idle "model ended without a Goal"
+                                    Expect.isNone (status ()).goal "question alone requires user input"
 
-                        Expect.isTrue
-                            (AgentHost.acceptedWorkIncomplete accepted [ status () ])
-                            "EOF must report incomplete"
+                                    Expect.isTrue
+                                        (AgentHost.acceptedWorkIncomplete accepted [ status () ])
+                                        "EOF must report incomplete"
 
-                        Expect.isFalse
-                            (AgentHost.acceptedWorkIncomplete (Set.singleton "unrelated") [ status () ])
-                            "unrelated questions do not block this script"
+                                    Expect.isFalse
+                                        (AgentHost.acceptedWorkIncomplete (Set.singleton "unrelated") [ status () ])
+                                        "unrelated questions do not block this script"
 
-                        QuestionTool.answer limits store receipt.session question "Full" |> ok |> ignore
+                                    QuestionTool.answer limits store receipt.session question "Full" |> ok |> ignore
 
-                        Expect.isFalse
-                            (AgentHost.acceptedWorkIncomplete accepted [ status () ])
-                            "answered questions no longer hold the completion guard")
-                testCase "invalid question fields refuse before execution"
+                                    return
+                                        Expect.isFalse
+                                            (AgentHost.acceptedWorkIncomplete accepted [ status () ])
+                                            "answered questions no longer hold the completion guard"
+                                })
+
+                    }
+                testCaseTask "invalid question fields refuse before execution"
                 <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        let tool = QuestionTool.create limits store
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    use store = Store.openDirectory root |> ok
+                                    let tool = QuestionTool.create limits store
 
-                        let context =
-                            { session = SessionId.ofSelector "main" |> ok
-                              binding = binding root
-                              callId = CallId.derive [ "question" ] |> ok
-                              deadline = Instant Int64.MaxValue
-                              stream = ignore
-                              observeUsage = ignore }
+                                    let context =
+                                        { session = SessionId.ofSelector "main" |> ok
+                                          binding = binding root
+                                          callId = CallId.derive [ "question" ] |> ok
+                                          deadline = Instant Int64.MaxValue
+                                          stream = ignore
+                                          observeUsage = ignore }
 
-                        for raw in
-                            [ "{}"
-                              "[]"
-                              """{"question":"Q","question":"Other"}"""
-                              """{"question":"Q","options":null}"""
-                              """{"question":"Q","options":[null]}"""
-                              """{"question":7}"""
-                              """{"question":"Q","options":true}"""
-                              """{"question":"Q","options":["same","same"]}"""
-                              """{"question":"Q","timeout":1}""" ] do
-                            let request =
-                                { name = "ask_user"
-                                  arguments = exact raw }
+                                    for raw in
+                                        [ "{}"
+                                          "[]"
+                                          """{"question":"Q","question":"Other"}"""
+                                          """{"question":"Q","options":null}"""
+                                          """{"question":"Q","options":[null]}"""
+                                          """{"question":7}"""
+                                          """{"question":"Q","options":true}"""
+                                          """{"question":"Q","options":["same","same"]}"""
+                                          """{"question":"Q","timeout":1}""" ] do
+                                        let request =
+                                            { name = "ask_user"
+                                              arguments = exact raw }
 
-                            let resource = tool.prepare context.callId request
-                            Expect.isError resource "invalid input does not dispatch"
+                                        let resource = tool.prepare context.callId request
+                                        Expect.isError resource "invalid input does not dispatch"
+                                        let! awaited5 = (executePrepared tool context request CancellationToken.None)
 
-                            match
-                                executePrepared tool context request CancellationToken.None
-                                |> fun task -> task.GetAwaiter().GetResult()
-                            with
-                            | CallOutcome.Refused problem ->
-                                Expect.stringContains
-                                    (Content.preview problem.detail)
-                                    "invalid_arguments"
-                                    "failure is actionable"
-                            | other -> failtestf "Expected refusal: %A" other)
-                testCase "questions survive restart and accept exactly one explicit answer while paused"
+                                        match awaited5 with
+                                        | CallOutcome.Refused problem ->
+                                            Expect.stringContains
+                                                (Content.preview problem.detail)
+                                                "invalid_arguments"
+                                                "failure is actionable"
+                                        | other -> failtestf "Expected refusal: %A" other
+
+                                    return ()
+                                })
+
+                    }
+                testCaseTask "questions survive restart and accept exactly one explicit answer while paused"
                 <| fun () ->
-                    temporary (fun root ->
-                        let session, question =
-                            use store = Store.openDirectory root |> ok
-                            let receipt = admit store root "main"
-                            let question, _ = ask store receipt.session
-                            compact store receipt.session
-                            store.CleanHistory(0L, 100) |> ok |> ignore
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let! session, question =
+                                        task {
+                                            use store = Store.openDirectory root |> ok
+                                            let receipt = admit store root "main"
+                                            let! question, _ = ask store receipt.session
+                                            compact store receipt.session
+                                            store.CleanHistory(0L, 100) |> ok |> ignore
 
-                            Expect.hasLength
-                                (store.PendingQuestions receipt.session |> ok)
-                                1
-                                "history cleanup protects an unanswered question"
+                                            Expect.hasLength
+                                                (store.PendingQuestions receipt.session |> ok)
+                                                1
+                                                "history cleanup protects an unanswered question"
 
-                            control store receipt.session SessionControl.Pause
-                            receipt.session, question
+                                            control store receipt.session SessionControl.Pause
+                                            return receipt.session, question
+                                        }
 
-                        use store = Store.openDirectory root |> ok
-                        Expect.hasLength (store.PendingQuestions session |> ok) 1 "restart retains question"
+                                    use store = Store.openDirectory root |> ok
 
-                        let visible =
-                            (store.SessionStatus session |> ok |> Option.get).question |> Option.get
+                                    Expect.hasLength
+                                        (store.PendingQuestions session |> ok)
+                                        1
+                                        "restart retains question"
 
-                        Expect.equal visible.id question "snapshot preserves question identity"
-                        Expect.equal visible.text "Which implementation?" "snapshot restores full question"
-                        Expect.equal visible.options [ "Small"; "Full" ] "snapshot restores selectable options"
-                        let other = admit store root "other"
+                                    let visible =
+                                        (store.SessionStatus session |> ok |> Option.get).question |> Option.get
 
-                        Expect.isError
-                            (QuestionTool.answer limits store other.session question "Full")
-                            "other Session cannot answer"
+                                    Expect.equal visible.id question "snapshot preserves question identity"
+                                    Expect.equal visible.text "Which implementation?" "snapshot restores full question"
 
-                        Expect.isError (QuestionTool.answer limits store session question " ") "no implicit answer"
+                                    Expect.equal
+                                        visible.options
+                                        [ "Small"; "Full" ]
+                                        "snapshot restores selectable options"
 
-                        let answer =
-                            QuestionTool.answer limits store session question "Custom implementation" |> ok
+                                    let other = admit store root "other"
 
-                        let duplicate =
-                            QuestionTool.answer limits store session question "Custom implementation" |> ok
+                                    Expect.isError
+                                        (QuestionTool.answer limits store other.session question "Full")
+                                        "other Session cannot answer"
 
-                        Expect.equal duplicate.entry answer.entry "redelivery shares the input identity"
+                                    Expect.isError
+                                        (QuestionTool.answer limits store session question " ")
+                                        "no implicit answer"
 
-                        Expect.isError
-                            (QuestionTool.answer limits store session question "Different")
-                            "conflicting redelivery refused"
+                                    let answer =
+                                        QuestionTool.answer limits store session question "Custom implementation" |> ok
 
-                        Expect.isEmpty (store.PendingQuestions session |> ok) "explicit answer resolves question"
+                                    let duplicate =
+                                        QuestionTool.answer limits store session question "Custom implementation" |> ok
 
-                        Expect.isNone
-                            (store.SessionStatus session |> ok |> Option.get).question
-                            "snapshot retires the resolved question"
+                                    Expect.equal duplicate.entry answer.entry "redelivery shares the input identity"
 
-                        Expect.isTrue (store.Controls session |> ok).paused "answer does not bypass pause"
-                        let inputs = store.PendingInputs session |> ok
-                        Expect.hasLength inputs 1 "one answer admitted"
+                                    Expect.isError
+                                        (QuestionTool.answer limits store session question "Different")
+                                        "conflicting redelivery refused"
 
-                        Expect.stringContains
-                            (Content.preview inputs.Head.content)
-                            (CallId.toText question)
-                            "model receives explicit question identity")
-                testCase "question summaries refresh after compaction and resolution without repeated notices"
+                                    Expect.isEmpty
+                                        (store.PendingQuestions session |> ok)
+                                        "explicit answer resolves question"
+
+                                    Expect.isNone
+                                        (store.SessionStatus session |> ok |> Option.get).question
+                                        "snapshot retires the resolved question"
+
+                                    Expect.isTrue (store.Controls session |> ok).paused "answer does not bypass pause"
+                                    let inputs = store.PendingInputs session |> ok
+                                    Expect.hasLength inputs 1 "one answer admitted"
+
+                                    return
+                                        Expect.stringContains
+                                            (Content.preview inputs.Head.content)
+                                            (CallId.toText question)
+                                            "model receives explicit question identity"
+                                })
+
+                    }
+                testCaseTask "question summaries refresh after compaction and resolution without repeated notices"
                 <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        let receipt = admit store root "main"
-                        let question, _ = ask store receipt.session
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    use store = Store.openDirectory root |> ok
+                                    let receipt = admit store root "main"
+                                    let! question, _ = ask store receipt.session
 
-                        Expect.isNone
-                            (store.PresentationEpoch receipt.session |> ok)
-                            "unchanged questions do not create another notice"
+                                    Expect.isNone
+                                        (store.PresentationEpoch receipt.session |> ok)
+                                        "unchanged questions do not create another notice"
 
-                        let refresh () =
-                            let epoch = store.PresentationEpoch receipt.session |> ok |> Option.get
-                            store.RecordPresentation(limits, receipt.session, epoch) |> ok
+                                    let refresh () =
+                                        let epoch = store.PresentationEpoch receipt.session |> ok |> Option.get
+                                        store.RecordPresentation(limits, receipt.session, epoch) |> ok
 
-                            store.PendingInputs receipt.session
-                            |> ok
-                            |> List.choose (fun input ->
-                                let text = Content.preview input.content
+                                        store.PendingInputs receipt.session
+                                        |> ok
+                                        |> List.choose (fun input ->
+                                            let text = Content.preview input.content
 
-                                if
-                                    input.kind = InputKind.Presentation && text.Contains "\"unanswered_questions\""
-                                then
-                                    Some(json (text.Substring(text.IndexOf('\n') + 1)))
-                                else
-                                    None)
-                            |> List.last
+                                            if
+                                                input.kind = InputKind.Presentation
+                                                && text.Contains "\"unanswered_questions\""
+                                            then
+                                                Some(json (text.Substring(text.IndexOf('\n') + 1)))
+                                            else
+                                                None)
+                                        |> List.last
 
-                        compact store receipt.session
-                        let pending = (refresh ()).GetProperty("unanswered_questions")
+                                    compact store receipt.session
+                                    let pending = (refresh ()).GetProperty("unanswered_questions")
 
-                        Expect.equal
-                            (pending.[0].GetProperty("question_id").GetString())
-                            (CallId.toText question)
-                            "compaction keeps the actionable identity"
+                                    Expect.equal
+                                        (pending.[0].GetProperty("question_id").GetString())
+                                        (CallId.toText question)
+                                        "compaction keeps the actionable identity"
 
-                        Expect.equal
-                            (pending.[0].GetProperty("question").GetString())
-                            "Which implementation?"
-                            "compaction restores question content"
+                                    Expect.equal
+                                        (pending.[0].GetProperty("question").GetString())
+                                        "Which implementation?"
+                                        "compaction restores question content"
 
-                        QuestionTool.answer limits store receipt.session question "Full" |> ok |> ignore
+                                    QuestionTool.answer limits store receipt.session question "Full" |> ok |> ignore
 
-                        Expect.equal
-                            ((refresh ()).GetProperty("unanswered_questions").GetArrayLength())
-                            0
-                            "resolution explicitly clears the old question list"
+                                    Expect.equal
+                                        ((refresh ()).GetProperty("unanswered_questions").GetArrayLength())
+                                        0
+                                        "resolution explicitly clears the old question list"
 
-                        Expect.isNone (store.PresentationEpoch receipt.session |> ok) "empty snapshot is not repeated")
-                testCase "stop invalidates outstanding questions"
+                                    return
+                                        Expect.isNone
+                                            (store.PresentationEpoch receipt.session |> ok)
+                                            "empty snapshot is not repeated"
+                                })
+
+                    }
+                testCaseTask "stop invalidates outstanding questions"
                 <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        let receipt = admit store root "main"
-                        let question, _ = ask store receipt.session
-                        control store receipt.session SessionControl.Cancel
-                        Expect.isEmpty (store.PendingQuestions receipt.session |> ok) "stopped question disappears"
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    use store = Store.openDirectory root |> ok
+                                    let receipt = admit store root "main"
+                                    let! question, _ = ask store receipt.session
+                                    control store receipt.session SessionControl.Cancel
 
-                        Expect.isError
-                            (QuestionTool.answer limits store receipt.session question "Full")
-                            "stale answer cannot restart stopped work")
-                testCase "dispatch diagnostics survive usage updates completion and restart"
+                                    Expect.isEmpty
+                                        (store.PendingQuestions receipt.session |> ok)
+                                        "stopped question disappears"
+
+                                    return
+                                        Expect.isError
+                                            (QuestionTool.answer limits store receipt.session question "Full")
+                                            "stale answer cannot restart stopped work"
+                                })
+
+                    }
+                testCaseTask "dispatch diagnostics survive usage updates completion and restart"
                 <| fun () ->
-                    temporary (fun root ->
-                        let session, call, saved =
-                            use store = Store.openDirectory root |> ok
-                            let receipt = admit store root "main"
-                            let _, estimate = ask store receipt.session
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let! session, call, saved =
+                                        task {
+                                            use store = Store.openDirectory root |> ok
+                                            let receipt = admit store root "main"
+                                            let! _, estimate = ask store receipt.session
 
-                            let calls =
-                                store.Calls()
-                                |> ok
-                                |> List.map fst
-                                |> List.filter (fun call ->
-                                    match call.target with
-                                    | CallTarget.Model -> true
-                                    | _ -> false)
+                                            let calls =
+                                                store.Calls()
+                                                |> ok
+                                                |> List.map fst
+                                                |> List.filter (fun call ->
+                                                    match call.target with
+                                                    | CallTarget.Model -> true
+                                                    | _ -> false)
 
-                            let call = calls.Head.id
-                            let view = store.ModelDiagnostics(receipt.session, Some call) |> ok
-                            let saved = Option.get view.dispatch_estimate
+                                            let call = calls.Head.id
+                                            let view = store.ModelDiagnostics(receipt.session, Some call) |> ok
+                                            let saved = Option.get view.dispatch_estimate
 
-                            Expect.equal
-                                (saved.GetProperty("input").GetProperty("total").GetInt64())
-                                estimate.total
-                                "dispatch estimate matches the actual request"
+                                            Expect.equal
+                                                (saved.GetProperty("input").GetProperty("total").GetInt64())
+                                                estimate.total
+                                                "dispatch estimate matches the actual request"
 
-                            Expect.equal (Option.get view.usage).inputTokens (Some 17L) "reported usage retained"
+                                            Expect.equal
+                                                (Option.get view.usage).inputTokens
+                                                (Some 17L)
+                                                "reported usage retained"
 
-                            Expect.isFalse
-                                view.exact_request_available
-                                "does not claim to reconstruct the wire request"
+                                            Expect.isFalse
+                                                view.exact_request_available
+                                                "does not claim to reconstruct the wire request"
 
-                            let other = admit store root "other"
+                                            let other = admit store root "other"
 
-                            Expect.isError
-                                (store.ModelDiagnostics(other.session, Some call))
-                                "diagnostic lookup is Session scoped"
+                                            Expect.isError
+                                                (store.ModelDiagnostics(other.session, Some call))
+                                                "diagnostic lookup is Session scoped"
 
-                            receipt.session, call, saved.GetRawText()
+                                            return receipt.session, call, saved.GetRawText()
+                                        }
 
-                        use store = Store.openDirectory root |> ok
-                        let view = store.ModelDiagnostics(session, Some call) |> ok
+                                    use store = Store.openDirectory root |> ok
+                                    let view = store.ModelDiagnostics(session, Some call) |> ok
 
-                        Expect.equal
-                            ((Option.get view.dispatch_estimate).GetRawText())
-                            saved
-                            "restart preserves original estimate"
+                                    Expect.equal
+                                        ((Option.get view.dispatch_estimate).GetRawText())
+                                        saved
+                                        "restart preserves original estimate"
 
-                        store.Transact(fun tx ->
-                            StoreRecords.execute
-                                tx
-                                "UPDATE observations SET metadata = CAST(json_set(metadata, '$.request_diagnostics', NULL) AS BLOB) WHERE id = @id;"
-                                [ "@id", box (CallId.toText call) ]
-                            |> ignore)
-                        |> ok
+                                    store.Transact(fun tx ->
+                                        StoreRecords.execute
+                                            tx
+                                            "UPDATE observations SET metadata = CAST(json_set(metadata, '$.request_diagnostics', NULL) AS BLOB) WHERE id = @id;"
+                                            [ "@id", box (CallId.toText call) ]
+                                        |> ignore)
+                                    |> ok
 
-                        Expect.isNone
-                            (store.ModelDiagnostics(session, Some call) |> ok).dispatch_estimate
-                            "older records report unavailable") ] ]
+                                    return
+                                        Expect.isNone
+                                            (store.ModelDiagnostics(session, Some call) |> ok).dispatch_estimate
+                                            "older records report unavailable"
+                                })
+
+                    } ] ]

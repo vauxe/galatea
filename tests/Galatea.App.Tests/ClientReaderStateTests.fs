@@ -43,7 +43,39 @@ let tests =
         "client reader state"
         [ testList
               "unit"
-              [ testCase "record reads use explicit identity and never interpret display ids"
+              [ testCase "conversation metadata preserves unchanged reader projections"
+                <| fun () ->
+                    let populated =
+                        withItem (toolItem "reply" ItemKind.Assistant 1L ItemState.Complete "retained text")
+
+                    let populated =
+                        { populated with
+                            conversations = populated.conversations.Add("other", populated.conversations["main"]) }
+
+                    let before =
+                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 80 24 populated
+
+                    let other = before.conversations["other"]
+
+                    let changed =
+                        { before with
+                            conversations =
+                                before.conversations.Add(
+                                    "other",
+                                    { other with
+                                        gitBranchCache = Some(other.workdir, other.session, Some "topic") }
+                                ) }
+
+                    let after = ClientPresentation.reconcileChanged before 80 24 changed
+
+                    Expect.isTrue
+                        (obj.ReferenceEquals(before.interaction.readers, after.interaction.readers))
+                        "metadata does not replace reader identities or their layout state"
+
+                    Expect.isTrue
+                        (obj.ReferenceEquals(changed.conversations, after.conversations))
+                        "reconciliation preserves an already committed map when no reveal clears"
+                testCase "record reads use explicit identity and never interpret display ids"
                 <| fun () ->
                     for identity in [ None; Some "native:record:opaque" ] do
                         let source =

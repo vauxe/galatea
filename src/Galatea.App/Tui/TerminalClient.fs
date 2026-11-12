@@ -30,6 +30,11 @@ module TerminalClient =
             let run =
                 ClientRun(
                     device,
+                    copyText,
+                    (fun value ->
+                        match preferencesPath with
+                        | Some path -> ClientPreferences.save path value
+                        | None -> Ok()),
                     preferencesPath,
                     workdir,
                     selector,
@@ -39,8 +44,6 @@ module TerminalClient =
                     pendingChanged
                 )
 
-            use _clipboard = run.CreateClipboard copyText
-            use _preferenceSaver = run.CreatePreferenceSaver()
             run.Start()
             let avatar = run.CreateAvatar createAvatar
 
@@ -56,7 +59,6 @@ module TerminalClient =
             let ui =
                 run.CreateUi(fun () -> run.PrepareFrame(fun snapshot -> PreparedFrame(run, snapshot).Render()))
 
-            use _resizeSubscription = run.SubscribeResize()
             run.Attach(ui, attach)
             use _gitClock = run.CreateGitClock()
             do! run.Run(ui, receive)

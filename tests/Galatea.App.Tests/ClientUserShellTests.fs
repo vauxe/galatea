@@ -10,110 +10,179 @@ open Galatea.Protocol
 open Galatea.Tui
 
 let private temporary action =
-    let root =
-        Path.Combine(Path.GetTempPath(), "galatea-user-shell-" + Guid.NewGuid().ToString("N"))
+    task {
+        let root =
+            Path.Combine(Path.GetTempPath(), "galatea-user-shell-" + Guid.NewGuid().ToString("N"))
 
-    Directory.CreateDirectory root |> ignore
+        Directory.CreateDirectory root |> ignore
 
-    try
-        action root
-    finally
-        Directory.Delete(root, true)
+        try
+            return! action root
+        finally
+            Directory.Delete(root, true)
+    }
 
 let private awaitResult (work: Task<'T>) =
-    work.WaitAsync(TimeSpan.FromSeconds 10.).GetAwaiter().GetResult()
+    task { return! work.WaitAsync(TimeSpan.FromSeconds 10.) }
 
 let tests =
     testList
         "client user shell/integration"
-        [ testCase "cancellation before launch never executes the command"
+        [ testCaseTask "cancellation before launch never executes the command"
           <| fun () ->
-              if OperatingSystem.IsLinux() then
-                  temporary (fun root ->
-                      use shell = new UserShell("printf unexpected > created.txt", root, ignore)
-                      shell.Stop()
-                      let result = shell.Run(CancellationToken.None) |> awaitResult
-                      Expect.isTrue result.interrupted "pre-launch cancellation recorded"
-                      Expect.isFalse result.captured "no child was started"
-                      Expect.isNone result.problem "cancellation is not a launch error"
-                      Expect.isFalse (File.Exists(Path.Combine(root, "created.txt"))) "command had no side effects")
-          testCase "commands have EOF input, no terminal, and separate bounded output"
+              task {
+                  if OperatingSystem.IsLinux() then
+                      do!
+                          temporary (fun root ->
+                              task {
+                                  use shell =
+                                      new UserShell(
+                                          "printf unexpected > created.txt",
+                                          root,
+                                          (fun _ -> Task.FromResult())
+                                      )
+
+                                  shell.Stop()
+                                  let! result = shell.Run(CancellationToken.None) |> awaitResult
+                                  Expect.isTrue result.interrupted "pre-launch cancellation recorded"
+                                  Expect.isFalse result.captured "no child was started"
+                                  Expect.isNone result.problem "cancellation is not a launch error"
+
+                                  return
+                                      Expect.isFalse
+                                          (File.Exists(Path.Combine(root, "created.txt")))
+                                          "command had no side effects"
+                              })
+
+              }
+          testCaseTask "commands have EOF input, no terminal, and separate bounded output"
           <| fun () ->
-              if OperatingSystem.IsLinux() then
-                  temporary (fun root ->
-                      use shell =
-                          new UserShell(
-                              "if test -t 0 || test -t 1 || test -t 2; then exit 9; fi; if IFS= read -r value; then exit 8; fi; printf 'EOF_OK\\n'; yes a | head -c 150000; printf 'error detail\\n' >&2",
-                              root,
-                              ignore
-                          )
+              task {
+                  if OperatingSystem.IsLinux() then
+                      do!
+                          temporary (fun root ->
+                              task {
+                                  use shell =
+                                      new UserShell(
+                                          "if test -t 0 || test -t 1 || test -t 2; then exit 9; fi; if IFS= read -r value; then exit 8; fi; printf 'EOF_OK\\n'; yes a | head -c 150000; printf 'error detail\\n' >&2",
+                                          root,
+                                          (fun _ -> Task.FromResult())
+                                      )
 
-                      let result = shell.Run(CancellationToken.None) |> awaitResult
-                      Expect.isNone result.problem "command completes"
-                      Expect.equal result.exitCode (Some 0) "stdin gives EOF and streams are pipes"
-                      Expect.stringStarts result.stdout "EOF_OK\n" "no terminal input required"
-                      Expect.equal result.stderr "error detail\n" "stderr remains independent"
-                      Expect.equal (Text.Encoding.UTF8.GetByteCount result.stdout) 131072 "stdout capture bounded"
-                      Expect.isTrue result.truncated "capture limit visible")
-          testCase "readable progress arrives before completion and CtrlC cancellation stops the owned command"
+                                  let! result = shell.Run(CancellationToken.None) |> awaitResult
+                                  Expect.isNone result.problem "command completes"
+                                  Expect.equal result.exitCode (Some 0) "stdin gives EOF and streams are pipes"
+                                  Expect.stringStarts result.stdout "EOF_OK\n" "no terminal input required"
+                                  Expect.equal result.stderr "error detail\n" "stderr remains independent"
+
+                                  Expect.equal
+                                      (Text.Encoding.UTF8.GetByteCount result.stdout)
+                                      131072
+                                      "stdout capture bounded"
+
+                                  return Expect.isTrue result.truncated "capture limit visible"
+                              })
+
+              }
+          testCaseTask "readable progress arrives before completion and CtrlC cancellation stops the owned command"
           <| fun () ->
-              if OperatingSystem.IsLinux() then
-                  temporary (fun root ->
-                      use ready = new ManualResetEventSlim()
+              task {
+                  if OperatingSystem.IsLinux() then
+                      do!
+                          temporary (fun root ->
+                              task {
+                                  use ready = new ManualResetEventSlim()
 
-                      use shell =
-                          new UserShell(
-                              "printf '\\033[31mREADY\\033[0m\\n'; sleep 30",
-                              root,
-                              fun text ->
-                                  if text.Contains "READY" then
-                                      ready.Set()
-                          )
+                                  use shell =
+                                      new UserShell(
+                                          "printf '\\033[31mREADY\\033[0m\\n'; sleep 30",
+                                          root,
+                                          fun text ->
+                                              if text.Contains "READY" then
+                                                  ready.Set()
 
-                      let running = shell.Run CancellationToken.None
-                      Expect.isTrue (ready.Wait(TimeSpan.FromSeconds 5.)) "output arrives during execution"
-                      Expect.isFalse running.IsCompleted "command is still running when preview appears"
-                      shell.Interrupt()
-                      let result = awaitResult running
-                      Expect.isTrue result.interrupted "user cancellation recorded"
-                      Expect.isNone result.problem "cancellation cleans command"
-                      Expect.equal result.stdout "READY\n" "styling cannot escape into UI"
-                      use cancellation = new CancellationTokenSource()
-                      use stopped = new UserShell("sleep 30", root, ignore)
-                      let second = stopped.Run cancellation.Token
-                      cancellation.Cancel()
-                      Expect.isTrue (awaitResult second).interrupted "client cancellation recorded")
-          testCase "exit cleans descendants and capture consumer failure stops the command"
+                                              Task.FromResult()
+                                      )
+
+                                  let running = shell.Run CancellationToken.None
+
+                                  let! awaited1 =
+                                      Galatea.TestSupport.TestWait.ForSignal(ready.WaitHandle, TimeSpan.FromSeconds 5.)
+
+                                  Expect.isTrue (awaited1) "output arrives during execution"
+                                  Expect.isFalse running.IsCompleted "command is still running when preview appears"
+                                  shell.Interrupt()
+                                  let! result = awaitResult running
+                                  Expect.isTrue result.interrupted "user cancellation recorded"
+                                  Expect.isNone result.problem "cancellation cleans command"
+                                  Expect.equal result.stdout "READY\n" "styling cannot escape into UI"
+                                  use cancellation = new CancellationTokenSource()
+                                  use stopped = new UserShell("sleep 30", root, (fun _ -> Task.FromResult()))
+                                  let second = stopped.Run cancellation.Token
+                                  cancellation.Cancel()
+                                  let! awaited3 = awaitResult second
+                                  return Expect.isTrue (awaited3).interrupted "client cancellation recorded"
+                              })
+
+              }
+          testCaseTask "exit cleans descendants and capture consumer failure stops the command"
           <| fun () ->
-              if OperatingSystem.IsLinux() then
-                  temporary (fun root ->
-                      use shell = new UserShell("sleep 30 & echo child:$!", root, ignore)
-                      let result = shell.Run(CancellationToken.None) |> awaitResult
-                      Expect.isNone result.problem "background child cleaned"
-                      let pid = result.stdout.Trim().Substring("child:".Length) |> Int32.Parse
-                      let path = "/proc/" + string pid + "/stat"
+              task {
+                  if OperatingSystem.IsLinux() then
+                      do!
+                          temporary (fun root ->
+                              task {
+                                  use shell =
+                                      new UserShell("sleep 30 & echo child:$!", root, (fun _ -> Task.FromResult()))
 
-                      if File.Exists path then
-                          let stat = File.ReadAllText path
-                          Expect.equal (stat.Substring(stat.LastIndexOf(')') + 2, 1)) "Z" "descendant not running"
+                                  let! result = shell.Run(CancellationToken.None) |> awaitResult
+                                  Expect.isNone result.problem "background child cleaned"
+                                  let pid = result.stdout.Trim().Substring("child:".Length) |> Int32.Parse
+                                  let path = "/proc/" + string pid + "/stat"
 
-                      use failed =
-                          new UserShell("echo output; sleep 30", root, fun _ -> failwith "preview failed")
+                                  if File.Exists path then
+                                      let stat = File.ReadAllText path
 
-                      let result = failed.Run(CancellationToken.None) |> awaitResult
-                      Expect.stringContains result.problem.Value "preview failed" "consumer error retained")
-          testCase "control sequences split across stderr and stdout cannot pollute the captured result"
+                                      Expect.equal
+                                          (stat.Substring(stat.LastIndexOf(')') + 2, 1))
+                                          "Z"
+                                          "descendant not running"
+
+                                  use failed =
+                                      new UserShell("echo output; sleep 30", root, fun _ -> failwith "preview failed")
+
+                                  let! result = failed.Run(CancellationToken.None) |> awaitResult
+
+                                  return
+                                      Expect.stringContains
+                                          result.problem.Value
+                                          "preview failed"
+                                          "consumer error retained"
+                              })
+
+              }
+          testCaseTask "control sequences split across stderr and stdout cannot pollute the captured result"
           <| fun () ->
-              if OperatingSystem.IsLinux() then
-                  temporary (fun root ->
-                      use shell =
-                          new UserShell("printf '\\033]0;HIDDEN'; printf 'visible error\\n' >&2", root, ignore)
+              task {
+                  if OperatingSystem.IsLinux() then
+                      do!
+                          temporary (fun root ->
+                              task {
+                                  use shell =
+                                      new UserShell(
+                                          "printf '\\033]0;HIDDEN'; printf 'visible error\\n' >&2",
+                                          root,
+                                          (fun _ -> Task.FromResult())
+                                      )
 
-                      let result = shell.Run(CancellationToken.None) |> awaitResult
-                      Expect.equal result.stdout "" "incomplete control payload omitted"
-                      Expect.equal result.stderr "visible error\n" "stdout parser cannot consume stderr"
-                      Expect.isTrue result.partial "incomplete capture explicit"
-                      Expect.isFalse (result.output.Contains '\u001b') "no raw controls")
+                                  let! result = shell.Run(CancellationToken.None) |> awaitResult
+                                  Expect.equal result.stdout "" "incomplete control payload omitted"
+                                  Expect.equal result.stderr "visible error\n" "stdout parser cannot consume stderr"
+                                  Expect.isTrue result.partial "incomplete capture explicit"
+                                  return Expect.isFalse (result.output.Contains '\u001b') "no raw controls"
+                              })
+
+              }
           testCase "late shell admission removes an input row already loaded from history"
           <| fun () ->
               let initial = ClientState.create "/project" "main"

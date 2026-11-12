@@ -65,139 +65,151 @@ let private snapshot id state =
 let private panelResponse entries : SessionPage = { entries = entries; cursor = None }
 
 let private withSessionPanel entries check =
-    let selected = ConcurrentQueue<string>()
+    task {
+        let selected = ConcurrentQueue<string>()
 
-    let mutable state =
-        let initial = ClientState.create (absolutePath "/project") "draft"
+        let mutable state =
+            let initial = ClientState.create (absolutePath "/project") "draft"
 
-        let panel =
-            { saveOnClose = true
-              view = PanelViewState.Empty
-              viewIdentity = 0L
-              owner = "draft"
-              tree = DirectoryTree.empty
-              searchSource = None
-              name = PanelKind.Sessions
-              request = None
-              data = Some(ClientPanelData.Sessions(panelResponse entries))
-              notice = None }
+            let panel =
+                { saveOnClose = true
+                  view = PanelViewState.Empty
+                  viewIdentity = 0L
+                  owner = "draft"
+                  tree = DirectoryTree.empty
+                  searchSource = None
+                  name = PanelKind.Sessions
+                  request = None
+                  data = Some(ClientPanelData.Sessions(panelResponse entries))
+                  notice = None }
 
-        { initial with
-            activePanel = Some 1L
-            viewSequence = 1L
-            panels = initial.panels.Add(1L, panel)
-            panelModels = Map.ofList [ "draft", TerminalPanelModel.empty ] }
+            { initial with
+                activePanel = Some 1L
+                viewSequence = 1L
+                panels = initial.panels.Add(1L, panel)
+                panelModels = Map.ofList [ "draft", TerminalPanelModel.empty ] }
 
+        let mutable invalidate = ignore
 
-    let mutable invalidate = ignore
+        let actions =
+            { target = "draft"
+              current = (fun () -> state)
+              dispatch =
+                (fun action ->
+                    for action in pageActions action do
+                        match action with
+                        | ClientAction.SelectSession id -> selected.Enqueue id
+                        | _ -> ()
 
-    let actions =
-        { target = "draft"
-          current = (fun () -> state)
-          dispatch =
-            (fun action ->
-                for action in pageActions action do
-                    match action with
-                    | ClientAction.SelectSession id -> selected.Enqueue id
-                    | _ -> ()
+                    let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
+                    state <- next
+                    invalidate ())
+              append = (fun _ _ -> ())
+              palette = (fun () -> TerminalTheme.create None)
+              openLink = ignore
+              reconnect = ignore
+              revealResult = ignore }
 
-                let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
-                state <- next
-                invalidate ())
-          append = (fun _ _ -> ())
-          palette = (fun () -> TerminalTheme.create None)
-          openLink = ignore
-          reconnect = ignore
-          revealResult = ignore }
+        let panels = TerminalPanels actions
+        let presentation = TestPresentation(100, 20)
+        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
-    let panels = TerminalPanels actions
+        let app, running =
+            startView
+                presentation
+                (fun () ->
+                    if state.panel.IsSome then
+                        panels.Render(state)
+                    else
+                        Ui.empty)
+                cancellation.Token
 
-    let presentation = TestPresentation(100, 20)
-    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+        invalidate <- app.Invalidate
 
-    let app, running =
-        startView
-            presentation
-            (fun () ->
-                if state.panel.IsSome then
-                    panels.Render(state)
-                else
-                    Ui.empty)
-            cancellation.Token
+        let updateRows nextEntries =
+            task {
+                state <-
+                    { state with
+                        panels =
+                            state.panels
+                            |> Map.change
+                                state.activePanel.Value
+                                (Option.map (fun panel ->
+                                    { panel with
+                                        request = None
+                                        data = Some(ClientPanelData.Sessions(panelResponse nextEntries)) })) }
 
-    invalidate <- app.Invalidate
+                app.Invalidate()
+                return! Task.Delay(50, cancellation.Token)
+            }
 
-    let updateRows nextEntries =
-        state <-
-            { state with
-                panels =
-                    state.panels
-                    |> Map.change
-                        state.activePanel.Value
-                        (Option.map (fun panel ->
-                            { panel with
-                                request = None
-                                data = Some(ClientPanelData.Sessions(panelResponse nextEntries)) })) }
+        let updateStatus request notice =
+            task {
+                state <-
+                    { state with
+                        panels =
+                            state.panels
+                            |> Map.change
+                                state.activePanel.Value
+                                (Option.map (fun panel ->
+                                    { panel with
+                                        request = request
+                                        notice = notice })) }
 
-        app.Invalidate()
+                app.Invalidate()
+                return! Task.Delay(50, cancellation.Token)
+            }
 
-        Task.Delay(50, cancellation.Token).GetAwaiter().GetResult()
+        use _viewLifetime =
+            { new IAsyncDisposable with
+                member _.DisposeAsync() = ValueTask(stopView app running :> Task) }
 
-    let updateStatus request notice =
-        state <-
-            { state with
-                panels =
-                    state.panels
-                    |> Map.change
-                        state.activePanel.Value
-                        (Option.map (fun panel ->
-                            { panel with
-                                request = request
-                                notice = notice })) }
+        try
+            match entries with
+            | first :: _ -> do! presentation.WaitFor(first.snapshot.selector, cancellation.Token)
+            | [] -> do! presentation.WaitFor("No matching Sessions.", cancellation.Token)
 
-        app.Invalidate()
-        Task.Delay(50, cancellation.Token).GetAwaiter().GetResult()
-
-    try
-        match entries with
-        | first :: _ -> presentation.WaitFor(first.snapshot.selector, cancellation.Token).GetAwaiter().GetResult()
-        | [] -> presentation.WaitFor("No matching Sessions.", cancellation.Token).GetAwaiter().GetResult()
-
-        check presentation selected updateRows updateStatus cancellation.Token
-    finally
-        stopView app running
+            return! check presentation selected updateRows updateStatus cancellation.Token
+        finally
+            ()
+    }
 
 let private focusSessionList (presentation: TestPresentation) (cancellation: CancellationToken) =
-    let hasFocus () =
-        presentation.FocusedNode
-        |> Option.exists (fun node -> node.MetricName = "sessions:list")
+    task {
+        let hasFocus () =
+            presentation.FocusedNode
+            |> Option.exists (fun node -> node.MetricName = "sessions:list")
 
-    let mutable observations = 0
+        let mutable observations = 0
 
-    while not (hasFocus ()) && observations < 16 do
-        cancellation.ThrowIfCancellationRequested()
-        presentation.Push "\t"
-        Task.Delay(40, cancellation).GetAwaiter().GetResult()
-        observations <- observations + 1
+        while not (hasFocus ()) && observations < 16 do
+            cancellation.ThrowIfCancellationRequested()
+            presentation.Push "\t"
+            do! Task.Delay(40, cancellation)
+            observations <- observations + 1
 
-    Expect.isTrue (hasFocus ()) "keyboard navigation reaches the Session list"
+        return Expect.isTrue (hasFocus ()) "keyboard navigation reaches the Session list"
+    }
 
 /// Wait until the focused Session row shows a title or notice.
 let private waitForFocusedSession (presentation: TestPresentation) (shown: string) (cancellation: CancellationToken) =
-    let focusedRow () =
-        presentation.FocusedListItem
-        |> Option.exists (fun row -> row.Contains(shown, StringComparison.Ordinal))
+    task {
+        let focusedRow () =
+            presentation.FocusedListItem
+            |> Option.exists (fun row -> row.Contains(shown, StringComparison.Ordinal))
 
-    let mutable observations = 0
+        let mutable observations = 0
 
-    while not (focusedRow ()) && observations < 30 do
-        cancellation.ThrowIfCancellationRequested()
-        Task.Delay(20, cancellation).GetAwaiter().GetResult()
-        observations <- observations + 1
+        while not (focusedRow ()) && observations < 30 do
+            cancellation.ThrowIfCancellationRequested()
+            do! Task.Delay(20, cancellation)
+            observations <- observations + 1
 
-    Expect.isTrue
-        (focusedRow ())
-        (sprintf "the Session row showing %s has focus: %A" shown presentation.FocusedListItem)
+        return
+            Expect.isTrue
+                (focusedRow ())
+                (sprintf "the Session row showing %s has focus: %A" shown presentation.FocusedListItem)
+    }
 
 let tests =
     testList
@@ -621,356 +633,448 @@ let tests =
                         "reader cache follows its own response" ]
           testList
               "integration"
-              [ testCaseOnDedicatedThread "rename panel accepts a Unicode title through its editor"
+              [ testCaseTask "rename panel accepts a Unicode title through its editor"
                 <| fun () ->
-                    let actionsSeen = ConcurrentQueue<ClientAction>()
+                    task {
+                        let actionsSeen = ConcurrentQueue<ClientAction>()
 
-                    let bound, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Received(
-                                Notification.Session
-                                    { snapshot "s" SessionRunState.Idle with
-                                        selector = "draft" }
-                            ))
-                            (ClientState.create (absolutePath "/project") "draft")
+                        let bound, _ =
+                            (ClientTransition.update 120 40)
+                                (ClientEvent.Received(
+                                    Notification.Session
+                                        { snapshot "s" SessionRunState.Idle with
+                                            selector = "draft" }
+                                ))
+                                (ClientState.create (absolutePath "/project") "draft")
 
-                    let opened, _ =
-                        (ClientTransition.update 120 40)
-                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Rename))
-                            bound
+                        let opened, _ =
+                            (ClientTransition.update 120 40)
+                                (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Rename))
+                                bound
 
-                    let mutable state = opened
-                    let mutable invalidate = ignore
+                        let mutable state = opened
+                        let mutable invalidate = ignore
 
-                    let actions =
-                        { target = "draft"
-                          current = (fun () -> state)
-                          dispatch =
-                            (fun action ->
-                                pageActions action |> List.iter actionsSeen.Enqueue
-                                let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
-                                state <- next
-                                invalidate ())
-                          append = (fun _ _ -> ())
-                          palette = (fun () -> TerminalTheme.create None)
-                          openLink = ignore
-                          reconnect = ignore
-                          revealResult = ignore }
+                        let actions =
+                            { target = "draft"
+                              current = (fun () -> state)
+                              dispatch =
+                                (fun action ->
+                                    pageActions action |> List.iter actionsSeen.Enqueue
+                                    let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
+                                    state <- next
+                                    invalidate ())
+                              append = (fun _ _ -> ())
+                              palette = (fun () -> TerminalTheme.create None)
+                              openLink = ignore
+                              reconnect = ignore
+                              revealResult = ignore }
 
-                    let panels = TerminalPanels actions
+                        let panels = TerminalPanels actions
+                        let presentation = TestPresentation(100, 20)
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
-                    let presentation = TestPresentation(100, 20)
-                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                        let app, running =
+                            startView presentation (fun () -> panels.Render(state)) cancellation.Token
 
-                    let app, running =
-                        startView presentation (fun () -> panels.Render(state)) cancellation.Token
+                        invalidate <- app.Invalidate
 
-                    invalidate <- app.Invalidate
+                        do!
+                            (Galatea.TestSupport.withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        do! presentation.WaitFor("Title:", cancellation.Token)
 
-                    try
-                        presentation.WaitFor("Title:", cancellation.Token).GetAwaiter().GetResult()
+                                        let isEditor () =
+                                            presentation.FocusedNode
+                                            |> Option.exists (fun node -> node.MetricName = "rename:entry:Title")
 
-                        let isEditor () =
-                            presentation.FocusedNode
-                            |> Option.exists (fun node -> node.MetricName = "rename:entry:Title")
+                                        let focused () =
+                                            presentation.FocusedNode |> Option.map _.MetricName
 
-                        let focused () =
-                            presentation.FocusedNode |> Option.map _.MetricName
+                                        let mutable observations = 0
 
-                        let mutable observations = 0
+                                        while not (isEditor ()) && observations < 8 do
+                                            let before = focused ()
+                                            presentation.Push "\t"
 
-                        // Wait for each Tab to move focus, so a slow frame cannot skip past the editor.
-                        while not (isEditor ()) && observations < 8 do
-                            let before = focused ()
-                            presentation.Push "\t"
+                                            let! awaited1 =
+                                                Galatea.TestSupport.TestWait.Until(
+                                                    (fun () -> focused () <> before),
+                                                    TimeSpan.FromSeconds 2.
+                                                )
 
-                            SpinWait.SpinUntil((fun () -> focused () <> before), TimeSpan.FromSeconds 2.)
-                            |> ignore
+                                            awaited1 |> ignore
+                                            observations <- observations + 1
 
-                            observations <- observations + 1
+                                        Expect.isTrue (isEditor ()) "Title editor receives keyboard focus"
+                                        presentation.Push "新标题\r"
 
-                        Expect.isTrue (isEditor ()) "Title editor receives keyboard focus"
-                        presentation.Push "新标题\r"
+                                        let! awaited2 =
+                                            Galatea.TestSupport.TestWait.Until(
+                                                (fun () ->
+                                                    actionsSeen.ToArray()
+                                                    |> Array.contains (ClientAction.RenameSession "新标题")),
+                                                TimeSpan.FromSeconds 5.
+                                            )
 
-                        Expect.isTrue
-                            (SpinWait.SpinUntil(
-                                (fun () -> actionsSeen.ToArray() |> Array.contains (ClientAction.RenameSession "新标题")),
-                                TimeSpan.FromSeconds 5.
-                            ))
-                            "Enter submits title"
-                    finally
-                        stopView app running
+                                        return Expect.isTrue (awaited2) "Enter submits title"
+                                    })
+                                (fun () -> task { return! stopView app running }))
+                    }
 
-                testCaseOnDedicatedThread "model menu keeps candidate separate until explicit Apply"
+                testCaseTask "model menu keeps candidate separate until explicit Apply"
                 <| fun () ->
-                    let initial = ClientState.create (absolutePath "/project") "draft"
+                    task {
+                        let initial = ClientState.create (absolutePath "/project") "draft"
 
-                    let data =
-                        HostJson.serializeToElement
-                            {| model_choices = [| "current"; "candidate" |]
-                               reasoning_choices = [| "low" |]
-                               saved = {| model = "saved" |}
-                               effective = {| model = "current" |} |}
+                        let data =
+                            HostJson.serializeToElement
+                                {| model_choices = [| "current"; "candidate" |]
+                                   reasoning_choices = [| "low" |]
+                                   saved = {| model = "saved" |}
+                                   effective = {| model = "current" |} |}
 
-                    let mutable state =
-                        { initial with
-                            conversations =
-                                initial.conversations.Add(
-                                    "draft",
-                                    { initial.conversations["draft"] with
-                                        modelChoice = BindingChoice.Inherited(Some "current") }
-                                )
-                            activePanel = Some 1L
-                            viewSequence = 1L
-                            panels =
-                                Map.ofList
-                                    [ 0L, initial.settings
-                                      1L,
-                                      { saveOnClose = true
-                                        view = PanelViewState.Empty
-                                        viewIdentity = 0L
-                                        owner = initial.selected
-                                        tree = DirectoryTree.empty
-                                        searchSource = None
-                                        name = PanelKind.Model
-                                        request = None
-                                        data = Some(ClientPanelData.Settings(SettingsFixtures.snapshot data))
-                                        notice = None } ] }
+                        let mutable state =
+                            { initial with
+                                conversations =
+                                    initial.conversations.Add(
+                                        "draft",
+                                        { initial.conversations["draft"] with
+                                            modelChoice = BindingChoice.Inherited(Some "current") }
+                                    )
+                                activePanel = Some 1L
+                                viewSequence = 1L
+                                panels =
+                                    Map.ofList
+                                        [ 0L, initial.settings
+                                          1L,
+                                          { saveOnClose = true
+                                            view = PanelViewState.Empty
+                                            viewIdentity = 0L
+                                            owner = initial.selected
+                                            tree = DirectoryTree.empty
+                                            searchSource = None
+                                            name = PanelKind.Model
+                                            request = None
+                                            data = Some(ClientPanelData.Settings(SettingsFixtures.snapshot data))
+                                            notice = None } ] }
 
-                    let mutable invalidate = ignore
-                    let actionsSeen = ConcurrentQueue<ClientAction>()
+                        let mutable invalidate = ignore
+                        let actionsSeen = ConcurrentQueue<ClientAction>()
 
-                    let actions =
-                        { target = "draft"
-                          current = (fun () -> state)
-                          dispatch =
-                            (fun action ->
-                                pageActions action |> List.iter actionsSeen.Enqueue
-                                let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
-                                state <- next
-                                invalidate ())
-                          append = (fun _ _ -> ())
-                          palette = (fun () -> TerminalTheme.create None)
-                          openLink = ignore
-                          reconnect = ignore
-                          revealResult = ignore }
+                        let actions =
+                            { target = "draft"
+                              current = (fun () -> state)
+                              dispatch =
+                                (fun action ->
+                                    pageActions action |> List.iter actionsSeen.Enqueue
+                                    let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
+                                    state <- next
+                                    invalidate ())
+                              append = (fun _ _ -> ())
+                              palette = (fun () -> TerminalTheme.create None)
+                              openLink = ignore
+                              reconnect = ignore
+                              revealResult = ignore }
 
-                    let panels = TerminalPanels actions
-                    let presentation = TestPresentation(100, 25)
-                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                        let panels = TerminalPanels actions
+                        let presentation = TestPresentation(100, 25)
+                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
 
-                    let app, running =
-                        startView presentation (fun () -> panels.Render(state)) cancellation.Token
+                        let app, running =
+                            startView presentation (fun () -> panels.Render(state)) cancellation.Token
 
-                    invalidate <- app.Invalidate
+                        invalidate <- app.Invalidate
 
-                    try
-                        presentation.WaitFor("Current model: current", cancellation.Token).GetAwaiter().GetResult()
-                        Expect.stringContains presentation.Screen "Saved default: saved" "scope is visible"
+                        do!
+                            (Galatea.TestSupport.withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        do! presentation.WaitFor("Current model: current", cancellation.Token)
 
-                        let focus metric =
-                            let mutable observations = 0
 
-                            while (presentation.FocusedNode |> Option.map _.MetricName) <> Some metric
-                                  && observations < 16 do
-                                presentation.Push "\t"
-                                Task.Delay(40, cancellation.Token).GetAwaiter().GetResult()
-                                observations <- observations + 1
+                                        Expect.stringContains
+                                            presentation.Screen
+                                            "Saved default: saved"
+                                            "scope is visible"
 
-                            Expect.equal (presentation.FocusedNode |> Option.map _.MetricName) (Some metric) metric
+                                        let focus metric =
+                                            task {
+                                                let mutable observations = 0
 
-                        focus "model:list:model-choices"
-                        presentation.Push "\u001b[B"
-                        presentation.Push "\r"
-                        presentation.WaitFor("Candidate: candidate", cancellation.Token).GetAwaiter().GetResult()
+                                                while (presentation.FocusedNode |> Option.map _.MetricName)
+                                                      <> Some metric
+                                                      && observations < 16 do
+                                                    presentation.Push "\t"
+                                                    do! Task.Delay(40, cancellation.Token)
+                                                    observations <- observations + 1
 
-                        Expect.equal
-                            (ClientState.conversation state).model
-                            (Some "current")
-                            "highlighting and accepting a candidate do not change the effective model"
+                                                return
+                                                    Expect.equal
+                                                        (presentation.FocusedNode |> Option.map _.MetricName)
+                                                        (Some metric)
+                                                        metric
+                                            }
 
-                        focus "model:button:Use for this conversation"
-                        presentation.Push "\r"
-                        Task.Delay(100, cancellation.Token).GetAwaiter().GetResult()
+                                        do! focus "model:list:model-choices"
+                                        presentation.Push "\u001b[B"
+                                        presentation.Push "\r"
 
-                        Expect.equal
-                            (ClientState.conversation state).model
-                            (Some "candidate")
-                            "Apply changes the local draft"
+                                        do! presentation.WaitFor("Candidate: candidate", cancellation.Token)
 
-                        Expect.isTrue
-                            (actionsSeen.ToArray()
-                             |> Array.exists (function
-                                 | ClientAction.SetBinding(_, Some "candidate", _) -> true
-                                 | _ -> false))
-                            "Apply sends the scoped model action"
-                    finally
-                        stopView app running
 
-                testCaseOnDedicatedThread
-                    "selected Session details show a concise preview without shrinking a narrow list"
+                                        Expect.equal
+                                            (ClientState.conversation state).model
+                                            (Some "current")
+                                            "highlighting and accepting a candidate do not change the effective model"
+
+                                        do! focus "model:button:Use for this conversation"
+                                        presentation.Push "\r"
+                                        do! Task.Delay(100, cancellation.Token)
+
+                                        Expect.equal
+                                            (ClientState.conversation state).model
+                                            (Some "candidate")
+                                            "Apply changes the local draft"
+
+                                        return
+                                            Expect.isTrue
+                                                (actionsSeen.ToArray()
+                                                 |> Array.exists (function
+                                                     | ClientAction.SetBinding(_, Some "candidate", _) -> true
+                                                     | _ -> false))
+                                                "Apply sends the scoped model action"
+                                    })
+                                (fun () -> task { return! stopView app running }))
+                    }
+
+                testCaseTask "selected Session details show a concise preview without shrinking a narrow list"
                 <| fun () ->
-                    let entry id preview activity =
-                        HostJson.serializeToElement
-                            {| session = id
-                               parent = (None: string option)
-                               selector = "Shared work"
-                               title = "Shared work"
-                               preview = preview
-                               state = "idle"
-                               activity = activity
-                               priority = 2
-                               last_activity = if id = "first" then 20L else 10L
-                               binding = {| workdir = (absolutePath "/project") |} |}
-                        |> QueryResponseFixtures.entry
+                    task {
+                        let entry id preview activity =
+                            HostJson.serializeToElement
+                                {| session = id
+                                   parent = (None: string option)
+                                   selector = "Shared work"
+                                   title = "Shared work"
+                                   preview = preview
+                                   state = "idle"
+                                   activity = activity
+                                   priority = 2
+                                   last_activity = if id = "first" then 20L else 10L
+                                   binding = {| workdir = (absolutePath "/project") |} |}
+                            |> QueryResponseFixtures.entry
 
-                    let entries =
-                        [ entry "first" "  investigate\nstartup   timing " "Idle"
-                          entry "second" "compare retry behavior" "Idle" ]
+                        let entries =
+                            [ entry "first" "  investigate\nstartup   timing " "Idle"
+                              entry "second" "compare retry behavior" "Idle" ]
 
-                    withSessionPanel entries (fun presentation _ _ _ cancellation ->
-                        presentation.WaitFor("Excerpt: investigate startup timing", cancellation)
-                        |> fun work -> work.GetAwaiter().GetResult()
+                        do!
+                            withSessionPanel entries (fun presentation _ _ _ cancellation ->
+                                task {
+                                    do! (presentation.WaitFor("Excerpt: investigate startup timing", cancellation))
 
-                        focusSessionList presentation cancellation
-                        presentation.Push "\u001b[B"
+                                    do! focusSessionList presentation cancellation
+                                    presentation.Push "\u001b[B"
 
-                        presentation.WaitFor("Excerpt: compare retry behavior", cancellation)
-                        |> fun work -> work.GetAwaiter().GetResult()
+                                    do! (presentation.WaitFor("Excerpt: compare retry behavior", cancellation))
 
-                        Expect.isFalse
-                            (presentation.ScreenContains "Excerpt: investigate startup timing")
-                            "the detail follows the focused Session"
 
-                        presentation.Resize(40, 12)
+                                    Expect.isFalse
+                                        (presentation.ScreenContains "Excerpt: investigate startup timing")
+                                        "the detail follows the focused Session"
 
-                        presentation.WaitForAbsent("Excerpt:", cancellation)
-                        |> fun work -> work.GetAwaiter().GetResult()
+                                    presentation.Resize(40, 12)
+                                    do! (presentation.WaitForAbsent("Excerpt:", cancellation))
+                                    do! waitForFocusedSession presentation "Shared work" cancellation
+                                    let listBounds = presentation.Bounds "sessions:list" |> Option.get
 
-                        waitForFocusedSession presentation "Shared work" cancellation
+                                    Expect.isGreaterThanOrEqual
+                                        listBounds.Height
+                                        4
+                                        "the narrow list keeps room for navigation"
 
-                        let listBounds = presentation.Bounds "sessions:list" |> Option.get
-                        Expect.isGreaterThanOrEqual listBounds.Height 4 "the narrow list keeps room for navigation"
-                        Expect.isFalse (presentation.ScreenContains "Excerpt:") "short screens hide secondary details")
+                                    return
+                                        Expect.isFalse
+                                            (presentation.ScreenContains "Excerpt:")
+                                            "short screens hide secondary details"
+                                })
 
-                testCaseOnDedicatedThread "empty Session list distinguishes loading failure and no matches"
+                    }
+
+                testCaseTask "empty Session list distinguishes loading failure and no matches"
                 <| fun () ->
-                    withSessionPanel [] (fun presentation _ _ updateStatus cancellation ->
-                        updateStatus (Some "pending") None
+                    task {
+                        do!
+                            withSessionPanel [] (fun presentation _ _ updateStatus cancellation ->
+                                task {
+                                    do! updateStatus (Some "pending") None
+                                    do! (presentation.WaitFor("Loading Sessions", cancellation))
 
-                        presentation.WaitFor("Loading Sessions", cancellation)
-                        |> fun work -> work.GetAwaiter().GetResult()
+                                    Expect.isFalse
+                                        (presentation.ScreenContains "No matching Sessions.")
+                                        "loading is not an empty result"
 
-                        Expect.isFalse
-                            (presentation.ScreenContains "No matching Sessions.")
-                            "loading is not an empty result"
+                                    do! updateStatus None (Some "Backend unavailable")
+                                    do! (presentation.WaitFor("Session search failed", cancellation))
 
-                        updateStatus None (Some "Backend unavailable")
+                                    Expect.stringContains
+                                        presentation.Screen
+                                        "Backend unavailable"
+                                        "the query error stays visible"
 
-                        presentation.WaitFor("Session search failed", cancellation)
-                        |> fun work -> work.GetAwaiter().GetResult()
+                                    Expect.isFalse
+                                        (presentation.ScreenContains "No matching Sessions.")
+                                        "failure is not an empty result"
 
-                        Expect.stringContains presentation.Screen "Backend unavailable" "the query error stays visible"
+                                    do! updateStatus None None
+                                    do! (presentation.WaitFor("No matching Sessions.", cancellation))
 
-                        Expect.isFalse
-                            (presentation.ScreenContains "No matching Sessions.")
-                            "failure is not an empty result"
+                                    return
+                                        Expect.isFalse
+                                            (presentation.ScreenContains "Session search failed")
+                                            "a true empty result is distinct"
+                                })
 
-                        updateStatus None None
+                    }
 
-                        presentation.WaitFor("No matching Sessions.", cancellation)
-                        |> fun work -> work.GetAwaiter().GetResult()
-
-                        Expect.isFalse
-                            (presentation.ScreenContains "Session search failed")
-                            "a true empty result is distinct")
-
-                testCaseOnDedicatedThread "Enter keeps the focused Session after refreshed rows reorder"
+                testCaseTask "Enter keeps the focused Session after refreshed rows reorder"
                 <| fun () ->
-                    let initial =
-                        [ item "session-a" None "Project A" "Idle" 2 20L
-                          item "session-b" None "Project B" "Idle" 2 10L ]
+                    task {
+                        let initial =
+                            [ item "session-a" None "Project A" "Idle" 2 20L
+                              item "session-b" None "Project B" "Idle" 2 10L ]
 
-                    let reordered =
-                        [ item "session-a" None "Project A" "Idle" 2 10L
-                          item "session-b" None "Project B" "Idle" 2 30L ]
+                        let reordered =
+                            [ item "session-a" None "Project A" "Idle" 2 10L
+                              item "session-b" None "Project B" "Idle" 2 30L ]
 
-                    withSessionPanel initial (fun presentation selected updateRows _ cancellation ->
-                        focusSessionList presentation cancellation
-                        presentation.Push "\u001b[B"
-                        waitForFocusedSession presentation "Project B" cancellation
-                        updateRows reordered
-                        waitForFocusedSession presentation "Project B" cancellation
-                        presentation.Push "\r"
-                        Task.Delay(100, cancellation).GetAwaiter().GetResult()
-                        Expect.equal (selected.ToArray()) [| "session-b" |] "activation follows the same Session ID")
-                testCaseOnDedicatedThread "Session disclosure is separate from Enter and Right opening"
+                        do!
+                            withSessionPanel initial (fun presentation selected updateRows _ cancellation ->
+                                task {
+                                    do! focusSessionList presentation cancellation
+                                    presentation.Push "\u001b[B"
+                                    do! waitForFocusedSession presentation "Project B" cancellation
+                                    do! updateRows reordered
+                                    do! waitForFocusedSession presentation "Project B" cancellation
+                                    presentation.Push "\r"
+                                    do! Task.Delay(100, cancellation)
+
+                                    return
+                                        Expect.equal
+                                            (selected.ToArray())
+                                            [| "session-b" |]
+                                            "activation follows the same Session ID"
+                                })
+
+                    }
+                testCaseTask "Session disclosure is separate from Enter and Right opening"
                 <| fun () ->
-                    let entries =
-                        [ item "root" None "Project" "Idle" 2 20L
-                          item "child" (Some "root") "Inspect" "Idle" 2 10L ]
+                    task {
+                        let entries =
+                            [ item "root" None "Project" "Idle" 2 20L
+                              item "child" (Some "root") "Inspect" "Idle" 2 10L ]
 
-                    withSessionPanel entries (fun presentation selected _ _ cancellation ->
-                        Expect.isFalse
-                            (presentation.Screen.Contains("Inspect", StringComparison.Ordinal))
-                            "children start hidden"
+                        do!
+                            withSessionPanel entries (fun presentation selected _ _ cancellation ->
+                                task {
+                                    Expect.isFalse
+                                        (presentation.Screen.Contains("Inspect", StringComparison.Ordinal))
+                                        "children start hidden"
 
-                        focusSessionList presentation cancellation
-                        presentation.Push "\u001b[C"
-                        Task.Delay(100, cancellation).GetAwaiter().GetResult()
-                        Expect.equal (selected.ToArray()) [| "root" |] "Right opens the root Session")
+                                    do! focusSessionList presentation cancellation
+                                    presentation.Push "\u001b[C"
+                                    do! Task.Delay(100, cancellation)
 
-                    withSessionPanel entries (fun presentation selected _ _ cancellation ->
-                        focusSessionList presentation cancellation
-                        presentation.Push "\r"
-                        Task.Delay(100, cancellation).GetAwaiter().GetResult()
-                        Expect.equal (selected.ToArray()) [| "root" |] "Enter opens the root Session")
+                                    return
+                                        Expect.equal (selected.ToArray()) [| "root" |] "Right opens the root Session"
+                                })
 
-                    withSessionPanel entries (fun presentation selected _ _ cancellation ->
-                        focusSessionList presentation cancellation
 
-                        let mutable observations = 0
+                        do!
+                            withSessionPanel entries (fun presentation selected _ _ cancellation ->
+                                task {
+                                    do! focusSessionList presentation cancellation
+                                    presentation.Push "\r"
+                                    do! Task.Delay(100, cancellation)
 
-                        while presentation.FocusedNode
-                              |> Option.exists (fun node -> node.MetricName = "sessions:button:Show children")
-                              |> not
-                              && observations < 10 do
-                            presentation.Push "\t"
-                            Task.Delay(40, cancellation).GetAwaiter().GetResult()
-                            observations <- observations + 1
+                                    return
+                                        Expect.equal (selected.ToArray()) [| "root" |] "Enter opens the root Session"
+                                })
 
-                        Expect.equal
-                            (presentation.FocusedNode |> Option.map _.MetricName)
-                            (Some "sessions:button:Show children")
-                            "disclosure is a separate focusable action"
 
-                        presentation.Push "\r"
-                        presentation.WaitFor("Inspect", cancellation).GetAwaiter().GetResult()
-                        Expect.isEmpty (selected.ToArray()) "showing children does not open a Session")
-                testCaseOnDedicatedThread "a removed focused Session gets a disabled placeholder until navigation"
+                        do!
+                            withSessionPanel entries (fun presentation selected _ _ cancellation ->
+                                task {
+                                    do! focusSessionList presentation cancellation
+                                    let mutable observations = 0
+
+                                    while presentation.FocusedNode
+                                          |> Option.exists (fun node ->
+                                              node.MetricName = "sessions:button:Show children")
+                                          |> not
+                                          && observations < 10 do
+                                        presentation.Push "\t"
+                                        do! Task.Delay(40, cancellation)
+                                        observations <- observations + 1
+
+                                    Expect.equal
+                                        (presentation.FocusedNode |> Option.map _.MetricName)
+                                        (Some "sessions:button:Show children")
+                                        "disclosure is a separate focusable action"
+
+                                    presentation.Push "\r"
+                                    do! presentation.WaitFor("Inspect", cancellation)
+
+                                    return
+                                        Expect.isEmpty (selected.ToArray()) "showing children does not open a Session"
+                                })
+
+                    }
+                testCaseTask "a removed focused Session gets a disabled placeholder until navigation"
                 <| fun () ->
-                    let initial =
-                        [ item "session-a" None "Project A" "Idle" 2 20L
-                          item "session-b" None "Project B" "Idle" 2 10L ]
+                    task {
+                        let initial =
+                            [ item "session-a" None "Project A" "Idle" 2 20L
+                              item "session-b" None "Project B" "Idle" 2 10L ]
 
-                    let refreshed = [ item "session-a" None "Project A" "Idle" 2 30L ]
+                        let refreshed = [ item "session-a" None "Project A" "Idle" 2 30L ]
 
-                    withSessionPanel initial (fun presentation selected updateRows _ cancellation ->
-                        focusSessionList presentation cancellation
-                        presentation.Push "\u001b[B"
-                        waitForFocusedSession presentation "Project B" cancellation
-                        updateRows refreshed
-                        presentation.WaitFor("Selected Session is unavailable", cancellation).GetAwaiter().GetResult()
-                        waitForFocusedSession presentation "Selected Session is unavailable" cancellation
-                        presentation.Push "\r"
-                        Task.Delay(100, cancellation).GetAwaiter().GetResult()
-                        Expect.isEmpty (selected.ToArray()) "Enter on the disabled row cannot select another Session"
-                        presentation.Push "\u001b[B"
-                        waitForFocusedSession presentation "Project A" cancellation
-                        presentation.Push "\r"
-                        Task.Delay(100, cancellation).GetAwaiter().GetResult()
+                        do!
+                            withSessionPanel initial (fun presentation selected updateRows _ cancellation ->
+                                task {
+                                    do! focusSessionList presentation cancellation
+                                    presentation.Push "\u001b[B"
+                                    do! waitForFocusedSession presentation "Project B" cancellation
+                                    do! updateRows refreshed
 
-                        Expect.equal
-                            (selected.ToArray())
-                            [| "session-a" |]
-                            "moving to a live Session enables its action") ] ]
+                                    do! presentation.WaitFor("Selected Session is unavailable", cancellation)
+
+
+                                    do!
+                                        waitForFocusedSession
+                                            presentation
+                                            "Selected Session is unavailable"
+                                            cancellation
+
+                                    presentation.Push "\r"
+                                    do! Task.Delay(100, cancellation)
+
+                                    Expect.isEmpty
+                                        (selected.ToArray())
+                                        "Enter on the disabled row cannot select another Session"
+
+                                    presentation.Push "\u001b[B"
+                                    do! waitForFocusedSession presentation "Project A" cancellation
+                                    presentation.Push "\r"
+                                    do! Task.Delay(100, cancellation)
+
+                                    return
+                                        Expect.equal
+                                            (selected.ToArray())
+                                            [| "session-a" |]
+                                            "moving to a live Session enables its action"
+                                })
+
+                    } ] ]

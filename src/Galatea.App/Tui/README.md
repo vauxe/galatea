@@ -32,7 +32,7 @@ Field editors own text and editing history. Configuration drafts identify edited
 | [ClientNavigation.fs](ClientNavigation.fs) | Manage focus, nested return paths, and restoration of browser scroll positions. |
 | [ClientComposer.fs](ClientComposer.fs), [ClientBottomPane.fs](ClientBottomPane.fs) | Share composer eligibility and geometry across input and presentation. Select contextual hints and compose the bottom pane without host resources. |
 | [ClientPresentation.fs](ClientPresentation.fs), [ClientChrome.fs](ClientChrome.fs) | Update transcript projections and prepare reader layouts. Derive shared context and status. |
-| [ClientEffects.fs](ClientEffects.fs) | Use App's injected communication interface. Serialize sends and preference saves. Execute clipboard operations. |
+| [ClientEffects.fs](ClientEffects.fs) | Use App's injected communication interface. Serialize connection sends and report completion. |
 | [ClientGit.fs](ClientGit.fs), [UserShell.fs](UserShell.fs) | Read local branch metadata and run client-owned noninteractive commands with bounded capture and cancellation. |
 | [TranscriptTypes.fs](TranscriptTypes.fs), [TranscriptSummaryLayout.fs](TranscriptSummaryLayout.fs) | Define transcript entries, source positions, row geometry, and semantic summary layout. |
 | [TranscriptMarkdown.fs](TranscriptMarkdown.fs), [TranscriptLayout.fs](TranscriptLayout.fs), [CodeHighlight.fs](CodeHighlight.fs) | Classify Markdown, highlight code, and lay out complete or appended content. |
@@ -62,7 +62,8 @@ User action / backend notification
 
 Start with `ClientTransition.update`, then `TerminalClient.runWith`.
 Hosts and interaction tests share this complete event entry. The host
-commits each transition under one gate before executing its effects. Synchronous
+commits each transition on the `UiApp` event loop before executing its effects. Background results
+await admission to its bounded mailbox. Synchronous
 effect results wait until those effects have been scheduled. Editor and
 reader snapshots survive redraws and Session changes. Closing a client stops its
 local commands. Admitted agent work remains with the backend.

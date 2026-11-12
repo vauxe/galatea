@@ -537,7 +537,12 @@ module ClientPresentation =
 
         let next = revealSearchMatch state target conversation next
 
-        readers.Add(ReaderKey.Conversation target, next), unread
+        let readers =
+            match readers.TryFind(ReaderKey.Conversation target) with
+            | Some current when obj.ReferenceEquals(current, next) -> readers
+            | _ -> readers.Add(ReaderKey.Conversation target, next)
+
+        readers, unread
 
     /// Reconcile source changes when events are applied; rendering only projects this value.
     let private reconcile previous (preferences: ClientPreferences) columns lines (state: ClientSnapshot) =
@@ -626,15 +631,15 @@ module ClientPresentation =
             if sameContent then
                 state.conversations
             else
-                state.conversations
-                |> Map.map (fun target conversation ->
+                (state.conversations, state.conversations)
+                ||> Map.fold (fun current target conversation ->
                     match revealEntry conversation, readers.TryFind(ReaderKey.Conversation target) with
                     | Some id, Some reader when
                         conversation.historyRequest.IsNone
                         && reader.Entries |> List.exists (fun entry -> entry.id = id)
                         ->
-                        { conversation with reveal = None }
-                    | _ -> conversation)
+                        current.Add(target, { conversation with reveal = None })
+                    | _ -> current)
 
         let next =
             { state with

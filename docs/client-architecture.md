@@ -371,6 +371,20 @@ They create no independent stores or event buses.
 Focus restoration and draft recovery are transitions.
 Search reveal, return, reference entry, and dismissal use explicit actions.
 
+The `UiApp` event loop is the sole owner of the committed client snapshot and local effect admission.
+Input, actions, notification delivery, layout commits, and focus feedback run on that loop.
+Background operations publish their results through its bounded mailbox and await admission when it is full.
+They do not mutate the snapshot or local operation registries.
+The mailbox preserves delivery order and reserves capacity until dispatch finishes.
+Input and posted actions have separate admission budgets; resize and redraw signals coalesce separately.
+Closing the loop rejects later posts and wakes blocked producers.
+
+Clipboard and preference writes run outside the loop.
+Clipboard admission remains single flight; preference writes retain only the latest waiting snapshot.
+Completion returns to the loop with its originating operation identity.
+Focus feedback coalesces and commits before preparing the next frame.
+Frame preparation only reads that committed snapshot and returns an explicit layout commit.
+
 The host supplies terminal interaction and layout measurements without replacing the complete client interaction state.
 Tui selects semantic focus from the available controls.
 The terminal host applies that selection through internal terminal primitives.
@@ -540,6 +554,9 @@ The decoder and one pending admission batch have separate, bounded storage.
 Posted actions have 256 reserved slots, separate from the input budget.
 `TryPost` returns false when those slots are full, or no run accepts work.
 `Post` throws on refusal; neither method waits on the UI thread.
+External producers use `PostAsync` to await a reserved action slot.
+It returns false when the accepting run closes and propagates caller cancellation.
+Loop callbacks use immediate admission or coalesced signals so dispatch can continue releasing capacity.
 Reservations bound the number of closures, not the object graphs captured by those closures.
 Repaint, resize, and output-ready notifications coalesce outside the work queue and are checked between bounded input batches.
 Stop cancels directly; EOF stays ordered after accepted input.

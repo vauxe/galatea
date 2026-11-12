@@ -7,56 +7,71 @@ open Expecto
 open Galatea.Tui
 
 let private temporary action =
-    let root =
-        Path.Combine(Path.GetTempPath(), "galatea-client-git-" + Guid.NewGuid().ToString("N"))
+    task {
+        let root =
+            Path.Combine(Path.GetTempPath(), "galatea-client-git-" + Guid.NewGuid().ToString("N"))
 
-    Directory.CreateDirectory root |> ignore
+        Directory.CreateDirectory root |> ignore
 
-    try
-        action root
-    finally
-        Directory.Delete(root, true)
+        try
+            return! action root
+        finally
+            Directory.Delete(root, true)
+    }
 
 let private git = Galatea.GitFixture.run
 
 let private branch directory =
-    ClientGit.readBranch directory CancellationToken.None
-    |> fun task -> task.GetAwaiter().GetResult()
+    task { return! (ClientGit.readBranch directory CancellationToken.None) }
 
 let tests =
     testList
         "client Git"
         [ testList
               "integration"
-              [ testCase "local branch handles unborn HEAD, linked worktree, and detached HEAD"
+              [ testCaseTask "local branch handles unborn HEAD, linked worktree, and detached HEAD"
                 <| fun () ->
-                    temporary (fun root ->
-                        let repository = Path.Combine(root, "repository")
-                        Directory.CreateDirectory repository |> ignore
-                        Expect.isNone (branch repository) "nonrepository omits branch"
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let repository = Path.Combine(root, "repository")
+                                    Directory.CreateDirectory repository |> ignore
+                                    let! awaited2 = branch repository
+                                    Expect.isNone (awaited2) "nonrepository omits branch"
+                                    git repository [ "init"; "-q"; "-b"; "topic" ]
+                                    let! awaited3 = branch repository
+                                    Expect.equal (awaited3) (Some "topic") "unborn branch is named"
+                                    File.WriteAllText(Path.Combine(repository, "file.txt"), "fixture")
+                                    git repository [ "add"; "file.txt" ]
 
-                        git repository [ "init"; "-q"; "-b"; "topic" ]
-                        Expect.equal (branch repository) (Some "topic") "unborn branch is named"
+                                    git
+                                        repository
+                                        [ "-c"
+                                          "user.name=Fixture"
+                                          "-c"
+                                          "user.email=fixture@example.invalid"
+                                          "commit"
+                                          "-q"
+                                          "-m"
+                                          "fixture" ]
 
-                        File.WriteAllText(Path.Combine(repository, "file.txt"), "fixture")
-                        git repository [ "add"; "file.txt" ]
+                                    let linked = Path.Combine(root, "linked worktree")
+                                    git repository [ "worktree"; "add"; "-q"; "-b"; "linked"; linked ]
+                                    let! awaited4 = branch linked
 
-                        git
-                            repository
-                            [ "-c"
-                              "user.name=Fixture"
-                              "-c"
-                              "user.email=fixture@example.invalid"
-                              "commit"
-                              "-q"
-                              "-m"
-                              "fixture" ]
+                                    Expect.equal
+                                        (awaited4)
+                                        (Some "linked")
+                                        "linked worktree branch is read through Git"
 
-                        let linked = Path.Combine(root, "linked worktree")
-                        git repository [ "worktree"; "add"; "-q"; "-b"; "linked"; linked ]
-                        Expect.equal (branch linked) (Some "linked") "linked worktree branch is read through Git"
+                                    git repository [ "checkout"; "-q"; "--detach"; "HEAD" ]
+                                    let! awaited5 = branch repository
+                                    Expect.equal (awaited5) (Some "detached") "detached HEAD is identified"
+                                    let! awaited6 = branch linked
 
-                        git repository [ "checkout"; "-q"; "--detach"; "HEAD" ]
+                                    return
+                                        Expect.equal (awaited6) (Some "linked") "other worktree keeps its own branch"
+                                })
 
-                        Expect.equal (branch repository) (Some "detached") "detached HEAD is identified"
-                        Expect.equal (branch linked) (Some "linked") "other worktree keeps its own branch") ] ]
+                    } ] ]

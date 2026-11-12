@@ -434,84 +434,101 @@ let tests =
         "Galatea.App.DockerSandboxTests"
         [ testList
               "integration"
-              [ testCase "activation command deadline includes inherited output pipes"
+              [ testCaseTask "activation command deadline includes inherited output pipes"
                 <| fun () ->
-                    if OperatingSystem.IsWindows() then
-                        skiptest "The fixture uses a Unix shell."
+                    task {
+                        if OperatingSystem.IsWindows() then
+                            skiptest "The fixture uses a Unix shell."
 
-                    let root, _, _, cli = environment ()
-                    let pidFile = Path.Combine(root, "child")
-                    let parentFile = Path.Combine(root, "parent")
+                        let root, _, _, cli = environment ()
+                        let pidFile = Path.Combine(root, "child")
+                        let parentFile = Path.Combine(root, "parent")
 
-                    let alive pid =
-                        try
-                            use child = Process.GetProcessById pid
-                            not child.HasExited
-                        with :? ArgumentException ->
-                            false
-
-                    let quote (text: string) =
-                        "'" + text.Replace("'", "'\"'\"'") + "'"
-
-                    try
-                        for redirect in [ "2>/dev/null"; ">/dev/null" ] do
-                            File.Delete pidFile
-                            File.Delete parentFile
-
-                            File.WriteAllText(
-                                cli,
-                                "#!/bin/sh\nprintf '%s' $$ > "
-                                + quote parentFile
-                                + "\nsleep 30 "
-                                + redirect
-                                + " &\nprintf '%s' $! > "
-                                + quote pidFile
-                                + "\nexit 0\n"
-                            )
-
-                            File.SetUnixFileMode(
-                                cli,
-                                UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
-                            )
-
-                            use deadline = new CancellationTokenSource()
-                            let pending = Task.Run(fun () -> DockerSandbox.runProcess deadline.Token cli [])
-
+                        let alive pid =
                             try
-                                Expect.isTrue
-                                    (SpinWait.SpinUntil(
+                                use child = Process.GetProcessById pid
+                                not child.HasExited
+                            with :? ArgumentException ->
+                                false
+
+                        let quote (text: string) =
+                            "'" + text.Replace("'", "'\"'\"'") + "'"
+
+                        try
+                            for redirect in [ "2>/dev/null"; ">/dev/null" ] do
+                                File.Delete pidFile
+                                File.Delete parentFile
+
+                                File.WriteAllText(
+                                    cli,
+                                    "#!/bin/sh\nprintf '%s' $$ > "
+                                    + quote parentFile
+                                    + "\nsleep 30 "
+                                    + redirect
+                                    + " &\nprintf '%s' $! > "
+                                    + quote pidFile
+                                    + "\nexit 0\n"
+                                )
+
+                                File.SetUnixFileMode(
+                                    cli,
+                                    UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+                                )
+
+                                use deadline = new CancellationTokenSource()
+                                let pending = Task.Run(fun () -> DockerSandbox.runProcess deadline.Token cli [])
+
+                                do!
+                                    (Galatea.TestSupport.withAsyncCleanup
                                         (fun () ->
-                                            File.Exists parentFile
-                                            && File.Exists pidFile
-                                            && (Int32.TryParse(File.ReadAllText parentFile) |> fst)
-                                            && (Int32.TryParse(File.ReadAllText pidFile) |> fst)
-                                            && not (alive (int (File.ReadAllText parentFile)))),
-                                        TimeSpan.FromSeconds 5.
-                                    ))
-                                    "the command exits while its child retains output"
+                                            task {
+                                                let! awaited1 =
+                                                    Galatea.TestSupport.TestWait.Until(
+                                                        (fun () ->
+                                                            File.Exists parentFile
+                                                            && File.Exists pidFile
+                                                            && (Int32.TryParse(File.ReadAllText parentFile) |> fst)
+                                                            && (Int32.TryParse(File.ReadAllText pidFile) |> fst)
+                                                            && not (alive (int (File.ReadAllText parentFile)))),
+                                                        TimeSpan.FromSeconds 5.
+                                                    )
 
-                                Expect.isFalse pending.IsCompleted "output is still pending"
-                                deadline.Cancel()
-                                let result = pending.WaitAsync(TimeSpan.FromSeconds 2.).GetAwaiter().GetResult()
-                                Expect.equal result (Error "process timed out") "the deadline includes output EOF"
-                            finally
-                                deadline.Cancel()
+                                                Expect.isTrue
+                                                    (awaited1)
+                                                    "the command exits while its child retains output"
 
-                                if File.Exists pidFile then
-                                    let parsed, pid = Int32.TryParse(File.ReadAllText pidFile)
+                                                Expect.isFalse pending.IsCompleted "output is still pending"
+                                                deadline.Cancel()
+                                                let! result = pending.WaitAsync(TimeSpan.FromSeconds 2.)
 
-                                    if parsed then
-                                        try
-                                            use child = Process.GetProcessById pid
+                                                return
+                                                    Expect.equal
+                                                        result
+                                                        (Error "process timed out")
+                                                        "the deadline includes output EOF"
+                                            })
+                                        (fun () ->
+                                            task {
+                                                deadline.Cancel()
 
-                                            if not child.HasExited then
-                                                child.Kill true
-                                        with :? ArgumentException ->
-                                            ()
+                                                if File.Exists pidFile then
+                                                    let parsed, pid = Int32.TryParse(File.ReadAllText pidFile)
 
-                                pending.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult() |> ignore
-                    finally
-                        Directory.Delete(root, true) ]
+                                                    if parsed then
+                                                        try
+                                                            use child = Process.GetProcessById pid
+
+                                                            if not child.HasExited then
+                                                                child.Kill true
+                                                        with :? ArgumentException ->
+                                                            ()
+
+                                                let! _ = pending.WaitAsync(TimeSpan.FromSeconds 5.)
+                                                return ()
+                                            }))
+                        finally
+                            Directory.Delete(root, true)
+                    } ]
 
           testList
               "unit"

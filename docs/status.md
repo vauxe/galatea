@@ -231,6 +231,8 @@ See [terminal interaction](terminal-client.md) and [avatar rendering](avatar.md)
 They cover execution, persistence, recovery, tools, provider protocols, client state, and terminal behavior using fixtures and local processes.
 Regression fixtures cover completion target mismatches, running-tool and waiting-Goal filters, and delegation argument refusal before dispatch.
 Client fixtures cover independent history synchronization, search, and details, including requests sent through the general submission path.
+Mailbox and client-owner fixtures cover producer backpressure, independent input capacity, preference coalescing, cancellation, and late results after shutdown.
+Runtime signal fixtures cover changes during sampling and independent waiter cancellation.
 Linux PTY checks exercise the real client with fixtures; they do not establish human visual acceptance.
 
 | boundary | current qualification |

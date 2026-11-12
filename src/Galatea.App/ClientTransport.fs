@@ -12,20 +12,25 @@ open Galatea.Protocol
 open Galatea.Core
 
 type internal ClientHandlers =
-    { request: Request -> CancellationToken -> Notification
+    { request: Request -> CancellationToken -> Task<Notification>
       failed: exn -> unit
       waitForCompletion: string list -> CancellationToken -> Task<Result<unit, string>>
       snapshots: unit -> Notification list }
 
 module internal ClientHandlers =
     let respond handle request cancellation =
-        match handle request cancellation with
-        | Ok notification -> notification
-        | Error detail ->
-            Notification.Problem
-                { id = Some(Request.id request)
-                  session = None
-                  text = detail }
+        task {
+            let! result = handle request cancellation
+
+            return
+                match result with
+                | Ok notification -> notification
+                | Error detail ->
+                    Notification.Problem
+                        { id = Some(Request.id request)
+                          session = None
+                          text = detail }
+        }
 
 type internal ClientTransport =
     inherit IDisposable

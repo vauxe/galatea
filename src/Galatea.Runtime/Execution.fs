@@ -432,6 +432,7 @@ type Execution
     let changedSessions = HashSet<SessionId>()
     let mutable publishedVersion = -1L
     let pulse = new SemaphoreSlim(0, 1)
+    let progress = ChangeSignal()
     let mutable retentionAt = settings.clock ()
     let mutable historyLimit: RetentionReport option = None
 
@@ -446,6 +447,8 @@ type Execution
             member _.Dispose() = Volatile.Write(&schedulerOwner, 0) }
 
     let wake () =
+        progress.Pulse()
+
         try
             pulse.Release() |> ignore
         with :? SemaphoreFullException ->
@@ -1238,6 +1241,7 @@ type Execution
     member internal this.RunUntilIdle(session, cancellation) =
         task {
             use _owner = ownScheduler ()
+            use _changes = store.Changed.Subscribe(fun () -> wake ())
             let mutable active = true
 
             while active do
@@ -1250,8 +1254,7 @@ type Execution
                     || (running.Values |> Seq.exists (fun pending -> pending.call.session = session))
 
                 if active then
-                    let! _ = pulse.WaitAsync(20, cancellation)
-                    ()
+                    do! pulse.WaitAsync cancellation
         }
 
     member this.Run(cancellation: CancellationToken) =
@@ -1291,6 +1294,7 @@ type Execution
                         this.StepSession(session, cancellation) |> ignore
 
                     publishSessionChanges sessions
+                    progress.Pulse()
 
                     let after, through = store.ChildReportCursor
                     // Keep wake signals until the whole maintenance scan finishes.
@@ -1334,6 +1338,10 @@ type Execution
     member _.EstimateContext(sessionId) = preparation.Estimate sessionId
 
     member _.HistoryLimit = Volatile.Read(&historyLimit)
+
+    /// Wait until immediately executable work and logical workers have settled.
+    member _.WaitForIdle(cancellation: CancellationToken) =
+        progress.WaitUntil((fun () -> if hasWork false then None else Some()), cancellation)
 
     member _.IsBusy = hasWork false
 

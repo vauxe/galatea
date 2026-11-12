@@ -51,24 +51,30 @@ let private bone name position parent =
       RotationWeight = 0.f }
 
 let private waitFor description condition =
-    let until = DateTime.UtcNow.AddSeconds 5.
+    task {
+        let until = DateTime.UtcNow.AddSeconds 5.
 
-    while not (condition ()) do
-        if DateTime.UtcNow > until then
-            failtest ("Timeout: " + description)
+        while not (condition ()) do
+            if DateTime.UtcNow > until then
+                failtest ("Timeout: " + description)
 
-        Thread.Sleep 10
+            do! System.Threading.Tasks.Task.Delay(10)
+
+        return ()
+    }
 
 let private temporary action =
-    let root =
-        Path.Combine(Path.GetTempPath(), "galatea-avatar-test-" + Guid.NewGuid().ToString("N"))
+    task {
+        let root =
+            Path.Combine(Path.GetTempPath(), "galatea-avatar-test-" + Guid.NewGuid().ToString("N"))
 
-    Directory.CreateDirectory root |> ignore
+        Directory.CreateDirectory root |> ignore
 
-    try
-        action root
-    finally
-        Directory.Delete(root, true)
+        try
+            return! action root
+        finally
+            Directory.Delete(root, true)
+    }
 
 let private writePmxWithSdef
     (sdef: Sdef option)
@@ -197,57 +203,70 @@ type private FakeRenderer(?fail: bool) =
         member _.Dispose() = Volatile.Write(&disposed, true)
 
 let private withClientAttached attach preferences enabled fail check =
-    temporary (fun root ->
-        let path = Path.Combine(root, "tui.json")
+    task {
+        return!
+            temporary (fun root ->
+                task {
+                    let path = Path.Combine(root, "tui.json")
 
-        ClientPreferences.save
-            path
-            { preferences with
-                avatar =
+                    ClientPreferences.save
+                        path
+                        { preferences with
+                            avatar =
+                                if enabled then
+                                    Some(defaultArg preferences.avatar options)
+                                else
+                                    None }
+                    |> Result.defaultWith failtest
+
+                    let device = TestTerminalDevice(100, 45)
+                    use renderer = new FakeRenderer(fail = fail)
+                    let mutable created = 0
+
+                    let factory config invalidate =
+                        created <- created + 1
+                        new AvatarView(config, renderer, invalidate)
+
+                    use peer = new ClientConnectionFixture()
+                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+
+                    let running =
+                        TerminalClient.runWithAvatar
+                            factory
+                            device
+                            attach
+                            (fun _ -> Ok())
+                            (Some path)
+                            root
+                            "main"
+                            peer.Connection
+                            cancellation.Token
+
+                    do!
+                        (Galatea.TestSupport.withAsyncCleanup
+                            (fun () ->
+                                task {
+                                    do! waitFor "client composer" (fun () -> device.Contains "Message Galatea")
+
+                                    return! check device peer renderer (fun () -> created) cancellation.Token
+                                })
+                            (fun () ->
+                                task {
+                                    cancellation.Cancel()
+                                    return! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                                }))
+
                     if enabled then
-                        Some(defaultArg preferences.avatar options)
-                    else
-                        None }
-        |> Result.defaultWith failtest
+                        return Expect.isTrue renderer.Disposed "worker joined before renderer disposal"
+                })
 
-        let device = TestTerminalDevice(100, 45)
-        use renderer = new FakeRenderer(fail = fail)
-        let mutable created = 0
-
-        let factory config invalidate =
-            created <- created + 1
-            new AvatarView(config, renderer, invalidate)
-
-        use peer = new ClientConnectionFixture()
-        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
-
-        let running =
-            TerminalClient.runWithAvatar
-                factory
-                device
-                attach
-                (fun _ -> Ok())
-                (Some path)
-                root
-                "main"
-                peer.Connection
-                cancellation.Token
-
-        try
-            waitFor "client composer" (fun () -> device.Contains "Message Galatea")
-            check device peer renderer (fun () -> created) cancellation.Token
-        finally
-            cancellation.Cancel()
-            running.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
-
-        if enabled then
-            Expect.isTrue renderer.Disposed "worker joined before renderer disposal")
+    }
 
 let private withClientPreferences preferences enabled fail check =
-    withClientAttached ignore preferences enabled fail check
+    task { return! withClientAttached ignore preferences enabled fail check }
 
 let private withClient enabled fail check =
-    withClientPreferences ClientPreferences.defaults enabled fail check
+    task { return! withClientPreferences ClientPreferences.defaults enabled fail check }
 
 let tests =
     testList
@@ -549,76 +568,83 @@ let tests =
                             "tip remains outside capsule"
 
                         Expect.isLessThan (abs (point.Length() - 1.f)) 0.0001f "collision preserves link length"
-                testCase "secondary motion profiles bind exact bones and reject ambiguous controls"
+                testCaseTask "secondary motion profiles bind exact bones and reject ambiguous controls"
                 <| fun () ->
-                    temporary (fun root ->
-                        let digest = String.replicate 64 "A"
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let digest = String.replicate 64 "A"
 
-                        let source =
-                            { model with
-                                SourceSha256 = Some digest
-                                Bones = [| bone "root" Vector3.Zero -1; bone "spring" Vector3.Zero 0 |] }
+                                    let source =
+                                        { model with
+                                            SourceSha256 = Some digest
+                                            Bones = [| bone "root" Vector3.Zero -1; bone "spring" Vector3.Zero 0 |] }
 
-                        let path = Path.Combine(root, "motion.json")
+                                    let path = Path.Combine(root, "motion.json")
 
-                        let json =
-                            JsonSerializer.Serialize
-                                {| version = 1
-                                   modelSha256 = digest
-                                   springs =
-                                    [| {| bone = 1
-                                          name = "spring"
-                                          tip = [| 1.f; 0.f; 0.f |]
-                                          stiffness = 10.f
-                                          damping = 5.f
-                                          gravity = [| 0.f; -1.f; 0.f |]
-                                          radius = 0.1f
-                                          maxAngle = 0.5f |} |]
-                                   colliders = ([||]: obj array) |}
+                                    let json =
+                                        JsonSerializer.Serialize
+                                            {| version = 1
+                                               modelSha256 = digest
+                                               springs =
+                                                [| {| bone = 1
+                                                      name = "spring"
+                                                      tip = [| 1.f; 0.f; 0.f |]
+                                                      stiffness = 10.f
+                                                      damping = 5.f
+                                                      gravity = [| 0.f; -1.f; 0.f |]
+                                                      radius = 0.1f
+                                                      maxAngle = 0.5f |} |]
+                                               colliders = ([||]: obj array) |}
 
-                        File.WriteAllText(path, json)
-                        let profile = SecondaryMotion.load source path
-                        Expect.equal profile.Springs[0].Bone 1 "explicit index is retained"
+                                    File.WriteAllText(path, json)
+                                    let profile = SecondaryMotion.load source path
+                                    Expect.equal profile.Springs[0].Bone 1 "explicit index is retained"
 
-                        for bad in
-                            [ json.Replace(digest, String.replicate 64 "B")
-                              json.Replace("\"spring\"", "\"wrong\"")
-                              json.Replace("\"version\":1", "\"version\":1,\"version\":1")
-                              json.Replace("\"stiffness\":10", "\"stiffness\":-1")
-                              json.Replace("\"radius\":0.1", "\"radius\":0.1,\"unknown\":0") ] do
-                            File.WriteAllText(path, bad)
+                                    for bad in
+                                        [ json.Replace(digest, String.replicate 64 "B")
+                                          json.Replace("\"spring\"", "\"wrong\"")
+                                          json.Replace("\"version\":1", "\"version\":1,\"version\":1")
+                                          json.Replace("\"stiffness\":10", "\"stiffness\":-1")
+                                          json.Replace("\"radius\":0.1", "\"radius\":0.1,\"unknown\":0") ] do
+                                        File.WriteAllText(path, bad)
 
-                            Expect.throws
-                                (fun () -> SecondaryMotion.load source path |> ignore)
-                                "invalid profile fails"
+                                        Expect.throws
+                                            (fun () -> SecondaryMotion.load source path |> ignore)
+                                            "invalid profile fails"
 
-                        Expect.throws
-                            (fun () ->
-                                SecondaryMotion.validate
-                                    source
-                                    { profile with
-                                        Springs = Array.create 2 profile.Springs[0] }
-                                |> ignore)
-                            "duplicate spring rejected"
+                                    Expect.throws
+                                        (fun () ->
+                                            SecondaryMotion.validate
+                                                source
+                                                { profile with
+                                                    Springs = Array.create 2 profile.Springs[0] }
+                                            |> ignore)
+                                        "duplicate spring rejected"
 
-                        let withCollider =
-                            { profile with
-                                Colliders =
-                                    [| { Bone = 1
-                                         Start = Vector3.Zero
-                                         End = Vector3.UnitX
-                                         Radius = 0.1f } |] }
+                                    let withCollider =
+                                        { profile with
+                                            Colliders =
+                                                [| { Bone = 1
+                                                     Start = Vector3.Zero
+                                                     End = Vector3.UnitX
+                                                     Radius = 0.1f } |] }
 
-                        Expect.throws
-                            (fun () -> SecondaryMotion.validate source withCollider |> ignore)
-                            "dynamic collider feedback rejected"
+                                    Expect.throws
+                                        (fun () -> SecondaryMotion.validate source withCollider |> ignore)
+                                        "dynamic collider feedback rejected"
 
-                        let motionOptions = { options with Motion = Some path }
+                                    let motionOptions = { options with Motion = Some path }
 
-                        Expect.equal
-                            (AvatarOptions.toJson (Some motionOptions) |> AvatarOptions.parse)
-                            (Some motionOptions)
-                            "motion path survives worker serialization")
+                                    return
+                                        Expect.equal
+                                            (AvatarOptions.toJson (Some motionOptions) |> AvatarOptions.parse)
+                                            (Some motionOptions)
+                                            "motion path survives worker serialization"
+                                })
+
+                    }
                 testCase "speech owns vowel shapes and blinks suppress competing eyelid expressions"
                 <| fun () ->
                     let source =
@@ -731,609 +757,851 @@ let tests =
                     Expect.equal (AvatarView.Height(80, 27, 15)) 0 "hide before shrinking the composer" ]
           testList
               "integration"
-              [ testCase "PMX retains SDEF control points and rejects nonfinite controls"
+              [ testCaseTask "PMX retains SDEF control points and rejects nonfinite controls"
                 <| fun () ->
-                    temporary (fun root ->
-                        let path = Path.Combine(root, "sdef.pmx")
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let path = Path.Combine(root, "sdef.pmx")
 
-                        let control =
-                            { Center = Vector3(1.f, 2.f, 3.f)
-                              Radius0 = Vector3(4.f, 5.f, 6.f)
-                              Radius1 = Vector3(7.f, 8.f, 9.f) }
+                                    let control =
+                                        { Center = Vector3(1.f, 2.f, 3.f)
+                                          Radius0 = Vector3(4.f, 5.f, 6.f)
+                                          Radius1 = Vector3(7.f, 8.f, 9.f) }
 
-                        writePmxWithSdef (Some control) path [ 3 ] [] None
-                        let loaded = Model.load path
-                        Expect.equal loaded.Vertices[0].Sdef (Some control) "no skipped deformation data"
-                        Expect.equal loaded.Vertices[0].Weights [| 0.6f; 1.f - 0.6f |] "SDEF weight retained"
+                                    writePmxWithSdef (Some control) path [ 3 ] [] None
+                                    let loaded = Model.load path
+                                    Expect.equal loaded.Vertices[0].Sdef (Some control) "no skipped deformation data"
 
-                        writePmxWithSdef
-                            (Some
-                                { control with
-                                    Center = Vector3(Single.NaN, 0.f, 0.f) })
-                            path
-                            [ 3 ]
-                            []
-                            None
+                                    Expect.equal
+                                        loaded.Vertices[0].Weights
+                                        [| 0.6f; 1.f - 0.6f |]
+                                        "SDEF weight retained"
 
-                        Expect.throws (fun () -> Model.load path |> ignore) "bad control rejected before GPU upload")
-                testCase "versioned material profiles bind exact PMX bytes and disambiguate duplicate material names"
+                                    writePmxWithSdef
+                                        (Some
+                                            { control with
+                                                Center = Vector3(Single.NaN, 0.f, 0.f) })
+                                        path
+                                        [ 3 ]
+                                        []
+                                        None
+
+                                    return
+                                        Expect.throws
+                                            (fun () -> Model.load path |> ignore)
+                                            "bad control rejected before GPU upload"
+                                })
+
+                    }
+                testCaseTask
+                    "versioned material profiles bind exact PMX bytes and disambiguate duplicate material names"
                 <| fun () ->
-                    temporary (fun root ->
-                        let modelPath = Path.Combine(root, "fixture.pmx")
-                        writePmx modelPath [ 3; 0 ] [] None
-                        let loaded = Model.load modelPath
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let modelPath = Path.Combine(root, "fixture.pmx")
+                                    writePmx modelPath [ 3; 0 ] [] None
+                                    let loaded = Model.load modelPath
 
-                        let digest =
-                            Convert.ToHexString(
-                                System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes modelPath)
-                            )
+                                    let digest =
+                                        Convert.ToHexString(
+                                            System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes modelPath)
+                                        )
 
-                        Expect.equal loaded.SourceSha256 (Some digest) "fingerprint describes admitted PMX bytes"
-                        let profilePath = Path.Combine(root, "materials.json")
+                                    Expect.equal
+                                        loaded.SourceSha256
+                                        (Some digest)
+                                        "fingerprint describes admitted PMX bytes"
 
-                        let lighting =
-                            {| direction = [| -0.3f; 0.5f; -0.8f |]
-                               key = 1.2f
-                               fill = 0.3f
-                               rim = 0.1f
-                               shadow = 0.6f
-                               exposure = 1.f |}
+                                    let profilePath = Path.Combine(root, "materials.json")
 
-                        let json =
-                            JsonSerializer.Serialize
-                                {| version = 2
-                                   model = loaded.Name
-                                   modelSha256 = digest
-                                   lighting = lighting
-                                   materials =
-                                    [| {| index = 0
-                                          name = "material"
-                                          role = "face" |}
-                                       {| index = 1
-                                          name = "material"
-                                          role = "hair" |} |] |}
+                                    let lighting =
+                                        {| direction = [| -0.3f; 0.5f; -0.8f |]
+                                           key = 1.2f
+                                           fill = 0.3f
+                                           rim = 0.1f
+                                           shadow = 0.6f
+                                           exposure = 1.f |}
 
-                        File.WriteAllText(profilePath, json)
+                                    let json =
+                                        JsonSerializer.Serialize
+                                            {| version = 2
+                                               model = loaded.Name
+                                               modelSha256 = digest
+                                               lighting = lighting
+                                               materials =
+                                                [| {| index = 0
+                                                      name = "material"
+                                                      role = "face" |}
+                                                   {| index = 1
+                                                      name = "material"
+                                                      role = "hair" |} |] |}
 
-                        let settings =
-                            MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+                                    File.WriteAllText(profilePath, json)
 
-                        Expect.equal
-                            (settings.Materials |> Array.map _.Role)
-                            [| MaterialProfile.Role.Face; MaterialProfile.Role.Hair |]
-                            "explicit indexed roles"
+                                    let settings =
+                                        MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
 
-                        Expect.notEqual
-                            settings.Materials[0].Surface
-                            settings.Materials[1].Surface
-                            "duplicate names retain distinct settings"
+                                    Expect.equal
+                                        (settings.Materials |> Array.map _.Role)
+                                        [| MaterialProfile.Role.Face; MaterialProfile.Role.Hair |]
+                                        "explicit indexed roles"
 
-                        Expect.equal
-                            settings.Lighting[12..15]
-                            [| 0.f; 0.f; 0.f; 0.f |]
-                            "new lighting defaults stay disabled"
+                                    Expect.notEqual
+                                        settings.Materials[0].Surface
+                                        settings.Materials[1].Surface
+                                        "duplicate names retain distinct settings"
 
-                        Expect.equal settings.Materials[0].Layers[4..7] (Array.zeroCreate 4) "paint defaults off"
-                        Expect.equal settings.Materials[0].Toon (Array.zeroCreate 8) "Toon defaults off"
+                                    Expect.equal
+                                        settings.Lighting[12..15]
+                                        [| 0.f; 0.f; 0.f; 0.f |]
+                                        "new lighting defaults stay disabled"
 
-                        let toonJson =
-                            json.Replace(
-                                "\"role\":\"face\"",
-                                "\"role\":\"face\",\"toon\":{\"shadeColor\":[0.8,0.6,0.7],\"shift\":-0.1}"
-                            )
+                                    Expect.equal
+                                        settings.Materials[0].Layers[4..7]
+                                        (Array.zeroCreate 4)
+                                        "paint defaults off"
 
-                        File.WriteAllText(profilePath, toonJson)
-                        let toon = MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+                                    Expect.equal settings.Materials[0].Toon (Array.zeroCreate 8) "Toon defaults off"
 
-                        Expect.equal
-                            toon.Materials[0].Toon
-                            [| 0.8f; 0.6f; 0.7f; 1.f; -0.1f; 0.2f; 0.f; 0.f |]
-                            "explicit tint and shift retain bounded defaults"
+                                    let toonJson =
+                                        json.Replace(
+                                            "\"role\":\"face\"",
+                                            "\"role\":\"face\",\"toon\":{\"shadeColor\":[0.8,0.6,0.7],\"shift\":-0.1}"
+                                        )
 
-                        Expect.equal toon.Materials[1].Toon (Array.zeroCreate 8) "Toon applies only to its material"
+                                    File.WriteAllText(profilePath, toonJson)
+                                    let toon = MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
 
-                        let painted =
-                            json.Replace("\"role\":\"face\"", "\"role\":\"face\",\"paintColor\":[0.2,0.5,0.7]")
+                                    Expect.equal
+                                        toon.Materials[0].Toon
+                                        [| 0.8f; 0.6f; 0.7f; 1.f; -0.1f; 0.2f; 0.f; 0.f |]
+                                        "explicit tint and shift retain bounded defaults"
 
-                        File.WriteAllText(profilePath, painted)
+                                    Expect.equal
+                                        toon.Materials[1].Toon
+                                        (Array.zeroCreate 8)
+                                        "Toon applies only to its material"
 
-                        let paint = MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
-                        Expect.equal paint.Materials[0].Layers[4..7] [| 0.2f; 0.5f; 0.7f; 1.f |] "explicit pigment"
+                                    let painted =
+                                        json.Replace(
+                                            "\"role\":\"face\"",
+                                            "\"role\":\"face\",\"paintColor\":[0.2,0.5,0.7]"
+                                        )
 
-                        let extended =
-                            json.Replace("\"key\":1.2", "\"key\":1.2,\"reflection\":0.9,\"sourceRadius\":0.2")
+                                    File.WriteAllText(profilePath, painted)
 
-                        File.WriteAllText(profilePath, extended)
+                                    let paint =
+                                        MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
 
-                        let studio =
-                            MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+                                    Expect.equal
+                                        paint.Materials[0].Layers[4..7]
+                                        [| 0.2f; 0.5f; 0.7f; 1.f |]
+                                        "explicit pigment"
 
-                        Expect.equal
-                            studio.Lighting[12..13]
-                            [| 0.9f; 0.2f |]
-                            "explicit studio reflection and angular radius"
+                                    let extended =
+                                        json.Replace(
+                                            "\"key\":1.2",
+                                            "\"key\":1.2,\"reflection\":0.9,\"sourceRadius\":0.2"
+                                        )
 
-                        for samples in [ 0; 8; 16 ] do
-                            File.WriteAllText(
-                                profilePath,
-                                extended.Replace("\"key\":1.2", sprintf "\"key\":1.2,\"shadowSamples\":%d" samples)
-                            )
+                                    File.WriteAllText(profilePath, extended)
 
-                            let sampled =
-                                MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+                                    let studio =
+                                        MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
 
-                            Expect.equal sampled.Lighting[14] (float32 samples) "explicit emitter sample count"
+                                    Expect.equal
+                                        studio.Lighting[12..13]
+                                        [| 0.9f; 0.2f |]
+                                        "explicit studio reflection and angular radius"
 
-                        let reject name (content: string) =
-                            File.WriteAllText(profilePath, content)
+                                    for samples in [ 0; 8; 16 ] do
+                                        File.WriteAllText(
+                                            profilePath,
+                                            extended.Replace(
+                                                "\"key\":1.2",
+                                                sprintf "\"key\":1.2,\"shadowSamples\":%d" samples
+                                            )
+                                        )
 
-                            Expect.throws
-                                (fun () -> MaterialProfile.load loaded (Some true) (Some profilePath) |> ignore)
-                                name
+                                        let sampled =
+                                            MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
 
-                        reject "wrong model fingerprint" (json.Replace(digest, String.replicate 64 "0"))
-                        reject "unknown root field" (json.Replace("\"version\":2", "\"version\":2,\"extra\":0"))
-                        reject "duplicate root field" (json.Replace("\"version\":2", "\"version\":2,\"version\":2"))
-                        reject "unknown version" (json.Replace("\"version\":2", "\"version\":3"))
-                        reject "duplicate material index" (json.Replace("\"index\":1", "\"index\":0"))
-                        reject "wrong material name" (json.Replace("\"name\":\"material\"", "\"name\":\"different\""))
-                        reject "unknown role" (json.Replace("\"role\":\"face\"", "\"role\":\"unknown\""))
+                                        Expect.equal
+                                            sampled.Lighting[14]
+                                            (float32 samples)
+                                            "explicit emitter sample count"
 
-                        for band in
-                            [ "null"
-                              "{}"
-                              "{\"shadeColor\":[0.8,0.6]}"
-                              "{\"shadeColor\":[0.8,-0.1,0.6]}"
-                              "{\"shadeColor\":[0.8,1.1,0.6]}"
-                              "{\"shadeColor\":[0.8,0.6,0.7],\"shift\":1.01}"
-                              "{\"shadeColor\":[0.8,0.6,0.7],\"shift\":-1.01}"
-                              "{\"shadeColor\":[0.8,0.6,0.7],\"softness\":-0.1}"
-                              "{\"shadeColor\":[0.8,0.6,0.7],\"weight\":1.1}"
-                              "{\"shadeColor\":[0.8,0.6,0.7],\"weight\":1,\"weight\":0}"
-                              "{\"shadeColor\":[0.8,0.6,0.7],\"extra\":0}" ] do
-                            reject
-                                "invalid Toon controls"
-                                (json.Replace("\"role\":\"face\"", "\"role\":\"face\",\"toon\":" + band))
+                                    let reject name (content: string) =
+                                        File.WriteAllText(profilePath, content)
 
-                        for fields in
-                            [ "\"paintColor\":[0.2,0.3]"
-                              "\"paintColor\":[0.2,0.3,1.1]"
-                              "\"paintColor\":[0.2,0.3,0.4],\"paintWeight\":-0.1"
-                              "\"paintColor\":[0.2,0.3,0.4],\"paintWeight\":1.1"
-                              "\"paintWeight\":0.5" ] do
-                            reject "invalid pigment" (json.Replace("\"role\":\"face\"", "\"role\":\"face\"," + fields))
+                                        Expect.throws
+                                            (fun () ->
+                                                MaterialProfile.load loaded (Some true) (Some profilePath) |> ignore)
+                                            name
 
-                        reject
-                            "duplicate role"
-                            (json.Replace("\"role\":\"face\"", "\"role\":\"face\",\"role\":\"hair\""))
+                                    reject "wrong model fingerprint" (json.Replace(digest, String.replicate 64 "0"))
 
-                        reject
-                            "invalid roughness"
-                            (json.Replace("\"role\":\"face\"", "\"role\":\"face\",\"roughness\":-1"))
+                                    reject
+                                        "unknown root field"
+                                        (json.Replace("\"version\":2", "\"version\":2,\"extra\":0"))
 
-                        reject "unknown lighting field" (json.Replace("\"key\":1.2", "\"key\":1.2,\"unknown\":1"))
+                                    reject
+                                        "duplicate root field"
+                                        (json.Replace("\"version\":2", "\"version\":2,\"version\":2"))
 
-                        for field, value in
-                            [ "reflection", "-0.1"
-                              "reflection", "4.1"
-                              "sourceRadius", "-0.1"
-                              "sourceRadius", "0.36"
-                              "shadowSamples", "-1"
-                              "shadowSamples", "4"
-                              "shadowSamples", "8.5"
-                              "shadowSamples", "32" ] do
-                            reject
-                                "invalid studio lighting range"
-                                (json.Replace("\"key\":1.2", "\"key\":1.2,\"" + field + "\":" + value))
+                                    reject "unknown version" (json.Replace("\"version\":2", "\"version\":3"))
+                                    reject "duplicate material index" (json.Replace("\"index\":1", "\"index\":0"))
 
-                        reject "oversized profile" (String.replicate (1024 * 1024 + 1) " ")
-                        File.WriteAllText(profilePath, json)
+                                    reject
+                                        "wrong material name"
+                                        (json.Replace("\"name\":\"material\"", "\"name\":\"different\""))
 
-                        Expect.throws
-                            (fun () ->
-                                MaterialProfile.load
-                                    { loaded with SourceSha256 = None }
-                                    (Some true)
-                                    (Some profilePath)
-                                |> ignore)
-                            "unidentified model cannot use a pinned profile"
+                                    reject "unknown role" (json.Replace("\"role\":\"face\"", "\"role\":\"unknown\""))
 
-                        let legacy =
-                            JsonSerializer.Serialize
-                                {| model = loaded.Name
-                                   lighting = lighting
-                                   materials =
-                                    {| material =
-                                        {| roughness = 0.4f
-                                           metalness = 0.f
-                                           reflectance = 0.03f
-                                           wrap = 0.2f
-                                           authoredBlend = 0.25f |} |} |}
+                                    for band in
+                                        [ "null"
+                                          "{}"
+                                          "{\"shadeColor\":[0.8,0.6]}"
+                                          "{\"shadeColor\":[0.8,-0.1,0.6]}"
+                                          "{\"shadeColor\":[0.8,1.1,0.6]}"
+                                          "{\"shadeColor\":[0.8,0.6,0.7],\"shift\":1.01}"
+                                          "{\"shadeColor\":[0.8,0.6,0.7],\"shift\":-1.01}"
+                                          "{\"shadeColor\":[0.8,0.6,0.7],\"softness\":-0.1}"
+                                          "{\"shadeColor\":[0.8,0.6,0.7],\"weight\":1.1}"
+                                          "{\"shadeColor\":[0.8,0.6,0.7],\"weight\":1,\"weight\":0}"
+                                          "{\"shadeColor\":[0.8,0.6,0.7],\"extra\":0}" ] do
+                                        reject
+                                            "invalid Toon controls"
+                                            (json.Replace("\"role\":\"face\"", "\"role\":\"face\",\"toon\":" + band))
 
-                        File.WriteAllText(profilePath, legacy)
-                        let old = MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+                                    for fields in
+                                        [ "\"paintColor\":[0.2,0.3]"
+                                          "\"paintColor\":[0.2,0.3,1.1]"
+                                          "\"paintColor\":[0.2,0.3,0.4],\"paintWeight\":-0.1"
+                                          "\"paintColor\":[0.2,0.3,0.4],\"paintWeight\":1.1"
+                                          "\"paintWeight\":0.5" ] do
+                                        reject
+                                            "invalid pigment"
+                                            (json.Replace("\"role\":\"face\"", "\"role\":\"face\"," + fields))
 
-                        Expect.equal
-                            old.Materials[0].Surface
-                            old.Materials[1].Surface
-                            "legacy name mapping is preserved"
+                                    reject
+                                        "duplicate role"
+                                        (json.Replace("\"role\":\"face\"", "\"role\":\"face\",\"role\":\"hair\""))
 
-                        Expect.equal
-                            old.Materials[0].Surface
-                            [| 0.4f; 0.f; 0.03f; 0.2f; 0.f; 0.25f; 1.f; 0.f |]
-                            "legacy optical values are preserved")
-                testCase "texture decoding preserves RGBA and rejects oversized dimensions before decoding"
+                                    reject
+                                        "invalid roughness"
+                                        (json.Replace("\"role\":\"face\"", "\"role\":\"face\",\"roughness\":-1"))
+
+                                    reject
+                                        "unknown lighting field"
+                                        (json.Replace("\"key\":1.2", "\"key\":1.2,\"unknown\":1"))
+
+                                    for field, value in
+                                        [ "reflection", "-0.1"
+                                          "reflection", "4.1"
+                                          "sourceRadius", "-0.1"
+                                          "sourceRadius", "0.36"
+                                          "shadowSamples", "-1"
+                                          "shadowSamples", "4"
+                                          "shadowSamples", "8.5"
+                                          "shadowSamples", "32" ] do
+                                        reject
+                                            "invalid studio lighting range"
+                                            (json.Replace("\"key\":1.2", "\"key\":1.2,\"" + field + "\":" + value))
+
+                                    reject "oversized profile" (String.replicate (1024 * 1024 + 1) " ")
+                                    File.WriteAllText(profilePath, json)
+
+                                    Expect.throws
+                                        (fun () ->
+                                            MaterialProfile.load
+                                                { loaded with SourceSha256 = None }
+                                                (Some true)
+                                                (Some profilePath)
+                                            |> ignore)
+                                        "unidentified model cannot use a pinned profile"
+
+                                    let legacy =
+                                        JsonSerializer.Serialize
+                                            {| model = loaded.Name
+                                               lighting = lighting
+                                               materials =
+                                                {| material =
+                                                    {| roughness = 0.4f
+                                                       metalness = 0.f
+                                                       reflectance = 0.03f
+                                                       wrap = 0.2f
+                                                       authoredBlend = 0.25f |} |} |}
+
+                                    File.WriteAllText(profilePath, legacy)
+                                    let old = MaterialProfile.load loaded (Some true) (Some profilePath) |> Option.get
+
+                                    Expect.equal
+                                        old.Materials[0].Surface
+                                        old.Materials[1].Surface
+                                        "legacy name mapping is preserved"
+
+                                    return
+                                        Expect.equal
+                                            old.Materials[0].Surface
+                                            [| 0.4f; 0.f; 0.03f; 0.2f; 0.f; 0.25f; 1.f; 0.f |]
+                                            "legacy optical values are preserved"
+                                })
+
+                    }
+                testCaseTask "texture decoding preserves RGBA and rejects oversized dimensions before decoding"
                 <| fun () ->
-                    temporary (fun root ->
-                        let path = Path.Combine(root, "two-pixels.bmp")
-                        use output = File.Create path
-                        use writer = new BinaryWriter(output)
-                        writer.Write([| byte 'B'; byte 'M' |])
-                        writer.Write(62)
-                        writer.Write(0)
-                        writer.Write(54)
-                        writer.Write(40)
-                        writer.Write(2)
-                        writer.Write(1)
-                        writer.Write(1s)
-                        writer.Write(24s)
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let path = Path.Combine(root, "two-pixels.bmp")
+                                    use output = File.Create path
+                                    use writer = new BinaryWriter(output)
+                                    writer.Write([| byte 'B'; byte 'M' |])
+                                    writer.Write(62)
+                                    writer.Write(0)
+                                    writer.Write(54)
+                                    writer.Write(40)
+                                    writer.Write(2)
+                                    writer.Write(1)
+                                    writer.Write(1s)
+                                    writer.Write(24s)
 
-                        for value in [ 0; 8; 0; 0; 0; 0 ] do
-                            writer.Write(value)
+                                    for value in [ 0; 8; 0; 0; 0; 0 ] do
+                                        writer.Write(value)
 
-                        writer.Write([| 0uy; 0uy; 255uy; 255uy; 0uy; 0uy; 0uy; 0uy |])
-                        writer.Flush()
-                        output.Dispose()
-                        let budget = TextureBudget()
-                        let image = TextureImage.load budget 8192 path
-                        Expect.equal (image.Width, image.Height) (2, 1) "dimensions"
-                        Expect.equal image.Pixels[0] (Rgba32(255uy, 0uy, 0uy, 255uy)) "red pixel"
-                        Expect.equal image.Pixels[1] (Rgba32(0uy, 0uy, 255uy, 255uy)) "blue pixel"
+                                    writer.Write([| 0uy; 0uy; 255uy; 255uy; 0uy; 0uy; 0uy; 0uy |])
+                                    writer.Flush()
+                                    output.Dispose()
+                                    let budget = TextureBudget()
+                                    let image = TextureImage.load budget 8192 path
+                                    Expect.equal (image.Width, image.Height) (2, 1) "dimensions"
+                                    Expect.equal image.Pixels[0] (Rgba32(255uy, 0uy, 0uy, 255uy)) "red pixel"
+                                    Expect.equal image.Pixels[1] (Rgba32(0uy, 0uy, 255uy, 255uy)) "blue pixel"
 
-                        Expect.throwsT<InvalidOperationException>
-                            (fun () -> TextureImage.load budget 1 path |> ignore)
-                            "dimension admission"
+                                    Expect.throwsT<InvalidOperationException>
+                                        (fun () -> TextureImage.load budget 1 path |> ignore)
+                                        "dimension admission"
 
-                        budget.Reserve(67108864L - 2L)
+                                    budget.Reserve(67108864L - 2L)
 
-                        Expect.throwsT<InvalidOperationException>
-                            (fun () -> TextureImage.load budget 8192 path |> ignore)
-                            "all decoded maps share one budget"
+                                    Expect.throwsT<InvalidOperationException>
+                                        (fun () -> TextureImage.load budget 8192 path |> ignore)
+                                        "all decoded maps share one budget"
 
-                        let modelPath = Path.Combine(root, "fixture.pmx")
-                        writePmx modelPath [ 3 ] [] (Some "two-pixels.bmp")
-                        let loaded = Model.load modelPath
-                        Expect.equal loaded.Textures.Length 1 "opaque Toon and albedo share storage"
-                        Expect.equal loaded.Materials[0].Texture loaded.Materials[0].ToonTexture "shared opaque index"
+                                    let modelPath = Path.Combine(root, "fixture.pmx")
+                                    writePmx modelPath [ 3 ] [] (Some "two-pixels.bmp")
+                                    let loaded = Model.load modelPath
+                                    Expect.equal loaded.Textures.Length 1 "opaque Toon and albedo share storage"
 
-                        File.WriteAllBytes(path, [| 0uy; 1uy |])
+                                    Expect.equal
+                                        loaded.Materials[0].Texture
+                                        loaded.Materials[0].ToonTexture
+                                        "shared opaque index"
 
-                        Expect.throws
-                            (fun () -> TextureImage.load (TextureBudget()) 8192 path |> ignore)
-                            "invalid texture")
-                testCase "transparent albedo retains alpha while shared Toon uses a budgeted opaque copy"
+                                    File.WriteAllBytes(path, [| 0uy; 1uy |])
+
+                                    return
+                                        Expect.throws
+                                            (fun () -> TextureImage.load (TextureBudget()) 8192 path |> ignore)
+                                            "invalid texture"
+                                })
+
+                    }
+                testCaseTask "transparent albedo retains alpha while shared Toon uses a budgeted opaque copy"
                 <| fun () ->
-                    temporary (fun root ->
-                        let texturePath = Path.Combine(root, "transparent.tga")
-                        let header = Array.zeroCreate<byte> 18
-                        header[2] <- 2uy
-                        header[12] <- 1uy
-                        header[14] <- 1uy
-                        header[16] <- 32uy
-                        header[17] <- 8uy
-                        File.WriteAllBytes(texturePath, Array.append header [| 30uy; 20uy; 10uy; 128uy |])
-                        let path = Path.Combine(root, "fixture.pmx")
-                        writePmx path [ 3 ] [] (Some "transparent.tga")
-                        let loaded = Model.load path
-                        Expect.equal loaded.Textures.Length 2 "different alpha roles need distinct storage"
-                        let material = loaded.Materials[0]
-                        Expect.equal loaded.Textures[material.Texture].Pixels[0].A 128uy "albedo alpha"
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let texturePath = Path.Combine(root, "transparent.tga")
+                                    let header = Array.zeroCreate<byte> 18
+                                    header[2] <- 2uy
+                                    header[12] <- 1uy
+                                    header[14] <- 1uy
+                                    header[16] <- 32uy
+                                    header[17] <- 8uy
+                                    File.WriteAllBytes(texturePath, Array.append header [| 30uy; 20uy; 10uy; 128uy |])
+                                    let path = Path.Combine(root, "fixture.pmx")
+                                    writePmx path [ 3 ] [] (Some "transparent.tga")
+                                    let loaded = Model.load path
+                                    Expect.equal loaded.Textures.Length 2 "different alpha roles need distinct storage"
+                                    let material = loaded.Materials[0]
+                                    Expect.equal loaded.Textures[material.Texture].Pixels[0].A 128uy "albedo alpha"
 
-                        Expect.equal
-                            loaded.Textures[material.ToonTexture].Pixels[0]
-                            (Rgba32(10uy, 20uy, 30uy, 255uy))
-                            "opaque Toon"
+                                    Expect.equal
+                                        loaded.Textures[material.ToonTexture].Pixels[0]
+                                        (Rgba32(10uy, 20uy, 30uy, 255uy))
+                                        "opaque Toon"
 
-                        let budget = Model.textureBudget loaded
-                        budget.Reserve(67108864L - 2L)
+                                    let budget = Model.textureBudget loaded
+                                    budget.Reserve(67108864L - 2L)
 
-                        Expect.throwsT<InvalidOperationException>
-                            (fun () -> budget.Reserve 1L)
-                            "retained copy counts toward later profile budget")
-                testCase "PMX admission enforces picking capacity and complete material triangles before assets"
+                                    return
+                                        Expect.throwsT<InvalidOperationException>
+                                            (fun () -> budget.Reserve 1L)
+                                            "retained copy counts toward later profile budget"
+                                })
+
+                    }
+                testCaseTask "PMX admission enforces picking capacity and complete material triangles before assets"
                 <| fun () ->
-                    temporary (fun root ->
-                        let path = Path.Combine(root, "fixture.pmx")
-                        writePmx path (3 :: List.replicate 254 0) [] None
-                        let loaded = Model.load path
-                        Expect.equal loaded.Materials.Length 255 "highest picking ID is supported"
-                        Expect.isTrue loaded.Materials[0].DoubleSided "authored sidedness survives import"
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let path = Path.Combine(root, "fixture.pmx")
+                                    writePmx path (3 :: List.replicate 254 0) [] None
+                                    let loaded = Model.load path
+                                    Expect.equal loaded.Materials.Length 255 "highest picking ID is supported"
+                                    Expect.isTrue loaded.Materials[0].DoubleSided "authored sidedness survives import"
 
-                        for ranges, expected in
-                            [ [], "1 to 255"
-                              3 :: List.replicate 255 0, "1 to 255"
-                              [ 1; 2 ], "triangle range"
-                              [ 3; 3 ], "triangle range" ] do
-                            writePmx path ranges [] (Some "missing.png")
-                            let error = Expect.throwsC (fun () -> Model.load path |> ignore) id
-                            Expect.stringContains error.Message expected "reject before texture access")
-                testCase "PMX admission bounds total Morph entries and file size"
+                                    for ranges, expected in
+                                        [ [], "1 to 255"
+                                          3 :: List.replicate 255 0, "1 to 255"
+                                          [ 1; 2 ], "triangle range"
+                                          [ 3; 3 ], "triangle range" ] do
+                                        writePmx path ranges [] (Some "missing.png")
+                                        let error = Expect.throwsC (fun () -> Model.load path |> ignore) id
+                                        Expect.stringContains error.Message expected "reject before texture access"
+
+                                    return ()
+                                })
+
+                    }
+                testCaseTask "PMX admission bounds total Morph entries and file size"
                 <| fun () ->
-                    temporary (fun root ->
-                        let path = Path.Combine(root, "fixture.pmx")
-                        writePmx path [ 3 ] [ 500000; 500000 ] None
-                        Expect.equal (Model.load path).Morphs.Length 2 "exact combined Morph limit"
-                        writePmx path [ 3 ] [ 500000; 500001 ] None
-                        let error = Expect.throwsC (fun () -> Model.load path |> ignore) id
-                        Expect.stringContains error.Message "PMX count" "combined Morph limit"
-                        use file = File.OpenWrite path
-                        file.SetLength(128L * 1024L * 1024L + 1L)
-                        file.Dispose()
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let path = Path.Combine(root, "fixture.pmx")
+                                    writePmx path [ 3 ] [ 500000; 500000 ] None
+                                    Expect.equal (Model.load path).Morphs.Length 2 "exact combined Morph limit"
+                                    writePmx path [ 3 ] [ 500000; 500001 ] None
+                                    let error = Expect.throwsC (fun () -> Model.load path |> ignore) id
+                                    Expect.stringContains error.Message "PMX count" "combined Morph limit"
+                                    use file = File.OpenWrite path
+                                    file.SetLength(128L * 1024L * 1024L + 1L)
+                                    file.Dispose()
 
-                        Expect.throwsT<InvalidOperationException>
-                            (fun () -> Model.load path |> ignore)
-                            "file admission")
-                testCase "avatar configuration survives unrelated preference saves"
+                                    return
+                                        Expect.throwsT<InvalidOperationException>
+                                            (fun () -> Model.load path |> ignore)
+                                            "file admission"
+                                })
+
+                    }
+                testCaseTask "avatar configuration survives unrelated preference saves"
                 <| fun () ->
-                    temporary (fun root ->
-                        let path = Path.Combine(root, "tui.json")
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let path = Path.Combine(root, "tui.json")
 
-                        let initial =
-                            { ClientPreferences.defaults with
-                                avatar = Some options }
+                                    let initial =
+                                        { ClientPreferences.defaults with
+                                            avatar = Some options }
 
-                        ClientPreferences.save path initial |> Result.defaultWith failtest
-                        let loaded = ClientPreferences.load path |> Result.defaultWith failtest
+                                    ClientPreferences.save path initial |> Result.defaultWith failtest
+                                    let loaded = ClientPreferences.load path |> Result.defaultWith failtest
 
-                        ClientPreferences.save path { loaded with simpleSymbols = true }
-                        |> Result.defaultWith failtest
+                                    ClientPreferences.save path { loaded with simpleSymbols = true }
+                                    |> Result.defaultWith failtest
 
-                        Expect.equal
-                            ((ClientPreferences.load path |> Result.defaultWith failtest).avatar)
-                            (Some options)
-                            "startup options preserved")
-                testCase "disabled avatar never creates a renderer"
+                                    return
+                                        Expect.equal
+                                            ((ClientPreferences.load path |> Result.defaultWith failtest).avatar)
+                                            (Some options)
+                                            "startup options preserved"
+                                })
+
+                    }
+                testCaseTask "disabled avatar never creates a renderer"
                 <| fun () ->
-                    withClient false false (fun _ _ _ created _ ->
-                        Expect.equal (created ()) 0 "ordinary TUI has no GPU dependency")
-                testCase "real conversation receives streaming text alongside avatar and survives resize"
+                    task {
+                        do!
+                            withClient false false (fun _ _ _ created _ ->
+                                task { return Expect.equal (created ()) 0 "ordinary TUI has no GPU dependency" })
+
+                    }
+                testCaseTask "real conversation receives streaming text alongside avatar and survives resize"
                 <| fun () ->
-                    withClient true false (fun device peer renderer created token ->
-                        waitFor "avatar frame" (fun () -> device.Contains "AAAAAAAA")
-                        Expect.equal (created ()) 1 "one worker per client"
+                    task {
+                        do!
+                            withClient true false (fun device peer renderer created token ->
+                                task {
+                                    return!
+                                        task {
+                                            do! waitFor "avatar frame" (fun () -> device.Contains "AAAAAAAA")
 
-                        peer
-                            .Notify(Notification.Delta("main", "call-avatar", false, "Actual backend stream"), token)
-                            .GetAwaiter()
-                            .GetResult()
+                                            Expect.equal (created ()) 1 "one worker per client"
 
-                        waitFor "backend stream" (fun () -> device.Contains "Actual backend stream")
-                        waitFor "stream animation" (fun () -> renderer.Speaking)
-                        device.Push "draft remains"
-                        waitFor "draft" (fun () -> device.Contains "draft remains")
-                        device.Resize(80, 21)
+                                            do!
+                                                peer.Notify(
+                                                    Notification.Delta(
+                                                        "main",
+                                                        "call-avatar",
+                                                        false,
+                                                        "Actual backend stream"
+                                                    ),
+                                                    token
+                                                )
 
-                        waitFor "small window" (fun () ->
-                            not (device.Contains "AAAAAAAA") && device.Contains "draft remains")
 
-                        device.Resize(100, 45)
+                                            do!
+                                                waitFor "backend stream" (fun () ->
+                                                    device.Contains "Actual backend stream")
 
-                        waitFor "restored avatar" (fun () ->
-                            device.Contains "AAAAAAAA" && device.Contains "draft remains"))
-                testCase "multiline and wrapped drafts retain editor space beside the avatar"
+                                            do! waitFor "stream animation" (fun () -> renderer.Speaking)
+                                            device.Push "draft remains"
+                                            do! waitFor "draft" (fun () -> device.Contains "draft remains")
+                                            device.Resize(80, 21)
+
+                                            do!
+                                                waitFor "small window" (fun () ->
+                                                    not (device.Contains "AAAAAAAA")
+                                                    && device.Contains "draft remains")
+
+                                            device.Resize(100, 45)
+
+                                            return!
+                                                waitFor "restored avatar" (fun () ->
+                                                    device.Contains "AAAAAAAA" && device.Contains "draft remains")
+
+                                        }
+                                })
+
+                    }
+                testCaseTask "multiline and wrapped drafts retain editor space beside the avatar"
                 <| fun () ->
-                    let mutable app: UiApp option = None
+                    task {
+                        let mutable app: UiApp option = None
 
-                    withClientAttached
-                        (fun value -> app <- Some value)
-                        ClientPreferences.defaults
-                        true
-                        false
-                        (fun device _ renderer _ _ ->
-                            waitFor "avatar frame" (fun () -> device.Contains "AAAAAAAA")
-                            let initialRows = renderer.Request.Rows
+                        do!
+                            withClientAttached
+                                (fun value -> app <- Some value)
+                                ClientPreferences.defaults
+                                true
+                                false
+                                (fun device _ renderer _ _ ->
+                                    task {
+                                        do! waitFor "avatar frame" (fun () -> device.Contains "AAAAAAAA")
+                                        let initialRows = renderer.Request.Rows
 
-                            let editorHeight () =
-                                app.Value.Bounds ComposerControl.Editor.key |> Option.map _.Height
+                                        let editorHeight () =
+                                            app.Value.Bounds ComposerControl.Editor.key |> Option.map _.Height
 
-                            let lines = [ for i in 1..6 -> sprintf "draft-line-%d" i ]
+                                        let lines = [ for i in 1..6 -> sprintf "draft-line-%d" i ]
 
-                            let paste text =
-                                device.Push("\u001b[200~" + text + "\u001b[201~")
+                                        let paste text =
+                                            device.Push("\u001b[200~" + text + "\u001b[201~")
 
-                            paste (String.concat "\n" lines)
+                                        paste (String.concat "\n" lines)
 
-                            waitFor "six visible input rows" (fun () ->
-                                editorHeight () = Some 6 && List.forall device.Contains lines)
+                                        do!
+                                            waitFor "six visible input rows" (fun () ->
+                                                editorHeight () = Some 6 && List.forall device.Contains lines)
 
-                            // Layout and the renderer publish independently; observe the resized worker request.
-                            waitFor "avatar yields space to the editor" (fun () -> renderer.Request.Rows < initialRows)
-                            device.Resize(80, 27)
 
-                            waitFor "small window keeps six input rows" (fun () ->
-                                not (device.Contains "AAAAAAAA")
-                                && editorHeight () = Some 6
-                                && List.forall device.Contains lines)
+                                        do!
+                                            waitFor "avatar yields space to the editor" (fun () ->
+                                                renderer.Request.Rows < initialRows)
 
-                            device.Resize(100, 45)
+                                        device.Resize(80, 27)
 
-                            waitFor "avatar and draft restored" (fun () ->
-                                device.Contains "AAAAAAAA" && List.forall device.Contains lines)
+                                        do!
+                                            waitFor "small window keeps six input rows" (fun () ->
+                                                not (device.Contains "AAAAAAAA")
+                                                && editorHeight () = Some 6
+                                                && List.forall device.Contains lines)
 
-                            device.Push "\u0003"
+                                        device.Resize(100, 45)
 
-                            waitFor "draft cleared" (fun () ->
-                                editorHeight () = Some 1
-                                && renderer.Request.Rows = initialRows
-                                && not (device.Contains "draft-line-1"))
+                                        do!
+                                            waitFor "avatar and draft restored" (fun () ->
+                                                device.Contains "AAAAAAAA" && List.forall device.Contains lines)
 
-                            paste (String.replicate 500 "x")
-                            waitFor "automatic wrapping uses six rows" (fun () -> editorHeight () = Some 6)
-                            device.Push "\u0003"
+                                        device.Push "\u0003"
 
-                            waitFor "stage regains space after clearing" (fun () ->
-                                editorHeight () = Some 1 && renderer.Request.Rows = initialRows))
-                testCase "renderer failure leaves the real conversation usable"
+                                        do!
+                                            waitFor "draft cleared" (fun () ->
+                                                editorHeight () = Some 1
+                                                && renderer.Request.Rows = initialRows
+                                                && not (device.Contains "draft-line-1"))
+
+                                        paste (String.replicate 500 "x")
+
+                                        do!
+                                            waitFor "automatic wrapping uses six rows" (fun () ->
+                                                editorHeight () = Some 6)
+
+                                        device.Push "\u0003"
+
+                                        return!
+                                            waitFor "stage regains space after clearing" (fun () ->
+                                                editorHeight () = Some 1 && renderer.Request.Rows = initialRows)
+
+                                    })
+
+                    }
+                testCaseTask "renderer failure leaves the real conversation usable"
                 <| fun () ->
-                    withClient true true (fun device peer _ _ token ->
-                        try
-                            waitFor "avatar failure" (fun () -> device.Contains "Avatar disabled")
-                        with error ->
-                            failtestf "%s. Screen: %s" error.Message device.Text
+                    task {
+                        do!
+                            withClient true true (fun device peer _ _ token ->
+                                task {
+                                    return!
+                                        task {
+                                            try
+                                                do!
+                                                    waitFor "avatar failure" (fun () ->
+                                                        device.Contains "Avatar disabled")
 
-                        peer
-                            .Notify(
-                                Notification.Delta("main", "call-after-failure", false, "Backend still works"),
-                                token
-                            )
-                            .GetAwaiter()
-                            .GetResult()
+                                            with error ->
+                                                failtestf "%s. Screen: %s" error.Message device.Text
 
-                        waitFor "backend after GPU failure" (fun () -> device.Contains "Backend still works")
-                        device.Push "usable draft"
-                        waitFor "composer after GPU failure" (fun () -> device.Contains "usable draft"))
-                testCase "prototype actions and picking coexist with the real composer"
+                                            do!
+                                                peer.Notify(
+                                                    Notification.Delta(
+                                                        "main",
+                                                        "call-after-failure",
+                                                        false,
+                                                        "Backend still works"
+                                                    ),
+                                                    token
+                                                )
+
+
+                                            do!
+                                                waitFor "backend after GPU failure" (fun () ->
+                                                    device.Contains "Backend still works")
+
+                                            device.Push "usable draft"
+
+                                            return!
+                                                waitFor "composer after GPU failure" (fun () ->
+                                                    device.Contains "usable draft")
+
+                                        }
+                                })
+
+                    }
+                testCaseTask "prototype actions and picking coexist with the real composer"
                 <| fun () ->
-                    withClient true false (fun device _ renderer _ _ ->
-                        waitFor "avatar stage" (fun () -> device.Contains "AAAAAAAA")
-                        Expect.equal renderer.Request.Rows 33 "normal composer retains its space"
-                        device.Push "retained draft"
-                        waitFor "draft" (fun () -> device.Contains "retained draft")
+                    task {
+                        do!
+                            withClient true false (fun device _ renderer _ _ ->
+                                task {
+                                    do! waitFor "avatar stage" (fun () -> device.Contains "AAAAAAAA")
+                                    Expect.equal renderer.Request.Rows 33 "normal composer retains its space"
+                                    device.Push "retained draft"
+                                    do! waitFor "draft" (fun () -> device.Contains "retained draft")
 
-                        let key bytes predicate =
-                            device.Push bytes
-                            waitFor "avatar action" (fun () -> predicate renderer.Request.State)
-                            Expect.isTrue (device.Contains "retained draft") "avatar controls preserve the draft"
+                                    let key bytes predicate =
+                                        task {
+                                            device.Push bytes
 
-                        key "\u001bOP" (fun state -> state.Composition = Composition.Close)
-                        key "\u001bOQ" (fun state -> state.Composition = Composition.Full)
-                        key "\u001bOR" (fun state -> state.Action = Galatea.Avatar.Action.Wave)
-                        key "\u001bOS" (fun state -> state.Expression = Expression.Happy)
-                        key "\u001b[15~" (fun state -> state.Action = Galatea.Avatar.Action.Dance)
-                        key "\u001b[17~" (fun state -> state.Light = 1)
-                        device.Push "\u001b[18~"
-                        waitFor "paused clock" (fun () -> not renderer.Request.Animating)
-                        device.Push "\u001b[18~"
-                        waitFor "resumed clock" (fun () -> renderer.Request.Animating)
-                        key "\u001b[19~" (fun state -> state.Composition = Composition.UpperBody)
-                        device.Push "\u001b[20~"
-                        waitFor "renderer help" (fun () -> device.Contains "Renderer: Synthetic GPU")
-                        device.Push "\u001b[20~"
-                        waitFor "help closed" (fun () -> not (device.Contains "Renderer: Synthetic GPU"))
-                        // Pick different screen positions to avoid double-click reset.
-                        key "\u001b[<0;21;10M\u001b[<0;21;10m" (fun state ->
-                            state.Action = Galatea.Avatar.Action.Nod && state.Gaze <> Vector2.Zero)
+                                            do! waitFor "avatar action" (fun () -> predicate renderer.Request.State)
 
-                        key "\u001b[<0;25;30M\u001b[<0;25;30m" (fun state -> state.Action = Galatea.Avatar.Action.Wave)
-                        device.Push "\u001b[<0;3;12M\u001b[<0;3;12m\u001b[1;3C"
-                        waitFor "focused keyboard pan" (fun () -> renderer.Request.State.Pan.X > 0.f)
 
-                        Expect.equal
-                            renderer.Request.State.Action
-                            Galatea.Avatar.Action.Wave
-                            "background does not trigger a greeting"
+                                            return
+                                                Expect.isTrue
+                                                    (device.Contains "retained draft")
+                                                    "avatar controls preserve the draft"
+                                        }
 
-                        device.Push "\r appended"
-                        waitFor "return to composer" (fun () -> device.Contains "retained draft appended"))
-                testCase "panels use the full terminal"
+                                    do! key "\u001bOP" (fun state -> state.Composition = Composition.Close)
+
+                                    do! key "\u001bOQ" (fun state -> state.Composition = Composition.Full)
+
+                                    do! key "\u001bOR" (fun state -> state.Action = Galatea.Avatar.Action.Wave)
+
+                                    do! key "\u001bOS" (fun state -> state.Expression = Expression.Happy)
+
+                                    do! key "\u001b[15~" (fun state -> state.Action = Galatea.Avatar.Action.Dance)
+
+                                    do! key "\u001b[17~" (fun state -> state.Light = 1)
+                                    device.Push "\u001b[18~"
+                                    do! waitFor "paused clock" (fun () -> not renderer.Request.Animating)
+                                    device.Push "\u001b[18~"
+                                    do! waitFor "resumed clock" (fun () -> renderer.Request.Animating)
+
+                                    do! key "\u001b[19~" (fun state -> state.Composition = Composition.UpperBody)
+
+                                    device.Push "\u001b[20~"
+
+                                    do! waitFor "renderer help" (fun () -> device.Contains "Renderer: Synthetic GPU")
+
+                                    device.Push "\u001b[20~"
+
+                                    do!
+                                        waitFor "help closed" (fun () ->
+                                            not (device.Contains "Renderer: Synthetic GPU"))
+
+
+                                    do!
+                                        key "\u001b[<0;21;10M\u001b[<0;21;10m" (fun state ->
+                                            state.Action = Galatea.Avatar.Action.Nod && state.Gaze <> Vector2.Zero)
+
+
+                                    do!
+                                        key "\u001b[<0;25;30M\u001b[<0;25;30m" (fun state ->
+                                            state.Action = Galatea.Avatar.Action.Wave)
+
+                                    device.Push "\u001b[<0;3;12M\u001b[<0;3;12m\u001b[1;3C"
+
+                                    do! waitFor "focused keyboard pan" (fun () -> renderer.Request.State.Pan.X > 0.f)
+
+
+                                    Expect.equal
+                                        renderer.Request.State.Action
+                                        Galatea.Avatar.Action.Wave
+                                        "background does not trigger a greeting"
+
+                                    device.Push "\r appended"
+
+                                    return!
+                                        waitFor "return to composer" (fun () ->
+                                            device.Contains "retained draft appended")
+
+                                })
+
+                    }
+                testCaseTask "panels use the full terminal"
                 <| fun () ->
-                    withClientPreferences ClientPreferences.defaults true false (fun device _ _ _ _ ->
-                        waitFor "avatar frame" (fun () -> device.Contains "AAAAAAAA")
-                        device.Push "/settings\r"
+                    task {
+                        do!
+                            withClientPreferences ClientPreferences.defaults true false (fun device _ _ _ _ ->
+                                task {
+                                    do! waitFor "avatar frame" (fun () -> device.Contains "AAAAAAAA")
+                                    device.Push "/settings\r"
 
-                        waitFor "settings replace avatar" (fun () ->
-                            device.Contains "Settings" && not (device.Contains "AAAAAAAA"))
+                                    do!
+                                        waitFor "settings replace avatar" (fun () ->
+                                            device.Contains "Settings" && not (device.Contains "AAAAAAAA"))
 
-                        device.Push "\u001b"
-                        waitFor "avatar restored" (fun () -> device.Contains "AAAAAAAA"))
-                testCase "frame metrics count written avatar frames and omit hidden or repeated frames"
+                                    device.Push "\u001b"
+                                    return! waitFor "avatar restored" (fun () -> device.Contains "AAAAAAAA")
+                                })
+
+                    }
+                testCaseTask "frame metrics count written avatar frames and omit hidden or repeated frames"
                 <| fun () ->
-                    temporary (fun root ->
-                        let path = Path.Combine(root, "metrics.json")
-                        use cells = new CellFrame(1, 1)
-                        let now = Stopwatch.GetTimestamp()
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let path = Path.Combine(root, "metrics.json")
+                                    use cells = new CellFrame(1, 1)
+                                    let now = Stopwatch.GetTimestamp()
 
-                        let frame =
-                            { Request =
-                                { State = Scene.initial
-                                  Columns = 1
-                                  Rows = 1
-                                  Animating = true
-                                  InputChangedAt = now }
-                              Cells = cells
-                              RenderMilliseconds = 2.
-                              Sequence = 1L
-                              CapturedAt = now
-                              CompletedAt = now
-                              CaptureMilliseconds = 0.1 }
+                                    let frame =
+                                        { Request =
+                                            { State = Scene.initial
+                                              Columns = 1
+                                              Rows = 1
+                                              Animating = true
+                                              InputChangedAt = now }
+                                          Cells = cells
+                                          RenderMilliseconds = 2.
+                                          Sequence = 1L
+                                          CapturedAt = now
+                                          CompletedAt = now
+                                          CaptureMilliseconds = 0.1 }
 
-                        let timing =
-                            { StartedAt = now
-                              ComposedAt = now
-                              WrittenAt = now
-                              OutputCharacters = 10 }
+                                    let timing =
+                                        { StartedAt = now
+                                          ComposedAt = now
+                                          WrittenAt = now
+                                          OutputCharacters = 10 }
 
-                        do
-                            use metrics = new FrameMeasurements(path)
-                            metrics.Select frame
-                            metrics.Observe timing
-                            metrics.Observe timing
-                            metrics.Select { frame with Sequence = 2L }
-                            metrics.Clear()
-                            metrics.Observe timing
-                            metrics.Select { frame with Sequence = 3L }
-                            metrics.Observe { timing with OutputCharacters = 0 }
+                                    do
+                                        use metrics = new FrameMeasurements(path)
+                                        metrics.Select frame
+                                        metrics.Observe timing
+                                        metrics.Observe timing
+                                        metrics.Select { frame with Sequence = 2L }
+                                        metrics.Clear()
+                                        metrics.Observe timing
+                                        metrics.Select { frame with Sequence = 3L }
+                                        metrics.Observe { timing with OutputCharacters = 0 }
 
-                            metrics.Observe
-                                { timing with
-                                    WrittenAt = now + Stopwatch.Frequency / 10L }
+                                        metrics.Observe
+                                            { timing with
+                                                WrittenAt = now + Stopwatch.Frequency / 10L }
 
-                        use document = JsonDocument.Parse(File.ReadAllText path)
+                                    use document = JsonDocument.Parse(File.ReadAllText path)
 
-                        Expect.equal
-                            (document.RootElement.GetProperty("completedFrames").GetInt32())
-                            2
-                            "only newly written visible frames counted"
+                                    Expect.equal
+                                        (document.RootElement.GetProperty("completedFrames").GetInt32())
+                                        2
+                                        "only newly written visible frames counted"
 
-                        Expect.equal
-                            (document.RootElement.GetProperty("writtenFramesPerSecond").GetDouble())
-                            10.
-                            "frame rate measures distinct completed writes"
+                                    Expect.equal
+                                        (document.RootElement.GetProperty("writtenFramesPerSecond").GetDouble())
+                                        10.
+                                        "frame rate measures distinct completed writes"
 
-                        let interval =
-                            document.RootElement.GetProperty("metrics").EnumerateArray()
-                            |> Seq.find (fun metric -> metric.GetProperty("name").GetString() = "writtenFrameInterval")
+                                    let interval =
+                                        document.RootElement.GetProperty("metrics").EnumerateArray()
+                                        |> Seq.find (fun metric ->
+                                            metric.GetProperty("name").GetString() = "writtenFrameInterval")
 
-                        Expect.equal (interval.GetProperty("samples").GetInt32()) 1 "the first frame has no interval"
+                                    Expect.equal
+                                        (interval.GetProperty("samples").GetInt32())
+                                        1
+                                        "the first frame has no interval"
 
-                        Expect.equal
-                            (interval.GetProperty("p99Ms").GetDouble())
-                            100.
-                            "write interval uses monotonic time")
-                testCase "cancellation during layout does not turn focus notification into failure"
+                                    return
+                                        Expect.equal
+                                            (interval.GetProperty("p99Ms").GetDouble())
+                                            100.
+                                            "write interval uses monotonic time"
+                                })
+
+                    }
+                testCaseTask "cancellation during layout does not turn focus notification into failure"
                 <| fun () ->
-                    temporary (fun root ->
-                        let device = TestTerminalDevice(100, 45)
-                        use peer = new ClientConnectionFixture()
-                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-                        let mutable prepared = false
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let device = TestTerminalDevice(100, 45)
+                                    use peer = new ClientConnectionFixture()
+                                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                                    let mutable prepared = false
 
-                        let attach (ui: UiApp) =
-                            ui.BeforeFrame <-
-                                fun () ->
-                                    prepared <- true
-                                    cancellation.Cancel()
+                                    let attach (ui: UiApp) =
+                                        ui.BeforeFrame <-
+                                            fun () ->
+                                                prepared <- true
+                                                cancellation.Cancel()
 
-                        TerminalClient.runWithAvatar
-                            (fun _ _ -> failtest "disabled avatar must not initialize")
-                            device
-                            attach
-                            (fun _ -> Ok())
-                            None
-                            root
-                            "main"
-                            peer.Connection
-                            cancellation.Token
-                        |> fun running -> running.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+                                    do!
+                                        (TerminalClient.runWithAvatar
+                                            (fun _ _ -> failtest "disabled avatar must not initialize")
+                                            device
+                                            attach
+                                            (fun _ -> Ok())
+                                            None
+                                            root
+                                            "main"
+                                            peer.Connection
+                                            cancellation.Token)
+                                            .WaitAsync(TimeSpan.FromSeconds 5.)
 
-                        Expect.isTrue prepared "cancellation occurred inside layout before focus notification") ] ]
+
+                                    return
+                                        Expect.isTrue
+                                            prepared
+                                            "cancellation occurred inside layout before focus notification"
+                                })
+
+                    } ] ]

@@ -1,7 +1,7 @@
 namespace Galatea.Terminal
 
 open System
-open System.Collections.Generic
+open System.Threading.Channels
 open System.Threading
 open System.Threading.Tasks
 
@@ -33,7 +33,6 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
     let byteLimit = defaultArg inputBytes (1024 * 1024)
     let actionLimit = defaultArg postedActions 256
     let gate = obj ()
-    let queue = Queue<UiDelivery>()
     let mutable batches = 0
     let mutable bytes = 0L
     let mutable actions = 0
@@ -49,6 +48,8 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
     do
         if batchLimit < 1 || byteLimit < 1 || actionLimit < 1 then
             invalidArg "capacity" "Mailbox capacities must be positive."
+
+    let queue = Channel.CreateBounded<UiDelivery>(batchLimit + actionLimit)
 
     let wake () =
         available.TrySetResult() |> ignore
@@ -84,7 +85,9 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
         else
             actions <- actions + 1
 
-        queue.Enqueue(new UiDelivery(message, fun () -> release input weight))
+        if not (queue.Writer.TryWrite(new UiDelivery(message, fun () -> release input weight))) then
+            invalidOp "Mailbox accounting exceeded its channel capacity."
+
         wake ()
 
     let weight events =
@@ -147,6 +150,32 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
                 enqueue (Run action) false 0L
                 true)
 
+    /// External producers await space; the loop continues processing input and frames.
+    member _.PostAsync(action, cancellation: CancellationToken) =
+        task {
+            let mutable result = None
+
+            while result.IsNone do
+                cancellation.ThrowIfCancellationRequested()
+
+                let pending =
+                    lock gate (fun () ->
+                        if closed then
+                            result <- Some false
+                            Task.CompletedTask
+                        elif actions < actionLimit then
+                            enqueue (Run action) false 0L
+                            result <- Some true
+                            Task.CompletedTask
+                        else
+                            space.Task :> Task)
+
+                if result.IsNone then
+                    do! waitForChange pending cancellation wakeSpace
+
+            return result.Value
+        }
+
     member _.Signal(signal) =
         lock gate (fun () ->
             if not closed then
@@ -163,14 +192,20 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
             result)
 
     member _.TryTake() =
-        lock gate (fun () -> if queue.Count = 0 then None else Some(queue.Dequeue()))
+        lock gate (fun () ->
+            let mutable delivery = Unchecked.defaultof<UiDelivery>
+
+            if queue.Reader.TryRead(&delivery) then
+                Some delivery
+            else
+                None)
 
     member _.WaitAsync(cancellation: CancellationToken) =
         let pending =
             lock gate (fun () ->
                 ObjectDisposedException.ThrowIf(closed, "UiMailbox")
 
-                if queue.Count > 0 || signals <> UiSignal.None then
+                if queue.Reader.Count > 0 || signals <> UiSignal.None then
                     Task.CompletedTask
                 else
                     available.Task :> Task)
@@ -182,8 +217,11 @@ type internal UiMailbox(?inputBatches: int, ?inputBytes: int, ?postedActions: in
             lock gate (fun () ->
                 closed <- true
 
-                while queue.Count > 0 do
-                    (queue.Dequeue() :> IDisposable).Dispose()
+                queue.Writer.TryComplete() |> ignore
+                let mutable delivery = Unchecked.defaultof<UiDelivery>
+
+                while queue.Reader.TryRead(&delivery) do
+                    (delivery :> IDisposable).Dispose()
 
                 space.TrySetResult() |> ignore
                 wake ())

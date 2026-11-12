@@ -2283,274 +2283,316 @@ let tests =
                     Expect.equal (ClientState.conversation received).references.Length 1 "reference is captured" ]
           testList
               "integration"
-              [ testCase "clients share an explicit host and disconnect preserves admitted work"
-                <| fun _ ->
-                    if OperatingSystem.IsLinux() then
-                        let root =
-                            Path.Combine(Path.GetTempPath(), "galatea-tui-open-" + Guid.NewGuid().ToString("N"))
+              [ testCaseTask "clients share an explicit host and disconnect preserves admitted work"
+                <| fun () ->
+                    task {
+                        if OperatingSystem.IsLinux() then
+                            let root =
+                                Path.Combine(Path.GetTempPath(), "galatea-tui-open-" + Guid.NewGuid().ToString("N"))
 
-                        Directory.CreateDirectory root |> ignore
-                        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
-
-                        try
-                            let directory = Path.Combine(root, "galatea")
-                            let path = Path.Combine(directory, "backend.json")
-                            use hostStop = new CancellationTokenSource()
-                            let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-                            let host = AgentHost.start directory (fun () -> ready.SetResult()) hostStop.Token
-
-                            use cleanup =
-                                { new IDisposable with
-                                    member _.Dispose() =
-                                        hostStop.Cancel()
-                                        host.GetAwaiter().GetResult() |> ignore }
-
-                            Task.WhenAny(ready.Task, host :> Task).WaitAsync(timeout.Token).GetAwaiter().GetResult()
-                            |> ignore
-
-                            if host.IsCompleted then
-                                failtestf "Host exited before clients connected: %A" (host.GetAwaiter().GetResult())
-
-                            let firstConnection =
-                                Task.Run<IClientConnection>(fun () ->
-                                    HttpClientConnection.Attach(directory, timeout.Token))
-
-                            let secondConnection =
-                                Task.Run<IClientConnection>(fun () ->
-                                    HttpClientConnection.Attach(directory, timeout.Token))
-
-                            let connections =
-                                Task.WhenAll(firstConnection, secondConnection).GetAwaiter().GetResult()
-
-                            let client, otherClient = connections[0], connections[1]
-
-                            File.WriteAllText(Path.Combine(root, "attachment.txt"), "original attachment")
-
-                            let response =
-                                exchange
-                                    client
-                                    1024
-                                    ("{\"kind\":\"message\",\"id\":\"one\",\"session\":\"main\",\"text\":\"hello\",\"attachments\":[\"attachment.txt\"],\"workdir\":"
-                                     + JsonSerializer.Serialize(root)
-                                     + "}")
-                                    timeout.Token
-
-                            use receipt = JsonDocument.Parse(response.GetAwaiter().GetResult() |> ok)
-
-                            Expect.equal
-                                (receipt.RootElement.GetProperty("kind").GetString())
-                                "accepted"
-                                "durable admission"
-
-                            let admittedSession =
-                                receipt.RootElement.GetProperty("session").GetString()
-                                |> Option.ofObj
-                                |> Option.defaultWith (fun () -> failtest "Admission did not return a Session ID.")
-
-                            let ui = ClientState.create root "main"
-
-                            let bound, _ =
-                                (ClientTransition.update 120 40)
-                                    (ClientEvent.Received(
-                                        Notification.Session
-                                            { session with
-                                                session = admittedSession
-                                                binding = { session.binding with workdir = root } }
-                                    ))
-                                    ui
-
-                            let _, effects = act (ClientAction.SendMessage("two", "again")) bound
-
-                            let message =
-                                effects
-                                |> List.pick (function
-                                    | ClientEffect.Send request -> Some request
-                                    | _ -> None)
-
-                            match message with
-                            | Request.Message value ->
-                                Expect.equal
-                                    (Message.sessionId value)
-                                    (Some admittedSession)
-                                    "follow-up targets admitted Session"
-
-                                Expect.isNone (Message.workdir value) "follow-up omits creation-only directory"
-                            | other -> failtestf "Expected a message, got %A" other
-
-                            let second = exchange client 1024 (ClientProtocol.encode message) timeout.Token
-
-                            use secondReceipt = JsonDocument.Parse(second.GetAwaiter().GetResult() |> ok)
-
-                            Expect.equal
-                                (secondReceipt.RootElement.GetProperty("kind").GetString())
-                                "accepted"
-                                "second message omits creation-only workdir"
-
-                            let history =
-                                exchange
-                                    client
-                                    1_048_576
-                                    ("{\"kind\":\"history\",\"id\":\"wire-history\",\"view\":\"conversation\",\"session_id\":"
-                                     + JsonSerializer.Serialize(admittedSession)
-                                     + ",\"page_size\":32}")
-                                    timeout.Token
-
-                            use page = JsonDocument.Parse(history.GetAwaiter().GetResult() |> ok)
-                            let entries = page.RootElement.GetProperty("items").GetProperty("entries")
-
-                            Expect.isGreaterThan
-                                (entries.GetArrayLength())
-                                0
-                                "conversation wire response contains serialized records"
-
-                            Expect.isTrue
-                                (entries.EnumerateArray()
-                                 |> Seq.exists (fun entry ->
-                                     ClientJson.text "kind" entry = "user"
-                                     && (ClientJson.array "parts" entry
-                                         |> List.exists (fun part ->
-                                             ClientJson.text "kind" part = "text"
-                                             && ClientJson.text "text" part = "hello"))))
-                                "conversation wire response preserves exact admitted text part"
-
-                            client.Close().WaitAsync(timeout.Token).GetAwaiter().GetResult()
-
-                            let stillConnected =
-                                exchange
-                                    otherClient
-                                    1024
-                                    "{\"kind\":\"sessions\",\"id\":\"still-connected\"}"
-                                    timeout.Token
-                                |> fun work -> work.GetAwaiter().GetResult()
-                                |> ok
-                                |> ClientProtocol.decode 1_048_576
-                                |> ok
-
-                            match stillConnected with
-                            | Notification.Sessions("still-connected", _) -> ()
-                            | other -> failtestf "Remaining client lost the shared host: %A" other
-
-                            otherClient.Close().WaitAsync(timeout.Token).GetAwaiter().GetResult()
-                            Expect.isFalse host.IsCompleted "last client exit keeps the shared host running"
-
-                            // Reconnection observes admitted work without submitting or resuming it.
-                            let observer =
-                                HttpClientConnection.Attach(directory, timeout.Token).GetAwaiter().GetResult()
+                            Directory.CreateDirectory root |> ignore
+                            use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
                             try
-                                let mutable idle = false
+                                let directory = Path.Combine(root, "galatea")
+                                let path = Path.Combine(directory, "backend.json")
+                                use hostStop = new CancellationTokenSource()
+                                let ready = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                                let host = AgentHost.start directory (fun () -> ready.SetResult()) hostStop.Token
 
-                                while not idle do
-                                    match observer.Read(timeout.Token).GetAwaiter().GetResult() with
-                                    | Some(Ok(Notification.Session snapshot)) when snapshot.session = admittedSession ->
-                                        idle <- snapshot.state = SessionRunState.Idle
-                                    | Some(Ok(Notification.Problem problem)) -> failtestf "%A" problem
-                                    | Some(Ok _) -> ()
-                                    | Some(Error detail) -> failtest detail
-                                    | None -> failtest "Host disconnected before admitted work completed."
+                                use _cleanup =
+                                    { new IAsyncDisposable with
+                                        member _.DisposeAsync() =
+                                            ValueTask(
+                                                task {
+                                                    hostStop.Cancel()
+                                                    let! _ = host
+                                                    return ()
+                                                }
+                                                :> Task
+                                            ) }
+
+                                let! awaited1 = Task.WhenAny(ready.Task, host :> Task).WaitAsync(timeout.Token)
+                                awaited1 |> ignore
+
+                                if host.IsCompleted then
+                                    let! awaited2 = host
+                                    failtestf "Host exited before clients connected: %A" (awaited2)
+
+                                let firstConnection =
+                                    Task.Run<IClientConnection>(fun () ->
+                                        HttpClientConnection.Attach(directory, timeout.Token))
+
+                                let secondConnection =
+                                    Task.Run<IClientConnection>(fun () ->
+                                        HttpClientConnection.Attach(directory, timeout.Token))
+
+                                let! connections = Task.WhenAll(firstConnection, secondConnection)
+                                let client, otherClient = connections[0], connections[1]
+                                File.WriteAllText(Path.Combine(root, "attachment.txt"), "original attachment")
+
+                                let response =
+                                    exchange
+                                        client
+                                        1024
+                                        ("{\"kind\":\"message\",\"id\":\"one\",\"session\":\"main\",\"text\":\"hello\",\"attachments\":[\"attachment.txt\"],\"workdir\":"
+                                         + JsonSerializer.Serialize(root)
+                                         + "}")
+                                        timeout.Token
+
+                                let! awaited4 = response
+                                use receipt = JsonDocument.Parse(awaited4 |> ok)
+
+                                Expect.equal
+                                    (receipt.RootElement.GetProperty("kind").GetString())
+                                    "accepted"
+                                    "durable admission"
+
+                                let admittedSession =
+                                    receipt.RootElement.GetProperty("session").GetString()
+                                    |> Option.ofObj
+                                    |> Option.defaultWith (fun () -> failtest "Admission did not return a Session ID.")
+
+                                let ui = ClientState.create root "main"
+
+                                let bound, _ =
+                                    (ClientTransition.update 120 40)
+                                        (ClientEvent.Received(
+                                            Notification.Session
+                                                { session with
+                                                    session = admittedSession
+                                                    binding = { session.binding with workdir = root } }
+                                        ))
+                                        ui
+
+                                let _, effects = act (ClientAction.SendMessage("two", "again")) bound
+
+                                let message =
+                                    effects
+                                    |> List.pick (function
+                                        | ClientEffect.Send request -> Some request
+                                        | _ -> None)
+
+                                match message with
+                                | Request.Message value ->
+                                    Expect.equal
+                                        (Message.sessionId value)
+                                        (Some admittedSession)
+                                        "follow-up targets admitted Session"
+
+                                    Expect.isNone (Message.workdir value) "follow-up omits creation-only directory"
+                                | other -> failtestf "Expected a message, got %A" other
+
+                                let second = exchange client 1024 (ClientProtocol.encode message) timeout.Token
+                                let! awaited5 = second
+                                use secondReceipt = JsonDocument.Parse(awaited5 |> ok)
+
+                                Expect.equal
+                                    (secondReceipt.RootElement.GetProperty("kind").GetString())
+                                    "accepted"
+                                    "second message omits creation-only workdir"
+
+                                let history =
+                                    exchange
+                                        client
+                                        1_048_576
+                                        ("{\"kind\":\"history\",\"id\":\"wire-history\",\"view\":\"conversation\",\"session_id\":"
+                                         + JsonSerializer.Serialize(admittedSession)
+                                         + ",\"page_size\":32}")
+                                        timeout.Token
+
+                                let! awaited6 = history
+                                use page = JsonDocument.Parse(awaited6 |> ok)
+                                let entries = page.RootElement.GetProperty("items").GetProperty("entries")
+
+                                Expect.isGreaterThan
+                                    (entries.GetArrayLength())
+                                    0
+                                    "conversation wire response contains serialized records"
+
+                                Expect.isTrue
+                                    (entries.EnumerateArray()
+                                     |> Seq.exists (fun entry ->
+                                         ClientJson.text "kind" entry = "user"
+                                         && (ClientJson.array "parts" entry
+                                             |> List.exists (fun part ->
+                                                 ClientJson.text "kind" part = "text"
+                                                 && ClientJson.text "text" part = "hello"))))
+                                    "conversation wire response preserves exact admitted text part"
+
+                                do! client.Close().WaitAsync(timeout.Token)
+
+                                let! awaited8 =
+                                    (exchange
+                                        otherClient
+                                        1024
+                                        "{\"kind\":\"sessions\",\"id\":\"still-connected\"}"
+                                        timeout.Token)
+
+                                let stillConnected = awaited8 |> ok |> ClientProtocol.decode 1_048_576 |> ok
+
+                                match stillConnected with
+                                | Notification.Sessions("still-connected", _) -> ()
+                                | other -> failtestf "Remaining client lost the shared host: %A" other
+
+                                do! otherClient.Close().WaitAsync(timeout.Token)
+                                Expect.isFalse host.IsCompleted "last client exit keeps the shared host running"
+                                let! observer = HttpClientConnection.Attach(directory, timeout.Token)
+
+                                do!
+                                    (Galatea.TestSupport.withAsyncCleanup
+                                        (fun () ->
+                                            task {
+                                                let mutable idle = false
+
+                                                while not idle do
+                                                    let! awaited11 = observer.Read(timeout.Token)
+
+                                                    match awaited11 with
+                                                    | Some(Ok(Notification.Session snapshot)) when
+                                                        snapshot.session = admittedSession
+                                                        ->
+                                                        idle <- snapshot.state = SessionRunState.Idle
+                                                    | Some(Ok(Notification.Problem problem)) -> failtestf "%A" problem
+                                                    | Some(Ok _) -> ()
+                                                    | Some(Error detail) -> failtest detail
+                                                    | None ->
+                                                        failtest "Host disconnected before admitted work completed."
+
+                                                return ()
+                                            })
+                                        (fun () -> task { return! observer.Close() }))
+
+                                hostStop.Cancel()
+                                let! awaited13 = host
+                                Expect.equal (awaited13) (Ok true) "explicit shutdown"
+
+                                use store =
+                                    Galatea.Runtime.Store.tryOpenDirectory (Path.Combine(directory, "store"))
+                                    |> ok
+                                    |> Option.defaultWith (fun () -> failtest "stopped host did not release its store")
+
+                                Expect.isFalse
+                                    (File.Exists path)
+                                    "stopped host removed discovery before releasing ownership"
+
+                                Expect.equal
+                                    (store.Sessions()
+                                     |> ok
+                                     |> List.exactlyOne
+                                     |> _.id
+                                     |> Galatea.Core.SessionId.toText)
+                                    admittedSession
+                                    "admitted Session survives client exit"
+
+                                File.Delete(Path.Combine(root, "attachment.txt"))
+
+                                let digest =
+                                    Galatea.Core.ContentDigest.compute (Galatea.Core.Utf8.encode "original attachment")
+
+                                let reference = store.ContentReference digest |> ok |> Option.get
+
+                                Expect.equal
+                                    (store.ReadContent(reference, 0L, 1024, 1024) |> ok |> Galatea.Core.Utf8.decode)
+                                    "original attachment"
+                                    "host captures bytes before acknowledging"
+
+                                let replies =
+                                    store.Observations()
+                                    |> ok
+                                    |> List.filter (fun observation ->
+                                        match observation.outcome with
+                                        | Some(Galatea.Core.CallOutcome.Returned(Galatea.Core.InvocationOutput.Model response)) ->
+                                            response.items
+                                            |> List.exists (function
+                                                | Galatea.Core.ModelItem.Text _ -> true
+                                                | _ -> false)
+                                        | _ -> false)
+
+                                Expect.isGreaterThan
+                                    replies.Length
+                                    0
+                                    "admitted messages reached durable replies before host shutdown"
                             finally
-                                observer.Close().GetAwaiter().GetResult()
+                                Directory.Delete(root, true)
+                    }
+                testCaseTask "shared HTTP clients refuse oversized input and remain usable"
+                <| fun () ->
+                    task {
+                        let root =
+                            Path.Combine(Path.GetTempPath(), "galatea-client-" + Guid.NewGuid().ToString("N"))
 
-                            hostStop.Cancel()
-                            Expect.equal (host.GetAwaiter().GetResult()) (Ok true) "explicit shutdown"
+                        let directory = Path.Combine(root, "data")
+                        Directory.CreateDirectory root |> ignore
+                        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                        use hostStop = new CancellationTokenSource()
+                        let host = AgentHost.start directory ignore hostStop.Token
+                        let ready = DateTime.UtcNow.AddSeconds 5.
 
-                            use store =
-                                Galatea.Runtime.Store.tryOpenDirectory (Path.Combine(directory, "store"))
-                                |> ok
-                                |> Option.defaultWith (fun () -> failtest "stopped host did not release its store")
+                        while not (File.Exists(Path.Combine(directory, "backend.json")))
+                              && DateTime.UtcNow < ready do
+                            do! System.Threading.Tasks.Task.Delay(10)
 
-                            Expect.isFalse
-                                (File.Exists path)
-                                "stopped host removed discovery before releasing ownership"
+                        do!
+                            (Galatea.TestSupport.withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        let! client = HttpClientConnection.Attach(directory, timeout.Token)
 
-                            Expect.equal
-                                (store.Sessions()
-                                 |> ok
-                                 |> List.exactlyOne
-                                 |> _.id
-                                 |> Galatea.Core.SessionId.toText)
-                                admittedSession
-                                "admitted Session survives client exit"
+                                        return!
+                                            (Galatea.TestSupport.withAsyncCleanup
+                                                (fun () ->
+                                                    task {
+                                                        let request =
+                                                            Request.Message
+                                                                { id = "oversized"
+                                                                  target =
+                                                                    MessageTarget.Selector(
+                                                                        "main",
+                                                                        Some root,
+                                                                        None,
+                                                                        None
+                                                                    )
+                                                                  text = String('中', 180000)
+                                                                  attachments = []
+                                                                  captures = []
+                                                                  context_only = false
+                                                                  capture = None }
 
-                            File.Delete(Path.Combine(root, "attachment.txt"))
+                                                        let! awaited15 = client.Send(request, timeout.Token)
 
-                            let digest =
-                                Galatea.Core.ContentDigest.compute (Galatea.Core.Utf8.encode "original attachment")
+                                                        match awaited15 with
+                                                        | Error problem ->
+                                                            Expect.equal
+                                                                problem.id
+                                                                (Some "oversized")
+                                                                "local refusal preserves request identity"
+                                                        | Ok() -> failtest "oversized request reached the backend"
 
-                            let reference = store.ContentReference digest |> ok |> Option.get
+                                                        let! awaited16 =
+                                                            exchange
+                                                                client
+                                                                1024
+                                                                "{\"kind\":\"sessions\",\"id\":\"mine\"}"
+                                                                timeout.Token
 
-                            Expect.equal
-                                (store.ReadContent(reference, 0L, 1024, 1024) |> ok |> Galatea.Core.Utf8.decode)
-                                "original attachment"
-                                "host captures bytes before acknowledging"
+                                                        let response = awaited16 |> ok
 
-                            let replies =
-                                store.Observations()
-                                |> ok
-                                |> List.filter (fun observation ->
-                                    match observation.outcome with
-                                    | Some(Galatea.Core.CallOutcome.Returned(Galatea.Core.InvocationOutput.Model response)) ->
-                                        response.items
-                                        |> List.exists (function
-                                            | Galatea.Core.ModelItem.Text _ -> true
-                                            | _ -> false)
-                                    | _ -> false)
-
-                            Expect.isGreaterThan
-                                replies.Length
-                                0
-                                "admitted messages reached durable replies before host shutdown"
-                        finally
-                            Directory.Delete(root, true)
-                testCase "shared HTTP clients refuse oversized input and remain usable"
-                <| fun _ ->
-                    let root =
-                        Path.Combine(Path.GetTempPath(), "galatea-client-" + Guid.NewGuid().ToString("N"))
-
-                    let directory = Path.Combine(root, "data")
-                    Directory.CreateDirectory root |> ignore
-                    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
-
-                    use hostStop = new CancellationTokenSource()
-                    let host = AgentHost.start directory ignore hostStop.Token
-                    let ready = DateTime.UtcNow.AddSeconds 5.
-
-                    while not (File.Exists(Path.Combine(directory, "backend.json")))
-                          && DateTime.UtcNow < ready do
-                        Thread.Sleep 10
-
-                    try
-                        let client =
-                            HttpClientConnection.Attach(directory, timeout.Token).GetAwaiter().GetResult()
-
-                        try
-                            let request =
-                                Request.Message
-                                    { id = "oversized"
-                                      target = MessageTarget.Selector("main", Some root, None, None)
-                                      text = String('中', 180000)
-                                      attachments = []
-                                      captures = []
-                                      context_only = false
-                                      capture = None }
-
-                            match client.Send(request, timeout.Token).GetAwaiter().GetResult() with
-                            | Error problem ->
-                                Expect.equal problem.id (Some "oversized") "local refusal preserves request identity"
-                            | Ok() -> failtest "oversized request reached the backend"
-
-                            let response =
-                                exchange client 1024 "{\"kind\":\"sessions\",\"id\":\"mine\"}" timeout.Token
-                                |> _.GetAwaiter().GetResult()
-                                |> ok
-
-                            match ClientProtocol.decode 1048576 response |> ok with
-                            | Notification.Sessions("mine", _) -> ()
-                            | value -> failtestf "Expected a correlated sessions response, got %A" value
-                        finally
-                            client.Close().GetAwaiter().GetResult()
-
-                    finally
-                        hostStop.Cancel()
-                        host.GetAwaiter().GetResult() |> ignore
-                        Directory.Delete(root, true) ] ]
+                                                        match ClientProtocol.decode 1048576 response |> ok with
+                                                        | Notification.Sessions("mine", _) -> return ()
+                                                        | value ->
+                                                            return
+                                                                failtestf
+                                                                    "Expected a correlated sessions response, got %A"
+                                                                    value
+                                                    })
+                                                (fun () -> task { return! client.Close() }))
+                                    })
+                                (fun () ->
+                                    task {
+                                        hostStop.Cancel()
+                                        let! awaited18 = host
+                                        awaited18 |> ignore
+                                        return Directory.Delete(root, true)
+                                    }))
+                    } ] ]

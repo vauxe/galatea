@@ -282,71 +282,76 @@ let tests =
         "Galatea.App.HostFileTests"
         [ testList
               "unit"
-              [ testCase "bounded stream reads empty, partial, and exact-limit values"
-                <| fun _ ->
-                    for bytes in [ [||]; [| 1uy; 2uy |]; Array.create 8192 3uy ] do
-                        use stream = new MemoryStream(bytes)
+              [ testCaseTask "bounded stream reads empty, partial, and exact-limit values"
+                <| fun () ->
+                    task {
+                        for bytes in [ [||]; [| 1uy; 2uy |]; Array.create 8192 3uy ] do
+                            use stream = new MemoryStream(bytes)
 
-                        let value =
+                            let! value =
+                                (BoundedIO.readStream
+                                    8192L
+                                    (fun () -> failtest "bounded value overflowed")
+                                    CancellationToken.None
+                                    stream)
+
+                            Expect.equal value bytes "complete bytes"
+                            Expect.isTrue stream.CanRead "caller retains stream ownership"
+                    }
+                testCaseTask "bounded stream invokes the caller overflow once and preserves its exception"
+                <| fun () ->
+                    task {
+                        use stream = new MemoryStream(Array.create 8193 1uy)
+                        let failure = InvalidDataException "caller limit"
+                        let mutable overflows = 0
+
+                        let pending =
                             BoundedIO.readStream
                                 8192L
-                                (fun () -> failtest "bounded value overflowed")
+                                (fun () ->
+                                    overflows <- overflows + 1
+                                    failure)
                                 CancellationToken.None
                                 stream
-                            |> fun pending -> pending.GetAwaiter().GetResult()
 
-                        Expect.equal value bytes "complete bytes"
-                        Expect.isTrue stream.CanRead "caller retains stream ownership"
-                testCase "bounded stream invokes the caller overflow once and preserves its exception"
-                <| fun _ ->
-                    use stream = new MemoryStream(Array.create 8193 1uy)
-                    let failure = InvalidDataException "caller limit"
-                    let mutable overflows = 0
+                        try
+                            let! awaited2 = pending
+                            awaited2 |> ignore
+                            failtest "overflow was accepted"
+                        with :? InvalidDataException as observed ->
+                            Expect.isTrue (obj.ReferenceEquals(observed, failure)) "original error"
 
-                    let pending =
-                        BoundedIO.readStream
-                            8192L
-                            (fun () ->
-                                overflows <- overflows + 1
-                                failure)
-                            CancellationToken.None
-                            stream
+                        Expect.equal overflows 1 "one overflow callback"
+                    }
+                testCaseTask "bounded stream propagates caller cancellation"
+                <| fun () ->
+                    task {
+                        use stream = new MemoryStream([| 1uy |])
+                        use cancellation = new CancellationTokenSource()
+                        cancellation.Cancel()
 
-                    try
-                        pending.GetAwaiter().GetResult() |> ignore
-                        failtest "overflow was accepted"
-                    with :? InvalidDataException as observed ->
-                        Expect.isTrue (obj.ReferenceEquals(observed, failure)) "original error"
+                        let pending =
+                            BoundedIO.readStream
+                                1L
+                                (fun () -> failtest "cancelled read overflowed")
+                                cancellation.Token
+                                stream
 
-                    Expect.equal overflows 1 "one overflow callback"
-                testCase "bounded stream propagates caller cancellation"
-                <| fun _ ->
-                    use stream = new MemoryStream([| 1uy |])
-                    use cancellation = new CancellationTokenSource()
-                    cancellation.Cancel()
-
-                    let pending =
-                        BoundedIO.readStream
-                            1L
-                            (fun () -> failtest "cancelled read overflowed")
-                            cancellation.Token
-                            stream
-
-                    try
-                        pending.GetAwaiter().GetResult() |> ignore
-                        failtest "cancelled read succeeded"
-                    with :? OperationCanceledException as failure ->
-                        Expect.equal failure.CancellationToken cancellation.Token "caller token"
-                testCase "bounded text counts characters rather than UTF-8 bytes"
-                <| fun _ ->
-                    for text, expected in [ "日本", Ok "日本"; "日本語", Error() ] do
-                        use reader = new StringReader(text)
-
-                        let actual =
-                            BoundedIO.readText 2 CancellationToken.None reader
-                            |> fun pending -> pending.GetAwaiter().GetResult()
-
-                        Expect.equal actual expected "character bound" ]
+                        try
+                            let! awaited3 = pending
+                            awaited3 |> ignore
+                            failtest "cancelled read succeeded"
+                        with :? OperationCanceledException as failure ->
+                            Expect.equal failure.CancellationToken cancellation.Token "caller token"
+                    }
+                testCaseTask "bounded text counts characters rather than UTF-8 bytes"
+                <| fun () ->
+                    task {
+                        for text, expected in [ "日本", Ok "日本"; "日本語", Error() ] do
+                            use reader = new StringReader(text)
+                            let! actual = (BoundedIO.readText 2 CancellationToken.None reader)
+                            Expect.equal actual expected "character bound"
+                    } ]
           testList
               "integration"
               [ testCase

@@ -12,32 +12,33 @@ open Galatea.Terminal
 module internal TerminalClientRuntime =
 
     /// Serialize input and replies; synchronous effect results run after their triggering event.
-    let internal eventHandler gate running handle changed =
+    let internal eventHandler running handle changed =
         let events = Queue<ClientEvent>()
         let mutable processing = false
 
         fun event ->
-            lock gate (fun () ->
-                if running () then
-                    events.Enqueue event
+            if running () then
+                events.Enqueue event
 
-                    if not processing then
-                        processing <- true
+                if not processing then
+                    processing <- true
 
-                        try
-                            while events.Count > 0 && running () do
-                                handle (events.Dequeue())
+                    try
+                        while events.Count > 0 && running () do
+                            handle (events.Dequeue())
 
-                            changed ()
-                        finally
-                            events.Clear()
-                            processing <- false)
+                        changed ()
+                    finally
+                        events.Clear()
+                        processing <- false
 
 
     /// Owns one terminal client's mutable state and running effects.
     type ClientRun
         (
             device: ITerminalDevice,
+            copyText: string -> Result<unit, string>,
+            writePreferences: ClientPreferences -> Result<unit, string>,
             preferencesPath: string option,
             workdir: string,
             selector: string,
@@ -46,6 +47,9 @@ module internal TerminalClientRuntime =
             reconnect: SemaphoreSlim,
             pendingChanged: SemaphoreSlim
         ) =
+        // Workers may finish after the caller disposes the cancellation source.
+        let cancellation = lifetime.Token
+
         let mutable quitting = false
         let mutable exitRejected = false
         let mutable shutdownTask: Task option = None
@@ -53,23 +57,72 @@ module internal TerminalClientRuntime =
         let mutable submit: ClientEvent -> unit =
             fun _ -> invalidOp "Client has not started."
 
+        let mutable stopped = false
+
+        let ready =
+            TaskCompletionSource<UiApp>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let enqueue (cancellation: CancellationToken) action =
+            task {
+                try
+                    let! ui = ready.Task.WaitAsync cancellation
+
+                    let! _ =
+                        ui.PostAsync(
+                            (fun () ->
+                                if not stopped then
+                                    action ()),
+                            cancellation
+                        )
+
+                    return ()
+                with :? OperationCanceledException when lifetime.IsCancellationRequested ->
+                    ()
+            }
+
+        let onLoop (cancellation: CancellationToken) action =
+            task {
+                let reply =
+                    TaskCompletionSource<_>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                do!
+                    enqueue cancellation (fun () ->
+                        try
+                            reply.TrySetResult(action ()) |> ignore
+                        with failure ->
+                            reply.TrySetException failure |> ignore)
+
+                return! reply.Task.WaitAsync cancellation
+            }
+
         let post event = submit event
         let act action = post (ClientEvent.Act action)
+
+        let postAsync event =
+            enqueue cancellation (fun () -> post event)
+
         let mutable state = ClientState.create workdir selector
         let mutable panelInstance: (string * TerminalPanels) option = None
-        let gate = obj ()
         let mutable connection = initialConnection
 
         let shells = Dictionary<string, UserShell>()
         let shellTasks = ResizeArray<Task>()
         let gitTasks = ResizeArray<Task>()
+        let referenceSearches = Dictionary<string * EditorKey, CancellationTokenSource>()
         let mutable publishAvatar: unit -> unit = ignore
         let mutable app: UiApp option = None
         let mutable palette = TerminalTheme.create None
-        let mutable stopped = false
         let invalidate () = app |> Option.iter _.Invalidate()
 
-        let reconcile () = act ClientAction.RefreshLayout
+        let mutable reconciledSize = device.Size
+
+        let reconcile () =
+            reconciledSize <- device.Size
+            act ClientAction.RefreshLayout
+
+        let reconcileSize () =
+            if reconciledSize <> device.Size then
+                reconcile ()
 
         let focusOrigin = ClientNavigation.origin
 
@@ -110,12 +163,11 @@ module internal TerminalClientRuntime =
             setEditor key ((editorFor key).Replace text)
 
         let browseInput direction =
-            lock gate (fun () ->
-                if ClientState.canBrowseInput direction state then
-                    act (ClientAction.BrowseInput direction)
-                    true
-                else
-                    false)
+            if ClientState.canBrowseInput direction state then
+                act (ClientAction.BrowseInput direction)
+                true
+            else
+                false
 
         let readerFor target =
             state.interaction.readers.TryFind target
@@ -194,40 +246,75 @@ module internal TerminalClientRuntime =
         let mutable sender: OrderedConnectionSender<IClientConnection> option = None
         let mutable copySequence = 0L
 
-        let mutable clipboard: SingleFlightClipboard option = None
-
-        let mutable preferenceSaver: SingleFlightPreferenceSaver<ClientPreferences> option =
-            None
-
         let mutable avatar: AvatarView option = None
         let mutable preparedReaders: Map<ReaderKey, TranscriptState> = Map.empty
         let mutable failure: exn option = None
+        let mutable clipboardBusy = false
+        let mutable savingPreferences = false
+        let mutable waitingPreferences: (string * ClientPreferences) option = None
 
         let copyWithConfirmation selection text =
-            lock gate (fun () ->
+            if clipboardBusy || stopped then
+                act (
+                    ClientAction.ValidationFailed(
+                        ClientOperation.Copy,
+                        "Clipboard busy; try again after the current copy finishes."
+                    )
+                )
+            else
+                clipboardBusy <- true
                 copySequence <- copySequence + 1L
-                let id = string copySequence
+                let id = string (copySequence: int64)
                 let owner = state.selected
+                post (ClientEvent.ClipboardStarted(id, owner, selection))
 
-                if clipboard.Value.TryCopy(id, owner, text) then
-                    post (ClientEvent.ClipboardStarted(id, owner, selection))
-                else
-                    act (
-                        ClientAction.ValidationFailed(
-                            ClientOperation.Copy,
-                            "Clipboard busy; try again after the current copy finishes."
-                        )
-                    ))
+                task {
+                    let! result =
+                        Task.Run(fun () ->
+                            try
+                                copyText text
+                            with failure ->
+                                Error failure.Message)
+
+                    do!
+                        enqueue cancellation (fun () ->
+                            clipboardBusy <- false
+                            post (ClientEvent.ClipboardFinished(id, owner, result)))
+                }
+                |> ignore
+
+        let rec savePreferences operation value =
+            if savingPreferences then
+                waitingPreferences <- Some(operation, value)
+            elif not stopped then
+                savingPreferences <- true
+
+                task {
+                    let! result =
+                        Task.Run(fun () ->
+                            try
+                                writePreferences value
+                            with failure ->
+                                Error failure.Message)
+
+                    do!
+                        enqueue cancellation (fun () ->
+                            savingPreferences <- false
+                            post (ClientEvent.PreferencesSaved(operation, result))
+                            let waiting = waitingPreferences
+                            waitingPreferences <- None
+                            waiting |> Option.iter (fun (id, next) -> savePreferences id next))
+                }
+                |> ignore
 
         let copy text = copyWithConfirmation None text
 
         let disconnected (source: IClientConnection) detail =
-            lock gate (fun () ->
-                if not stopped && obj.ReferenceEquals(source, connection) && state.connected then
-                    sender |> Option.iter _.Close()
-                    post (ClientEvent.Disconnected detail)
-                    // Wake the reader and retire this transport. Its work is admission-unknown.
-                    source.Close() |> ignore)
+            if not stopped && obj.ReferenceEquals(source, connection) && state.connected then
+                sender |> Option.iter _.Close()
+                post (ClientEvent.Disconnected detail)
+                // Wake the reader and retire this transport. Its work is admission-unknown.
+                source.Close() |> ignore
 
         let createSender source =
             let writer =
@@ -235,8 +322,8 @@ module internal TerminalClientRuntime =
                     source,
                     (fun source request cancellation -> source.Send(request, cancellation)),
                     (fun source _request result ->
-                        lock gate (fun () ->
-                            if not stopped && obj.ReferenceEquals(source, connection) then
+                        enqueue cancellation (fun () ->
+                            if obj.ReferenceEquals(source, connection) then
                                 match result with
                                 | SendOutcome.Sent -> ()
                                 | SendOutcome.Problem problem ->
@@ -246,14 +333,17 @@ module internal TerminalClientRuntime =
                                 | SendOutcome.Failed error -> disconnected source error.Message)),
                     128,
                     TimeSpan.FromSeconds 10.,
-                    lifetime.Token
+                    cancellation
                 )
 
-            writer.Completion.ContinueWith(fun (completed: Task) ->
-                completed.Exception
-                |> Option.ofObj
-                |> Option.iter (fun error ->
-                    disconnected source ("Client sender failed: " + error.GetBaseException().Message)))
+            task {
+                try
+                    do! writer.Completion
+                with error ->
+                    do!
+                        enqueue cancellation (fun () ->
+                            disconnected source ("Client sender failed: " + error.GetBaseException().Message))
+            }
             |> ignore
 
             writer
@@ -266,7 +356,7 @@ module internal TerminalClientRuntime =
 
                 let finish () =
                     task {
-                        use deadline = CancellationTokenSource.CreateLinkedTokenSource lifetime.Token
+                        use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
                         deadline.CancelAfter(TimeSpan.FromSeconds 10.)
 
                         try
@@ -274,13 +364,20 @@ module internal TerminalClientRuntime =
 
                             match result with
                             | Ok() -> ()
-                            | Error problem -> act (ClientAction.Notice problem.text)
+                            | Error problem -> do! postAsync (ClientEvent.Act(ClientAction.Notice problem.text))
                         with
                         | :? OperationCanceledException when lifetime.IsCancellationRequested -> ()
                         | error ->
-                            act (ClientAction.Notice("Agent shutdown confirmation is unavailable: " + error.Message))
+                            do!
+                                postAsync (
+                                    ClientEvent.Act(
+                                        ClientAction.Notice(
+                                            "Agent shutdown confirmation is unavailable: " + error.Message
+                                        )
+                                    )
+                                )
 
-                        lock gate (fun () -> quitting <- false)
+                        do! enqueue cancellation (fun () -> quitting <- false)
                     }
 
                 shutdownTask <- Some(Task.Run(Func<Task>(fun () -> finish () :> Task)))
@@ -298,55 +395,65 @@ module internal TerminalClientRuntime =
 
                     let finish () =
                         task {
-                            use deadline = CancellationTokenSource.CreateLinkedTokenSource lifetime.Token
+                            use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
                             deadline.CancelAfter(TimeSpan.FromSeconds 10.)
 
                             try
                                 let awaitingAdmission () =
-                                    lock gate (fun () ->
-                                        if
-                                            not exitRejected
-                                            && (not state.connected || not (obj.ReferenceEquals(source, connection)))
-                                        then
-                                            raise (
-                                                IOException
-                                                    "Connection changed before pending admission was confirmed."
-                                            )
-
+                                    if
                                         not exitRejected
-                                        && (not state.queued.IsEmpty
-                                            || (state.pending
-                                                |> Map.exists (fun id pending ->
-                                                    match pending.request with
-                                                    | Request.Message _ -> not (ClientState.isRestored id state)
-                                                    | _ -> false))))
+                                        && (not state.connected || not (obj.ReferenceEquals(source, connection)))
+                                    then
+                                        raise (IOException "Connection changed before pending admission was confirmed.")
 
-                                while awaitingAdmission () do
-                                    do! pendingChanged.WaitAsync deadline.Token
+                                    not exitRejected
+                                    && (not state.queued.IsEmpty
+                                        || (state.pending
+                                            |> Map.exists (fun id pending ->
+                                                match pending.request with
+                                                | Request.Message _ -> not (ClientState.isRestored id state)
+                                                | _ -> false)))
 
-                                if lock gate (fun () -> exitRejected) then
-                                    act (
-                                        ClientAction.Notice
-                                            "Exit postponed: a message was rejected. Inspect the recovered draft before leaving."
-                                    )
+                                let mutable pending = true
+
+                                while pending do
+                                    let! remaining = onLoop deadline.Token awaitingAdmission
+                                    pending <- remaining
+
+                                    if pending then
+                                        do! pendingChanged.WaitAsync deadline.Token
+
+                                let! rejected = onLoop deadline.Token (fun () -> exitRejected)
+
+                                if rejected then
+                                    do!
+                                        postAsync (
+                                            ClientEvent.Act(
+                                                ClientAction.Notice
+                                                    "Exit postponed: a message was rejected. Inspect the recovered draft before leaving."
+                                            )
+                                        )
                                 else
-                                    let writer = lock gate (fun () -> sender)
+                                    let! writer = onLoop deadline.Token (fun () -> sender)
 
                                     match writer with
                                     | Some value -> do! value.Finish().WaitAsync deadline.Token
                                     | None -> ()
 
-                                    lock gate (fun () ->
-                                        if
-                                            not stopped && state.connected && obj.ReferenceEquals(source, connection)
-                                        then
-                                            stopped <- true
-                                            app |> Option.iter _.Stop())
+                                    do!
+                                        onLoop deadline.Token (fun () ->
+                                            if
+                                                not stopped
+                                                && state.connected
+                                                && obj.ReferenceEquals(source, connection)
+                                            then
+                                                stopped <- true
+                                                app |> Option.iter _.Stop())
                             with
                             | :? OperationCanceledException when lifetime.IsCancellationRequested -> ()
                             | error ->
-                                lock gate (fun () ->
-                                    if not stopped && not lifetime.IsCancellationRequested then
+                                do!
+                                    enqueue cancellation (fun () ->
                                         disconnected source error.Message
 
                                         act (
@@ -354,7 +461,7 @@ module internal TerminalClientRuntime =
                                                 "Exit postponed: pending admission could not be confirmed. Recovered drafts remain available; inspect or retry before leaving."
                                         ))
 
-                            lock gate (fun () -> quitting <- false)
+                            do! enqueue cancellation (fun () -> quitting <- false)
                         }
 
                     shutdownTask <- Some(Task.Run(Func<Task>(fun () -> finish () :> Task)))
@@ -362,11 +469,31 @@ module internal TerminalClientRuntime =
         let execute effect =
             match effect with
             | ClientEffect.DelayReferenceSearch(target, key, version, query) ->
+                let identity = target, key
+
+                match referenceSearches.TryGetValue identity with
+                | true, previous ->
+                    previous.Cancel()
+                    previous.Dispose()
+                | _ -> ()
+
+                let pending = CancellationTokenSource.CreateLinkedTokenSource cancellation
+                let token = pending.Token
+                referenceSearches[identity] <- pending
+
                 task {
                     try
-                        do! Task.Delay(120, lifetime.Token)
-                        post (ClientEvent.ReferenceSearchDue(target, key, version, query))
-                    with :? OperationCanceledException ->
+                        do! Task.Delay(120, token)
+
+                        do!
+                            enqueue token (fun () ->
+                                match referenceSearches.TryGetValue identity with
+                                | true, current when obj.ReferenceEquals(current, pending) ->
+                                    referenceSearches.Remove identity |> ignore
+                                    pending.Dispose()
+                                    post (ClientEvent.ReferenceSearchDue(target, key, version, query))
+                                | _ -> ())
+                    with :? OperationCanceledException when token.IsCancellationRequested ->
                         ()
                 }
                 |> ignore
@@ -382,9 +509,7 @@ module internal TerminalClientRuntime =
                                   text = "Client send queue is full or closed; request was not sent." }
                         )
                     )
-            | ClientEffect.SavePreferences(operation, value) ->
-                if not (preferenceSaver.Value.TrySave(operation, value)) then
-                    post (ClientEvent.PreferencesSaved(operation, Error "Preference saving is closed."))
+            | ClientEffect.SavePreferences(operation, value) -> savePreferences operation value
             | ClientEffect.Copy text -> copy text
             | ClientEffect.CopySelection(key, snapshot) ->
                 copyWithConfirmation (Some(key, snapshot)) snapshot.SelectedText
@@ -393,8 +518,8 @@ module internal TerminalClientRuntime =
                     Task.Run<unit>(
                         Func<Task<unit>>(fun () ->
                             task {
-                                let! branch = ClientGit.readBranch directory lifetime.Token
-                                post (ClientEvent.GitBranchRead(target, id, directory, branch))
+                                let! branch = ClientGit.readBranch directory cancellation
+                                do! postAsync (ClientEvent.GitBranchRead(target, id, directory, branch))
                             })
                     )
 
@@ -402,7 +527,7 @@ module internal TerminalClientRuntime =
                 gitTasks.Add running
             | ClientEffect.RunShell(target, id, directory, command, share) ->
                 let shell =
-                    new UserShell(command, directory, fun text -> post (ClientEvent.ShellOutput(target, id, text)))
+                    new UserShell(command, directory, fun text -> postAsync (ClientEvent.ShellOutput(target, id, text)))
 
                 shells[id] <- shell
 
@@ -411,10 +536,13 @@ module internal TerminalClientRuntime =
                         Func<Task<unit>>(fun () ->
                             task {
                                 try
-                                    let! result = shell.Run lifetime.Token
-                                    post (ClientEvent.ShellFinished(target, id, share, result))
+                                    let! result = shell.Run cancellation
+
+                                    do!
+                                        enqueue cancellation (fun () ->
+                                            shells.Remove id |> ignore
+                                            post (ClientEvent.ShellFinished(target, id, share, result)))
                                 finally
-                                    lock gate (fun () -> shells.Remove id |> ignore)
                                     (shell :> IDisposable).Dispose()
                             })
                     )
@@ -422,10 +550,9 @@ module internal TerminalClientRuntime =
                 shellTasks.RemoveAll(fun work -> work.IsCompleted) |> ignore
                 shellTasks.Add running
             | ClientEffect.InterruptShell id ->
-                lock gate (fun () ->
-                    match shells.TryGetValue id with
-                    | true, shell -> shell.Interrupt()
-                    | _ -> ())
+                match shells.TryGetValue id with
+                | true, shell -> shell.Interrupt()
+                | _ -> ()
             | ClientEffect.QuitAgent -> requestQuitAgent ()
             | ClientEffect.Quit ->
                 match state.host |> Option.map _.mode with
@@ -470,35 +597,9 @@ module internal TerminalClientRuntime =
         let loadConfiguration () = act (ClientAction.QueryConfiguration)
 
 
-        member _.CreateClipboard(copyText) =
-            let created =
-                new SingleFlightClipboard(
-                    copyText,
-                    (fun id owner result ->
-                        lock gate (fun () ->
-                            if not stopped && not lifetime.IsCancellationRequested then
-                                post (ClientEvent.ClipboardFinished(id, owner, result))))
-                )
-
-            clipboard <- Some created
-            created
-
-        member _.CreatePreferenceSaver() =
-            let created =
-                new SingleFlightPreferenceSaver<ClientPreferences>(
-                    (fun value ->
-                        match preferencesPath with
-                        | Some path -> ClientPreferences.save path value
-                        | None -> Ok()),
-                    (fun operation result -> post (ClientEvent.PreferencesSaved(operation, result)))
-                )
-
-            preferenceSaver <- Some created
-            created
-
         member _.Start() =
             submit <-
-                eventHandler gate (fun () -> not stopped && not lifetime.IsCancellationRequested) handle (fun () ->
+                eventHandler (fun () -> not stopped && not lifetime.IsCancellationRequested) handle (fun () ->
                     if pendingChanged.CurrentCount = 0 then
                         pendingChanged.Release() |> ignore
 
@@ -528,79 +629,87 @@ module internal TerminalClientRuntime =
         member _.EnableAvatar() =
             publishAvatar <-
                 fun () ->
-                    lock gate (fun () ->
-                        let struct (columns, lines) = device.Size
+                    let struct (columns, lines) = device.Size
 
-                        avatar
-                        |> Option.iter (fun value -> value.Publish(columns, avatarHeight columns lines, state)))
+                    avatar
+                    |> Option.iter (fun value -> value.Publish(columns, avatarHeight columns lines, state))
 
 
         member _.LoadConfiguration() = loadConfiguration ()
 
         member _.Receive() =
             task {
+                let mutable source = initialConnection
+
                 while not lifetime.IsCancellationRequested do
-                    let source = lock gate (fun () -> connection)
+                    let current = source
 
                     try
                         let mutable reading = true
 
                         while reading && not lifetime.IsCancellationRequested do
-                            let! packet = source.Read lifetime.Token
+                            let! packet = current.Read cancellation
 
                             match packet with
                             | Some(Ok notification) ->
-                                lock gate (fun () ->
-                                    if obj.ReferenceEquals(source, connection) then
-                                        post (ClientEvent.Received notification))
+                                do!
+                                    enqueue cancellation (fun () ->
+                                        if obj.ReferenceEquals(current, connection) then
+                                            post (ClientEvent.Received notification))
                             | Some(Error detail) ->
-                                disconnected source detail
+                                do! enqueue cancellation (fun () -> disconnected current detail)
                                 reading <- false
                             | None ->
-                                disconnected source "Backend connection closed."
+                                do! enqueue cancellation (fun () -> disconnected current "Backend connection closed.")
                                 reading <- false
                     with
                     | :? OperationCanceledException -> ()
-                    | error -> disconnected source error.Message
+                    | error -> do! enqueue cancellation (fun () -> disconnected current error.Message)
 
                     if not lifetime.IsCancellationRequested then
                         let mutable connected = false
 
                         while not connected && not lifetime.IsCancellationRequested do
-                            do! reconnect.WaitAsync lifetime.Token
+                            do! reconnect.WaitAsync cancellation
 
                             try
-                                let! next = source.Reconnect lifetime.Token
+                                let! next = source.Reconnect cancellation
 
-                                lock gate (fun () ->
-                                    sender |> Option.iter _.Close()
-                                    connection <- next
-                                    sender <- Some(createSender next)
-                                    connected <- true
-                                    post ClientEvent.Reconnected
-                                    loadConfiguration ())
+                                do!
+                                    onLoop cancellation (fun () ->
+                                        sender |> Option.iter _.Close()
+                                        connection <- next
+                                        sender <- Some(createSender next)
+                                        post ClientEvent.Reconnected
+                                        loadConfiguration ())
+
+                                source <- next
+                                connected <- true
                             with
                             | :? OperationCanceledException when lifetime.IsCancellationRequested -> ()
-                            | error -> act (ClientAction.Notice("Reconnect failed: " + error.Message))
+                            | error ->
+                                do!
+                                    postAsync (
+                                        ClientEvent.Act(ClientAction.Notice("Reconnect failed: " + error.Message))
+                                    )
             }
 
         member _.PrepareFrame(render) =
-            lock gate (fun () ->
-                preparedReaders <- Map.empty
-                let snapshot = state
+            preparedReaders <- Map.empty
+            let snapshot = state
 
-                match panelInstance with
-                | Some(owner, _) when owner <> snapshot.selected -> panelInstance <- None
-                | Some(_, panels) when
-                    not (
-                        snapshot.panel
-                        |> Option.exists (fun panel -> panel.name = PanelKind.Diagnostics)
-                    )
-                    ->
-                    panels.ClearToolDetailsCache()
-                | _ -> ()
+            match panelInstance with
+            | Some(owner, _) when owner <> snapshot.selected -> panelInstance <- None
+            | Some(_, panels) when
+                not (
+                    snapshot.panel
+                    |> Option.exists (fun panel -> panel.name = PanelKind.Diagnostics)
+                )
+                ->
+                panels.ClearToolDetailsCache()
+            | _ -> ()
 
-                render snapshot)
+            render snapshot
 
         member _.CreateUi(view) =
             let ui =
@@ -617,7 +726,6 @@ module internal TerminalClientRuntime =
 
                             { TerminalTheme.theme palette with
                                 SimpleSymbols = state.interaction.preferences.simpleSymbols }),
-                    gate = gate,
                     frameInterval =
                         (match avatar with
                          | Some value when value.Options.OutputFps = 0. -> TimeSpan.Zero
@@ -636,17 +744,28 @@ module internal TerminalClientRuntime =
                                             terminal = value } })
                 )
 
-            ui.AfterUpdate <- publishAvatar
+            let mutable pendingFocus: FocusRegion option = None
+
+            let applyFocus () =
+                let pending = pendingFocus
+                pendingFocus <- None
+                pending |> Option.iter (ClientAction.ReadingRegionChanged >> act)
+
+            ui.AfterUpdate <-
+                fun () ->
+                    applyFocus ()
+                    reconcileSize ()
+                    publishAvatar ()
 
             ui.FrameCompleted <- fun timing -> avatar |> Option.iter (fun value -> value.FrameCompleted timing)
 
             ui.BeforeFrame <-
                 fun () ->
+                    applyFocus ()
                     publishAvatar ()
 
-                    lock gate (fun () ->
-                        avatar
-                        |> Option.iter (fun value -> value.BeforeFrame() |> Option.iter (ClientAction.Notice >> act)))
+                    avatar
+                    |> Option.iter (fun value -> value.BeforeFrame() |> Option.iter (ClientAction.Notice >> act))
 
             // A control that disappears hands focus to its region, then to the composer.
             ui.Fallback <- fun region targets -> ClientNavigation.fallback state region targets
@@ -666,18 +785,12 @@ module internal TerminalClientRuntime =
                 fun target ->
                     target
                     |> Option.iter (fun target ->
-                        // Cancellation can close admission while the current frame resolves focus.
-                        let admitted =
-                            ui.TryPost(fun () ->
-                                act (ClientAction.ReadingRegionChanged(FocusRegion.ofKey target.Region)))
-
-                        if not admitted && not stopped && not lifetime.IsCancellationRequested then
-                            invalidOp "The terminal could not queue a focus change.")
+                        pendingFocus <- Some(FocusRegion.ofKey target.Region)
+                        // One coalesced value survives a full posted-work budget.
+                        if not (ui.TryPost applyFocus) then
+                            ui.Invalidate())
 
             ui
-
-        member _.SubscribeResize() =
-            device.Resized.Subscribe(fun _ -> lock gate reconcile)
 
         member _.Attach(ui, attach) =
             reconcile ()
@@ -687,29 +800,50 @@ module internal TerminalClientRuntime =
 
 
         member _.CreateGitClock() =
-            new Timer(TimerCallback(fun _ -> act ClientAction.RefreshGitBranch), null, 10_000, 10_000)
+            let timer = new PeriodicTimer(TimeSpan.FromSeconds 10.)
+
+            let clock =
+                task {
+                    try
+                        let mutable active = true
+
+                        while active do
+                            let! tick = timer.WaitForNextTickAsync cancellation
+                            active <- tick
+
+                            if tick then
+                                do! postAsync (ClientEvent.Act ClientAction.RefreshGitBranch)
+                    with :? OperationCanceledException when lifetime.IsCancellationRequested ->
+                        ()
+                }
+
+            gitTasks.Add clock
+            timer
 
         member _.Run(ui: UiApp, receive: Task<unit>) =
             task {
                 try
                     focus (focusOrigin state).region
-                    let uiRun = ui.RunAsync lifetime.Token
+                    let uiRun = ui.RunAsync cancellation
+                    ready.TrySetResult ui |> ignore
                     avatar |> Option.iter (fun value -> value.Start())
                     do! uiRun
                 with error ->
                     failure <- Some error
 
-                lock gate (fun () ->
-                    stopped <- true
-                    clipboard.Value.Close()
-                    preferenceSaver.Value.Close()
-                    sender |> Option.iter _.Close())
+                stopped <- true
+                waitingPreferences <- None
+                sender |> Option.iter _.Close()
 
                 lifetime.Cancel()
 
-                lock gate (fun () ->
-                    for shell in shells.Values do
-                        shell.Stop())
+                for pending in referenceSearches.Values do
+                    pending.Dispose()
+
+                referenceSearches.Clear()
+
+                for shell in shells.Values do
+                    shell.Stop()
 
                 for running in
                     (receive :> Task)

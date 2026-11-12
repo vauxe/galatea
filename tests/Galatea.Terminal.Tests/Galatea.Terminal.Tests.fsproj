@@ -18,6 +18,7 @@
     <Compile Include="UiLayoutTests.fs" />
     <Compile Include="TerminalFlowTests.fs" />
     <Compile Include="UiAppTests.fs" />
+    <Compile Include="UiMailboxTests.fs" />
     <Compile Include="CommandProcessTests.fs" />
     <Compile Include="TerminalOutputCaptureTests.fs" />
     <Compile Include="Program.fs" />

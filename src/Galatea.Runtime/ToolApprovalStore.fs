@@ -3,7 +3,6 @@ namespace Galatea.Runtime
 open System
 open System.Text.Json
 open System.Threading
-open System.Threading.Channels
 open Galatea.Core
 open StoreRecords
 
@@ -84,27 +83,14 @@ module ToolApprovalStore =
         controls.paused || controls.stopped || controls.budgetPaused
 
     let private awaitReady (store: Store) (cancellation: CancellationToken) sample =
-        task {
-            let signals =
-                Channel.CreateBounded<unit>(BoundedChannelOptions(1, FullMode = BoundedChannelFullMode.DropWrite))
-
-            use _subscription =
-                store.Changed.Subscribe(fun () -> signals.Writer.TryWrite() |> ignore)
-
-            let mutable result = None
-
-            while result.IsNone do
-                cancellation.ThrowIfCancellationRequested()
-
+        store.WaitUntil(
+            (fun () ->
                 match sample () with
-                | Error reason -> result <- Some(Error reason)
-                | Ok(Some ready) -> result <- Some(Ok ready)
-                | Ok None ->
-                    let! _ = signals.Reader.ReadAsync(cancellation).AsTask()
-                    ()
-
-            return result.Value
-        }
+                | Error reason -> Some(Error reason)
+                | Ok(Some ready) -> Some(Ok ready)
+                | Ok None -> None),
+            cancellation
+        )
 
     let private registerApproval transaction session request hostInstance mode needsReview =
         requireAdmission transaction

@@ -8,6 +8,7 @@
   <ItemGroup>
     <Compile Include="..\TestSupport.fs"><Link>TestSupport.fs</Link></Compile>
     <Compile Include="MessageAdmissionTests.fs" />
+    <Compile Include="ChangeSignalTests.fs" />
     <Compile Include="TurnCommitTests.fs" />
     <Compile Include="CommittedHistoryTests.fs" />
     <Compile Include="ToolLoopTests.fs" />

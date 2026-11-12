@@ -92,6 +92,20 @@ module internal HttpInput =
                 fail handlers failure
                 None
 
+        // Requests can fault after yielding; these failures still belong to the host boundary,
+        // including IOException and StoreFailure, rather than the HTTP connection's read/write path.
+        let invokeRequest (handlers: ClientHandlers) request (cancellation: CancellationToken) =
+            task {
+                try
+                    let! response = handlers.request request cancellation
+                    return Some response
+                with
+                | :? OperationCanceledException when cancellation.IsCancellationRequested -> return None
+                | failure ->
+                    fail handlers failure
+                    return None
+            }
+
         let handle (handlers: ClientHandlers) (context: HttpListenerContext) cancellation id isEvent =
             task {
                 use timeout =
@@ -141,10 +155,7 @@ module internal HttpInput =
                                     | Ok request ->
                                         timeout.Token.ThrowIfCancellationRequested()
 
-                                        match
-                                            invoke handlers timeout.Token (fun () ->
-                                                handlers.request request timeout.Token)
-                                        with
+                                        match! invokeRequest handlers request timeout.Token with
                                         | Some response -> do! write context 200 response timeout.Token
                                         | None -> ()
                             | "GET", "/events" ->

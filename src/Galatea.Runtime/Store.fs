@@ -80,7 +80,7 @@ type internal ContentFileState() =
 
 type Store internal (connection: SqliteConnection, ownership: FileStream) =
     let gate = obj ()
-    let changed = Event<unit>()
+    let changed = ChangeSignal()
     let mutable changeVersion = 0L
     let mutable stopping = false
     let mutable providerCalls = Set.empty<CallId>
@@ -127,7 +127,10 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
         lock gate (fun () -> startupRoots <- [])
 
     /// Fires inside the Store lock after a committed change. Handlers must only signal.
-    member _.Changed = changed.Publish
+    member _.Changed = changed.Changed
+
+    /// Capture notification state before each sample so committed changes cannot be missed.
+    member internal _.WaitUntil(sample, cancellation) = changed.WaitUntil(sample, cancellation)
 
     /// Process-local notification version; durable records remain authoritative.
     member internal _.ChangeVersion = System.Threading.Volatile.Read(&changeVersion)
@@ -234,7 +237,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
 
                 if Database.scalar connection null "SELECT total_changes();" [] <> before then
                     System.Threading.Interlocked.Increment(&changeVersion) |> ignore
-                    changed.Trigger()
+                    changed.Pulse()
 
                 Ok result
             with
@@ -281,7 +284,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
                         if not released then
                             released <- true
                             providerCalls <- Set.remove id providerCalls
-                            changed.Trigger()) })
+                            changed.Pulse()) })
 
     member _.Configure(value) =
         if

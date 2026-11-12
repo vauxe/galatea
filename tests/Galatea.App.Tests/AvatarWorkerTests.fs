@@ -54,22 +54,28 @@ let private launch mode marker pipe =
     startInfo [ "--avatar-test-worker"; mode; marker; pipe ]
 
 let private waitFor label condition =
-    let elapsed = Stopwatch.StartNew()
+    task {
+        let elapsed = Stopwatch.StartNew()
 
-    while not (condition ()) do
-        if elapsed.Elapsed > TimeSpan.FromSeconds 5. then
-            failtest ("Timeout: " + label)
+        while not (condition ()) do
+            if elapsed.Elapsed > TimeSpan.FromSeconds 5. then
+                failtest ("Timeout: " + label)
 
-        Thread.Sleep 10
+            do! System.Threading.Tasks.Task.Delay(10)
+
+        return ()
+    }
 
 let private temporary action =
-    let root = TestPaths.temporaryPath "galatea-avatar-worker-"
-    Directory.CreateDirectory root |> ignore
+    task {
+        let root = TestPaths.temporaryPath "galatea-avatar-worker-"
+        Directory.CreateDirectory root |> ignore
 
-    try
-        action root
-    finally
-        Directory.Delete(root, true)
+        try
+            return! action root
+        finally
+            Directory.Delete(root, true)
+    }
 
 let private fake mode marker _ =
     let phase name =
@@ -115,29 +121,30 @@ let private fake mode marker _ =
                 raise (IOException "Fixture cleanup failed.") }
 
 let tryRun arguments =
-    match arguments with
-    | [| "--avatar-test-worker"; mode; marker; pipe |] ->
-        Some(
-            WorkerProcess.run pipe (fake mode marker)
-            |> fun work -> work.GetAwaiter().GetResult()
-        )
-    | [| "--avatar-test-parent"; marker |] ->
-        use renderer = new WorkerRenderer(options, launch = launch "startup" marker)
+    task {
+        match arguments with
+        | [| "--avatar-test-worker"; mode; marker; pipe |] ->
+            let! awaited1 = (WorkerProcess.run pipe (fake mode marker))
+            return Some(awaited1)
+        | [| "--avatar-test-parent"; marker |] ->
+            use renderer = new WorkerRenderer(options, launch = launch "startup" marker)
 
-        Task.Run(fun () -> use frame = renderer.Render(request, CancellationToken.None) in ())
-        |> WorkerProcess.observe
+            Task.Run(fun () -> use _frame = renderer.Render(request, CancellationToken.None) in ())
+            |> WorkerProcess.observe
 
-        waitFor "worker started" (fun () -> File.Exists marker)
-        Console.WriteLine "ready"
-        Console.ReadLine() |> ignore
-        // Abrupt host exit: no finally blocks or renderer disposal.
-        Environment.Exit 0
-        Some 0
-    | _ -> None
+            do! waitFor "worker started" (fun () -> File.Exists marker)
+            Console.WriteLine "ready"
+            Console.ReadLine() |> ignore
+            Environment.Exit 0
+            return Some 0
+        | _ -> return None
+    }
 
 let private workerPid marker =
-    waitFor "worker marker" (fun () -> File.Exists marker && File.ReadAllLines(marker).Length = 2)
-    Int32.Parse(File.ReadAllLines(marker)[0])
+    task {
+        do! waitFor "worker marker" (fun () -> File.Exists marker && File.ReadAllLines(marker).Length = 2)
+        return Int32.Parse(File.ReadAllLines(marker)[0])
+    }
 
 let private exited pid =
     try
@@ -192,206 +199,330 @@ let tests =
                     Expect.throwsT<InvalidDataException>
                         (fun () -> WorkerProtocol.decodeRequest invalid |> ignore)
                         "nonfinite time"
-                testCase "message length is checked before body allocation"
+                testCaseTask "message length is checked before body allocation"
                 <| fun () ->
-                    use stream =
-                        new MemoryStream([| WorkerProtocol.frame; 255uy; 255uy; 255uy; 127uy |])
+                    task {
+                        use stream =
+                            new MemoryStream([| WorkerProtocol.frame; 255uy; 255uy; 255uy; 127uy |])
 
-                    Expect.throwsT<InvalidDataException>
-                        (fun () ->
-                            WorkerProtocol.read stream 80 CancellationToken.None
-                            |> fun work -> work.GetAwaiter().GetResult() |> ignore)
-                        "oversized body" ]
+                        do!
+
+                            Galatea.TestSupport.throwsTask<InvalidDataException>
+
+                                (fun () ->
+                                    task {
+                                        let! _ = WorkerProtocol.read stream 80 CancellationToken.None
+                                        return ()
+                                    })
+
+                                "oversized body"
+                    } ]
           testList
               "integration"
-              [ testCase "creation is lazy and successful frames preserve metadata and ownership"
+              [ testCaseTask "creation is lazy and successful frames preserve metadata and ownership"
                 <| fun () ->
-                    temporary (fun root ->
-                        let marker = Path.Combine(root, "worker")
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let marker = Path.Combine(root, "worker")
 
-                        use renderer =
-                            new WorkerRenderer(options, launch = launch "normal" marker, deadlines = deadlines)
+                                    use renderer =
+                                        new WorkerRenderer(
+                                            options,
+                                            launch = launch "normal" marker,
+                                            deadlines = deadlines
+                                        )
 
-                        Expect.isFalse (File.Exists marker) "construction starts no child"
-                        use frame = renderer.Render(request, CancellationToken.None)
-                        let pid = workerPid marker
-                        Expect.equal frame.Buffer[0] 0x2580u "packed cell copied"
-                        Expect.equal renderer.Description "Process fixture" "child metadata"
+                                    Expect.isFalse (File.Exists marker) "construction starts no child"
+                                    use frame = renderer.Render(request, CancellationToken.None)
+                                    let! pid = workerPid marker
+                                    Expect.equal frame.Buffer[0] 0x2580u "packed cell copied"
+                                    Expect.equal renderer.Description "Process fixture" "child metadata"
 
-                        Expect.notEqual
-                            (renderer.Pan(60, 13, 1, 0, Scene.initial)).Pan
-                            Vector3.Zero
-                            "camera metadata is usable"
+                                    Expect.notEqual
+                                        (renderer.Pan(60, 13, 1, 0, Scene.initial)).Pan
+                                        Vector3.Zero
+                                        "camera metadata is usable"
 
-                        (renderer :> IDisposable).Dispose()
-                        waitFor "graceful worker exit" (fun () -> exited pid)
-                        Expect.equal frame.Buffer[0] 0x2580u "selected frame outlives the worker")
-                testCase "startup and render hangs time out and release the worker"
+                                    (renderer :> IDisposable).Dispose()
+                                    do! waitFor "graceful worker exit" (fun () -> exited pid)
+                                    return Expect.equal frame.Buffer[0] 0x2580u "selected frame outlives the worker"
+                                })
+
+                    }
+                testCaseTask "startup and render hangs time out and release the worker"
                 <| fun () ->
-                    for mode in [ "startup"; "render" ] do
-                        temporary (fun root ->
-                            let marker = Path.Combine(root, "worker")
+                    task {
+                        for mode in [ "startup"; "render" ] do
+                            do!
+                                temporary (fun root ->
+                                    task {
+                                        let marker = Path.Combine(root, "worker")
 
-                            use renderer =
-                                new WorkerRenderer(options, launch = launch mode marker, deadlines = deadlines)
+                                        use renderer =
+                                            new WorkerRenderer(
+                                                options,
+                                                launch = launch mode marker,
+                                                deadlines = deadlines
+                                            )
 
-                            let elapsed = Stopwatch.StartNew()
+                                        let elapsed = Stopwatch.StartNew()
 
-                            Expect.throwsT<TimeoutException>
-                                (fun () -> use frame = renderer.Render(request, CancellationToken.None) in ())
-                                mode
+                                        Expect.throwsT<TimeoutException>
+                                            (fun () ->
+                                                use _frame = renderer.Render(request, CancellationToken.None) in ())
+                                            mode
 
-                            let pid = workerPid marker
-                            (renderer :> IDisposable).Dispose()
-                            waitFor "timed-out worker exit" (fun () -> exited pid)
-                            Expect.isLessThan elapsed.Elapsed.TotalSeconds 6. "bounded failure")
-                testCase "cancellation interrupts initialization and rendering"
+                                        let! pid = workerPid marker
+                                        (renderer :> IDisposable).Dispose()
+                                        do! waitFor "timed-out worker exit" (fun () -> exited pid)
+                                        return Expect.isLessThan elapsed.Elapsed.TotalSeconds 6. "bounded failure"
+                                    })
+
+                    }
+                testCaseTask "cancellation interrupts initialization and rendering"
                 <| fun () ->
-                    for mode in [ "startup"; "render" ] do
-                        temporary (fun root ->
-                            let marker = Path.Combine(root, "worker")
-                            use renderer = new WorkerRenderer(options, launch = launch mode marker)
-                            use cancellation = new CancellationTokenSource()
-                            let running = Task.Run(fun () -> renderer.Render(request, cancellation.Token))
+                    task {
+                        for mode in [ "startup"; "render" ] do
+                            do!
+                                temporary (fun root ->
+                                    task {
+                                        let marker = Path.Combine(root, "worker")
+                                        use renderer = new WorkerRenderer(options, launch = launch mode marker)
+                                        use cancellation = new CancellationTokenSource()
+                                        let running = Task.Run(fun () -> renderer.Render(request, cancellation.Token))
 
-                            waitFor mode (fun () ->
-                                File.Exists marker
-                                && File.ReadAllText(marker).EndsWith(mode, StringComparison.Ordinal))
+                                        do!
+                                            waitFor mode (fun () ->
+                                                File.Exists marker
+                                                && File.ReadAllText(marker).EndsWith(mode, StringComparison.Ordinal))
 
-                            let pid = workerPid marker
-                            cancellation.Cancel()
+                                        let! pid = workerPid marker
+                                        cancellation.Cancel()
 
-                            Expect.throwsT<OperationCanceledException>
-                                (fun () ->
-                                    use frame = running.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult() in
-                                    ())
-                                "cancellation"
+                                        do!
+                                            (Galatea.TestSupport.throwsTask<OperationCanceledException>
+                                                (fun () ->
+                                                    task {
+                                                        let! awaited3 = running.WaitAsync(TimeSpan.FromSeconds 3.)
+                                                        use _frame = awaited3
+                                                        return ()
+                                                    })
+                                                "cancellation")
 
-                            (renderer :> IDisposable).Dispose()
-                            waitFor "cancelled worker exit" (fun () -> exited pid))
-                testCase "hung GPU destruction cannot block client disposal"
+                                        (renderer :> IDisposable).Dispose()
+                                        return! waitFor "cancelled worker exit" (fun () -> exited pid)
+                                    })
+
+                    }
+                testCaseTask "hung GPU destruction cannot block client disposal"
                 <| fun () ->
-                    temporary (fun root ->
-                        let marker = Path.Combine(root, "worker")
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let marker = Path.Combine(root, "worker")
 
-                        use renderer =
-                            new WorkerRenderer(options, launch = launch "shutdown" marker, deadlines = deadlines)
+                                    use renderer =
+                                        new WorkerRenderer(
+                                            options,
+                                            launch = launch "shutdown" marker,
+                                            deadlines = deadlines
+                                        )
 
-                        use frame = renderer.Render(request, CancellationToken.None)
-                        let pid = workerPid marker
-                        let elapsed = Stopwatch.StartNew()
-                        (renderer :> IDisposable).Dispose()
-                        Expect.isLessThan elapsed.Elapsed.TotalSeconds 4. "bounded cleanup"
-                        waitFor "worker forced exit" (fun () -> exited pid))
-                testCase "failed GPU destruction is reported after worker exit"
+                                    use _frame = renderer.Render(request, CancellationToken.None)
+                                    let! pid = workerPid marker
+                                    let elapsed = Stopwatch.StartNew()
+                                    (renderer :> IDisposable).Dispose()
+                                    Expect.isLessThan elapsed.Elapsed.TotalSeconds 4. "bounded cleanup"
+                                    return! waitFor "worker forced exit" (fun () -> exited pid)
+                                })
+
+                    }
+                testCaseTask "failed GPU destruction is reported after worker exit"
                 <| fun () ->
-                    temporary (fun root ->
-                        let marker = Path.Combine(root, "worker")
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let marker = Path.Combine(root, "worker")
 
-                        use renderer =
-                            new WorkerRenderer(options, launch = launch "shutdown-error" marker, deadlines = deadlines)
+                                    use renderer =
+                                        new WorkerRenderer(
+                                            options,
+                                            launch = launch "shutdown-error" marker,
+                                            deadlines = deadlines
+                                        )
 
-                        use frame = renderer.Render(request, CancellationToken.None)
-                        let pid = workerPid marker
+                                    use _frame = renderer.Render(request, CancellationToken.None)
+                                    let! pid = workerPid marker
 
-                        Expect.throwsT<IOException>
-                            (fun () -> (renderer :> IDisposable).Dispose())
-                            "failed child cleanup must not be treated as success"
+                                    Expect.throwsT<IOException>
+                                        (fun () -> (renderer :> IDisposable).Dispose())
+                                        "failed child cleanup must not be treated as success"
 
-                        waitFor "failed cleanup worker exit" (fun () -> exited pid))
-                testCase "crashes and invalid cells fail before presentation"
+                                    return! waitFor "failed cleanup worker exit" (fun () -> exited pid)
+                                })
+
+                    }
+                testCaseTask "crashes and invalid cells fail before presentation"
                 <| fun () ->
-                    for mode in [ "crash"; "invalid" ] do
-                        temporary (fun root ->
-                            let marker = Path.Combine(root, "worker")
+                    task {
+                        for mode in [ "crash"; "invalid" ] do
+                            do!
+                                temporary (fun root ->
+                                    task {
+                                        let marker = Path.Combine(root, "worker")
 
-                            use renderer =
-                                new WorkerRenderer(options, launch = launch mode marker, deadlines = deadlines)
+                                        use renderer =
+                                            new WorkerRenderer(
+                                                options,
+                                                launch = launch mode marker,
+                                                deadlines = deadlines
+                                            )
 
-                            Expect.throws
-                                (fun () -> use frame = renderer.Render(request, CancellationToken.None) in ())
-                                mode
+                                        Expect.throws
+                                            (fun () ->
+                                                use _frame = renderer.Render(request, CancellationToken.None) in ())
+                                            mode
 
-                            let pid = workerPid marker
-                            (renderer :> IDisposable).Dispose()
-                            waitFor "failed worker exit" (fun () -> exited pid))
-                testCase "worker exits after abrupt parent loss during GPU initialization"
+                                        let! pid = workerPid marker
+                                        (renderer :> IDisposable).Dispose()
+                                        return! waitFor "failed worker exit" (fun () -> exited pid)
+                                    })
+
+                    }
+                testCaseTask "worker exits after abrupt parent loss during GPU initialization"
                 <| fun () ->
-                    temporary (fun root ->
-                        let marker = Path.Combine(root, "worker")
-                        use parent = new Process(StartInfo = startInfo [ "--avatar-test-parent"; marker ])
-                        Expect.isTrue (parent.Start()) "parent starts"
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let marker = Path.Combine(root, "worker")
+                                    use parent = new Process(StartInfo = startInfo [ "--avatar-test-parent"; marker ])
+                                    Expect.isTrue (parent.Start()) "parent starts"
 
-                        try
-                            let ready =
-                                parent.StandardOutput
-                                    .ReadLineAsync()
-                                    .WaitAsync(TimeSpan.FromSeconds 5.)
-                                    .GetAwaiter()
-                                    .GetResult()
+                                    return!
+                                        (Galatea.TestSupport.withAsyncCleanup
+                                            (fun () ->
+                                                task {
+                                                    let! ready =
+                                                        parent.StandardOutput
+                                                            .ReadLineAsync()
+                                                            .WaitAsync(TimeSpan.FromSeconds 5.)
 
-                            Expect.equal ready "ready" "parent holds a live worker"
-                            let pid = workerPid marker
-                            parent.StandardInput.WriteLine "exit"
-                            parent.StandardInput.Flush()
-                            parent.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
-                            waitFor "orphan worker exit" (fun () -> exited pid)
-                        finally
-                            if not parent.HasExited then
-                                parent.StandardInput.Close()
-                                parent.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult())
-                testCase "a stuck initializer leaves conversation input and shutdown responsive"
+                                                    Expect.equal ready "ready" "parent holds a live worker"
+                                                    let! pid = workerPid marker
+                                                    parent.StandardInput.WriteLine "exit"
+                                                    parent.StandardInput.Flush()
+
+                                                    do! parent.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds 5.)
+
+
+                                                    return! waitFor "orphan worker exit" (fun () -> exited pid)
+
+                                                })
+                                            (fun () ->
+                                                task {
+                                                    if not parent.HasExited then
+                                                        parent.StandardInput.Close()
+
+                                                        return!
+                                                            parent
+                                                                .WaitForExitAsync()
+                                                                .WaitAsync(TimeSpan.FromSeconds 5.)
+
+                                                }))
+                                })
+
+                    }
+                testCaseTask "a stuck initializer leaves conversation input and shutdown responsive"
                 <| fun () ->
-                    temporary (fun root ->
-                        let marker = Path.Combine(root, "worker")
-                        let path = Path.Combine(root, "tui.json")
+                    task {
+                        do!
+                            temporary (fun root ->
+                                task {
+                                    let marker = Path.Combine(root, "worker")
+                                    let path = Path.Combine(root, "tui.json")
 
-                        ClientPreferences.save
-                            path
-                            { ClientPreferences.defaults with
-                                avatar = Some options }
-                        |> Result.defaultWith failtest
+                                    ClientPreferences.save
+                                        path
+                                        { ClientPreferences.defaults with
+                                            avatar = Some options }
+                                    |> Result.defaultWith failtest
 
-                        let device = TestTerminalDevice(100, 45)
-                        use peer = new ClientConnectionFixture()
-                        use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                                    let device = TestTerminalDevice(100, 45)
+                                    use peer = new ClientConnectionFixture()
+                                    use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
-                        let factory config invalidate =
-                            let renderer =
-                                new WorkerRenderer(config, launch = launch "startup" marker, deadlines = deadlines)
+                                    let factory config invalidate =
+                                        let renderer =
+                                            new WorkerRenderer(
+                                                config,
+                                                launch = launch "startup" marker,
+                                                deadlines = deadlines
+                                            )
 
-                            new AvatarView(config, adapter renderer, invalidate)
+                                        new AvatarView(config, adapter renderer, invalidate)
 
-                        let running =
-                            TerminalClient.runWithAvatar
-                                factory
-                                device
-                                ignore
-                                (fun _ -> Ok())
-                                (Some path)
-                                root
-                                "main"
-                                peer.Connection
-                                cancellation.Token
+                                    let running =
+                                        TerminalClient.runWithAvatar
+                                            factory
+                                            device
+                                            ignore
+                                            (fun _ -> Ok())
+                                            (Some path)
+                                            root
+                                            "main"
+                                            peer.Connection
+                                            cancellation.Token
 
-                        try
-                            waitFor "conversation available" (fun () -> device.Contains "Message Galatea")
-                            device.Push "retained draft"
-                            waitFor "input during GPU initialization" (fun () -> device.Contains "retained draft")
-                            waitFor "avatar timeout notice" (fun () -> device.Contains "Avatar disabled")
+                                    do!
+                                        (Galatea.TestSupport.withAsyncCleanup
+                                            (fun () ->
+                                                task {
+                                                    do!
+                                                        waitFor "conversation available" (fun () ->
+                                                            device.Contains "Message Galatea")
 
-                            peer
-                                .Notify(
-                                    Notification.Delta("main", "after-worker", false, "Conversation still works"),
-                                    cancellation.Token
-                                )
-                                .GetAwaiter()
-                                .GetResult()
+                                                    device.Push "retained draft"
 
-                            waitFor "stream after timeout" (fun () -> device.Contains "Conversation still works")
-                        finally
-                            cancellation.Cancel()
-                            running.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+                                                    do!
+                                                        waitFor "input during GPU initialization" (fun () ->
+                                                            device.Contains "retained draft")
 
-                        let pid = workerPid marker
-                        waitFor "UI worker exit" (fun () -> exited pid)) ] ]
+
+                                                    do!
+                                                        waitFor "avatar timeout notice" (fun () ->
+                                                            device.Contains "Avatar disabled")
+
+
+                                                    do!
+                                                        peer.Notify(
+                                                            Notification.Delta(
+                                                                "main",
+                                                                "after-worker",
+                                                                false,
+                                                                "Conversation still works"
+                                                            ),
+                                                            cancellation.Token
+                                                        )
+
+
+                                                    return!
+                                                        waitFor "stream after timeout" (fun () ->
+                                                            device.Contains "Conversation still works")
+
+                                                })
+                                            (fun () ->
+                                                task {
+                                                    cancellation.Cancel()
+                                                    return! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                                                }))
+
+                                    let! pid = workerPid marker
+                                    return! waitFor "UI worker exit" (fun () -> exited pid)
+                                })
+
+                    } ] ]

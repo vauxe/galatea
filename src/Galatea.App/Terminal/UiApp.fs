@@ -1157,6 +1157,18 @@ type UiApp
             | Some run when run.Phase <> UiRunPhase.Stopping -> run.Inbox.TryPost action
             | _ -> false)
 
+    /// Await admission from an external producer without blocking the UI loop.
+    member _.PostAsync(action: unit -> unit, cancellation: CancellationToken) =
+        let mailbox =
+            lock lifecycleGate (fun () ->
+                match currentRun with
+                | Some run when run.Phase <> UiRunPhase.Stopping -> Some run.Inbox
+                | _ -> None)
+
+        match mailbox with
+        | Some inbox -> inbox.PostAsync(action, cancellation)
+        | None -> Task.FromResult false
+
     /// Run an action on the loop. Reject overflow explicitly; never block the UI thread.
     member this.Post(action: unit -> unit) =
         if not (this.TryPost action) then

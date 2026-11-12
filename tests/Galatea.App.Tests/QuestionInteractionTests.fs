@@ -49,41 +49,46 @@ let private answers effects =
         | _ -> None)
 
 let private inspect columns lines initial verify =
-    let mutable state = initial
-    let mutable invalidate = ignore
-    let effects = ConcurrentQueue<ClientEffect>()
+    task {
+        let mutable state = initial
+        let mutable invalidate = ignore
+        let effects = ConcurrentQueue<ClientEffect>()
 
-    let dispatch action =
-        let next, output =
-            ClientTransition.update columns lines (ClientEvent.Act action) state
+        let dispatch action =
+            let next, output =
+                ClientTransition.update columns lines (ClientEvent.Act action) state
 
-        state <- next
-        output |> List.iter effects.Enqueue
-        invalidate ()
+            state <- next
+            output |> List.iter effects.Enqueue
+            invalidate ()
 
-    let panels =
-        TerminalPanels
-            { target = "main"
-              current = (fun () -> state)
-              dispatch = dispatch
-              append = (fun _ _ -> ())
-              palette = (fun () -> TerminalTheme.create None)
-              reconnect = ignore
-              openLink = ignore
-              revealResult = ignore }
+        let panels =
+            TerminalPanels
+                { target = "main"
+                  current = (fun () -> state)
+                  dispatch = dispatch
+                  append = (fun _ _ -> ())
+                  palette = (fun () -> TerminalTheme.create None)
+                  reconnect = ignore
+                  openLink = ignore
+                  revealResult = ignore }
 
-    let presentation = TestPresentation(columns, lines)
-    use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+        let presentation = TestPresentation(columns, lines)
+        use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
 
-    let app, running =
-        startView presentation (fun () -> panels.Render(state, width = columns, height = lines)) timeout.Token
+        let app, running =
+            startView presentation (fun () -> panels.Render(state, width = columns, height = lines)) timeout.Token
 
-    invalidate <- app.Invalidate
+        invalidate <- app.Invalidate
 
-    try
-        verify presentation timeout.Token (fun () -> state, effects.ToArray() |> Array.toList)
-    finally
-        stopView app running
+        return!
+            (Galatea.TestSupport.withAsyncCleanup
+                (fun () ->
+                    task {
+                        return! verify presentation timeout.Token (fun () -> state, effects.ToArray() |> Array.toList)
+                    })
+                (fun () -> task { return! stopView app running }))
+    }
 
 let tests =
     testList
@@ -208,152 +213,200 @@ let tests =
                     Expect.isFalse (acknowledged.pending.ContainsKey id) "receipt retires its request" ]
           testList
               "integration"
-              [ testCaseOnDedicatedThread "unconfirmed answers remain reachable after closing and reconnecting"
+              [ testCaseTask "unconfirmed answers remain reachable after closing and reconnecting"
                 <| fun () ->
-                    for nextQuestion in [ None; Some { question with id = "question-2" } ] do
-                        let sent, effects =
-                            act (ClientAction.AnswerQuestion("session", question.id, "Full")) (initial ())
+                    task {
+                        for nextQuestion in [ None; Some { question with id = "question-2" } ] do
+                            let sent, effects =
+                                act (ClientAction.AnswerQuestion("session", question.id, "Full")) (initial ())
 
-                        let request = answers effects |> List.exactlyOne
-                        let id = Request.id request
-                        let disconnected, _ = update (ClientEvent.Disconnected "lost receipt") sent
-                        let closed, _ = act ClientAction.ClosePanel disconnected
+                            let request = answers effects |> List.exactlyOne
+                            let id = Request.id request
+                            let disconnected, _ = update (ClientEvent.Disconnected "lost receipt") sent
+                            let closed, _ = act ClientAction.ClosePanel disconnected
 
-                        Expect.isNone
-                            (CommandAvailability.reason closed (ClientAction.OpenPanel PanelKind.Question))
-                            "recovery remains inspectable offline"
+                            Expect.isNone
+                                (CommandAvailability.reason closed (ClientAction.OpenPanel PanelKind.Question))
+                                "recovery remains inspectable offline"
 
-                        let connected, automatic = update ClientEvent.Reconnected closed
-                        Expect.isEmpty (answers automatic) "reconnect never resubmits"
+                            let connected, automatic = update ClientEvent.Reconnected closed
+                            Expect.isEmpty (answers automatic) "reconnect never resubmits"
 
-                        let synced, _ =
-                            receive
-                                { snapshot nextQuestion with
-                                    revision = 2L }
-                                connected
+                            let synced, _ =
+                                receive
+                                    { snapshot nextQuestion with
+                                        revision = 2L }
+                                    connected
 
-                        let other, _ = act (ClientAction.SelectSession "other") synced
+                            let other, _ = act (ClientAction.SelectSession "other") synced
 
-                        Expect.isEmpty
-                            (ClientState.pendingAnswers other)
-                            "another conversation cannot expose this answer"
+                            Expect.isEmpty
+                                (ClientState.pendingAnswers other)
+                                "another conversation cannot expose this answer"
 
-                        Expect.isNone
-                            (CommandAvailability.reason synced (ClientAction.OpenPanel PanelKind.Question))
-                            "recovery does not depend on a shared pending question"
+                            Expect.isNone
+                                (CommandAvailability.reason synced (ClientAction.OpenPanel PanelKind.Question))
+                                "recovery does not depend on a shared pending question"
 
-                        let opened, _ = act (ClientAction.OpenPanel PanelKind.Question) synced
+                            let opened, _ = act (ClientAction.OpenPanel PanelKind.Question) synced
 
-                        inspect 40 12 opened (fun terminal token current ->
-                            terminal.TabToMetric("answer.retry:" + id, token)
-                            terminal.Push "\r"
+                            do!
+                                inspect 40 12 opened (fun terminal token current ->
+                                    task {
+                                        let! awaited1 = terminal.TabToMetric("answer.retry:" + id, token)
+                                        awaited1
+                                        terminal.Push "\r"
 
-                            Expect.isTrue
-                                (SpinWait.SpinUntil(
-                                    (fun () -> current () |> snd |> answers |> List.isEmpty |> not),
-                                    TimeSpan.FromSeconds 3.
-                                ))
-                                "keyboard retry remains reachable"
+                                        let! awaited1 =
+                                            Galatea.TestSupport.TestWait.Until(
+                                                (fun () -> current () |> snd |> answers |> List.isEmpty |> not),
+                                                TimeSpan.FromSeconds 3.
+                                            )
 
-                            Expect.equal
-                                (current () |> snd |> answers)
-                                [ request ]
-                                "retry preserves identity and payload"
+                                        Expect.isTrue (awaited1) "keyboard retry remains reachable"
 
-                            let acknowledged, _ =
-                                update
-                                    (ClientEvent.Received(Notification.Accepted(id, "session", "answer-entry", 2L)))
-                                    (fst (current ()))
+                                        Expect.equal
+                                            (current () |> snd |> answers)
+                                            [ request ]
+                                            "retry preserves identity and payload"
 
-                            Expect.isEmpty (ClientState.pendingAnswers acknowledged) "receipt retires recovery"
+                                        let acknowledged, _ =
+                                            update
+                                                (ClientEvent.Received(
+                                                    Notification.Accepted(id, "session", "answer-entry", 2L)
+                                                ))
+                                                (fst (current ()))
 
-                            Expect.equal
-                                (ClientState.selectedSession acknowledged |> Option.bind _.question)
-                                nextQuestion
-                                "old receipt cannot resolve the next question")
-                testCaseOnDedicatedThread
-                    "full question and similar long options remain readable with keyboard scrolling"
+                                        Expect.isEmpty
+                                            (ClientState.pendingAnswers acknowledged)
+                                            "receipt retires recovery"
+
+                                        return
+                                            Expect.equal
+                                                (ClientState.selectedSession acknowledged |> Option.bind _.question)
+                                                nextQuestion
+                                                "old receipt cannot resolve the next question"
+                                    })
+
+                    }
+                testCaseTask "full question and similar long options remain readable with keyboard scrolling"
                 <| fun () ->
-                    let longQuestion =
-                        { question with
-                            text = String.replicate 4070 "x" + "\nQUESTION-END"
-                            options = [ for index in 1..6 -> String.replicate 235 "X" + sprintf " OPTION-%d" index ] }
+                    task {
+                        let longQuestion =
+                            { question with
+                                text = String.replicate 4070 "x" + "\nQUESTION-END"
+                                options = [ for index in 1..6 -> String.replicate 235 "X" + sprintf " OPTION-%d" index ] }
 
-                    inspect 40 12 (initialWith longQuestion) (fun terminal token current ->
-                        terminal.TabToMetric("question:body:display", token)
-                        terminal.Push "\u001b[1;5F"
+                        do!
+                            inspect 40 12 (initialWith longQuestion) (fun terminal token current ->
+                                task {
+                                    let! awaited2 = terminal.TabToMetric("question:body:display", token)
+                                    awaited2
+                                    terminal.Push "\u001b[1;5F"
 
-                        Expect.isTrue
-                            (SpinWait.SpinUntil(
-                                (fun () -> terminal.ScreenContains "OPTION-6"),
-                                TimeSpan.FromSeconds 3.
-                            ))
-                            "reader can reach the final option suffix"
+                                    let! awaited2 =
+                                        Galatea.TestSupport.TestWait.Until(
+                                            (fun () -> terminal.ScreenContains "OPTION-6"),
+                                            TimeSpan.FromSeconds 3.
+                                        )
 
-                        terminal.Push "\u001b[1;5H"
+                                    Expect.isTrue (awaited2) "reader can reach the final option suffix"
+                                    terminal.Push "\u001b[1;5H"
 
-                        Expect.isTrue
-                            (SpinWait.SpinUntil((fun () -> terminal.ScreenContains "xxxx"), TimeSpan.FromSeconds 3.))
-                            "reader returns to the full question"
+                                    let! awaited3 =
+                                        Galatea.TestSupport.TestWait.Until(
+                                            (fun () -> terminal.ScreenContains "xxxx"),
+                                            TimeSpan.FromSeconds 3.
+                                        )
 
-                        terminal.TabToMetric("question:list", token)
-                        terminal.Push "\u001b[F\r"
+                                    Expect.isTrue (awaited3) "reader returns to the full question"
+                                    do! terminal.TabToMetric("question:list", token)
+                                    terminal.Push "\u001b[F\r"
 
-                        Expect.isTrue
-                            (SpinWait.SpinUntil(
-                                (fun () -> current () |> snd |> answers |> List.isEmpty |> not),
-                                TimeSpan.FromSeconds 3.
-                            ))
-                            "last choice is actionable after inspection"
+                                    let! awaited4 =
+                                        Galatea.TestSupport.TestWait.Until(
+                                            (fun () -> current () |> snd |> answers |> List.isEmpty |> not),
+                                            TimeSpan.FromSeconds 3.
+                                        )
 
-                        match current () |> snd |> answers |> List.exactlyOne with
-                        | Request.Answer(_, _, _, text) ->
-                            Expect.equal text longQuestion.options[5] "label numbering does not change answer text"
-                        | _ -> failtest "Expected answer")
-                testCaseOnDedicatedThread "keyboard selects and submits choices at supported panel sizes"
+                                    Expect.isTrue (awaited4) "last choice is actionable after inspection"
+
+                                    match current () |> snd |> answers |> List.exactlyOne with
+                                    | Request.Answer(_, _, _, text) ->
+                                        return
+                                            Expect.equal
+                                                text
+                                                longQuestion.options[5]
+                                                "label numbering does not change answer text"
+                                    | _ -> return failtest "Expected answer"
+                                })
+
+                    }
+                testCaseTask "keyboard selects and submits choices at supported panel sizes"
                 <| fun () ->
-                    for columns, rows in [ 120, 40; 80, 24; 40, 12 ] do
-                        inspect columns rows (initial ()) (fun terminal token current ->
-                            terminal.TabToMetric("question:list", token)
-                            Expect.isEmpty (current () |> snd |> answers) "focusing a choice does not submit it"
-                            terminal.Push "\u001b[B\r"
+                    task {
+                        for columns, rows in [ 120, 40; 80, 24; 40, 12 ] do
+                            do!
+                                inspect columns rows (initial ()) (fun terminal token current ->
+                                    task {
+                                        do! terminal.TabToMetric("question:list", token)
 
-                            Expect.isTrue
-                                (SpinWait.SpinUntil(
-                                    (fun () -> current () |> snd |> answers |> List.isEmpty |> not),
-                                    TimeSpan.FromSeconds 3.
-                                ))
-                                "Enter submits the selected choice"
+                                        Expect.isEmpty
+                                            (current () |> snd |> answers)
+                                            "focusing a choice does not submit it"
 
-                            match current () |> snd |> answers |> List.exactlyOne with
-                            | Request.Answer(_, session, identity, text) ->
-                                Expect.equal
-                                    (session, identity, text)
-                                    ("session", question.id, "Full")
-                                    "Down selected the second choice"
-                            | _ -> failtest "Expected a typed answer")
-                testCaseOnDedicatedThread "keyboard enters free text without changing the ordinary composer"
+                                        terminal.Push "\u001b[B\r"
+
+                                        let! awaited5 =
+                                            Galatea.TestSupport.TestWait.Until(
+                                                (fun () -> current () |> snd |> answers |> List.isEmpty |> not),
+                                                TimeSpan.FromSeconds 3.
+                                            )
+
+                                        Expect.isTrue (awaited5) "Enter submits the selected choice"
+
+                                        match current () |> snd |> answers |> List.exactlyOne with
+                                        | Request.Answer(_, session, identity, text) ->
+                                            return
+                                                Expect.equal
+                                                    (session, identity, text)
+                                                    ("session", question.id, "Full")
+                                                    "Down selected the second choice"
+                                        | _ -> return failtest "Expected a typed answer"
+                                    })
+
+                    }
+                testCaseTask "keyboard enters free text without changing the ordinary composer"
                 <| fun () ->
-                    let state = initial ()
-                    let key = EditorKey.composer "main" false
-                    let state, _ = act (ClientAction.SetEditor(key, TextEditor "message draft")) state
+                    task {
+                        let state = initial ()
+                        let key = EditorKey.composer "main" false
+                        let state, _ = act (ClientAction.SetEditor(key, TextEditor "message draft")) state
 
-                    inspect 80 24 state (fun terminal token current ->
-                        terminal.TabToMetric("question:entry:Your answer", token)
-                        terminal.Push "My own choice\r"
+                        do!
+                            inspect 80 24 state (fun terminal token current ->
+                                task {
+                                    do! terminal.TabToMetric("question:entry:Your answer", token)
+                                    terminal.Push "My own choice\r"
 
-                        Expect.isTrue
-                            (SpinWait.SpinUntil(
-                                (fun () -> current () |> snd |> answers |> List.isEmpty |> not),
-                                TimeSpan.FromSeconds 3.
-                            ))
-                            "Enter submits typed text"
+                                    let! awaited6 =
+                                        Galatea.TestSupport.TestWait.Until(
+                                            (fun () -> current () |> snd |> answers |> List.isEmpty |> not),
+                                            TimeSpan.FromSeconds 3.
+                                        )
 
-                        match current () |> snd |> answers |> List.exactlyOne with
-                        | Request.Answer(_, _, _, text) -> Expect.equal text "My own choice" "free text is preserved"
-                        | _ -> failtest "Expected answer"
+                                    Expect.isTrue (awaited6) "Enter submits typed text"
 
-                        Expect.equal
-                            (fst (current ())).interaction.editors[key].Text
-                            "message draft"
-                            "ordinary composer is separate") ] ]
+                                    match current () |> snd |> answers |> List.exactlyOne with
+                                    | Request.Answer(_, _, _, text) ->
+                                        Expect.equal text "My own choice" "free text is preserved"
+                                    | _ -> failtest "Expected answer"
+
+                                    return
+                                        Expect.equal
+                                            (fst (current ())).interaction.editors[key].Text
+                                            "message draft"
+                                            "ordinary composer is separate"
+                                })
+
+                    } ] ]

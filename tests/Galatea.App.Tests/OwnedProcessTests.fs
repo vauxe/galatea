@@ -8,18 +8,20 @@ open System.Threading.Tasks
 open Expecto
 
 let private fixture test =
-    if not (OperatingSystem.IsLinux()) then
-        skiptest "Linux process ownership regression"
+    task {
+        if not (OperatingSystem.IsLinux()) then
+            skiptest "Linux process ownership regression"
 
-    let directory =
-        Path.Combine(Path.GetTempPath(), "galatea-owner-" + Guid.NewGuid().ToString("N"))
+        let directory =
+            Path.Combine(Path.GetTempPath(), "galatea-owner-" + Guid.NewGuid().ToString("N"))
 
-    Directory.CreateDirectory directory |> ignore
+        Directory.CreateDirectory directory |> ignore
 
-    try
-        test directory
-    finally
-        Directory.Delete(directory, true)
+        try
+            return! test directory
+        finally
+            Directory.Delete(directory, true)
+    }
 
 let private launch directory script =
     let info =
@@ -30,18 +32,30 @@ let private launch directory script =
     OwnedProcess.start info
 
 let private waitFor label (predicate: unit -> bool) =
-    Expect.isTrue (SpinWait.SpinUntil((fun () -> predicate ()), 4000)) label
+    task {
+        let! awaited1 = Galatea.TestSupport.TestWait.Until((fun () -> predicate ()), 4000)
+        return Expect.isTrue (awaited1) label
+    }
 
 let private escape =
     "/usr/bin/setsid /bin/sh -c 'echo $$ > escaped.pid; /bin/sh -c \"echo \\$\\$ > leaf.pid; exec sleep 30\" & wait' </dev/null >/dev/null 2>&1 & "
     + "while [ ! -f release ]; do sleep 0.01; done; exit 17"
 
 let private descendants directory =
-    [ "escaped.pid"; "leaf.pid" ]
-    |> List.map (fun name ->
-        let path = Path.Combine(directory, name)
-        waitFor "descendant publishes its PID" (fun () -> File.Exists path && File.ReadAllText(path).Trim().Length > 0)
-        Int32.Parse(File.ReadAllText(path).Trim()))
+    task {
+        let pids = ResizeArray<int>()
+
+        for name in [ "escaped.pid"; "leaf.pid" ] do
+            let path = Path.Combine(directory, name)
+
+            do!
+                waitFor "descendant publishes its PID" (fun () ->
+                    File.Exists path && File.ReadAllText(path).Trim().Length > 0)
+
+            pids.Add(Int32.Parse(File.ReadAllText(path).Trim()))
+
+        return List.ofSeq pids
+    }
 
 let private expectReaped pids =
     for pid in pids do
@@ -52,206 +66,286 @@ let tests =
         "owned processes"
         [ testList
               "integration"
-              [ testCase "standard streams and command exit codes survive supervision"
+              [ testCaseTask "standard streams and command exit codes survive supervision"
                 <| fun () ->
-                    fixture (fun directory ->
-                        let owner =
-                            launch
-                                directory
-                                "IFS= read -r input; printf 'out:%s' \"$input\"; printf 'err:%s' \"$input\" >&2; exit 7"
+                    task {
+                        do!
+                            fixture (fun directory ->
+                                task {
+                                    let owner =
+                                        launch
+                                            directory
+                                            "IFS= read -r input; printf 'out:%s' \"$input\"; printf 'err:%s' \"$input\" >&2; exit 7"
 
-                        try
-                            let output = owner.child.StandardOutput.ReadToEndAsync()
-                            let errors = owner.child.StandardError.ReadToEndAsync()
-                            owner.child.StandardInput.WriteLine "payload"
-                            owner.child.StandardInput.Flush()
+                                    try
+                                        let output = owner.child.StandardOutput.ReadToEndAsync()
+                                        let errors = owner.child.StandardError.ReadToEndAsync()
+                                        owner.child.StandardInput.WriteLine "payload"
+                                        owner.child.StandardInput.Flush()
+                                        let! awaited1 = owner.completion.WaitAsync(TimeSpan.FromSeconds 5.)
+                                        Expect.equal (awaited1) 7 "the command status is separate from helper status"
+                                        let! awaited2 = output
+                                        Expect.equal (awaited2) "out:payload" "stdout carries command bytes only"
+                                        let! awaited3 = errors
+                                        Expect.equal (awaited3) "err:payload" "stderr remains separate"
+                                        return Expect.isTrue owner.child.HasExited "completion joins the helper"
+                                    finally
+                                        owner.close ()
+                                })
 
-                            Expect.equal
-                                (owner.completion.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult())
-                                7
-                                "the command status is separate from helper status"
-
-                            Expect.equal
-                                (output.GetAwaiter().GetResult())
-                                "out:payload"
-                                "stdout carries command bytes only"
-
-                            Expect.equal (errors.GetAwaiter().GetResult()) "err:payload" "stderr remains separate"
-                            Expect.isTrue owner.child.HasExited "completion joins the helper"
-                        finally
-                            owner.close ())
-                testCase "stop and natural exit reap escaped descendants and isolate terminal signals"
+                    }
+                testCaseTask "stop and natural exit reap escaped descendants and isolate terminal signals"
                 <| fun () ->
-                    for natural in [ false; true ] do
-                        fixture (fun directory ->
-                            let owner = launch directory escape
+                    task {
+                        for natural in [ false; true ] do
+                            do!
+                                fixture (fun directory ->
+                                    task {
+                                        let owner = launch directory escape
 
-                            use unrelated =
-                                new Process(StartInfo = ProcessStartInfo("/bin/sleep", "30", UseShellExecute = false))
+                                        use unrelated =
+                                            new Process(
+                                                StartInfo =
+                                                    ProcessStartInfo("/bin/sleep", "30", UseShellExecute = false)
+                                            )
 
-                            Expect.isTrue (unrelated.Start()) "the unrelated process starts"
+                                        Expect.isTrue (unrelated.Start()) "the unrelated process starts"
 
-                            try
-                                let pids = descendants directory
-                                let stat = File.ReadAllText(sprintf "/proc/%d/stat" owner.child.Id)
-                                let fields = stat.Substring(stat.LastIndexOf(')') + 2).Split(' ')
+                                        do!
+                                            (Galatea.TestSupport.withAsyncCleanup
+                                                (fun () ->
+                                                    task {
+                                                        let! pids = descendants directory
 
-                                Expect.equal
-                                    (Int32.Parse fields[3])
-                                    owner.child.Id
-                                    "the helper has its own terminal session"
+                                                        let stat =
+                                                            File.ReadAllText(sprintf "/proc/%d/stat" owner.child.Id)
 
-                                if natural then
-                                    File.WriteAllText(Path.Combine(directory, "release"), "")
-                                else
-                                    owner.stop ()
+                                                        let fields =
+                                                            stat.Substring(stat.LastIndexOf(')') + 2).Split(' ')
 
-                                let code =
-                                    owner.completion.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+                                                        Expect.equal
+                                                            (Int32.Parse fields[3])
+                                                            owner.child.Id
+                                                            "the helper has its own terminal session"
 
-                                Expect.equal
-                                    code
-                                    (if natural then 17 else 137)
-                                    "the actual command exit survives cleanup"
+                                                        if natural then
+                                                            File.WriteAllText(Path.Combine(directory, "release"), "")
+                                                        else
+                                                            owner.stop ()
 
-                                expectReaped pids
-                                Expect.isFalse unrelated.HasExited "cleanup does not target another family"
-                            finally
-                                try
+                                                        let! code =
+                                                            owner.completion.WaitAsync(TimeSpan.FromSeconds 5.)
+
+
+                                                        Expect.equal
+                                                            code
+                                                            (if natural then 17 else 137)
+                                                            "the actual command exit survives cleanup"
+
+                                                        expectReaped pids
+
+                                                        return
+                                                            Expect.isFalse
+                                                                unrelated.HasExited
+                                                                "cleanup does not target another family"
+                                                    })
+                                                (fun () ->
+                                                    task {
+                                                        return!
+                                                            (Galatea.TestSupport.withAsyncCleanup
+                                                                (fun () -> task { return owner.close () })
+                                                                (fun () ->
+                                                                    task {
+                                                                        if not unrelated.HasExited then
+                                                                            unrelated.Kill()
+
+                                                                        return!
+                                                                            Galatea.TestSupport.TestWait.Exit(
+                                                                                unrelated
+                                                                            )
+
+                                                                    }))
+                                                    }))
+                                    })
+
+                    }
+                testCaseTask "cleanup rechecks adoption through deeply nested descendants"
+                <| fun () ->
+                    task {
+                        for natural in [ false; true ] do
+                            do!
+                                fixture (fun directory ->
+                                    task {
+                                        File.WriteAllText(
+                                            Path.Combine(directory, "chain.sh"),
+                                            "echo $$ > layer-$1.pid\nif [ \"$1\" -gt 0 ]; then /bin/sh \"$0\" \"$(($1 - 1))\" & wait; else exec sleep 30; fi\n"
+                                        )
+
+                                        let owner =
+                                            launch
+                                                directory
+                                                "/usr/bin/setsid /bin/sh chain.sh 7 & while [ ! -f release ]; do sleep 0.01; done; exit 17"
+
+                                        try
+                                            let! pids =
+                                                [ 0..7 ]
+                                                |> List.map (fun level ->
+                                                    task {
+                                                        let path =
+                                                            Path.Combine(directory, sprintf "layer-%d.pid" level)
+
+                                                        do!
+                                                            waitFor
+                                                                "every generation starts before cleanup"
+                                                                (fun () ->
+                                                                    File.Exists path
+                                                                    && File.ReadAllText(path).Trim().Length > 0)
+
+                                                        return Int32.Parse(File.ReadAllText(path).Trim())
+                                                    })
+                                                |> Task.WhenAll
+
+                                            if natural then
+                                                File.WriteAllText(Path.Combine(directory, "release"), "")
+                                            else
+                                                owner.stop ()
+
+                                            let! code = owner.completion.WaitAsync(TimeSpan.FromSeconds 5.)
+
+                                            Expect.equal
+                                                code
+                                                (if natural then 17 else 137)
+                                                "root exit status survives repeated adoption"
+
+                                            return expectReaped pids
+                                        finally
+                                            owner.close ()
+                                    })
+
+                    }
+                testCaseTask "MCP stdio cleanup owns escaped descendants after server exit or disposal"
+                <| fun () ->
+                    task {
+                        for natural in [ false; true ] do
+                            do!
+                                fixture (fun directory ->
+                                    task {
+                                        let script = Path.Combine(directory, "server.sh")
+
+                                        File.WriteAllText(
+                                            script,
+                                            "cd '" + directory + "'; printf 'ready\n'; " + escape
+                                        )
+
+                                        let transport = McpStdioTransport.stdioTransport 1024 "/bin/sh" [ script ]
+
+                                        try
+                                            let! awaited6 = transport.receive().WaitAsync(TimeSpan.FromSeconds 5.)
+
+                                            Expect.equal
+                                                (awaited6)
+                                                (Some "ready")
+                                                "MCP receives unmodified server stdout"
+
+                                            let! pids = descendants directory
+
+                                            if natural then
+                                                File.WriteAllText(Path.Combine(directory, "release"), "")
+                                                let! awaited7 = transport.receive().WaitAsync(TimeSpan.FromSeconds 5.)
+
+                                                Expect.isNone (awaited7) "EOF follows owned cleanup"
+
+                                            transport.dispose ()
+                                            return expectReaped pids
+                                        finally
+                                            transport.dispose ()
+                                    })
+
+                    }
+                testCaseTask "loss of the process owner reports unknown cleanup"
+                <| fun () ->
+                    task {
+                        do!
+                            fixture (fun directory ->
+                                task {
+                                    let owner = launch directory "echo $$; IFS= read -r ignored"
+
+                                    try
+                                        let! awaited8 =
+                                            owner.child.StandardOutput
+                                                .ReadLineAsync()
+                                                .WaitAsync(TimeSpan.FromSeconds 5.)
+
+                                        let pid = awaited8 |> Option.ofObj |> Option.get |> Int32.Parse
+                                        use command = Process.GetProcessById pid
+                                        owner.child.Kill()
+                                        let! awaited5 = Galatea.TestSupport.TestWait.ForExit(owner.child, 5000)
+                                        Expect.isTrue (awaited5) "the helper was forcibly killed"
+
+                                        do!
+                                            (Galatea.TestSupport.throwsTask<exn>
+                                                (fun () ->
+                                                    task {
+                                                        let! _ = owner.completion.WaitAsync(TimeSpan.FromSeconds 5.)
+
+                                                        return ()
+                                                    })
+                                                "a missing cleanup report cannot become success")
+
+                                        Expect.throws (fun () -> owner.close ()) "the closer preserves unknown cleanup"
+                                        let! awaited6 = Galatea.TestSupport.TestWait.ForExit(command, 5000)
+
+                                        return
+                                            Expect.isTrue
+                                                (awaited6)
+                                                "closing the fixture stdin lets its orphaned reader exit"
+                                    finally
+                                        try
+                                            owner.close ()
+                                        with _ ->
+                                            ()
+                                })
+
+                    }
+                testCaseTask "closing before startup and failed startup leave no process owner"
+                <| fun () ->
+                    task {
+                        do!
+                            fixture (fun directory ->
+                                task {
+                                    let owner = launch directory "exec sleep 30"
+                                    let pid = owner.child.Id
                                     owner.close ()
-                                finally
-                                    if not unrelated.HasExited then
-                                        unrelated.Kill()
+                                    owner.close ()
 
-                                    unrelated.WaitForExit())
-                testCase "cleanup rechecks adoption through deeply nested descendants"
-                <| fun () ->
-                    for natural in [ false; true ] do
-                        fixture (fun directory ->
-                            File.WriteAllText(
-                                Path.Combine(directory, "chain.sh"),
-                                "echo $$ > layer-$1.pid\nif [ \"$1\" -gt 0 ]; then /bin/sh \"$0\" \"$(($1 - 1))\" & wait; else exec sleep 30; fi\n"
-                            )
+                                    Expect.isFalse
+                                        (Directory.Exists(sprintf "/proc/%d" pid))
+                                        "early closure joins the helper"
 
-                            let owner =
-                                launch
-                                    directory
-                                    "/usr/bin/setsid /bin/sh chain.sh 7 & while [ ! -f release ]; do sleep 0.01; done; exit 17"
+                                    let info =
+                                        ProcessStartInfo(Path.Combine(directory, "missing"), UseShellExecute = false)
 
-                            try
-                                let pids =
-                                    [ 0..7 ]
-                                    |> List.map (fun level ->
-                                        let path = Path.Combine(directory, sprintf "layer-%d.pid" level)
+                                    let failed = OwnedProcess.start info
+                                    let pid = failed.child.Id
 
-                                        waitFor "every generation starts before cleanup" (fun () ->
-                                            File.Exists path && File.ReadAllText(path).Trim().Length > 0)
+                                    do!
+                                        (Galatea.TestSupport.throwsTask<exn>
+                                            (fun () ->
+                                                task {
+                                                    let! _ = failed.completion.WaitAsync(TimeSpan.FromSeconds 5.)
 
-                                        Int32.Parse(File.ReadAllText(path).Trim()))
+                                                    return ()
+                                                })
+                                            "startup failure stays a failure")
 
-                                if natural then
-                                    File.WriteAllText(Path.Combine(directory, "release"), "")
-                                else
-                                    owner.stop ()
+                                    Expect.throws
+                                        (fun () -> failed.close ())
+                                        "cleanup reports the retained startup failure"
 
-                                let code =
-                                    owner.completion.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+                                    return
+                                        Expect.isFalse
+                                            (Directory.Exists(sprintf "/proc/%d" pid))
+                                            "failed startup leaves no helper"
+                                })
 
-                                Expect.equal
-                                    code
-                                    (if natural then 17 else 137)
-                                    "root exit status survives repeated adoption"
-
-                                expectReaped pids
-                            finally
-                                owner.close ())
-                testCase "MCP stdio cleanup owns escaped descendants after server exit or disposal"
-                <| fun () ->
-                    for natural in [ false; true ] do
-                        fixture (fun directory ->
-                            let script = Path.Combine(directory, "server.sh")
-                            File.WriteAllText(script, "cd '" + directory + "'; printf 'ready\n'; " + escape)
-                            let transport = McpStdioTransport.stdioTransport 1024 "/bin/sh" [ script ]
-
-                            try
-                                Expect.equal
-                                    (transport.receive().WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult())
-                                    (Some "ready")
-                                    "MCP receives unmodified server stdout"
-
-                                let pids = descendants directory
-
-                                if natural then
-                                    File.WriteAllText(Path.Combine(directory, "release"), "")
-
-                                    Expect.isNone
-                                        (transport
-                                            .receive()
-                                            .WaitAsync(TimeSpan.FromSeconds 5.)
-                                            .GetAwaiter()
-                                            .GetResult())
-                                        "EOF follows owned cleanup"
-
-                                transport.dispose ()
-                                expectReaped pids
-                            finally
-                                transport.dispose ())
-                testCase "loss of the process owner reports unknown cleanup"
-                <| fun () ->
-                    fixture (fun directory ->
-                        let owner = launch directory "echo $$; IFS= read -r ignored"
-
-                        try
-                            let pid =
-                                owner.child.StandardOutput
-                                    .ReadLineAsync()
-                                    .WaitAsync(TimeSpan.FromSeconds 5.)
-                                    .GetAwaiter()
-                                    .GetResult()
-                                |> Option.ofObj
-                                |> Option.get
-                                |> Int32.Parse
-
-                            use command = Process.GetProcessById pid
-                            owner.child.Kill()
-                            Expect.isTrue (owner.child.WaitForExit 5000) "the helper was forcibly killed"
-
-                            Expect.throws
-                                (fun () ->
-                                    owner.completion.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
-                                    |> ignore)
-                                "a missing cleanup report cannot become success"
-
-                            Expect.throws (fun () -> owner.close ()) "the closer preserves unknown cleanup"
-
-                            Expect.isTrue
-                                (command.WaitForExit 5000)
-                                "closing the fixture stdin lets its orphaned reader exit"
-                        finally
-                            try
-                                owner.close ()
-                            with _ ->
-                                ())
-                testCase "closing before startup and failed startup leave no process owner"
-                <| fun () ->
-                    fixture (fun directory ->
-                        let owner = launch directory "exec sleep 30"
-                        let pid = owner.child.Id
-                        owner.close ()
-                        owner.close ()
-                        Expect.isFalse (Directory.Exists(sprintf "/proc/%d" pid)) "early closure joins the helper"
-
-                        let info =
-                            ProcessStartInfo(Path.Combine(directory, "missing"), UseShellExecute = false)
-
-                        let failed = OwnedProcess.start info
-                        let pid = failed.child.Id
-
-                        Expect.throws
-                            (fun () ->
-                                failed.completion.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
-                                |> ignore)
-                            "startup failure stays a failure"
-
-                        Expect.throws (fun () -> failed.close ()) "cleanup reports the retained startup failure"
-                        Expect.isFalse (Directory.Exists(sprintf "/proc/%d" pid)) "failed startup leaves no helper") ] ]
+                    } ] ]

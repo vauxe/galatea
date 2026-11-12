@@ -44,20 +44,25 @@ let tryRun argv =
 
             Some 0
         elif mode = "pool" then
+            let ready =
+                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let mutable waiting = 4
+
             runTests
                 [||]
                 (testList
                     "unit"
                     [ for index in 1..4 do
-                          testCase (sprintf "blocking case %d" index) (fun () ->
-                              Expect.isFalse
-                                  Thread.CurrentThread.IsThreadPoolThread
-                                  "blocking bodies have their own threads"
+                          testCaseTask (sprintf "async case %d" index) (fun () ->
+                              task {
+                                  if Interlocked.Decrement(&waiting) = 0 then
+                                      ready.TrySetResult() |> ignore
 
-                              let pending = Task.Run(fun () -> index)
-                              let result = pending.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
-                              Expect.equal result index "pool work completes while every fixture waits")
-
+                                  do! ready.Task.WaitAsync(TimeSpan.FromSeconds 5.)
+                                  let! result = Task.Run(fun () -> index)
+                                  Expect.equal result index "all waiting cases permit application continuations"
+                              })
                       testCaseAsync
                           "asynchronous cases still run"
                           (async {
@@ -146,6 +151,20 @@ let private temporary action =
         File.WriteAllText(Path.Combine(root, "release"), "")
         Directory.Delete(root, true)
 
+let private temporaryAsync action =
+    task {
+        let root =
+            Path.Combine(Path.GetTempPath(), "galatea-test-infrastructure-" + Guid.NewGuid().ToString("N"))
+
+        Directory.CreateDirectory root |> ignore
+
+        try
+            return! action root
+        finally
+            File.WriteAllText(Path.Combine(root, "release"), "")
+            Directory.Delete(root, true)
+    }
+
 let private readLog path =
     use stream =
         new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite)
@@ -233,7 +252,7 @@ let tests =
                         "pending cases and separated labels remain discoverable" ]
           testList
               "integration"
-              [ testCase "blocking test bodies leave four pool workers available"
+              [ testCase "task tests leave workers available for their continuations"
                 <| fun () ->
                     temporary (fun root ->
                         let command = start "pool" root
@@ -264,32 +283,52 @@ let tests =
                             names
                             [ "root.unit.nested.one"; "root.unit.nested.two" ]
                             "deep names remain complete, distinct, and restricted to the selected kind")
-                testCase "process output reaches the log before exit and preserves a failed exit code"
+                testCaseTask "process output reaches the log before exit and preserves a failed exit code"
                 <| fun () ->
-                    temporary (fun root ->
-                        let log = Path.Combine(root, "output.log")
+                    task {
+                        do!
+                            temporaryAsync (fun root ->
+                                task {
+                                    let log = Path.Combine(root, "output.log")
 
-                        let running =
-                            Task.Run(fun () ->
-                                TestSuites.runProcess (start "emit" root) (TimeSpan.FromSeconds 10.) log)
+                                    let running =
+                                        Task.Run(fun () ->
+                                            TestSuites.runProcess (start "emit" root) (TimeSpan.FromSeconds 10.) log)
 
-                        try
-                            Expect.isTrue
-                                (SpinWait.SpinUntil(
-                                    (fun () ->
-                                        File.Exists log
-                                        && (let text = readLog log in
-                                            text.Contains "stdout-before-wait" && text.Contains "stderr-before-wait")),
-                                    TimeSpan.FromSeconds 5.
-                                ))
-                                "partial lines are durable while the test is blocked"
+                                    do!
+                                        (Galatea.TestSupport.withAsyncCleanup
+                                            (fun () ->
+                                                task {
+                                                    let! awaited1 =
+                                                        Galatea.TestSupport.TestWait.Until(
+                                                            (fun () ->
+                                                                File.Exists log
+                                                                && (let text = readLog log in
 
-                            Expect.isFalse running.IsCompleted "the fixture has not exited"
-                        finally
-                            File.WriteAllText(Path.Combine(root, "release"), "")
-                            running.WaitAsync(TimeSpan.FromSeconds 15.).GetAwaiter().GetResult() |> ignore
+                                                                    text.Contains "stdout-before-wait"
+                                                                    && text.Contains "stderr-before-wait")),
+                                                            TimeSpan.FromSeconds 5.
+                                                        )
 
-                        Expect.equal running.Result 7 "nonzero exit codes are preserved")
+                                                    Expect.isTrue
+                                                        (awaited1)
+                                                        "partial lines are durable while the test is blocked"
+
+                                                    return
+                                                        Expect.isFalse
+                                                            running.IsCompleted
+                                                            "the fixture has not exited"
+                                                })
+                                            (fun () ->
+                                                task {
+                                                    File.WriteAllText(Path.Combine(root, "release"), "")
+                                                    let! _ = running.WaitAsync(TimeSpan.FromSeconds 15.)
+                                                    return ()
+                                                }))
+
+                                    return Expect.equal running.Result 7 "nonzero exit codes are preserved"
+                                })
+                    }
                 testCase "process deadlines retain logs and terminate descendants"
                 <| fun () ->
                     temporary (fun root ->

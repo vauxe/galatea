@@ -80,9 +80,8 @@ module internal BackendFixture =
 
                                 match decoded with
                                 | Ok request ->
-                                    writer.Send(
-                                        NotificationLine.encode (handlers.request request CancellationToken.None)
-                                    )
+                                    let! response = handlers.request request CancellationToken.None
+                                    writer.Send(NotificationLine.encode response)
                                 | Error error -> writer.Send(NotificationLine.encode (Notification.Problem error))
                     with
                     | :? OperationCanceledException

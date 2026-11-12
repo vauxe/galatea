@@ -14,6 +14,7 @@ let main argv =
               MetadataPathTests.tests
               SessionListTests.tests
               MessageAdmissionTests.tests
+              ChangeSignalTests.tests
               TurnCommitTests.tests
               CommittedHistoryTests.tests
               ToolLoopTests.tests

@@ -94,7 +94,7 @@ module internal AgentHost =
     let runLifecycle
         (startScheduler: CancellationToken -> Task<unit>)
         (startTransport: (exn -> unit) -> CancellationToken -> Task<unit>)
-        (isBusy: unit -> bool)
+        (waitForIdle: CancellationToken -> Task<unit>)
         (cleanHistory: unit -> unit)
         (cancellation: CancellationToken)
         =
@@ -152,13 +152,19 @@ module internal AgentHost =
                             && failure.CancellationToken = transportStop.Token ->
                             ()
 
-                        // EOF waits for immediately executable work.
-                        // Bounded polling needs no cancellable delay that could turn
-                        // a normal external stop into a synthetic host failure.
-                        while not cancellation.IsCancellationRequested
-                              && not scheduled.IsCompleted
-                              && isBusy () do
-                            do! Task.Delay 20
+                        // EOF awaits committed work changes and physical completion signals.
+                        use idleStop = CancellationTokenSource.CreateLinkedTokenSource cancellation
+
+                        try
+                            let waiting = waitForIdle idleStop.Token
+                            let! _ = Task.WhenAny(waiting :> Task, scheduled :> Task)
+
+                            if waiting.IsCompleted then
+                                do! waiting
+                        with :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                            ()
+
+                        idleStop.Cancel()
 
                         if scheduled.IsCompleted then
                             do! scheduled
@@ -544,8 +550,8 @@ module internal AgentHost =
                         task {
                             let accepted = Set.ofList admitted
 
-                            while not accepted.IsEmpty && execution.IsBusy do
-                                do! Task.Delay(20, cancellation)
+                            if not accepted.IsEmpty then
+                                do! execution.WaitForIdle cancellation
 
                             cancellation.ThrowIfCancellationRequested()
 
@@ -737,7 +743,11 @@ module internal AgentHost =
                 runLifecycle
                     (fun token -> execution.Run token)
                     (serveClients backend store execution transport snapshot)
-                    (fun () -> drainAfterClientExit && execution.IsBusy)
+                    (fun token ->
+                        if drainAfterClientExit then
+                            execution.WaitForIdle token
+                        else
+                            Task.FromResult())
                     cleanHistory
                     cancellation
         }

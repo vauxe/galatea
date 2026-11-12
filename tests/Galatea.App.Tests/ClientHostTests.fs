@@ -30,7 +30,7 @@ type private BlockedPeer() =
     member _.Disconnect() = peer.Disconnect()
 
     member _.Notify notification =
-        peer.Notify(notification, CancellationToken.None).GetAwaiter().GetResult()
+        task { return! peer.Notify(notification, CancellationToken.None) }
 
     interface IClientConnection with
         member _.Read cancellation = peer.Connection.Read cancellation
@@ -56,272 +56,349 @@ let tests =
         "client host"
         [ testList
               "integration"
-              [ testCaseOnDedicatedThread "explicit right-click copy clears selection only after clipboard success"
+              [ testCaseTask "explicit right-click copy clears selection only after clipboard success"
                 <| fun () ->
-                    use peer = new BlockedPeer()
-                    let connection = peer :> IClientConnection
-                    use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
-                    let terminal = TestPresentation()
-                    let copies = System.Collections.Concurrent.ConcurrentQueue<string>()
+                    task {
+                        use peer = new BlockedPeer()
+                        let connection = peer :> IClientConnection
+                        use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                        let terminal = TestPresentation()
+                        let copies = System.Collections.Concurrent.ConcurrentQueue<string>()
 
-                    let copyText text =
-                        copies.Enqueue text
+                        let copyText text =
+                            copies.Enqueue text
 
-                        if copies.Count = 2 then
-                            Error "Test clipboard failure."
-                        else
-                            Ok()
+                            if copies.Count = 2 then
+                                Error "Test clipboard failure."
+                            else
+                                Ok()
 
-                    let running =
-                        TerminalClient.runWith
-                            terminal.Device
-                            terminal.Attach
-                            copyText
-                            "/tmp"
-                            "main"
-                            connection
-                            lifetime.Token
+                        let running =
+                            TerminalClient.runWith
+                                terminal.Device
+                                terminal.Attach
+                                copyText
+                                "/tmp"
+                                "main"
+                                connection
+                                lifetime.Token
 
-                    let waitUntil description condition =
-                        while not (condition ()) do
-                            if lifetime.IsCancellationRequested then
-                                failtestf "Timed out waiting for %s. Screen: %s" description terminal.Screen
+                        let waitUntil description condition =
+                            task {
+                                while not (condition ()) do
+                                    if lifetime.IsCancellationRequested then
+                                        failtestf "Timed out waiting for %s. Screen: %s" description terminal.Screen
 
-                            Task.Delay(20, lifetime.Token).GetAwaiter().GetResult()
+                                    do! Task.Delay(20, lifetime.Token)
 
-                    let selectedCell x y =
-                        terminal.Cell(x, y)
-                        |> Option.exists (fun cell -> cell.Attributes.HasFlag TextAttributes.Reverse)
+                                return ()
+                            }
 
-                    let findText () =
-                        terminal.Screen.Split('\n')
-                        |> Array.mapi (fun y row -> row.IndexOf("alpha", StringComparison.Ordinal), y)
-                        |> Array.tryFind (fun (x, _) -> x >= 0)
-                        |> Option.defaultWith (fun () -> failtestf "Expected message on screen: %s" terminal.Screen)
+                        let selectedCell x y =
+                            terminal.Cell(x, y)
+                            |> Option.exists (fun cell -> cell.Attributes.HasFlag TextAttributes.Reverse)
 
-                    let rightClick () =
-                        let x, y = findText ()
-                        terminal.Push(sprintf "\u001b[<2;%d;%dM" (x + 2) (y + 1))
+                        let findText () =
+                            terminal.Screen.Split('\n')
+                            |> Array.mapi (fun y row -> row.IndexOf("alpha", StringComparison.Ordinal), y)
+                            |> Array.tryFind (fun (x, _) -> x >= 0)
+                            |> Option.defaultWith (fun () -> failtestf "Expected message on screen: %s" terminal.Screen)
 
-                    try
-                        peer.ReleaseWrites()
-                        peer.Notify(Notification.Delta("main", "turn", false, "alpha beta"))
-                        terminal.WaitFor("alpha beta", lifetime.Token).GetAwaiter().GetResult()
-                        let x, y = findText ()
-                        terminal.Push(sprintf "\u001b[<0;%d;%dM" (x + 1) (y + 1))
-                        terminal.Push(sprintf "\u001b[<32;%d;%dM" (x + 6) (y + 1))
-                        waitUntil "selected message" (fun () -> selectedCell (x + 2) y)
-                        terminal.Push(sprintf "\u001b[<0;%d;%dm" (x + 6) (y + 1))
-                        terminal.WaitFor("Copied.", lifetime.Token).GetAwaiter().GetResult()
-                        Expect.equal (copies.ToArray()) [| "alpha " |] "release automatically copies once"
-                        let x, y = findText ()
-                        Expect.isTrue (selectedCell (x + 2) y) "automatic copy success retains the selection"
-
-                        rightClick ()
-                        terminal.WaitFor("Test clipboard failure.", lifetime.Token).GetAwaiter().GetResult()
-                        Expect.equal copies.Count 2 "the first right click observationed explicit copy"
-                        let x, y = findText ()
-                        Expect.isTrue (selectedCell (x + 2) y) "failed explicit copy retains the selection"
-
-                        rightClick ()
-                        waitUntil "successful explicit copy" (fun () -> copies.Count = 3)
-
-                        waitUntil "confirmed selection clearing" (fun () ->
+                        let rightClick () =
                             let x, y = findText ()
-                            not (selectedCell (x + 2) y))
+                            terminal.Push(sprintf "\u001b[<2;%d;%dM" (x + 2) (y + 1))
 
-                        Expect.equal
-                            (copies.ToArray())
-                            [| "alpha "; "alpha "; "alpha " |]
-                            "each copy uses the same range"
+                        do!
+                            (Galatea.TestSupport.withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        peer.ReleaseWrites()
 
-                        rightClick ()
-                        terminal.TabToRegion("composer", lifetime.Token)
+                                        do! peer.Notify(Notification.Delta("main", "turn", false, "alpha beta"))
 
-                        Expect.isFalse
-                            (terminal.Screen.Contains "Copy message")
-                            "right click never opens an action menu"
+                                        do! terminal.WaitFor("alpha beta", lifetime.Token)
+                                        let x, y = findText ()
+                                        terminal.Push(sprintf "\u001b[<0;%d;%dM" (x + 1) (y + 1))
+                                        terminal.Push(sprintf "\u001b[<32;%d;%dM" (x + 6) (y + 1))
+                                        do! waitUntil "selected message" (fun () -> selectedCell (x + 2) y)
+                                        terminal.Push(sprintf "\u001b[<0;%d;%dm" (x + 6) (y + 1))
+                                        do! terminal.WaitFor("Copied.", lifetime.Token)
 
-                        Expect.equal copies.Count 3 "a later right click without selection does not copy"
-                    finally
-                        lifetime.Cancel()
+                                        Expect.equal
+                                            (copies.ToArray())
+                                            [| "alpha " |]
+                                            "release automatically copies once"
 
-                        try
-                            running.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
-                        with :? OperationCanceledException ->
-                            ()
+                                        let x, y = findText ()
 
-                        connection.Close().GetAwaiter().GetResult()
+                                        Expect.isTrue
+                                            (selectedCell (x + 2) y)
+                                            "automatic copy success retains the selection"
 
-                testCaseOnDedicatedThread "blocked protocol write does not block typing, received notices or shutdown"
+                                        rightClick ()
+                                        do! terminal.WaitFor("Test clipboard failure.", lifetime.Token)
+                                        Expect.equal copies.Count 2 "the first right click observationed explicit copy"
+                                        let x, y = findText ()
+
+                                        Expect.isTrue
+                                            (selectedCell (x + 2) y)
+                                            "failed explicit copy retains the selection"
+
+                                        rightClick ()
+
+                                        do! waitUntil "successful explicit copy" (fun () -> copies.Count = 3)
+
+
+                                        do!
+                                            waitUntil "confirmed selection clearing" (fun () ->
+                                                let x, y = findText ()
+                                                not (selectedCell (x + 2) y))
+
+
+                                        Expect.equal
+                                            (copies.ToArray())
+                                            [| "alpha "; "alpha "; "alpha " |]
+                                            "each copy uses the same range"
+
+                                        rightClick ()
+                                        do! terminal.TabToRegion("composer", lifetime.Token)
+
+                                        Expect.isFalse
+                                            (terminal.Screen.Contains "Copy message")
+                                            "right click never opens an action menu"
+
+                                        return
+                                            Expect.equal
+                                                copies.Count
+                                                3
+                                                "a later right click without selection does not copy"
+                                    })
+                                (fun () ->
+                                    task {
+                                        lifetime.Cancel()
+
+                                        try
+                                            do! running.WaitAsync(TimeSpan.FromSeconds 3.)
+                                        with :? OperationCanceledException ->
+                                            ()
+
+                                        return! connection.Close()
+                                    }))
+                    }
+
+                testCaseTask "blocked protocol write does not block typing, received notices or shutdown"
                 <| fun () ->
-                    use peer = new BlockedPeer()
-                    let connection = peer :> IClientConnection
-                    use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-                    let terminal = TestPresentation()
+                    task {
+                        use peer = new BlockedPeer()
+                        let connection = peer :> IClientConnection
+                        use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+                        let terminal = TestPresentation()
 
-                    let running =
-                        TerminalClient.runWith
-                            terminal.Device
-                            terminal.Attach
-                            (fun _ -> Ok())
-                            "/tmp"
-                            "main"
-                            connection
-                            lifetime.Token
+                        let running =
+                            TerminalClient.runWith
+                                terminal.Device
+                                terminal.Attach
+                                (fun _ -> Ok())
+                                "/tmp"
+                                "main"
+                                connection
+                                lifetime.Token
 
-                    try
-                        peer.Writing.WaitAsync(lifetime.Token).GetAwaiter().GetResult()
-                        terminal.WaitFor("Message Galatea", lifetime.Token).GetAwaiter().GetResult()
-                        terminal.Push "draft while blocked"
-                        terminal.WaitFor("draft while blocked", lifetime.Token).GetAwaiter().GetResult()
+                        do!
+                            (Galatea.TestSupport.withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        do! peer.Writing.WaitAsync(lifetime.Token)
+                                        do! terminal.WaitFor("Message Galatea", lifetime.Token)
+                                        terminal.Push "draft while blocked"
+                                        do! terminal.WaitFor("draft while blocked", lifetime.Token)
 
-                        peer.Notify(
-                            Notification.Problem
-                                { id = None
-                                  session = None
-                                  text = "notice while blocked" }
-                        )
+                                        do!
+                                            peer.Notify(
+                                                Notification.Problem
+                                                    { id = None
+                                                      session = None
+                                                      text = "notice while blocked" }
+                                            )
 
-                        terminal.WaitFor("notice while blocked", lifetime.Token).GetAwaiter().GetResult()
+                                        do! terminal.WaitFor("notice while blocked", lifetime.Token)
 
-                        Expect.isFalse
-                            peer.Cancelled.IsCompleted
-                            "write is still blocked while input and notifications advance"
-                    finally
-                        lifetime.Cancel()
+                                        return
+                                            Expect.isFalse
+                                                peer.Cancelled.IsCompleted
+                                                "write is still blocked while input and notifications advance"
+                                    })
+                                (fun () ->
+                                    task {
+                                        lifetime.Cancel()
 
-                        try
-                            running.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
-                        with :? OperationCanceledException ->
-                            ()
+                                        try
+                                            do! running.WaitAsync(TimeSpan.FromSeconds 3.)
+                                        with :? OperationCanceledException ->
+                                            ()
 
-                        peer.Cancelled.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
-                        connection.Close().GetAwaiter().GetResult()
+                                        do! peer.Cancelled.WaitAsync(TimeSpan.FromSeconds 3.)
+                                        return! connection.Close()
+                                    }))
+                    }
 
-                testCaseOnDedicatedThread "quit waits for blocked message write and admission before exiting"
+                testCaseTask "quit waits for blocked message write and admission before exiting"
                 <| fun () ->
-                    use peer = new BlockedPeer()
-                    let connection = peer :> IClientConnection
-                    use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
-                    let terminal = TestPresentation()
+                    task {
+                        use peer = new BlockedPeer()
+                        let connection = peer :> IClientConnection
+                        use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                        let terminal = TestPresentation()
 
-                    let running =
-                        TerminalClient.runWith
-                            terminal.Device
-                            terminal.Attach
-                            (fun _ -> Ok())
-                            "/tmp"
-                            "main"
-                            connection
-                            lifetime.Token
+                        let running =
+                            TerminalClient.runWith
+                                terminal.Device
+                                terminal.Attach
+                                (fun _ -> Ok())
+                                "/tmp"
+                                "main"
+                                connection
+                                lifetime.Token
 
-                    try
-                        peer.Writing.WaitAsync(lifetime.Token).GetAwaiter().GetResult()
-                        terminal.WaitFor("Message Galatea", lifetime.Token).GetAwaiter().GetResult()
-                        terminal.WaitForFocusedRegion("composer", lifetime.Token).GetAwaiter().GetResult()
-                        terminal.Push "message while blocked"
-                        terminal.WaitFor("message while blocked", lifetime.Token).GetAwaiter().GetResult()
-                        terminal.Push "\r"
+                        do!
+                            (Galatea.TestSupport.withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        do! peer.Writing.WaitAsync(lifetime.Token)
+                                        do! terminal.WaitFor("Message Galatea", lifetime.Token)
+                                        do! terminal.WaitForFocusedRegion("composer", lifetime.Token)
+                                        terminal.Push "message while blocked"
+                                        do! terminal.WaitFor("message while blocked", lifetime.Token)
+                                        terminal.Push "\r"
+                                        let draftCleared = DateTime.UtcNow.AddSeconds 5.
 
-                        let draftCleared = DateTime.UtcNow.AddSeconds 5.
+                                        while (terminal.FocusedEditor |> Option.map fst) <> Some "" do
+                                            if DateTime.UtcNow >= draftCleared then
+                                                failtestf
+                                                    "Expected submitted draft to clear; focused editor=%A"
+                                                    terminal.FocusedEditor
 
-                        while (terminal.FocusedEditor |> Option.map fst) <> Some "" do
-                            if DateTime.UtcNow >= draftCleared then
-                                failtestf "Expected submitted draft to clear; focused editor=%A" terminal.FocusedEditor
+                                            do! Task.Delay(20, lifetime.Token)
 
-                            Task.Delay(20, lifetime.Token).GetAwaiter().GetResult()
+                                        terminal.Push "/quit"
+                                        terminal.Push "\r"
 
-                        terminal.Push "/quit"
-                        terminal.Push "\r"
+                                        do!
+                                            terminal.WaitFor(
+                                                "Waiting for pending message admission before exit.",
+                                                lifetime.Token
+                                            )
 
-                        terminal
-                            .WaitFor("Waiting for pending message admission before exit.", lifetime.Token)
-                            .GetAwaiter()
-                            .GetResult()
 
-                        Expect.isFalse running.IsCompleted "quit waits while the message write is blocked"
-                        peer.ReleaseWrites()
+                                        Expect.isFalse
+                                            running.IsCompleted
+                                            "quit waits while the message write is blocked"
 
-                        let mutable submitted = None
+                                        peer.ReleaseWrites()
+                                        let mutable submitted = None
 
-                        while submitted.IsNone do
-                            let request = peer.ReadRequest(lifetime.Token).GetAwaiter().GetResult()
+                                        while submitted.IsNone do
+                                            let! request = peer.ReadRequest(lifetime.Token)
 
-                            match request with
-                            | Request.Message message -> submitted <- Some message
-                            | _ -> ()
+                                            match request with
+                                            | Request.Message message -> submitted <- Some message
+                                            | _ -> ()
 
-                        let message = submitted.Value
-                        Expect.equal message.text "message while blocked" "the queued message was written"
-                        Expect.isFalse running.IsCompleted "writing alone does not confirm admission"
-                        peer.Notify(Notification.Accepted(message.id, "session", "input", 1L))
-                        running.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
-                    finally
-                        lifetime.Cancel()
+                                        let message = submitted.Value
 
-                        try
-                            running.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
-                        with :? OperationCanceledException ->
-                            ()
+                                        Expect.equal
+                                            message.text
+                                            "message while blocked"
+                                            "the queued message was written"
 
-                        connection.Close().GetAwaiter().GetResult()
+                                        Expect.isFalse running.IsCompleted "writing alone does not confirm admission"
 
-                testCaseOnDedicatedThread "keyboard exit keeps disconnected recovery drafts until explicit quit"
+                                        do! peer.Notify(Notification.Accepted(message.id, "session", "input", 1L))
+
+                                        return! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                                    })
+                                (fun () ->
+                                    task {
+                                        lifetime.Cancel()
+
+                                        try
+                                            do! running.WaitAsync(TimeSpan.FromSeconds 3.)
+                                        with :? OperationCanceledException ->
+                                            ()
+
+                                        return! connection.Close()
+                                    }))
+                    }
+
+                testCaseTask "keyboard exit keeps disconnected recovery drafts until explicit quit"
                 <| fun () ->
-                    use peer = new BlockedPeer()
-                    let connection = peer :> IClientConnection
-                    use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
-                    let terminal = TestPresentation()
+                    task {
+                        use peer = new BlockedPeer()
+                        let connection = peer :> IClientConnection
+                        use lifetime = new CancellationTokenSource(TimeSpan.FromSeconds 15.)
+                        let terminal = TestPresentation()
 
-                    let running =
-                        TerminalClient.runWith
-                            terminal.Device
-                            terminal.Attach
-                            (fun _ -> Ok())
-                            "/tmp"
-                            "main"
-                            connection
-                            lifetime.Token
+                        let running =
+                            TerminalClient.runWith
+                                terminal.Device
+                                terminal.Attach
+                                (fun _ -> Ok())
+                                "/tmp"
+                                "main"
+                                connection
+                                lifetime.Token
 
-                    try
-                        peer.ReleaseWrites()
-                        terminal.WaitForFocusedRegion("composer", lifetime.Token).GetAwaiter().GetResult()
-                        terminal.Push "unconfirmed message"
-                        terminal.Push "\r"
-                        let mutable sent = false
+                        do!
+                            (Galatea.TestSupport.withAsyncCleanup
+                                (fun () ->
+                                    task {
+                                        peer.ReleaseWrites()
+                                        do! terminal.WaitForFocusedRegion("composer", lifetime.Token)
+                                        terminal.Push "unconfirmed message"
+                                        terminal.Push "\r"
+                                        let mutable sent = false
 
-                        while not sent do
-                            match peer.ReadRequest(lifetime.Token).GetAwaiter().GetResult() with
-                            | Request.Message _ -> sent <- true
-                            | _ -> ()
+                                        while not sent do
+                                            let! awaited33 = peer.ReadRequest(lifetime.Token)
 
-                        terminal.Push "newer draft"
-                        terminal.WaitFor("newer draft", lifetime.Token).GetAwaiter().GetResult()
-                        peer.Disconnect()
-                        terminal.WaitFor("Disconnected", lifetime.Token).GetAwaiter().GetResult()
-                        terminal.Push "\u0015/warnings\r"
-                        terminal.WaitFor("Restore recovered message", lifetime.Token).GetAwaiter().GetResult()
-                        terminal.Push "\u001b"
-                        terminal.WaitForFocusedRegion("composer", lifetime.Token).GetAwaiter().GetResult()
-                        terminal.Push "\u0004"
-                        terminal.WaitFor("Recovered drafts remain", lifetime.Token).GetAwaiter().GetResult()
-                        Expect.isFalse running.IsCompleted "empty Ctrl+D keeps the recovered message"
-                        terminal.Push "\u001b"
-                        terminal.WaitForFocusedRegion("composer", lifetime.Token).GetAwaiter().GetResult()
-                        terminal.Push "\u0003"
-                        terminal.WaitFor("Recovered drafts remain", lifetime.Token).GetAwaiter().GetResult()
-                        Expect.isFalse running.IsCompleted "empty Ctrl+C also keeps the recovered message"
-                        terminal.Push "\u001b"
-                        terminal.WaitForFocusedRegion("composer", lifetime.Token).GetAwaiter().GetResult()
-                        terminal.Push "/quit\r"
-                        running.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
-                    finally
-                        lifetime.Cancel()
+                                            match awaited33 with
+                                            | Request.Message _ -> sent <- true
+                                            | _ -> ()
 
-                        try
-                            running.WaitAsync(TimeSpan.FromSeconds 3.).GetAwaiter().GetResult()
-                        with :? OperationCanceledException ->
-                            ()
+                                        terminal.Push "newer draft"
+                                        do! terminal.WaitFor("newer draft", lifetime.Token)
+                                        peer.Disconnect()
+                                        do! terminal.WaitFor("Disconnected", lifetime.Token)
+                                        terminal.Push "\u0015/warnings\r"
+                                        do! terminal.WaitFor("Restore recovered message", lifetime.Token)
+                                        terminal.Push "\u001b"
+                                        do! terminal.WaitForFocusedRegion("composer", lifetime.Token)
+                                        terminal.Push "\u0004"
+                                        do! terminal.WaitFor("Recovered drafts remain", lifetime.Token)
+                                        Expect.isFalse running.IsCompleted "empty Ctrl+D keeps the recovered message"
+                                        terminal.Push "\u001b"
+                                        do! terminal.WaitForFocusedRegion("composer", lifetime.Token)
+                                        terminal.Push "\u0003"
+                                        do! terminal.WaitFor("Recovered drafts remain", lifetime.Token)
 
-                        connection.Close().GetAwaiter().GetResult() ] ]
+                                        Expect.isFalse
+                                            running.IsCompleted
+                                            "empty Ctrl+C also keeps the recovered message"
+
+                                        terminal.Push "\u001b"
+                                        do! terminal.WaitForFocusedRegion("composer", lifetime.Token)
+                                        terminal.Push "/quit\r"
+                                        return! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                                    })
+                                (fun () ->
+                                    task {
+                                        lifetime.Cancel()
+
+                                        try
+                                            do! running.WaitAsync(TimeSpan.FromSeconds 3.)
+                                        with :? OperationCanceledException ->
+                                            ()
+
+                                        return! connection.Close()
+                                    }))
+                    } ] ]

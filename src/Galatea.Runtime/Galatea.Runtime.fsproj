@@ -29,6 +29,7 @@
     <Compile Include="ChildMessages.fs" />
     <Compile Include="GoalRecords.fs" />
     <Compile Include="GoalTool.fs" />
+    <Compile Include="ChangeSignal.fs" />
     <Compile Include="Store.fs" />
     <Compile Include="SessionStore.fs" />
     <Compile Include="GoalStore.fs" />

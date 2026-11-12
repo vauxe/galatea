@@ -195,49 +195,51 @@ let private pairedTurn (first: TurnRequest) (response: TurnResponse) =
         envelopes = response.envelope |> Option.toList }
 
 let private serve status (headers: (string * string) list) contentType responseBody action =
-    use port = new TcpListener(IPAddress.Loopback, 0)
-    port.Start()
-    let number = (port.LocalEndpoint :?> IPEndPoint).Port
-    port.Stop()
-    let endpoint = $"http://127.0.0.1:{number}"
-    use listener = new HttpListener()
-    listener.Prefixes.Add(endpoint + "/")
-    listener.Start()
-    use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
+    task {
+        use port = new TcpListener(IPAddress.Loopback, 0)
+        port.Start()
+        let number = (port.LocalEndpoint :?> IPEndPoint).Port
+        port.Stop()
+        let endpoint = $"http://127.0.0.1:{number}"
+        use listener = new HttpListener()
+        listener.Prefixes.Add(endpoint + "/")
+        listener.Start()
+        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
 
-    let server =
-        task {
-            let! incoming = listener.GetContextAsync().WaitAsync deadline.Token
-            use reader = new StreamReader(incoming.Request.InputStream, Encoding.UTF8)
-            let! payload = reader.ReadToEndAsync(deadline.Token)
+        let server =
+            task {
+                let! incoming = listener.GetContextAsync().WaitAsync deadline.Token
+                use reader = new StreamReader(incoming.Request.InputStream, Encoding.UTF8)
+                let! payload = reader.ReadToEndAsync(deadline.Token)
 
-            if incoming.Request.RawUrl = "/messages" then
-                Expect.equal
-                    incoming.Request.Headers["anthropic-version"]
-                    "2026-10-21"
-                    "Messages uses the audited API version"
+                if incoming.Request.RawUrl = "/messages" then
+                    Expect.equal
+                        incoming.Request.Headers["anthropic-version"]
+                        "2026-10-21"
+                        "Messages uses the audited API version"
 
-                let wire = json payload
+                    let wire = json payload
 
-                for field in [ "temperature"; "top_p"; "top_k" ] do
-                    Expect.isFalse ((wire.TryGetProperty field) |> fst) "removed sampling parameters are absent"
+                    for field in [ "temperature"; "top_p"; "top_k" ] do
+                        Expect.isFalse ((wire.TryGetProperty field) |> fst) "removed sampling parameters are absent"
 
-            incoming.Response.StatusCode <- status
-            incoming.Response.ContentType <- contentType
+                incoming.Response.StatusCode <- status
+                incoming.Response.ContentType <- contentType
 
-            for key, value in headers do
-                incoming.Response.Headers[key] <- value
+                for key, value in headers do
+                    incoming.Response.Headers[key] <- value
 
-            let bytes = Encoding.UTF8.GetBytes(responseBody: string)
-            incoming.Response.ContentLength64 <- int64 bytes.Length
-            do! incoming.Response.OutputStream.WriteAsync(bytes.AsMemory(), deadline.Token)
-            incoming.Response.Close()
-            return payload, incoming.Request.RawUrl
-        }
+                let bytes = Encoding.UTF8.GetBytes(responseBody: string)
+                incoming.Response.ContentLength64 <- int64 bytes.Length
+                do! incoming.Response.OutputStream.WriteAsync(bytes.AsMemory(), deadline.Token)
+                incoming.Response.Close()
+                return payload, incoming.Request.RawUrl
+            }
 
-    let value = action endpoint deadline.Token
-    let sent = server.GetAwaiter().GetResult()
-    value, sent
+        let! value = action endpoint deadline.Token
+        let! sent = server
+        return value, sent
+    }
 
 let private chatGptRegistration: ChatGptOAuth.Registration =
     { clientId = "oaiapp_fixture"
@@ -252,102 +254,116 @@ let private chatGptRegistration: ChatGptOAuth.Registration =
               scopes = [ ChatGptOAuth.permission ] } }
 
 let private serveSubscription status (headers: (string * string) list) responseBody action =
-    let authDirectory =
-        Path.Combine(Path.GetTempPath(), "galatea-auth-" + Guid.NewGuid().ToString("N"))
+    task {
+        let authDirectory =
+            Path.Combine(Path.GetTempPath(), "galatea-auth-" + Guid.NewGuid().ToString("N"))
 
-    let authPath = Path.Combine(authDirectory, "account.json")
+        let authPath = Path.Combine(authDirectory, "account.json")
+        ChatGptCredentials.write authPath chatGptRegistration
 
-    ChatGptCredentials.write authPath chatGptRegistration
+        try
+            use port = new TcpListener(IPAddress.Loopback, 0)
+            port.Start()
+            let number = (port.LocalEndpoint :?> IPEndPoint).Port
+            port.Stop()
+            let endpoint = $"http://127.0.0.1:{number}"
+            use listener = new HttpListener()
+            listener.Prefixes.Add(endpoint + "/")
+            listener.Start()
+            use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
 
-    try
-        use port = new TcpListener(IPAddress.Loopback, 0)
-        port.Start()
-        let number = (port.LocalEndpoint :?> IPEndPoint).Port
-        port.Stop()
-        let endpoint = $"http://127.0.0.1:{number}"
-        use listener = new HttpListener()
-        listener.Prefixes.Add(endpoint + "/")
-        listener.Start()
-        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.0)
+            let server =
+                task {
+                    let! incoming = listener.GetContextAsync().WaitAsync deadline.Token
+                    Expect.equal incoming.Request.HttpMethod "POST" "subscription uses public HTTP"
 
-        let server =
-            task {
-                let! incoming = listener.GetContextAsync().WaitAsync deadline.Token
-                Expect.equal incoming.Request.HttpMethod "POST" "subscription uses public HTTP"
+                    Expect.equal incoming.Request.Headers["Authorization"] "Bearer fixture-access" "own OAuth grant"
+                    use reader = new StreamReader(incoming.Request.InputStream)
+                    let! payload = reader.ReadToEndAsync(deadline.Token)
+                    incoming.Response.StatusCode <- status
 
-                Expect.equal incoming.Request.Headers["Authorization"] "Bearer fixture-access" "own OAuth grant"
-                use reader = new StreamReader(incoming.Request.InputStream)
-                let! payload = reader.ReadToEndAsync(deadline.Token)
-                incoming.Response.StatusCode <- status
+                    incoming.Response.ContentType <-
+                        if status = 200 then
+                            "text/event-stream"
+                        else
+                            "application/json"
 
-                incoming.Response.ContentType <-
-                    if status = 200 then
-                        "text/event-stream"
-                    else
-                        "application/json"
+                    for name, value in headers do
+                        incoming.Response.Headers[name] <- value
 
-                for name, value in headers do
-                    incoming.Response.Headers[name] <- value
+                    let result =
+                        if status = 200 then
+                            "data: {\"type\":\"response.completed\",\"response\":" + responseBody + "}\n\n"
+                        else
+                            responseBody
 
-                let result =
-                    if status = 200 then
-                        "data: {\"type\":\"response.completed\",\"response\":" + responseBody + "}\n\n"
-                    else
-                        responseBody
+                    let bytes = Encoding.UTF8.GetBytes result
+                    incoming.Response.ContentLength64 <- int64 bytes.Length
+                    do! incoming.Response.OutputStream.WriteAsync(bytes.AsMemory(), deadline.Token)
+                    incoming.Response.Close()
+                    return payload, incoming.Request.RawUrl
+                }
 
-                let bytes = Encoding.UTF8.GetBytes result
-                incoming.Response.ContentLength64 <- int64 bytes.Length
-                do! incoming.Response.OutputStream.WriteAsync(bytes.AsMemory(), deadline.Token)
-                incoming.Response.Close()
-                return payload, incoming.Request.RawUrl
-            }
-
-        let value = action endpoint authPath deadline.Token
-        value, server.GetAwaiter().GetResult()
-    finally
-        Directory.Delete(authDirectory, true)
+            let! value = action endpoint authPath deadline.Token
+            let! awaited2 = server
+            return value, awaited2
+        finally
+            Directory.Delete(authDirectory, true)
+    }
 
 let private serveAdapter status headers payload (config: ProviderConfiguration) (turn: TurnRequest) observe =
-    if ProviderKind.isSubscription config.kind then
-        serveSubscription status headers payload (fun endpoint authPath token ->
-            let selected =
-                { config with
-                    baseUrl = endpoint
-                    authFile = Some authPath }
+    task {
+        if ProviderKind.isSubscription config.kind then
+            return!
+                serveSubscription status headers payload (fun endpoint authPath token ->
+                    task {
+                        let selected =
+                            { config with
+                                baseUrl = endpoint
+                                authFile = Some authPath }
 
-            let model = ProviderFixture.create limits noMedia selected
+                        let model = ProviderFixture.create limits noMedia selected
+                        return! (model.turn (context ignore observe) turn token)
+                    })
 
-            model.turn (context ignore observe) turn token
-            |> fun work -> work.GetAwaiter().GetResult())
-    else
-        serve status headers "application/json" payload (fun endpoint token ->
-            let model = ProviderFixture.create limits noMedia { config with baseUrl = endpoint }
+        else
+            return!
+                serve status headers "application/json" payload (fun endpoint token ->
+                    task {
+                        let model = ProviderFixture.create limits noMedia { config with baseUrl = endpoint }
+                        return! (model.turn (context ignore observe) turn token)
+                    })
 
-            model.turn (context ignore observe) turn token
-            |> fun work -> work.GetAwaiter().GetResult())
+    }
 
 let private invoke (config: ProviderConfiguration) (turn: TurnRequest) payload =
-    let observed = ResizeArray<ModelUsage>()
-    let outcome, (sent, path) = serveAdapter 200 [] payload config turn observed.Add
-
-    outcome, sent, (path |> Option.ofObj |> Option.defaultValue ""), List.ofSeq observed
+    task {
+        let observed = ResizeArray<ModelUsage>()
+        let! awaited7 = serveAdapter 200 [] payload config turn observed.Add
+        let outcome, (sent, path) = awaited7
+        return outcome, sent, (path |> Option.ofObj |> Option.defaultValue ""), List.ofSeq observed
+    }
 
 let private serveWire kind media headers payload context =
-    serve 200 headers media payload (fun endpoint token ->
-        let source: ChatGptAuth.Source =
-            { authorize = fun _ -> Task.FromResult { headers = []; onUnauthorized = None } }
+    task {
+        return!
+            serve 200 headers media payload (fun endpoint token ->
+                task {
+                    let source: ChatGptAuth.Source =
+                        { authorize = fun _ -> Task.FromResult { headers = []; onUnauthorized = None } }
 
-        use scope =
-            new ProviderFactory.Scope((fun _ -> Some source), ExecutionLimits.defaults.maxProviderTurns)
+                    use scope =
+                        new ProviderFactory.Scope((fun _ -> Some source), ExecutionLimits.defaults.maxProviderTurns)
 
-        let config =
-            { configuration kind with
-                baseUrl = endpoint }
+                    let config =
+                        { configuration kind with
+                            baseUrl = endpoint }
 
-        let model = scope.Create limits noMedia config
+                    let model = scope.Create limits noMedia config
+                    return! (model.turn context (request (ProviderJson.dialect config)) token)
+                })
 
-        model.turn context (request (ProviderJson.dialect config)) token
-        |> fun pending -> pending.GetAwaiter().GetResult())
+    }
 
 let private nativePairs kind sent =
     let wire = json sent
@@ -457,26 +473,28 @@ let tests =
                         Expect.equal (items[1].ValueKind) JsonValueKind.Null "array null retained"
                         Expect.equal (items[2].GetProperty("x").GetString()) "y" "nested field retained"
 
-                testCase "SSE strips only the leading BOM across byte boundaries"
+                testCaseTask "SSE strips only the leading BOM across byte boundaries"
                 <| fun () ->
-                    for prefix in [ ""; "\uFEFF" ] do
-                        for chunkSize in [ 1; 2; 3; 8192 ] do
-                            let bytes =
-                                Encoding.UTF8.GetBytes(prefix + "data: first\r\n\r\ndata: \uFEFFsecond\n\n")
+                    task {
+                        for prefix in [ ""; "\uFEFF" ] do
+                            for chunkSize in [ 1; 2; 3; 8192 ] do
+                                let bytes =
+                                    Encoding.UTF8.GetBytes(prefix + "data: first\r\n\r\ndata: \uFEFFsecond\n\n")
 
-                            use content = new Net.Http.StreamContent(new ChunkedStream(bytes, chunkSize))
-                            let received = ResizeArray<string>()
+                                use content = new Net.Http.StreamContent(new ChunkedStream(bytes, chunkSize))
+                                let received = ResizeArray<string>()
 
-                            HttpBody.readSse
-                                1024
-                                content
-                                (fun value ->
-                                    received.Add value
-                                    true)
-                                CancellationToken.None
-                            |> fun pending -> pending.GetAwaiter().GetResult()
+                                do!
+                                    (HttpBody.readSse
+                                        1024
+                                        content
+                                        (fun value ->
+                                            received.Add value
+                                            true)
+                                        CancellationToken.None)
 
-                            Expect.sequenceEqual received [ "first"; "\uFEFFsecond" ] "stream BOM is not event data"
+                                Expect.sequenceEqual received [ "first"; "\uFEFFsecond" ] "stream BOM is not event data"
+                    }
                 testCase "reasoning summary settings retain provider semantics and reject unsupported values"
                 <| fun () ->
                     let configured kind summary =
@@ -920,40 +938,42 @@ let tests =
                     Expect.equal response.usage.cacheWriteTokens (Some 12L) "complete usage includes writes"
                     Expect.equal (stream.Finish().usage) response.usage "stream and complete usage agree"
                     Expect.equal (List.ofSeq observed) [ response.usage ] "observer retains the same breakdown"
-                testCase "native OpenAI overload events are temporary refusals without HTTP status"
+                testCaseTask "native OpenAI overload events are temporary refusals without HTTP status"
                 <| fun () ->
-                    for error in
-                        [ """{"code":"server_is_overloaded","message":"busy"}"""
-                          """{"type":"service_unavailable_error","message":"busy"}""" ] do
-                        let stream =
-                            ResponsesCodec.Stream(
-                                limits,
-                                configuration "openai-responses",
-                                request "responses",
-                                context ignore ignore
-                            )
+                    task {
+                        for error in
+                            [ """{"code":"server_is_overloaded","message":"busy"}"""
+                              """{"type":"service_unavailable_error","message":"busy"}""" ] do
+                            let stream =
+                                ResponsesCodec.Stream(
+                                    limits,
+                                    configuration "openai-responses",
+                                    request "responses",
+                                    context ignore ignore
+                                )
 
-                        let outcome =
-                            ProviderErrors.captureOutcome
-                                limits
-                                CancellationToken.None
-                                (fun () -> ExecutionEvidence.Unknown)
-                                (fun () ->
-                                    task {
-                                        stream.Receive(
-                                            "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":"
-                                            + error
-                                            + "}}"
-                                        )
-                                        |> ignore
+                            let! outcome =
+                                (ProviderErrors.captureOutcome
+                                    limits
+                                    CancellationToken.None
+                                    (fun () -> ExecutionEvidence.Unknown)
+                                    (fun () ->
+                                        task {
+                                            stream.Receive(
+                                                "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":"
+                                                + error
+                                                + "}}"
+                                            )
+                                            |> ignore
 
-                                        return stream.Finish()
-                                    })
-                            |> fun pending -> pending.GetAwaiter().GetResult()
+                                            return stream.Finish()
+                                        }))
 
-                        match outcome with
-                        | CallOutcome.Refused _ -> ()
-                        | other -> failtestf "Expected refusal, got %A" other
+
+                            match outcome with
+                            | CallOutcome.Refused _ -> ()
+                            | other -> failtestf "Expected refusal, got %A" other
+                    }
                 testCase "Chat accepts nullable tool calls in complete replies and stream deltas"
                 <| fun () ->
                     let config = configuration "openai-chat"
@@ -1104,191 +1124,230 @@ let tests =
 
                         Expect.stringContains wire "usable" "persisted malformed envelope falls back to neutral text"
                         Expect.isFalse (wire.Contains "\"id\":42") "persisted numeric ID is excluded"
-                testCase "OpenAI strict eligibility enforces aggregate schema limits"
+                testCaseTask "OpenAI strict eligibility enforces aggregate schema limits"
                 <| fun () ->
-                    let parse text =
-                        System.Text.Json.Nodes.JsonNode.Parse(text: string)
+                    task {
+                        let parse text =
+                            System.Text.Json.Nodes.JsonNode.Parse(text: string)
 
-                    let wrap schema =
-                        "{\"type\":\"object\",\"properties\":{\"x\":"
-                        + schema
-                        + "},\"required\":[\"x\"],\"additionalProperties\":false}"
+                        let wrap schema =
+                            "{\"type\":\"object\",\"properties\":{\"x\":"
+                            + schema
+                            + "},\"required\":[\"x\"],\"additionalProperties\":false}"
 
-                    let enum values =
-                        "{\"type\":\"string\",\"enum\":"
-                        + JsonSerializer.Serialize(values: string list)
-                        + "}"
-
-                    let check schema expected =
-                        for dialect in [ ProviderDialect.Responses; ProviderDialect.Chat ] do
-                            Expect.equal
-                                (ProviderJson.supportsStrict dialect (parse schema))
-                                expected
-                                "OpenAI limits apply to both dialects"
-
-                    check (wrap (enum [ for i in 1..1000 -> string i ])) true
-                    let oversizedEnum = wrap (enum [ for i in 1..1001 -> string i ])
-                    check oversizedEnum false
-
-                    Expect.isTrue
-                        (ProviderJson.supportsStrict ProviderDialect.Messages (parse oversizedEnum))
-                        "OpenAI limits do not constrain Messages"
-
-                    for levels in [ 10; 11 ] do
-                        let nested =
-                            [ 1..levels ] |> List.fold (fun schema _ -> wrap schema) "{\"type\":\"string\"}"
-
-                        check nested (levels = 10)
-
-                    for count in [ 5000; 5001 ] do
-                        let names = [ for i in 1..count -> "p" + string i ]
-
-                        let fields =
-                            names
-                            |> List.map (fun name -> JsonSerializer.Serialize name + ":{\"type\":\"string\"}")
-                            |> String.concat ","
-
-                        check
-                            ("{\"type\":\"object\",\"properties\":{"
-                             + fields
-                             + "},\"required\":"
-                             + JsonSerializer.Serialize names
-                             + ",\"additionalProperties\":false}")
-                            (count = 5000)
-
-                    check (wrap (enum [ for i in 1..251 -> String.replicate 60 "x" + string i ])) false
-                    check (wrap (enum [ for i in 1..250 -> String.replicate 60 "x" + string i ])) true
-
-                    check
-                        (wrap (
-                            "{\"type\":\"string\",\"const\":"
-                            + JsonSerializer.Serialize(String.replicate 120000 "x")
+                        let enum values =
+                            "{\"type\":\"string\",\"enum\":"
+                            + JsonSerializer.Serialize(values: string list)
                             + "}"
-                        ))
-                        false
-                testCase "WebSocket status aliases classify transient provider errors consistently"
+
+                        let check schema expected =
+                            for dialect in [ ProviderDialect.Responses; ProviderDialect.Chat ] do
+                                Expect.equal
+                                    (ProviderJson.supportsStrict dialect (parse schema))
+                                    expected
+                                    "OpenAI limits apply to both dialects"
+
+                        let awaited1 = check (wrap (enum [ for i in 1..1000 -> string i ])) true
+                        awaited1
+                        let oversizedEnum = wrap (enum [ for i in 1..1001 -> string i ])
+                        let awaited2 = check oversizedEnum false
+                        awaited2
+
+                        Expect.isTrue
+                            (ProviderJson.supportsStrict ProviderDialect.Messages (parse oversizedEnum))
+                            "OpenAI limits do not constrain Messages"
+
+                        for levels in [ 10; 11 ] do
+                            let nested =
+                                [ 1..levels ] |> List.fold (fun schema _ -> wrap schema) "{\"type\":\"string\"}"
+
+                            let awaited3 = check nested (levels = 10)
+                            awaited3
+
+                        for count in [ 5000; 5001 ] do
+                            let names = [ for i in 1..count -> "p" + string i ]
+
+                            let fields =
+                                names
+                                |> List.map (fun name -> JsonSerializer.Serialize name + ":{\"type\":\"string\"}")
+                                |> String.concat ","
+
+                            let awaited4 =
+                                check
+                                    ("{\"type\":\"object\",\"properties\":{"
+                                     + fields
+                                     + "},\"required\":"
+                                     + JsonSerializer.Serialize names
+                                     + ",\"additionalProperties\":false}")
+                                    (count = 5000)
+
+                            awaited4
+
+                        let awaited5 =
+                            check (wrap (enum [ for i in 1..251 -> String.replicate 60 "x" + string i ])) false
+
+                        awaited5
+
+                        let awaited6 =
+                            check (wrap (enum [ for i in 1..250 -> String.replicate 60 "x" + string i ])) true
+
+                        awaited6
+
+                        let awaited7 =
+                            check
+                                (wrap (
+                                    "{\"type\":\"string\",\"const\":"
+                                    + JsonSerializer.Serialize(String.replicate 120000 "x")
+                                    + "}"
+                                ))
+                                false
+
+                        awaited7
+                    }
+                testCaseTask "WebSocket status aliases classify transient provider errors consistently"
                 <| fun () ->
-                    for field in [ "status"; "status_code" ] do
-                        let raw =
-                            "{\"type\":\"error\",\"" + field + "\":503,\"error\":{\"message\":\"busy\"}}"
+                    task {
+                        for field in [ "status"; "status_code" ] do
+                            let raw =
+                                "{\"type\":\"error\",\"" + field + "\":503,\"error\":{\"message\":\"busy\"}}"
 
-                        let outcome =
-                            ProviderErrors.captureOutcome
-                                limits
-                                CancellationToken.None
-                                (fun () -> ExecutionEvidence.Unknown)
-                                (fun () ->
-                                    task {
-                                        ProviderErrors.checkResponseError (json raw)
-                                        return Unchecked.defaultof<TurnResponse>
-                                    })
-                            |> fun pending -> pending.GetAwaiter().GetResult()
+                            let! outcome =
+                                (ProviderErrors.captureOutcome
+                                    limits
+                                    CancellationToken.None
+                                    (fun () -> ExecutionEvidence.Unknown)
+                                    (fun () ->
+                                        task {
+                                            ProviderErrors.checkResponseError (json raw)
+                                            return Unchecked.defaultof<TurnResponse>
+                                        }))
 
-                        match outcome with
-                        | CallOutcome.Refused _ -> ()
-                        | other -> failtestf "Expected transient refusal, got %A" other
-                testCase "response structure errors become Failed while null usage remains unknown"
+
+                            match outcome with
+                            | CallOutcome.Refused _ -> ()
+                            | other -> failtestf "Expected transient refusal, got %A" other
+                    }
+                testCaseTask "response structure errors become Failed while null usage remains unknown"
                 <| fun () ->
-                    let check decode kind dialect payload =
-                        ProviderErrors.captureOutcome
-                            limits
-                            CancellationToken.None
-                            (fun () -> ExecutionEvidence.Unknown)
-                            (fun () ->
-                                task { return decode limits (configuration kind) (request dialect) (json payload) })
-                        |> fun task -> task.GetAwaiter().GetResult()
+                    task {
+                        let check decode kind dialect payload =
+                            task {
+                                return!
+                                    (ProviderErrors.captureOutcome
+                                        limits
+                                        CancellationToken.None
+                                        (fun () -> ExecutionEvidence.Unknown)
+                                        (fun () ->
+                                            task {
+                                                return
+                                                    decode limits (configuration kind) (request dialect) (json payload)
+                                            }))
 
-                    for kind, dialect, decode, malformed, valid in
-                        [ "openai-chat",
-                          "chat",
-                          ChatCodec.decode,
-                          [ "{}"
-                            """{"choices":[{}]}"""
-                            """{"choices":[{"message":42,"finish_reason":"stop"}]}""" ],
-                          """{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":null}"""
-                          "anthropic",
-                          "messages",
-                          MessagesCodec.decode,
-                          [ "{}"
-                            """{"content":42,"stop_reason":"end_turn"}"""
-                            """{"content":[],"stop_reason":"end_turn","usage":{"input_tokens":9223372036854775807,"cache_read_input_tokens":1}}""" ],
-                          """{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":null}"""
-                          "openai-responses",
-                          "responses",
-                          ResponsesCodec.decode,
-                          [ "{}"
-                            """{"output":42,"status":"completed"}"""
-                            """{"output":[],"status":"completed","usage":42}""" ],
-                          """{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"status":"completed","usage":null}""" ] do
-                        for payload in "[]" :: malformed do
-                            match check decode kind dialect payload with
+                            }
+
+                        for kind, dialect, decode, malformed, valid in
+                            [ "openai-chat",
+                              "chat",
+                              ChatCodec.decode,
+                              [ "{}"
+                                """{"choices":[{}]}"""
+                                """{"choices":[{"message":42,"finish_reason":"stop"}]}""" ],
+                              """{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":null}"""
+                              "anthropic",
+                              "messages",
+                              MessagesCodec.decode,
+                              [ "{}"
+                                """{"content":42,"stop_reason":"end_turn"}"""
+                                """{"content":[],"stop_reason":"end_turn","usage":{"input_tokens":9223372036854775807,"cache_read_input_tokens":1}}""" ],
+                              """{"content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":null}"""
+                              "openai-responses",
+                              "responses",
+                              ResponsesCodec.decode,
+                              [ "{}"
+                                """{"output":42,"status":"completed"}"""
+                                """{"output":[],"status":"completed","usage":42}""" ],
+                              """{"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"status":"completed","usage":null}""" ] do
+                            for payload in "[]" :: malformed do
+                                let! awaited14 = check decode kind dialect payload
+
+                                match awaited14 with
+                                | CallOutcome.Failed _ -> ()
+                                | outcome -> failtestf "%s accepted malformed structure: %A" kind outcome
+
+                            let! awaited15 = check decode kind dialect valid
+                            let response = awaited15 |> returned
+                            Expect.equal response.usage ModelUsage.unknown "null usage stays unknown"
+                            Expect.isNonEmpty response.items "valid content is preserved"
+                    }
+                testCaseTask "malformed stream objects and indexes become Failed"
+                <| fun () ->
+                    task {
+                        let start =
+                            """{"type":"message_start","message":{"content":[],"stop_reason":null}}"""
+
+                        for kind, events in
+                            [ "chat", [ """{"choices":[{"index":"0","delta":{}}]}""" ]
+                              "chat", [ """{"choices":[{"index":2147483648,"delta":{}}]}""" ]
+                              "chat", [ """{"choices":[{"index":0,"delta":42}]}""" ]
+                              "messages", [ """{"type":"message_start","message":42}""" ]
+                              "messages",
+                              [ start; """{"type":"content_block_start","content_block":{"type":"text"}}""" ]
+                              "messages", [ start; """{"type":"content_block_start","index":0,"content_block":null}""" ]
+                              "messages", [ start; """{"type":"message_delta","delta":42}""" ]
+                              "messages",
+                              [ start
+                                """{"type":"content_block_start","index":0,"content_block":{"type":"text","text":42}}"""
+                                """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}""" ]
+                              "responses",
+                              [ """{"type":"response.output_item.done","output_index":2147483648,"item":{}}""" ]
+                              "responses", [ """{"type":"response.completed","response":42}""" ] ] do
+                            let receive =
+                                match kind with
+                                | "chat" ->
+                                    ChatCodec
+                                        .Stream(
+                                            limits,
+                                            configuration "openai-chat",
+                                            request kind,
+                                            context ignore ignore
+                                        )
+                                        .Receive
+                                | "messages" ->
+                                    MessagesCodec
+                                        .Stream(limits, configuration "anthropic", request kind, context ignore ignore)
+                                        .Receive
+                                | _ ->
+                                    ResponsesCodec
+                                        .Stream(
+                                            limits,
+                                            configuration "openai-responses",
+                                            request kind,
+                                            context ignore ignore
+                                        )
+                                        .Receive
+
+                            let! outcome =
+                                (ProviderErrors.captureOutcome
+                                    limits
+                                    CancellationToken.None
+                                    (fun () -> ExecutionEvidence.Unknown)
+                                    (fun () ->
+                                        task {
+                                            events |> List.iter (fun event -> receive event |> ignore)
+
+                                            return
+                                                { items = []
+                                                  envelope = None
+                                                  visibleReasoning = None
+                                                  stopReason = StopReason.Natural
+                                                  usage = ModelUsage.unknown }
+                                        }))
+
+
+                            match outcome with
                             | CallOutcome.Failed _ -> ()
-                            | outcome -> failtestf "%s accepted malformed structure: %A" kind outcome
-
-                        let response = check decode kind dialect valid |> returned
-                        Expect.equal response.usage ModelUsage.unknown "null usage stays unknown"
-                        Expect.isNonEmpty response.items "valid content is preserved"
-                testCase "malformed stream objects and indexes become Failed"
-                <| fun () ->
-                    let start =
-                        """{"type":"message_start","message":{"content":[],"stop_reason":null}}"""
-
-                    for kind, events in
-                        [ "chat", [ """{"choices":[{"index":"0","delta":{}}]}""" ]
-                          "chat", [ """{"choices":[{"index":2147483648,"delta":{}}]}""" ]
-                          "chat", [ """{"choices":[{"index":0,"delta":42}]}""" ]
-                          "messages", [ """{"type":"message_start","message":42}""" ]
-                          "messages", [ start; """{"type":"content_block_start","content_block":{"type":"text"}}""" ]
-                          "messages", [ start; """{"type":"content_block_start","index":0,"content_block":null}""" ]
-                          "messages", [ start; """{"type":"message_delta","delta":42}""" ]
-                          "messages",
-                          [ start
-                            """{"type":"content_block_start","index":0,"content_block":{"type":"text","text":42}}"""
-                            """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"x"}}""" ]
-                          "responses",
-                          [ """{"type":"response.output_item.done","output_index":2147483648,"item":{}}""" ]
-                          "responses", [ """{"type":"response.completed","response":42}""" ] ] do
-                        let receive =
-                            match kind with
-                            | "chat" ->
-                                ChatCodec
-                                    .Stream(limits, configuration "openai-chat", request kind, context ignore ignore)
-                                    .Receive
-                            | "messages" ->
-                                MessagesCodec
-                                    .Stream(limits, configuration "anthropic", request kind, context ignore ignore)
-                                    .Receive
-                            | _ ->
-                                ResponsesCodec
-                                    .Stream(
-                                        limits,
-                                        configuration "openai-responses",
-                                        request kind,
-                                        context ignore ignore
-                                    )
-                                    .Receive
-
-                        let outcome =
-                            ProviderErrors.captureOutcome
-                                limits
-                                CancellationToken.None
-                                (fun () -> ExecutionEvidence.Unknown)
-                                (fun () ->
-                                    task {
-                                        events |> List.iter (fun event -> receive event |> ignore)
-
-                                        return
-                                            { items = []
-                                              envelope = None
-                                              visibleReasoning = None
-                                              stopReason = StopReason.Natural
-                                              usage = ModelUsage.unknown }
-                                    })
-                            |> fun task -> task.GetAwaiter().GetResult()
-
-                        match outcome with
-                        | CallOutcome.Failed _ -> ()
-                        | other -> failtestf "%s accepted malformed events: %A" kind other
+                            | other -> failtestf "%s accepted malformed events: %A" kind other
+                    }
                 testCase "configured provider kinds preserve names, dialects, defaults, and credentials"
                 <| fun () ->
                     for name, expectedKind, dialect, endpoint, apiKey in
@@ -1624,131 +1683,149 @@ let tests =
                         Expect.equal httpError.requestId (Some "req_matrix") "structured request identity"
                         Expect.equal httpError.parameter (Some "model") "structured parameter"
                         Expect.isNone httpError.retryAfter "no invented delay"
-                testCase "native errors retain refusal categories without resending streams"
+                testCaseTask "native errors retain refusal categories without resending streams"
                 <| fun () ->
-                    let mutable recoveries = 0
+                    task {
+                        let mutable recoveries = 0
 
-                    let outcome raw =
-                        ProviderErrors.captureOutcome
-                            limits
-                            CancellationToken.None
-                            (fun () -> ExecutionEvidence.Unknown)
-                            (fun () ->
-                                ProviderHttp.withAuthorizationRecovery
-                                    (fun _ ->
-                                        Task.FromResult
-                                            { headers = []
-                                              onUnauthorized =
-                                                Some(fun _ _ ->
-                                                    recoveries <- recoveries + 1
-                                                    Task.FromResult true) })
-                                    (fun _ ->
-                                        ProviderErrors.checkResponseError (json raw)
+                        let outcome raw =
+                            task {
+                                return!
+                                    (ProviderErrors.captureOutcome
+                                        limits
+                                        CancellationToken.None
+                                        (fun () -> ExecutionEvidence.Unknown)
+                                        (fun () ->
+                                            ProviderHttp.withAuthorizationRecovery
+                                                (fun _ ->
+                                                    Task.FromResult
+                                                        { headers = []
+                                                          onUnauthorized =
+                                                            Some(fun _ _ ->
+                                                                recoveries <- recoveries + 1
+                                                                Task.FromResult true) })
+                                                (fun _ ->
+                                                    ProviderErrors.checkResponseError (json raw)
 
-                                        Task.FromResult
-                                            { items = []
-                                              envelope = None
-                                              visibleReasoning = None
-                                              stopReason = StopReason.Natural
-                                              usage = ModelUsage.unknown })
-                                    CancellationToken.None)
-                        |> fun pending -> pending.GetAwaiter().GetResult()
+                                                    Task.FromResult
+                                                        { items = []
+                                                          envelope = None
+                                                          visibleReasoning = None
+                                                          stopReason = StopReason.Natural
+                                                          usage = ModelUsage.unknown })
+                                                CancellationToken.None))
 
-                    for raw in
-                        [ """{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"""
-                          """{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"""
-                          """{"type":"error","error":{"type":"api_error","message":"Internal failure"}}"""
-                          """{"type":"error","error":{"type":"timeout_error","message":"Timed out"}}"""
-                          """{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"Rate limited"}}}"""
-                          """{"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_unavailable","message":"Unavailable"}}}"""
-                          """{"type":"response.failed","response":{"error":{"code":"subscription_sharing_user_unavailable","message":"Unavailable"}}}"""
-                          """{"type":"error","status":503,"error":{"message":"Unavailable"}}""" ] do
-                        match outcome raw with
-                        | CallOutcome.Refused problem ->
-                            Expect.contains
-                                [ ProviderErrorKind.RateLimit; ProviderErrorKind.Unavailable ]
-                                (providerError problem).kind
-                                "temporary failures remain typed"
+                            }
 
-                            Expect.isNone (providerError problem).retryAfter "missing provider delay stays unknown"
-                        | other -> failtestf "Expected refusal, got %A" other
+                        for raw in
+                            [ """{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"""
+                              """{"type":"error","error":{"type":"rate_limit_error","message":"Rate limited"}}"""
+                              """{"type":"error","error":{"type":"api_error","message":"Internal failure"}}"""
+                              """{"type":"error","error":{"type":"timeout_error","message":"Timed out"}}"""
+                              """{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"Rate limited"}}}"""
+                              """{"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_unavailable","message":"Unavailable"}}}"""
+                              """{"type":"response.failed","response":{"error":{"code":"subscription_sharing_user_unavailable","message":"Unavailable"}}}"""
+                              """{"type":"error","status":503,"error":{"message":"Unavailable"}}""" ] do
+                            let! awaited18 = outcome raw
 
-                    for raw in
-                        [ """{"type":"error","error":{"type":"request_too_large","message":"Too large"}}"""
-                          """{"type":"error","status":413,"error":{"message":"Too large"}}""" ] do
-                        match outcome raw with
-                        | CallOutcome.Refused problem ->
-                            Expect.equal
-                                (providerError problem).kind
-                                ProviderErrorKind.RequestTooLarge
-                                "size rejection remains typed"
-                        | other -> failtestf "Expected size refusal, got %A" other
+                            match awaited18 with
+                            | CallOutcome.Refused problem ->
+                                Expect.contains
+                                    [ ProviderErrorKind.RateLimit; ProviderErrorKind.Unavailable ]
+                                    (providerError problem).kind
+                                    "temporary failures remain typed"
 
-                    for raw in
-                        [ """{"type":"error","error":{"type":"invalid_request_error","message":"invalid"}}"""
-                          """{"type":"error","error":{"type":"authentication_error","message":"invalid"}}"""
-                          """{"type":"error","error":{"type":"permission_error","message":"denied"}}"""
-                          """{"type":"error","status":401,"error":{"message":"invalid"}}"""
-                          """{"type":"error","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"limit"}}"""
-                          """{"type":"error","error":{"code":"subscription_sharing_unsupported_capability","message":"unsupported"}}""" ] do
-                        match outcome raw with
-                        | CallOutcome.Refused problem ->
-                            Expect.notEqual
-                                (providerError problem).kind
-                                ProviderErrorKind.RequestTooLarge
-                                "ordinary refusal"
+                                Expect.isNone (providerError problem).retryAfter "missing provider delay stays unknown"
+                            | other -> failtestf "Expected refusal, got %A" other
 
-                            Expect.isFalse
-                                ((Content.preview problem.detail).Contains "Suggested retry delay")
-                                "permanent rejections do not suggest a transient retry"
-                        | other -> failtestf "Expected explicit refusal, got %A" other
+                        for raw in
+                            [ """{"type":"error","error":{"type":"request_too_large","message":"Too large"}}"""
+                              """{"type":"error","status":413,"error":{"message":"Too large"}}""" ] do
+                            let! awaited19 = outcome raw
 
-                    Expect.equal recoveries 0 "an error after streaming starts cannot resend generated work"
+                            match awaited19 with
+                            | CallOutcome.Refused problem ->
+                                Expect.equal
+                                    (providerError problem).kind
+                                    ProviderErrorKind.RequestTooLarge
+                                    "size rejection remains typed"
+                            | other -> failtestf "Expected size refusal, got %A" other
 
-                    for raw in
-                        [ """{"type":"error","error":{"message":42}}"""
-                          """{"type":"error","error":{}}""" ] do
-                        match outcome raw with
-                        | CallOutcome.Failed _ -> ()
-                        | other -> failtestf "Malformed error remains a response failure: %A" other
-                testCase "subscription HTTP errors distinguish usage limits from temporary unavailability"
+                        for raw in
+                            [ """{"type":"error","error":{"type":"invalid_request_error","message":"invalid"}}"""
+                              """{"type":"error","error":{"type":"authentication_error","message":"invalid"}}"""
+                              """{"type":"error","error":{"type":"permission_error","message":"denied"}}"""
+                              """{"type":"error","status":401,"error":{"message":"invalid"}}"""
+                              """{"type":"error","error":{"code":"subscription_sharing_usage_limit_exceeded","message":"limit"}}"""
+                              """{"type":"error","error":{"code":"subscription_sharing_unsupported_capability","message":"unsupported"}}""" ] do
+                            let! awaited20 = outcome raw
+
+                            match awaited20 with
+                            | CallOutcome.Refused problem ->
+                                Expect.notEqual
+                                    (providerError problem).kind
+                                    ProviderErrorKind.RequestTooLarge
+                                    "ordinary refusal"
+
+                                Expect.isFalse
+                                    ((Content.preview problem.detail).Contains "Suggested retry delay")
+                                    "permanent rejections do not suggest a transient retry"
+                            | other -> failtestf "Expected explicit refusal, got %A" other
+
+                        Expect.equal recoveries 0 "an error after streaming starts cannot resend generated work"
+
+                        for raw in
+                            [ """{"type":"error","error":{"message":42}}"""
+                              """{"type":"error","error":{}}""" ] do
+                            let! awaited21 = outcome raw
+
+                            match awaited21 with
+                            | CallOutcome.Failed _ -> ()
+                            | other -> failtestf "Malformed error remains a response failure: %A" other
+                    }
+                testCaseTask "subscription HTTP errors distinguish usage limits from temporary unavailability"
                 <| fun () ->
-                    for status, code, temporary in
-                        [ 429, "subscription_sharing_usage_limit_exceeded", false
-                          403, "subscription_sharing_user_not_eligible", false
-                          503, "subscription_sharing_usage_unavailable", true
-                          503, "subscription_sharing_user_unavailable", true
-                          429, "rate_limit_exceeded", true ] do
-                        use response = new Net.Http.HttpResponseMessage(enum<HttpStatusCode> status)
+                    task {
+                        for status, code, temporary in
+                            [ 429, "subscription_sharing_usage_limit_exceeded", false
+                              403, "subscription_sharing_user_not_eligible", false
+                              503, "subscription_sharing_usage_unavailable", true
+                              503, "subscription_sharing_user_unavailable", true
+                              429, "rate_limit_exceeded", true ] do
+                            use response = new Net.Http.HttpResponseMessage(enum<HttpStatusCode> status)
 
-                        response.Headers.RetryAfter <-
-                            Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds 2.0)
+                            response.Headers.RetryAfter <-
+                                Net.Http.Headers.RetryConditionHeaderValue(TimeSpan.FromSeconds 2.0)
 
-                        let payload =
-                            JsonSerializer.Serialize {| error = {| code = code; message = "rejected" |} |}
+                            let payload =
+                                JsonSerializer.Serialize {| error = {| code = code; message = "rejected" |} |}
 
-                        let outcome =
-                            ProviderErrors.captureOutcome
-                                limits
-                                CancellationToken.None
-                                (fun () -> ExecutionEvidence.Unknown)
-                                (fun () ->
-                                    Task.FromException<TurnResponse>(ProviderErrors.statusFailure response payload))
-                            |> fun pending -> pending.GetAwaiter().GetResult()
+                            let! outcome =
+                                (ProviderErrors.captureOutcome
+                                    limits
+                                    CancellationToken.None
+                                    (fun () -> ExecutionEvidence.Unknown)
+                                    (fun () ->
+                                        Task.FromException<TurnResponse>(ProviderErrors.statusFailure response payload)))
 
-                        match outcome with
-                        | CallOutcome.Refused problem ->
-                            let detail = Content.preview problem.detail
-                            Expect.stringContains detail code "native code remains visible"
 
-                            Expect.equal
-                                (detail.Contains "Suggested retry delay: 2 seconds.")
-                                temporary
-                                "only temporary failures carry the retry hint"
+                            match outcome with
+                            | CallOutcome.Refused problem ->
+                                let detail = Content.preview problem.detail
+                                Expect.stringContains detail code "native code remains visible"
 
-                            if code = "subscription_sharing_usage_limit_exceeded" then
-                                Expect.stringContains detail "https://chatgpt.com/settings/usage" "usage recovery link"
-                        | other -> failtestf "Expected subscription refusal, got %A" other
+                                Expect.equal
+                                    (detail.Contains "Suggested retry delay: 2 seconds.")
+                                    temporary
+                                    "only temporary failures carry the retry hint"
+
+                                if code = "subscription_sharing_usage_limit_exceeded" then
+                                    Expect.stringContains
+                                        detail
+                                        "https://chatgpt.com/settings/usage"
+                                        "usage recovery link"
+                            | other -> failtestf "Expected subscription refusal, got %A" other
+                    }
                 testCase "Responses cache keys fit the API limit and remain stable within a session"
                 <| fun () ->
                     for kind in [ "openai-responses"; "openai-chatgpt" ] do
@@ -2175,27 +2252,32 @@ let tests =
                             (ProviderKind.defaultCapabilities (ProviderKind.tryParse kind |> ok)).websockets
                             (kind = "openai-responses")
                             "subscription defaults to HTTP; API Responses uses sockets"
-                testCase "a changed model binding is refused before credential lookup or network access"
+                testCaseTask "a changed model binding is refused before credential lookup or network access"
                 <| fun () ->
-                    let config = configuration "openai-responses"
-                    let model = ProviderFixture.create limits noMedia config
-                    let original = request "responses"
+                    task {
+                        let config = configuration "openai-responses"
+                        let model = ProviderFixture.create limits noMedia config
+                        let original = request "responses"
 
-                    for binding in
-                        [ { original.binding with
-                              model = "different-model" }
-                          { original.binding with
-                              dialect = "messages" } ] do
-                        match
-                            model.turn
-                                (context ignore ignore)
-                                { original with binding = binding }
-                                CancellationToken.None
-                            |> fun work -> work.GetAwaiter().GetResult()
-                        with
-                        | CallOutcome.Refused problem ->
-                            Expect.stringContains (Content.preview (problem.detail)) "binding" "mismatch is explicit"
-                        | outcome -> failtestf "Unexpected outcome %A" outcome
+                        for binding in
+                            [ { original.binding with
+                                  model = "different-model" }
+                              { original.binding with
+                                  dialect = "messages" } ] do
+                            let! awaited23 =
+                                (model.turn
+                                    (context ignore ignore)
+                                    { original with binding = binding }
+                                    CancellationToken.None)
+
+                            match awaited23 with
+                            | CallOutcome.Refused problem ->
+                                Expect.stringContains
+                                    (Content.preview (problem.detail))
+                                    "binding"
+                                    "mismatch is explicit"
+                            | outcome -> failtestf "Unexpected outcome %A" outcome
+                    }
                 testCase "Responses preserves native tool pairs and encrypted reasoning"
                 <| fun () ->
                     let configuration = configuration "openai-responses"
@@ -2392,179 +2474,189 @@ let tests =
                         first.conversation.Length
                         "no empty prefix items"
 
-                testCase "HTTP failures preserve structured fields after a long message"
+                testCaseTask "HTTP failures preserve structured fields after a long message"
                 <| fun () ->
-                    for status in [ 400; 401; 429; 503 ] do
+                    task {
+                        for status in [ 400; 401; 429; 503 ] do
+                            for code in
+                                [ "subscription_sharing_unsupported_capability"
+                                  "subscription_sharing_usage_limit_exceeded" ] do
+                                use response =
+                                    new System.Net.Http.HttpResponseMessage(enum<System.Net.HttpStatusCode> status)
+
+                                let requestId = String('r', 100)
+                                response.Headers.Add("x-request-id", requestId)
+
+                                let detail =
+                                    "{\"error\":{\"message\":\""
+                                    + String('x', 2000)
+                                    + "\",\"code\":\""
+                                    + code
+                                    + "\",\"param\":\"temperature\"}}"
+
+                                let! outcome =
+                                    (ProviderErrors.captureOutcome
+                                        limits
+                                        CancellationToken.None
+                                        (fun () -> ExecutionEvidence.Unknown)
+                                        (fun () ->
+                                            Task.FromException<TurnResponse>(
+                                                ProviderErrors.statusFailure response detail
+                                            )))
+
+
+                                match outcome with
+                                | CallOutcome.Refused problem ->
+                                    let text = Content.preview problem.detail
+                                    Expect.stringContains text (sprintf "HTTP %d" status) "status retained"
+                                    Expect.stringContains text ("request_id=" + requestId) "request ID retained"
+                                    Expect.stringContains text ("code=" + code) "code retained"
+                                    Expect.stringContains text "param=temperature" "parameter retained"
+                                    Expect.isLessThan text.Length 1025 "bounded diagnostic"
+
+                                    if code = "subscription_sharing_usage_limit_exceeded" then
+                                        Expect.stringContains text ChatGptOAuth.usageUrl "usage recovery retained"
+                                | outcome -> failtestf "HTTP failure returned %A" outcome
+                    }
+
+                testCaseTask "HTTP failures retain native request IDs with header precedence"
+                <| fun () ->
+                    task {
+                        let bodyId = String('b', 180)
+                        let headerId = String('h', 180)
+
+                        for headers, rawId, expected in
+                            [ [ "request-id", headerId ], JsonSerializer.Serialize bodyId, Some headerId
+                              [ "x-request-id", headerId ], JsonSerializer.Serialize bodyId, Some headerId
+                              [], JsonSerializer.Serialize bodyId, Some bodyId
+                              [], "null", None
+                              [], "42", None
+                              [], "\" \"", None ] do
+                            for status in [ 400; 401; 413; 429; 503 ] do
+                                use response = new System.Net.Http.HttpResponseMessage(enum<HttpStatusCode> status)
+
+                                for name, value in headers do
+                                    response.Headers.Add(name, value)
+
+                                let payload =
+                                    "{\"type\":\"error\",\"request_id\":"
+                                    + rawId
+                                    + ",\"error\":{\"type\":\"invalid_request_error\",\"message\":\""
+                                    + String('x', 2000)
+                                    + "\"}}"
+
+                                let! outcome =
+                                    (ProviderErrors.captureOutcome
+                                        limits
+                                        CancellationToken.None
+                                        (fun () -> ExecutionEvidence.Unknown)
+                                        (fun () ->
+                                            Task.FromException<TurnResponse>(
+                                                ProviderErrors.statusFailure response payload
+                                            )))
+
+
+                                match outcome with
+                                | CallOutcome.Refused problem ->
+                                    let detail = Content.preview problem.detail
+                                    Expect.stringContains detail (sprintf "HTTP %d" status) "status retained"
+                                    Expect.stringContains detail "type=invalid_request_error" "native error retained"
+                                    Expect.isLessThan detail.Length 1025 "bounded diagnostic"
+
+                                    match expected with
+                                    | Some value ->
+                                        Expect.stringContains
+                                            detail
+                                            ("request_id=" + value.Substring(0, 100))
+                                            "bounded request ID"
+
+                                        if not headers.IsEmpty then
+                                            Expect.isFalse
+                                                (detail.Contains(bodyId.Substring(0, 100)))
+                                                "header takes precedence"
+                                    | None -> Expect.isFalse (detail.Contains("request_id=")) "invalid IDs stay absent"
+
+                                    if status = 413 then
+                                        Expect.equal
+                                            (providerError problem).kind
+                                            ProviderErrorKind.RequestTooLarge
+                                            "size failure stays typed"
+                                    else if status = 429 || status = 503 then
+                                        Expect.contains
+                                            [ ProviderErrorKind.RateLimit; ProviderErrorKind.Unavailable ]
+                                            (providerError problem).kind
+                                            "temporary failure stays typed"
+
+                                        Expect.isNone (providerError problem).retryAfter "no invented retry delay"
+                                | other -> failtestf "Request ID changed HTTP classification: %A" other
+                    }
+
+                testCaseTask "subscription requires completed inference and preserves late usage errors"
+                <| fun () ->
+                    task {
+                        let make () =
+                            ResponsesCodec.Stream(
+                                limits,
+                                configuration "openai-chatgpt",
+                                request "responses",
+                                context ignore ignore
+                            )
+
+                        for event in
+                            [ """{"type":"response.incomplete","response":{"status":"incomplete","output":[]}}"""
+                              """{"type":"response.completed","response":{"status":"failed","output":[]}}""" ] do
+                            let stream = make ()
+                            Expect.throws (fun () -> stream.Receive event |> ignore) "non-completion cannot succeed"
+
+                        let interrupted = make ()
+
+                        interrupted.Receive """{"type":"response.output_text.delta","delta":"provisional"}"""
+                        |> ignore
+
+                        Expect.throws (fun () -> interrupted.Finish() |> ignore) "partial output cannot succeed"
+
                         for code in
-                            [ "subscription_sharing_unsupported_capability"
-                              "subscription_sharing_usage_limit_exceeded" ] do
-                            use response =
-                                new System.Net.Http.HttpResponseMessage(enum<System.Net.HttpStatusCode> status)
-
-                            let requestId = String('r', 100)
-                            response.Headers.Add("x-request-id", requestId)
-
-                            let detail =
-                                "{\"error\":{\"message\":\""
-                                + String('x', 2000)
-                                + "\",\"code\":\""
-                                + code
-                                + "\",\"param\":\"temperature\"}}"
-
-                            let outcome =
-                                ProviderErrors.captureOutcome
+                            [ "subscription_sharing_usage_limit_exceeded"
+                              "subscription_sharing_user_not_eligible"
+                              "subscription_sharing_usage_unavailable"
+                              "subscription_sharing_unsupported_capability" ] do
+                            let! outcome =
+                                (ProviderErrors.captureOutcome
                                     limits
                                     CancellationToken.None
                                     (fun () -> ExecutionEvidence.Unknown)
                                     (fun () ->
-                                        Task.FromException<TurnResponse>(ProviderErrors.statusFailure response detail))
-                                |> fun pending -> pending.GetAwaiter().GetResult()
+                                        task {
+                                            let stream = make ()
 
-                            match outcome with
-                            | CallOutcome.Refused problem ->
-                                let text = Content.preview problem.detail
-                                Expect.stringContains text (sprintf "HTTP %d" status) "status retained"
-                                Expect.stringContains text ("request_id=" + requestId) "request ID retained"
-                                Expect.stringContains text ("code=" + code) "code retained"
-                                Expect.stringContains text "param=temperature" "parameter retained"
-                                Expect.isLessThan text.Length 1025 "bounded diagnostic"
+                                            stream.Receive
+                                                """{"type":"response.output_text.delta","delta":"provisional"}"""
+                                            |> ignore
 
-                                if code = "subscription_sharing_usage_limit_exceeded" then
-                                    Expect.stringContains text ChatGptOAuth.usageUrl "usage recovery retained"
-                            | outcome -> failtestf "HTTP failure returned %A" outcome
+                                            let failure =
+                                                JsonSerializer.Serialize
+                                                    {| ``type`` = "response.failed"
+                                                       response =
+                                                        {| error =
+                                                            {| code = code
+                                                               param = "model"
+                                                               message = "Request stopped." |} |} |}
 
-                testCase "HTTP failures retain native request IDs with header precedence"
-                <| fun () ->
-                    let bodyId = String('b', 180)
-                    let headerId = String('h', 180)
+                                            stream.Receive failure |> ignore
+                                            return stream.Finish()
+                                        }))
 
-                    for headers, rawId, expected in
-                        [ [ "request-id", headerId ], JsonSerializer.Serialize bodyId, Some headerId
-                          [ "x-request-id", headerId ], JsonSerializer.Serialize bodyId, Some headerId
-                          [], JsonSerializer.Serialize bodyId, Some bodyId
-                          [], "null", None
-                          [], "42", None
-                          [], "\" \"", None ] do
-                        for status in [ 400; 401; 413; 429; 503 ] do
-                            use response = new System.Net.Http.HttpResponseMessage(enum<HttpStatusCode> status)
-
-                            for name, value in headers do
-                                response.Headers.Add(name, value)
-
-                            let payload =
-                                "{\"type\":\"error\",\"request_id\":"
-                                + rawId
-                                + ",\"error\":{\"type\":\"invalid_request_error\",\"message\":\""
-                                + String('x', 2000)
-                                + "\"}}"
-
-                            let outcome =
-                                ProviderErrors.captureOutcome
-                                    limits
-                                    CancellationToken.None
-                                    (fun () -> ExecutionEvidence.Unknown)
-                                    (fun () ->
-                                        Task.FromException<TurnResponse>(ProviderErrors.statusFailure response payload))
-                                |> fun pending -> pending.GetAwaiter().GetResult()
 
                             match outcome with
                             | CallOutcome.Refused problem ->
                                 let detail = Content.preview problem.detail
-                                Expect.stringContains detail (sprintf "HTTP %d" status) "status retained"
-                                Expect.stringContains detail "type=invalid_request_error" "native error retained"
-                                Expect.isLessThan detail.Length 1025 "bounded diagnostic"
+                                Expect.stringContains detail code "machine-readable code retained"
+                                Expect.stringContains detail "param=model" "parameter retained"
 
-                                match expected with
-                                | Some value ->
-                                    Expect.stringContains
-                                        detail
-                                        ("request_id=" + value.Substring(0, 100))
-                                        "bounded request ID"
-
-                                    if not headers.IsEmpty then
-                                        Expect.isFalse
-                                            (detail.Contains(bodyId.Substring(0, 100)))
-                                            "header takes precedence"
-                                | None -> Expect.isFalse (detail.Contains("request_id=")) "invalid IDs stay absent"
-
-                                if status = 413 then
-                                    Expect.equal
-                                        (providerError problem).kind
-                                        ProviderErrorKind.RequestTooLarge
-                                        "size failure stays typed"
-                                elif status = 429 || status = 503 then
-                                    Expect.contains
-                                        [ ProviderErrorKind.RateLimit; ProviderErrorKind.Unavailable ]
-                                        (providerError problem).kind
-                                        "temporary failure stays typed"
-
-                                    Expect.isNone (providerError problem).retryAfter "no invented retry delay"
-                            | other -> failtestf "Request ID changed HTTP classification: %A" other
-
-                testCase "subscription requires completed inference and preserves late usage errors"
-                <| fun () ->
-                    let make () =
-                        ResponsesCodec.Stream(
-                            limits,
-                            configuration "openai-chatgpt",
-                            request "responses",
-                            context ignore ignore
-                        )
-
-                    for event in
-                        [ """{"type":"response.incomplete","response":{"status":"incomplete","output":[]}}"""
-                          """{"type":"response.completed","response":{"status":"failed","output":[]}}""" ] do
-                        let stream = make ()
-                        Expect.throws (fun () -> stream.Receive event |> ignore) "non-completion cannot succeed"
-
-                    let interrupted = make ()
-
-                    interrupted.Receive """{"type":"response.output_text.delta","delta":"provisional"}"""
-                    |> ignore
-
-                    Expect.throws (fun () -> interrupted.Finish() |> ignore) "partial output cannot succeed"
-
-                    for code in
-                        [ "subscription_sharing_usage_limit_exceeded"
-                          "subscription_sharing_user_not_eligible"
-                          "subscription_sharing_usage_unavailable"
-                          "subscription_sharing_unsupported_capability" ] do
-                        let outcome =
-                            ProviderErrors.captureOutcome
-                                limits
-                                CancellationToken.None
-                                (fun () -> ExecutionEvidence.Unknown)
-                                (fun () ->
-                                    task {
-                                        let stream = make ()
-
-                                        stream.Receive
-                                            """{"type":"response.output_text.delta","delta":"provisional"}"""
-                                        |> ignore
-
-                                        let failure =
-                                            JsonSerializer.Serialize
-                                                {| ``type`` = "response.failed"
-                                                   response =
-                                                    {| error =
-                                                        {| code = code
-                                                           param = "model"
-                                                           message = "Request stopped." |} |} |}
-
-                                        stream.Receive failure |> ignore
-                                        return stream.Finish()
-                                    })
-                            |> fun pending -> pending.GetAwaiter().GetResult()
-
-                        match outcome with
-                        | CallOutcome.Refused problem ->
-                            let detail = Content.preview problem.detail
-                            Expect.stringContains detail code "machine-readable code retained"
-                            Expect.stringContains detail "param=model" "parameter retained"
-
-                            if code = "subscription_sharing_usage_limit_exceeded" then
-                                Expect.stringContains detail ChatGptOAuth.usageUrl "usage action retained"
-                        | outcome -> failtestf "Late subscription error returned %A" outcome
+                                if code = "subscription_sharing_usage_limit_exceeded" then
+                                    Expect.stringContains detail ChatGptOAuth.usageUrl "usage action retained"
+                            | outcome -> failtestf "Late subscription error returned %A" outcome
+                    }
 
                 testCase "ChatGPT function namespaces preserve local tool identity and reject foreign namespaces"
                 <| fun () ->
@@ -3271,813 +3363,919 @@ let tests =
                     | _ -> failtest "Expected one native tool call" ]
           testList
               "integration"
-              [ testCase "DeepSeek adapters complete native tool exchanges through the HTTP factory"
+              [ testCaseTask "DeepSeek adapters complete native tool exchanges through the HTTP factory"
                 <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
 
-                    try
-                        for kind, dialect, payload, endpoint, marker in
-                            [ "deepseek-chat",
-                              "chat",
-                              (conformanceCases |> List.last |> (fun (_, _, _, raw) -> raw)),
-                              "/chat/completions",
-                              "continuity-marker"
-                              "deepseek-responses",
-                              "responses",
-                              (conformanceCases |> List.head |> (fun (_, _, _, raw) -> raw))
-                                  .Replace(
-                                      "\"encrypted_content\":\"cipher\",\"summary\":[]",
-                                      "\"content\":[{\"type\":\"reasoning_text\",\"text\":\"thinking\"}]"
-                                  ),
-                              "/responses",
-                              "thinking" ] do
-                            let config = configuration kind
-                            let first = request dialect
-                            let outcome, _, path, observed = invoke config first payload
-                            let response = returned outcome
-                            Expect.stringContains path endpoint "provider selects the correct endpoint"
-                            Expect.equal observed [ response.usage ] "complete replies retain observed usage"
-                            let second, sent, _, _ = invoke config (pairedTurn first response) payload
-                            returned second |> ignore
-                            Expect.stringContains sent marker "required thinking reaches the next HTTP request"
+                        try
+                            for kind, dialect, payload, endpoint, marker in
+                                [ "deepseek-chat",
+                                  "chat",
+                                  (conformanceCases |> List.last |> (fun (_, _, _, raw) -> raw)),
+                                  "/chat/completions",
+                                  "continuity-marker"
+                                  "deepseek-responses",
+                                  "responses",
+                                  (conformanceCases |> List.head |> (fun (_, _, _, raw) -> raw))
+                                      .Replace(
+                                          "\"encrypted_content\":\"cipher\",\"summary\":[]",
+                                          "\"content\":[{\"type\":\"reasoning_text\",\"text\":\"thinking\"}]"
+                                      ),
+                                  "/responses",
+                                  "thinking" ] do
+                                let config = configuration kind
+                                let first = request dialect
+                                let! outcome, _, path, observed = invoke config first payload
+                                let response = returned outcome
+                                Expect.stringContains path endpoint "provider selects the correct endpoint"
+                                Expect.equal observed [ response.usage ] "complete replies retain observed usage"
+                                let! second, sent, _, _ = invoke config (pairedTurn first response) payload
+                                returned second |> ignore
+                                Expect.stringContains sent marker "required thinking reaches the next HTTP request"
 
-                            let calls =
-                                response.items
-                                |> List.choose (function
-                                    | ModelItem.ToolCall call -> Some call.providerCallId
-                                    | _ -> None)
+                                let calls =
+                                    response.items
+                                    |> List.choose (function
+                                        | ModelItem.ToolCall call -> Some call.providerCallId
+                                        | _ -> None)
 
-                            let protocolKind =
-                                if dialect = "responses" then
-                                    "openai-responses"
-                                else
-                                    "openai-chat"
-
-                            Expect.equal
-                                (nativePairs protocolKind sent)
-                                ((calls |> List.map ((+) "call:")) @ (calls |> List.map ((+) "result:")))
-                                "every native tool call is paired"
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "WebSocket handshake failures prove inference was not submitted"
-                <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
-
-                    try
-                        let invoke endpoint token =
-                            let config = configuration "openai-responses"
-
-                            use scope =
-                                new ProviderFactory.Scope(
-                                    ChatGptAuth.createSource,
-                                    ExecutionLimits.defaults.maxProviderTurns
-                                )
-
-                            let adapter =
-                                scope.Create
-                                    limits
-                                    noMedia
-                                    { config with
-                                        baseUrl = endpoint
-                                        capabilities =
-                                            { config.capabilities with
-                                                websockets = true } }
-
-                            adapter.turn (context ignore ignore) (request "responses") token
-                            |> fun pending -> pending.GetAwaiter().GetResult()
-
-                        let check expected outcome =
-                            let problem =
-                                match outcome with
-                                | CallOutcome.Indeterminate problem
-                                | CallOutcome.Refused problem -> problem
-                                | other -> failtestf "Unexpected handshake outcome: %A" other
-
-                            Expect.equal problem.execution ExecutionEvidence.NotStarted "no response.create was sent"
-                            Expect.equal (providerError problem).kind expected "native failure category is preserved"
-                            problem
-
-                        // Reset the connection before any handshake response. The listener keeps the
-                        // port, and the reset arrives on every platform; macOS never answers a
-                        // connection to a port that is bound but not listening.
-                        use unavailable = new TcpListener(IPAddress.Loopback, 0)
-                        unavailable.Start()
-                        let port = (unavailable.LocalEndpoint :?> IPEndPoint).Port
-                        use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
-
-                        let reset =
-                            task {
-                                use! connection = unavailable.AcceptSocketAsync deadline.Token
-                                connection.LingerState <- LingerOption(true, 0)
-                            }
-
-                        invoke $"http://127.0.0.1:{port}" deadline.Token
-                        |> check ProviderErrorKind.Transport
-                        |> ignore
-
-                        reset.GetAwaiter().GetResult()
-
-                        for status in [ 200; 503 ] do
-                            let outcome, _ =
-                                serve
-                                    status
-                                    [ "x-request-id", "req_handshake"; "Retry-After", "2" ]
-                                    "text/plain"
-                                    ""
-                                    invoke
-
-                            let expected =
-                                if status = 200 then
-                                    ProviderErrorKind.Transport
-                                else
-                                    ProviderErrorKind.Unavailable
-
-                            let problem = check expected outcome
-
-                            if status = 503 then
-                                let error = providerError problem
-                                Expect.equal error.status (Some 503) "handshake status is retained"
-                                Expect.equal error.requestId (Some "req_handshake") "handshake diagnostics are retained"
-                                Expect.equal error.retryAfter (Some(TimeSpan.FromSeconds 2.)) "retry hint is retained"
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "provider usage survives malformed metadata and rejected subscription JSON"
-                <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
-
-                    try
-                        let response =
-                            """{"type":42,"status":"completed","output":[],"usage":{"input_tokens":100000,"output_tokens":3}}"""
-
-                        for kind, media, payload in
-                            [ "openai-responses",
-                              "text/event-stream",
-                              "data: {\"type\":\"response.completed\",\"response\":" + response + "}\n\n"
-                              "openai-chatgpt",
-                              "text/event-stream",
-                              "data: {\"type\":\"response.completed\",\"response\":" + response + "}\n\n"
-                              "openai-chatgpt", "application/json", response
-                              "openai-chat",
-                              "text/event-stream",
-                              """data: {"type":42,"choices":[],"usage":{"prompt_tokens":100000,"completion_tokens":3}}"""
-                              + "\n\n"
-                              "anthropic",
-                              "text/event-stream",
-                              """data: {"type":"message_start","response":42,"message":{"type":"message","content":[],"usage":{"input_tokens":100000,"output_tokens":3}}}"""
-                              + "\n\n" ] do
-                            let observed = ResizeArray<ModelUsage>()
-                            let outcome, _ = serveWire kind media [] payload (context ignore observed.Add)
-
-                            match outcome with
-                            | CallOutcome.Failed problem ->
-                                Expect.equal
-                                    (providerError problem).kind
-                                    ProviderErrorKind.InvalidResponse
-                                    "invalid wire data remains a response failure"
-                            | other -> failtestf "Unexpected %s outcome: %A" kind other
-
-                            let usage = Seq.fold ModelUsage.merge ModelUsage.unknown observed
-                            Expect.equal usage.inputTokens (Some 100000L) "valid input usage survives validation"
-                            Expect.equal usage.outputTokens (Some 3L) "valid output usage survives validation"
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "provider terminal validation retains HTTP diagnostics"
-                <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
-
-                    try
-                        for kind in [ "openai-responses"; "openai-chatgpt"; "anthropic"; "openai-chat" ] do
-                            let outcome, _ =
-                                serveWire
-                                    kind
-                                    "text/event-stream"
-                                    [ "x-request-id", "req_eof"; "Retry-After", "7" ]
-                                    ""
-                                    (context ignore ignore)
-
-                            match outcome with
-                            | CallOutcome.Failed problem ->
-                                let error = providerError problem
+                                let protocolKind =
+                                    if dialect = "responses" then
+                                        "openai-responses"
+                                    else
+                                        "openai-chat"
 
                                 Expect.equal
-                                    error.kind
-                                    ProviderErrorKind.InvalidResponse
-                                    "EOF without a terminal event fails"
-
-                                Expect.equal error.requestId (Some "req_eof") "finalization keeps response headers"
-
-                                Expect.equal
-                                    error.retryAfter
-                                    (Some(TimeSpan.FromSeconds 7.))
-                                    "native diagnostics survive finalization"
-                            | other -> failtestf "Unexpected %s EOF outcome: %A" kind other
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "HTTP success with malformed provider structure returns Failed"
+                                    (nativePairs protocolKind sent)
+                                    ((calls |> List.map ((+) "call:")) @ (calls |> List.map ((+) "result:")))
+                                    "every native tool call is paired"
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+                testCaseTask "WebSocket handshake failures prove inference was not submitted"
                 <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
 
-                    try
-                        for kind, dialect, payload in
-                            [ "openai-chat", "chat", """{"object":"chat.completion","choices":[{}]}"""
-                              "openai-chat",
-                              "chat",
-                              """{"object":"chat.completion","choices":[{"message":42,"finish_reason":"stop"}]}"""
-                              "anthropic", "messages", """{"type":"message","stop_reason":"end_turn"}"""
-                              "openai-responses", "responses", """{"status":"completed","output":42}""" ] do
-                            let outcome, _, _, _ = invoke (configuration kind) (request dialect) payload
+                        try
+                            let invoke endpoint token =
+                                task {
+                                    let config = configuration "openai-responses"
 
-                            match outcome with
-                            | CallOutcome.Failed _ -> ()
-                            | other -> failtestf "%s malformed HTTP body produced %A" kind other
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "complete failed or unsupported replies preserve reported usage"
-                <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+                                    use scope =
+                                        new ProviderFactory.Scope(
+                                            ChatGptAuth.createSource,
+                                            ExecutionLimits.defaults.maxProviderTurns
+                                        )
 
-                    try
-                        for kind, dialect, payload in
-                            [ "openai-responses",
-                              "responses",
-                              """{"status":"failed","output":[],"error":{"code":"server_error","message":"failed"},"usage":{"input_tokens":12,"output_tokens":7}}"""
-                              "anthropic",
-                              "messages",
-                              """{"type":"message","content":[],"stop_reason":"pause_turn","usage":{"input_tokens":12,"output_tokens":7}}"""
-                              "openai-chat",
-                              "chat",
-                              """{"object":"chat.completion","choices":[{}],"usage":{"prompt_tokens":12,"completion_tokens":7}}""" ] do
-                            let outcome, _, _, observed = invoke (configuration kind) (request dialect) payload
-
-                            match outcome with
-                            | CallOutcome.Refused _
-                            | CallOutcome.Failed _ -> ()
-                            | other -> failtestf "Expected an unsuccessful reply, got %A" other
-
-                            Expect.equal
-                                (observed |> List.map _.outputTokens)
-                                [ Some 7L ]
-                                "response errors cannot hide generated usage"
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "Responses JSON and SSE content-filter stops observe usage and retain completed output"
-                <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
-
-                    try
-                        for contentType, payload in
-                            [ "application/json", contentFilteredJson
-                              "text/event-stream",
-                              "data: {\"type\":\"response.incomplete\",\"response\":"
-                              + contentFilteredJson
-                              + "}\n\n" ] do
-                            let observed = ResizeArray<ModelUsage>()
-
-                            let outcome, _ =
-                                serve 200 [] contentType payload (fun endpoint cancellation ->
                                     let adapter =
-                                        ProviderFixture.create
+                                        scope.Create
                                             limits
                                             noMedia
-                                            { configuration "openai-responses" with
-                                                baseUrl = endpoint }
+                                            { config with
+                                                baseUrl = endpoint
+                                                capabilities =
+                                                    { config.capabilities with
+                                                        websockets = true } }
 
-                                    adapter.turn (context ignore observed.Add) (request "responses") cancellation
-                                    |> fun work -> work.GetAwaiter().GetResult())
+                                    return! (adapter.turn (context ignore ignore) (request "responses") token)
+                                }
 
-                            let response = returned outcome
-                            Expect.equal response.stopReason StopReason.Natural (contentType + " terminal stop")
-                            Expect.equal response.usage.outputTokens (Some 8L) (contentType + " charged output")
-
-                            Expect.equal
-                                (List.ofSeq observed)
-                                [ response.usage ]
-                                (contentType + " usage is observed once")
-
-                            Expect.equal
-                                (Admission.items limits [ declaration ] response).Length
-                                3
-                                (contentType + " valid work and repair diagnostic survive")
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "shared HTTP conformance replays native pairs and handles prefix and compaction cuts"
-                <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
-
-                    try
-                        for kind, dialect, marker, payload in sharedConformanceCases do
-                            let config = conformanceConfiguration kind
-                            let first = request dialect
-                            let outcome, _, path, observed = invoke config first payload
-                            let response = returned outcome
-
-                            let endpoint =
-                                if kind = "anthropic" then "/messages"
-                                elif kind = "openai-chat" then "/chat/completions"
-                                else "/responses"
-
-                            Expect.stringContains path endpoint "dialect endpoint"
-                            Expect.equal response.usage.inputTokens (Some 20L) (kind + " total input usage")
-                            Expect.equal response.usage.outputTokens (Some 8L) (kind + " output usage")
-                            Expect.equal response.usage.cacheReadTokens (Some 10L) (kind + " cache read usage")
-                            Expect.equal observed [ response.usage ] (kind + " usage reaches CallObservation observer")
-                            Expect.isSome response.envelope (kind + " retains native continuity")
-
-                            let following = pairedTurn first response
-                            let second, sent, _, _ = invoke config following payload
-                            returned second |> ignore
-                            Expect.stringContains sent marker (kind + " replays continuity")
-
-                            Expect.equal
-                                (nativePairs kind sent)
-                                [ "call:a"; "call:b"; "result:a"; "result:b" ]
-                                (kind + " sends each native result in call order")
-
-                            let wire = json sent
-
-                            let prefix =
-                                if kind = "anthropic" then
-                                    wire.GetProperty("system").[0].GetProperty("text").GetString()
-                                elif kind = "openai-chat" then
-                                    wire.GetProperty("messages").[0].GetProperty("content").GetString()
-                                elif kind = "openai-chatgpt" then
-                                    wire
-                                        .GetProperty("input")
-                                        .[1].GetProperty("content")
-                                        .[0].GetProperty("text")
-                                        .GetString()
-                                else
-                                    wire
-                                        .GetProperty("input")
-                                        .[0].GetProperty("content")
-                                        .[0].GetProperty("text")
-                                        .GetString()
-
-                            Expect.equal prefix "instructions" (kind + " prefix stays stable across turns")
-                            Expect.stringContains sent "continue" (kind + " trailing guidance survives")
-
-                            let changed =
-                                { following with
-                                    prefix = body "revised instructions"
-                                    prefixDigest = "revised-prefix" }
-
-                            let _, changedWire, _, _ = invoke config changed payload
-
-                            Expect.equal
-                                (changedWire.Contains(marker, StringComparison.Ordinal))
-                                (dialect = "responses")
-                                (kind + " changed prefix follows the dialect binding contract")
-
-                            Expect.equal
-                                (nativePairs kind changedWire)
-                                (nativePairs kind sent)
-                                (kind + " prefix change keeps native pairs")
-
-                            Expect.stringContains
-                                changedWire
-                                "revised instructions"
-                                (kind + " changed prefix reaches provider")
-
-                            let compacted =
-                                { following with
-                                    conversation =
-                                        [ TranscriptItem.Input(source, body "summary of earlier work")
-                                          yield! List.tail following.conversation
-                                          TranscriptItem.Input(source, body "new work") ]
-                                    envelopes = [] }
-
-                            let _, cutWire, _, _ = invoke config compacted payload
-
-                            Expect.isFalse
-                                (cutWire.Contains(marker, StringComparison.Ordinal))
-                                (kind + " cut removes old continuity")
-
-                            Expect.equal
-                                (nativePairs kind cutWire)
-                                [ "call:a"; "call:b"; "result:a"; "result:b" ]
-                                (kind + " cut keeps the complete retained tool round")
-
-                            Expect.stringContains cutWire "summary of earlier work" (kind + " cut retains summary")
-                            Expect.stringContains cutWire "new work" (kind + " cut retains new input")
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "shared HTTP conformance admits valid siblings around duplicate and partial calls"
-                <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
-
-                    try
-                        for kind, dialect, payload in sharedMalformedCases do
-                            let config = conformanceConfiguration kind
-                            let turn = request dialect
-                            let outcome, _, _, observed = invoke config turn payload
-                            let response = returned outcome
-
-                            let admitted = Admission.items limits turn.tools response
-
-                            let calls =
-                                admitted
-                                |> List.choose (function
-                                    | ItemAdmission.Tool(_, call) -> Some call.providerCallId
-                                    | _ -> None)
-
-                            Expect.equal calls [ "good" ] (kind + " only admits the complete unambiguous call")
-
-                            Expect.equal
-                                (admitted
-                                 |> List.filter (function
-                                     | ItemAdmission.Diagnostic _ -> true
-                                     | _ -> false)
-                                 |> List.length)
-                                2
-                                (kind + " reports duplicate and partial calls separately")
-
-                            Expect.isTrue
-                                (admitted
-                                 |> List.exists (function
-                                     | ItemAdmission.Reply _ -> true
-                                     | _ -> false))
-                                (kind + " preserves completed text")
-
-                            Expect.equal response.usage ModelUsage.unknown (kind + " does not invent missing usage")
-                            Expect.equal observed [ ModelUsage.unknown ] (kind + " observes unknown usage honestly")
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "shared HTTP conformance preserves temporary rejection hints for every dialect"
-                <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
-
-                    try
-                        for kind, dialect, _, _ in sharedConformanceCases do
-                            for status in [ 408; 425; 429; 503 ] do
-                                let outcome, _ =
-                                    serveAdapter
-                                        status
-                                        [ "Retry-After", "2" ]
-                                        "{}"
-                                        (conformanceConfiguration kind)
-                                        (request dialect)
-                                        ignore
-
-                                match outcome with
-                                | CallOutcome.Refused problem ->
-                                    Expect.stringContains
-                                        (Content.preview problem.detail)
-                                        "Suggested retry delay: 2 seconds."
-                                        (kind + " preserves Retry-After on HTTP " + string status)
-                                | other -> failtestf "%s HTTP %d should be refused, got %A" kind status other
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "native adapters send real HTTP requests and decode SSE or JSON"
-                <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
-
-                    try
-                        for kind, payload in
-                            [ "openai-responses", responseJson
-                              "anthropic", messageJson
-                              "openai-chat",
-                              """{"object":"chat.completion","choices":[{"message":{"content":"Checking","tool_calls":[{"id":"native-call","type":"function","function":{"name":"sum","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":8}}""" ] do
-                            let outcome, (sent, _) =
-                                serve 200 [] "application/json" payload (fun endpoint token ->
-                                    let model =
-                                        ProviderFixture.create
-                                            limits
-                                            noMedia
-                                            { configuration kind with
-                                                baseUrl = endpoint }
-
-                                    model.turn
-                                        (context ignore ignore)
-                                        (request (ProviderJson.dialect (configuration kind)))
-                                        token
-                                    |> fun task -> task.GetAwaiter().GetResult())
-
-                            match outcome with
-                            | CallOutcome.Returned response ->
-                                Expect.isTrue
-                                    (response.items
-                                     |> List.exists (function
-                                         | ModelItem.ToolCall _ -> true
-                                         | _ -> false))
-                                    "native call reaches Runtime"
-                            | _ -> failtestf "Unexpected provider outcome %A" outcome
-
-                            Expect.stringContains sent "sum" "native declarations are sent"
-
-                            Expect.isFalse
-                                (sent.Contains("Decision", StringComparison.Ordinal))
-                                "no Decision prompt remains"
-
-                        let event =
-                            "data: {\"type\":\"response.completed\",\"response\":" + responseJson + "}\n\n"
-
-                        let outcome, _ =
-                            serve 200 [] "text/event-stream" event (fun endpoint token ->
-                                let model =
-                                    ProviderFixture.create
-                                        limits
-                                        noMedia
-                                        { configuration "openai-responses" with
-                                            baseUrl = endpoint }
-
-                                model.turn (context ignore ignore) (request "responses") token
-                                |> fun task -> task.GetAwaiter().GetResult())
-
-                        match outcome with
-                        | CallOutcome.Returned _ -> ()
-                        | _ -> failtestf "SSE failed: %A" outcome
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "model family renders the selected model while retaining provider authority"
-                <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
-
-                    try
-                        let outcome, (sent, _) =
-                            serve 200 [] "application/json" responseJson (fun endpoint token ->
-                                let family =
-                                    ProviderFixture.family
-                                        limits
-                                        noMedia
-                                        { configuration "openai-responses" with
-                                            baseUrl = endpoint }
-
-                                let original = request "responses"
-
-                                let binding =
-                                    { original.binding with
-                                        model = "review-model"
-                                        reasoningEffort = Some "high" }
-
-                                let selected = family binding
-
-                                selected.turn (context ignore ignore) { original with binding = binding } token
-                                |> fun work -> work.GetAwaiter().GetResult())
-
-                        Expect.equal
-                            ((json sent).GetProperty("model").GetString())
-                            "review-model"
-                            "actual wire model matches the Session"
-
-                        Expect.equal
-                            ((json sent).GetProperty("reasoning").GetProperty("effort").GetString())
-                            "high"
-                            "wire reasoning effort follows the saved binding"
-
-                        match outcome with
-                        | CallOutcome.Returned _ -> ()
-                        | other -> failtestf "Unexpected outcome %A" other
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "native context-limit HTTP errors are distinct from other invalid requests"
-                <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
-
-                    try
-                        for kind, payload, tooLarge in
-                            [ "openai-responses",
-                              """{"error":{"code":"context_length_exceeded","message":"Input exceeds the window."}}""",
-                              true
-                              "anthropic",
-                              """{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}""",
-                              true
-                              "openai-chat",
-                              """{"error":{"code":"invalid_argument","message":"Tool description says context_length_exceeded."}}""",
-                              false
-                              "anthropic",
-                              """{"error":{"type":"invalid_request_error","message":"tool name is too long"}}""",
-                              false
-                              "openai-chat", "not JSON", false ] do
-                            let outcome, _ =
-                                serve 400 [] "application/json" payload (fun endpoint token ->
-                                    let config =
-                                        { configuration kind with
-                                            baseUrl = endpoint }
-
-                                    let model = ProviderFixture.create limits noMedia config
-
-                                    model.turn (context ignore ignore) (request (ProviderJson.dialect config)) token
-                                    |> fun work -> work.GetAwaiter().GetResult())
-
-                            match outcome with
-                            | CallOutcome.Refused problem ->
-                                Expect.equal
-                                    ((providerError problem).kind = ProviderErrorKind.ContextLimit)
-                                    tooLarge
-                                    "only native context errors ask Runtime to compact"
-                            | other -> failtestf "Unexpected outcome %A" other
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "native error frames and failed response bodies trigger context recovery"
-                <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
-
-                    try
-                        for kind, media, payload in
-                            [ "openai-responses",
-                              "text/event-stream",
-                              """data: {"type":"response.failed","response":{"status":"failed","error":{"code":"context_length_exceeded","message":"Exceeded the window."}}}"""
-                              + "\n\n"
-                              "anthropic",
-                              "text/event-stream",
-                              """data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 10 > 9"}}"""
-                              + "\n\n"
-                              "openai-chat",
-                              "text/event-stream",
-                              """data: {"error":{"code":"context_length_exceeded","message":"Exceeded the window."}}"""
-                              + "\n\n"
-                              "openai-responses",
-                              "application/json",
-                              """{"status":"failed","output":[],"error":{"code":"context_length_exceeded","message":"Exceeded the window."}}""" ] do
-                            let outcome, _ =
-                                serve 200 [] media payload (fun endpoint token ->
-                                    let config =
-                                        { configuration kind with
-                                            baseUrl = endpoint }
-
-                                    let model = ProviderFixture.create limits noMedia config
-
-                                    model.turn (context ignore ignore) (request (ProviderJson.dialect config)) token
-                                    |> fun work -> work.GetAwaiter().GetResult())
-
-                            match outcome with
-                            | CallOutcome.Refused problem ->
-                                Expect.equal
-                                    (providerError problem).kind
-                                    ProviderErrorKind.ContextLimit
-                                    "transport preserves typed context pressure"
-                            | other -> failtestf "Unexpected outcome %A" other
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "provider stream failures preserve execution evidence and retry headers"
-                <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
-
-                    try
-                        for kind, delta in
-                            [ "openai-responses", """{"type":"response.output_text.delta","delta":"partial"}"""
-                              "openai-chatgpt", """{"type":"response.output_text.delta","delta":"partial"}"""
-                              "anthropic",
-                              """{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"""
-                              "openai-chat",
-                              """{"choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}""" ] do
-                            for started in [ false; true ] do
-                                let events =
-                                    [ if started && kind = "anthropic" then
-                                          yield
-                                              """{"type":"message_start","message":{"type":"message","content":[],"stop_reason":null}}"""
-                                      if started then
-                                          yield delta
-                                      if started && kind = "anthropic" then
-                                          yield
-                                              """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}"""
-                                      yield
-                                          """{"type":"error","error":{"type":"overloaded_error","code":"server_error","message":"unavailable"}}""" ]
-
-                                let payload =
-                                    events |> List.map (fun value -> "data: " + value + "\n\n") |> String.concat ""
-
-                                let observed = ResizeArray<ModelUsage>()
-                                let streamed = ResizeArray<TextDelta>()
-
-                                let outcome, _ =
-                                    serveWire
-                                        kind
-                                        "text/event-stream"
-                                        [ "request-id", "req_partial"; "Retry-After", "7" ]
-                                        payload
-                                        (context streamed.Add observed.Add)
-
+                            let check expected outcome =
                                 let problem =
-                                    match started, outcome with
-                                    | true, CallOutcome.Failed problem
-                                    | false, CallOutcome.Refused problem -> problem
-                                    | _ -> failtestf "Unexpected %s stream outcome: %A" kind outcome
+                                    match outcome with
+                                    | CallOutcome.Indeterminate problem
+                                    | CallOutcome.Refused problem -> problem
+                                    | other -> failtestf "Unexpected handshake outcome: %A" other
 
                                 Expect.equal
                                     problem.execution
-                                    (if started then
-                                         ExecutionEvidence.Started
-                                     else
-                                         ExecutionEvidence.Unknown)
-                                    "only observed output proves generation"
+                                    ExecutionEvidence.NotStarted
+                                    "no response.create was sent"
 
                                 Expect.equal
-                                    (streamed.Count > 0)
-                                    started
-                                    (kind + " fixture exercises visible partial output")
+                                    (providerError problem).kind
+                                    expected
+                                    "native failure category is preserved"
 
-                                Expect.all observed ((=) ModelUsage.unknown) "missing usage remains unknown"
-                                let error = providerError problem
-                                Expect.equal error.kind ProviderErrorKind.Unavailable "one shared classification"
-                                Expect.equal error.requestId (Some "req_partial") "HTTP identity survives stream errors"
+                                problem
 
-                                Expect.equal
-                                    error.retryAfter
-                                    (Some(TimeSpan.FromSeconds 7.))
-                                    "actual provider delay survives stream errors"
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-                testCase "Messages stream errors retain event or HTTP request IDs"
+                            use unavailable = new TcpListener(IPAddress.Loopback, 0)
+                            unavailable.Start()
+                            let port = (unavailable.LocalEndpoint :?> IPEndPoint).Port
+                            use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+                            let reset =
+                                task {
+                                    use! connection = unavailable.AcceptSocketAsync deadline.Token
+                                    connection.LingerState <- LingerOption(true, 0)
+                                }
+
+                            let! awaited30 = invoke $"http://127.0.0.1:{port}" deadline.Token
+                            awaited30 |> check ProviderErrorKind.Transport |> ignore
+                            do! reset
+
+                            for status in [ 200; 503 ] do
+                                let! outcome, _ =
+                                    serve
+                                        status
+                                        [ "x-request-id", "req_handshake"; "Retry-After", "2" ]
+                                        "text/plain"
+                                        ""
+                                        invoke
+
+
+                                let expected =
+                                    if status = 200 then
+                                        ProviderErrorKind.Transport
+                                    else
+                                        ProviderErrorKind.Unavailable
+
+                                let awaited8 = check expected outcome
+                                let problem = awaited8
+
+                                if status = 503 then
+                                    let error = providerError problem
+                                    Expect.equal error.status (Some 503) "handshake status is retained"
+
+                                    Expect.equal
+                                        error.requestId
+                                        (Some "req_handshake")
+                                        "handshake diagnostics are retained"
+
+                                    Expect.equal
+                                        error.retryAfter
+                                        (Some(TimeSpan.FromSeconds 2.))
+                                        "retry hint is retained"
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+                testCaseTask "provider usage survives malformed metadata and rejected subscription JSON"
                 <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
 
-                    try
-                        for header, eventId, expected in
-                            [ Some "req_http", None, "req_http"
-                              None, Some "req_event", "req_event"
-                              Some "req_http", Some "req_event", "req_event" ] do
-                            let payload =
-                                "data: "
-                                + JsonSerializer.Serialize
-                                    {| ``type`` = "error"
-                                       request_id = eventId |> Option.toObj
-                                       error =
-                                        {| ``type`` = "overloaded_error"
-                                           message = "Overloaded" |} |}
-                                + "\n\n"
+                        try
+                            let response =
+                                """{"type":42,"status":"completed","output":[],"usage":{"input_tokens":100000,"output_tokens":3}}"""
 
-                            let headers =
-                                header |> Option.map (fun value -> "request-id", value) |> Option.toList
+                            for kind, media, payload in
+                                [ "openai-responses",
+                                  "text/event-stream",
+                                  "data: {\"type\":\"response.completed\",\"response\":" + response + "}\n\n"
+                                  "openai-chatgpt",
+                                  "text/event-stream",
+                                  "data: {\"type\":\"response.completed\",\"response\":" + response + "}\n\n"
+                                  "openai-chatgpt", "application/json", response
+                                  "openai-chat",
+                                  "text/event-stream",
+                                  """data: {"type":42,"choices":[],"usage":{"prompt_tokens":100000,"completion_tokens":3}}"""
+                                  + "\n\n"
+                                  "anthropic",
+                                  "text/event-stream",
+                                  """data: {"type":"message_start","response":42,"message":{"type":"message","content":[],"usage":{"input_tokens":100000,"output_tokens":3}}}"""
+                                  + "\n\n" ] do
+                                let observed = ResizeArray<ModelUsage>()
+                                let! outcome, _ = serveWire kind media [] payload (context ignore observed.Add)
 
-                            let outcome, _ =
-                                serve 200 headers "text/event-stream" payload (fun endpoint token ->
-                                    let config =
-                                        { configuration "anthropic" with
-                                            baseUrl = endpoint }
+                                match outcome with
+                                | CallOutcome.Failed problem ->
+                                    Expect.equal
+                                        (providerError problem).kind
+                                        ProviderErrorKind.InvalidResponse
+                                        "invalid wire data remains a response failure"
+                                | other -> failtestf "Unexpected %s outcome: %A" kind other
 
-                                    let model = ProviderFixture.create limits noMedia config
+                                let usage = Seq.fold ModelUsage.merge ModelUsage.unknown observed
+                                Expect.equal usage.inputTokens (Some 100000L) "valid input usage survives validation"
+                                Expect.equal usage.outputTokens (Some 3L) "valid output usage survives validation"
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+                testCaseTask "provider terminal validation retains HTTP diagnostics"
+                <| fun () ->
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
 
-                                    model.turn (context ignore ignore) (request "messages") token
-                                    |> fun pending -> pending.GetAwaiter().GetResult())
+                        try
+                            for kind in [ "openai-responses"; "openai-chatgpt"; "anthropic"; "openai-chat" ] do
+                                let! outcome, _ =
+                                    serveWire
+                                        kind
+                                        "text/event-stream"
+                                        [ "x-request-id", "req_eof"; "Retry-After", "7" ]
+                                        ""
+                                        (context ignore ignore)
+
+
+                                match outcome with
+                                | CallOutcome.Failed problem ->
+                                    let error = providerError problem
+
+                                    Expect.equal
+                                        error.kind
+                                        ProviderErrorKind.InvalidResponse
+                                        "EOF without a terminal event fails"
+
+                                    Expect.equal error.requestId (Some "req_eof") "finalization keeps response headers"
+
+                                    Expect.equal
+                                        error.retryAfter
+                                        (Some(TimeSpan.FromSeconds 7.))
+                                        "native diagnostics survive finalization"
+                                | other -> failtestf "Unexpected %s EOF outcome: %A" kind other
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+                testCaseTask "HTTP success with malformed provider structure returns Failed"
+                <| fun () ->
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                        try
+                            for kind, dialect, payload in
+                                [ "openai-chat", "chat", """{"object":"chat.completion","choices":[{}]}"""
+                                  "openai-chat",
+                                  "chat",
+                                  """{"object":"chat.completion","choices":[{"message":42,"finish_reason":"stop"}]}"""
+                                  "anthropic", "messages", """{"type":"message","stop_reason":"end_turn"}"""
+                                  "openai-responses", "responses", """{"status":"completed","output":42}""" ] do
+                                let! outcome, _, _, _ = invoke (configuration kind) (request dialect) payload
+
+                                match outcome with
+                                | CallOutcome.Failed _ -> ()
+                                | other -> failtestf "%s malformed HTTP body produced %A" kind other
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+                testCaseTask "complete failed or unsupported replies preserve reported usage"
+                <| fun () ->
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                        try
+                            for kind, dialect, payload in
+                                [ "openai-responses",
+                                  "responses",
+                                  """{"status":"failed","output":[],"error":{"code":"server_error","message":"failed"},"usage":{"input_tokens":12,"output_tokens":7}}"""
+                                  "anthropic",
+                                  "messages",
+                                  """{"type":"message","content":[],"stop_reason":"pause_turn","usage":{"input_tokens":12,"output_tokens":7}}"""
+                                  "openai-chat",
+                                  "chat",
+                                  """{"object":"chat.completion","choices":[{}],"usage":{"prompt_tokens":12,"completion_tokens":7}}""" ] do
+                                let! outcome, _, _, observed = invoke (configuration kind) (request dialect) payload
+
+                                match outcome with
+                                | CallOutcome.Refused _
+                                | CallOutcome.Failed _ -> ()
+                                | other -> failtestf "Expected an unsuccessful reply, got %A" other
+
+                                Expect.equal
+                                    (observed |> List.map _.outputTokens)
+                                    [ Some 7L ]
+                                    "response errors cannot hide generated usage"
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+                testCaseTask "Responses JSON and SSE content-filter stops observe usage and retain completed output"
+                <| fun () ->
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                        try
+                            for contentType, payload in
+                                [ "application/json", contentFilteredJson
+                                  "text/event-stream",
+                                  "data: {\"type\":\"response.incomplete\",\"response\":"
+                                  + contentFilteredJson
+                                  + "}\n\n" ] do
+                                let observed = ResizeArray<ModelUsage>()
+
+                                let! outcome, _ =
+                                    serve 200 [] contentType payload (fun endpoint cancellation ->
+                                        task {
+                                            let adapter =
+                                                ProviderFixture.create
+                                                    limits
+                                                    noMedia
+                                                    { configuration "openai-responses" with
+                                                        baseUrl = endpoint }
+
+                                            return!
+                                                (adapter.turn
+                                                    (context ignore observed.Add)
+                                                    (request "responses")
+                                                    cancellation)
+
+                                        })
+
+                                let response = returned outcome
+                                Expect.equal response.stopReason StopReason.Natural (contentType + " terminal stop")
+                                Expect.equal response.usage.outputTokens (Some 8L) (contentType + " charged output")
+
+                                Expect.equal
+                                    (List.ofSeq observed)
+                                    [ response.usage ]
+                                    (contentType + " usage is observed once")
+
+                                Expect.equal
+                                    (Admission.items limits [ declaration ] response).Length
+                                    3
+                                    (contentType + " valid work and repair diagnostic survive")
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+                testCaseTask "shared HTTP conformance replays native pairs and handles prefix and compaction cuts"
+                <| fun () ->
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                        try
+                            for kind, dialect, marker, payload in sharedConformanceCases do
+                                let config = conformanceConfiguration kind
+                                let first = request dialect
+                                let! outcome, _, path, observed = invoke config first payload
+                                let response = returned outcome
+
+                                let endpoint =
+                                    if kind = "anthropic" then "/messages"
+                                    elif kind = "openai-chat" then "/chat/completions"
+                                    else "/responses"
+
+                                Expect.stringContains path endpoint "dialect endpoint"
+                                Expect.equal response.usage.inputTokens (Some 20L) (kind + " total input usage")
+                                Expect.equal response.usage.outputTokens (Some 8L) (kind + " output usage")
+                                Expect.equal response.usage.cacheReadTokens (Some 10L) (kind + " cache read usage")
+
+                                Expect.equal
+                                    observed
+                                    [ response.usage ]
+                                    (kind + " usage reaches CallObservation observer")
+
+                                Expect.isSome response.envelope (kind + " retains native continuity")
+                                let following = pairedTurn first response
+                                let! second, sent, _, _ = invoke config following payload
+                                returned second |> ignore
+                                Expect.stringContains sent marker (kind + " replays continuity")
+
+                                Expect.equal
+                                    (nativePairs kind sent)
+                                    [ "call:a"; "call:b"; "result:a"; "result:b" ]
+                                    (kind + " sends each native result in call order")
+
+                                let wire = json sent
+
+                                let prefix =
+                                    if kind = "anthropic" then
+                                        wire.GetProperty("system").[0].GetProperty("text").GetString()
+                                    elif kind = "openai-chat" then
+                                        wire.GetProperty("messages").[0].GetProperty("content").GetString()
+                                    elif kind = "openai-chatgpt" then
+                                        wire
+                                            .GetProperty("input")
+                                            .[1].GetProperty("content")
+                                            .[0].GetProperty("text")
+                                            .GetString()
+                                    else
+                                        wire
+                                            .GetProperty("input")
+                                            .[0].GetProperty("content")
+                                            .[0].GetProperty("text")
+                                            .GetString()
+
+                                Expect.equal prefix "instructions" (kind + " prefix stays stable across turns")
+                                Expect.stringContains sent "continue" (kind + " trailing guidance survives")
+
+                                let changed =
+                                    { following with
+                                        prefix = body "revised instructions"
+                                        prefixDigest = "revised-prefix" }
+
+                                let! _, changedWire, _, _ = invoke config changed payload
+
+                                Expect.equal
+                                    (changedWire.Contains(marker, StringComparison.Ordinal))
+                                    (dialect = "responses")
+                                    (kind + " changed prefix follows the dialect binding contract")
+
+                                Expect.equal
+                                    (nativePairs kind changedWire)
+                                    (nativePairs kind sent)
+                                    (kind + " prefix change keeps native pairs")
+
+                                Expect.stringContains
+                                    changedWire
+                                    "revised instructions"
+                                    (kind + " changed prefix reaches provider")
+
+                                let compacted =
+                                    { following with
+                                        conversation =
+                                            [ TranscriptItem.Input(source, body "summary of earlier work")
+                                              yield! List.tail following.conversation
+                                              TranscriptItem.Input(source, body "new work") ]
+                                        envelopes = [] }
+
+                                let! _, cutWire, _, _ = invoke config compacted payload
+
+                                Expect.isFalse
+                                    (cutWire.Contains(marker, StringComparison.Ordinal))
+                                    (kind + " cut removes old continuity")
+
+                                Expect.equal
+                                    (nativePairs kind cutWire)
+                                    [ "call:a"; "call:b"; "result:a"; "result:b" ]
+                                    (kind + " cut keeps the complete retained tool round")
+
+                                Expect.stringContains cutWire "summary of earlier work" (kind + " cut retains summary")
+                                Expect.stringContains cutWire "new work" (kind + " cut retains new input")
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+                testCaseTask "shared HTTP conformance admits valid siblings around duplicate and partial calls"
+                <| fun () ->
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                        try
+                            for kind, dialect, payload in sharedMalformedCases do
+                                let config = conformanceConfiguration kind
+                                let turn = request dialect
+                                let! outcome, _, _, observed = invoke config turn payload
+                                let response = returned outcome
+                                let admitted = Admission.items limits turn.tools response
+
+                                let calls =
+                                    admitted
+                                    |> List.choose (function
+                                        | ItemAdmission.Tool(_, call) -> Some call.providerCallId
+                                        | _ -> None)
+
+                                Expect.equal calls [ "good" ] (kind + " only admits the complete unambiguous call")
+
+                                Expect.equal
+                                    (admitted
+                                     |> List.filter (function
+                                         | ItemAdmission.Diagnostic _ -> true
+                                         | _ -> false)
+                                     |> List.length)
+                                    2
+                                    (kind + " reports duplicate and partial calls separately")
+
+                                Expect.isTrue
+                                    (admitted
+                                     |> List.exists (function
+                                         | ItemAdmission.Reply _ -> true
+                                         | _ -> false))
+                                    (kind + " preserves completed text")
+
+                                Expect.equal response.usage ModelUsage.unknown (kind + " does not invent missing usage")
+                                Expect.equal observed [ ModelUsage.unknown ] (kind + " observes unknown usage honestly")
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+                testCaseTask "shared HTTP conformance preserves temporary rejection hints for every dialect"
+                <| fun () ->
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                        try
+                            for kind, dialect, _, _ in sharedConformanceCases do
+                                for status in [ 408; 425; 429; 503 ] do
+                                    let! outcome, _ =
+                                        serveAdapter
+                                            status
+                                            [ "Retry-After", "2" ]
+                                            "{}"
+                                            (conformanceConfiguration kind)
+                                            (request dialect)
+                                            ignore
+
+
+                                    match outcome with
+                                    | CallOutcome.Refused problem ->
+                                        Expect.stringContains
+                                            (Content.preview problem.detail)
+                                            "Suggested retry delay: 2 seconds."
+                                            (kind + " preserves Retry-After on HTTP " + string status)
+                                    | other -> failtestf "%s HTTP %d should be refused, got %A" kind status other
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+                testCaseTask "native adapters send real HTTP requests and decode SSE or JSON"
+                <| fun () ->
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                        try
+                            for kind, payload in
+                                [ "openai-responses", responseJson
+                                  "anthropic", messageJson
+                                  "openai-chat",
+                                  """{"object":"chat.completion","choices":[{"message":{"content":"Checking","tool_calls":[{"id":"native-call","type":"function","function":{"name":"sum","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":8}}""" ] do
+                                let! awaited46 =
+                                    serve 200 [] "application/json" payload (fun endpoint token ->
+                                        task {
+                                            let model =
+                                                ProviderFixture.create
+                                                    limits
+                                                    noMedia
+                                                    { configuration kind with
+                                                        baseUrl = endpoint }
+
+                                            return!
+                                                (model.turn
+                                                    (context ignore ignore)
+                                                    (request (ProviderJson.dialect (configuration kind)))
+                                                    token)
+
+                                        })
+
+                                let outcome, (sent, _) = awaited46
+
+                                match outcome with
+                                | CallOutcome.Returned response ->
+                                    Expect.isTrue
+                                        (response.items
+                                         |> List.exists (function
+                                             | ModelItem.ToolCall _ -> true
+                                             | _ -> false))
+                                        "native call reaches Runtime"
+                                | _ -> failtestf "Unexpected provider outcome %A" outcome
+
+                                Expect.stringContains sent "sum" "native declarations are sent"
+
+                                Expect.isFalse
+                                    (sent.Contains("Decision", StringComparison.Ordinal))
+                                    "no Decision prompt remains"
+
+                            let event =
+                                "data: {\"type\":\"response.completed\",\"response\":" + responseJson + "}\n\n"
+
+                            let! outcome, _ =
+                                serve 200 [] "text/event-stream" event (fun endpoint token ->
+                                    task {
+                                        let model =
+                                            ProviderFixture.create
+                                                limits
+                                                noMedia
+                                                { configuration "openai-responses" with
+                                                    baseUrl = endpoint }
+
+                                        return! (model.turn (context ignore ignore) (request "responses") token)
+
+                                    })
+
 
                             match outcome with
-                            | CallOutcome.Refused problem ->
-                                let detail = Content.preview problem.detail
-                                Expect.stringContains detail ("request_id=" + expected) "request ID retained"
-                                Expect.equal (detail.Split("request_id=").Length) 2 "request ID appears once"
-                                Expect.stringContains detail "type=overloaded_error" "native error retained"
-
-                                Expect.equal
-                                    (providerError problem).kind
-                                    ProviderErrorKind.Unavailable
-                                    "temporary failure stays typed"
-
-                                Expect.isNone (providerError problem).retryAfter "missing delay stays unknown"
-                            | other -> failtestf "Unexpected stream error: %A" other
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
-
-                testCase "HTTP status controls retries and malformed success is a failure"
+                            | CallOutcome.Returned _ -> ()
+                            | _ -> failtestf "SSE failed: %A" outcome
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+                testCaseTask "model family renders the selected model while retaining provider authority"
                 <| fun () ->
-                    let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
-                    Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
 
-                    try
-                        for status, payload in [ 429, "{}"; 413, "{}"; 401, "{}"; 200, "{}" ] do
-                            let outcome, _ =
-                                serve status [ "Retry-After", "2" ] "application/json" payload (fun endpoint token ->
-                                    let model =
-                                        ProviderFixture.create
-                                            limits
-                                            noMedia
-                                            { configuration "openai-responses" with
-                                                baseUrl = endpoint }
+                        try
+                            let! awaited50 =
+                                serve 200 [] "application/json" responseJson (fun endpoint token ->
+                                    task {
+                                        let family =
+                                            ProviderFixture.family
+                                                limits
+                                                noMedia
+                                                { configuration "openai-responses" with
+                                                    baseUrl = endpoint }
 
-                                    model.turn (context ignore ignore) (request "responses") token
-                                    |> fun task -> task.GetAwaiter().GetResult())
+                                        let original = request "responses"
 
-                            match status, outcome with
-                            | 429, CallOutcome.Refused problem ->
-                                Expect.stringContains
-                                    (Content.preview problem.detail)
-                                    "Suggested retry delay: 2 seconds."
-                                    "refusal preserves the suggested delay without scheduling work"
-                            | 413, CallOutcome.Refused problem ->
-                                Expect.equal
-                                    (providerError problem).kind
-                                    ProviderErrorKind.RequestTooLarge
-                                    "request bytes are distinct from context pressure"
-                            | 401, CallOutcome.Refused _ -> ()
-                            | 200, CallOutcome.Failed _ -> ()
-                            | _ -> failtestf "Unexpected status mapping: %d %A" status outcome
-                    finally
-                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior) ] ]
+                                        let binding =
+                                            { original.binding with
+                                                model = "review-model"
+                                                reasoningEffort = Some "high" }
+
+                                        let selected = family binding
+
+                                        return!
+                                            (selected.turn
+                                                (context ignore ignore)
+                                                { original with binding = binding }
+                                                token)
+
+                                    })
+
+                            let outcome, (sent, _) = awaited50
+
+                            Expect.equal
+                                ((json sent).GetProperty("model").GetString())
+                                "review-model"
+                                "actual wire model matches the Session"
+
+                            Expect.equal
+                                ((json sent).GetProperty("reasoning").GetProperty("effort").GetString())
+                                "high"
+                                "wire reasoning effort follows the saved binding"
+
+                            match outcome with
+                            | CallOutcome.Returned _ -> ()
+                            | other -> failtestf "Unexpected outcome %A" other
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+                testCaseTask "native context-limit HTTP errors are distinct from other invalid requests"
+                <| fun () ->
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                        try
+                            for kind, payload, tooLarge in
+                                [ "openai-responses",
+                                  """{"error":{"code":"context_length_exceeded","message":"Input exceeds the window."}}""",
+                                  true
+                                  "anthropic",
+                                  """{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}""",
+                                  true
+                                  "openai-chat",
+                                  """{"error":{"code":"invalid_argument","message":"Tool description says context_length_exceeded."}}""",
+                                  false
+                                  "anthropic",
+                                  """{"error":{"type":"invalid_request_error","message":"tool name is too long"}}""",
+                                  false
+                                  "openai-chat", "not JSON", false ] do
+                                let! outcome, _ =
+                                    serve 400 [] "application/json" payload (fun endpoint token ->
+                                        task {
+                                            let config =
+                                                { configuration kind with
+                                                    baseUrl = endpoint }
+
+                                            let model = ProviderFixture.create limits noMedia config
+
+                                            return!
+                                                (model.turn
+                                                    (context ignore ignore)
+                                                    (request (ProviderJson.dialect config))
+                                                    token)
+
+                                        })
+
+
+                                match outcome with
+                                | CallOutcome.Refused problem ->
+                                    Expect.equal
+                                        ((providerError problem).kind = ProviderErrorKind.ContextLimit)
+                                        tooLarge
+                                        "only native context errors ask Runtime to compact"
+                                | other -> failtestf "Unexpected outcome %A" other
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+                testCaseTask "native error frames and failed response bodies trigger context recovery"
+                <| fun () ->
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                        try
+                            for kind, media, payload in
+                                [ "openai-responses",
+                                  "text/event-stream",
+                                  """data: {"type":"response.failed","response":{"status":"failed","error":{"code":"context_length_exceeded","message":"Exceeded the window."}}}"""
+                                  + "\n\n"
+                                  "anthropic",
+                                  "text/event-stream",
+                                  """data: {"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 10 > 9"}}"""
+                                  + "\n\n"
+                                  "openai-chat",
+                                  "text/event-stream",
+                                  """data: {"error":{"code":"context_length_exceeded","message":"Exceeded the window."}}"""
+                                  + "\n\n"
+                                  "openai-responses",
+                                  "application/json",
+                                  """{"status":"failed","output":[],"error":{"code":"context_length_exceeded","message":"Exceeded the window."}}""" ] do
+                                let! outcome, _ =
+                                    serve 200 [] media payload (fun endpoint token ->
+                                        task {
+                                            let config =
+                                                { configuration kind with
+                                                    baseUrl = endpoint }
+
+                                            let model = ProviderFixture.create limits noMedia config
+
+                                            return!
+                                                (model.turn
+                                                    (context ignore ignore)
+                                                    (request (ProviderJson.dialect config))
+                                                    token)
+
+                                        })
+
+
+                                match outcome with
+                                | CallOutcome.Refused problem ->
+                                    Expect.equal
+                                        (providerError problem).kind
+                                        ProviderErrorKind.ContextLimit
+                                        "transport preserves typed context pressure"
+                                | other -> failtestf "Unexpected outcome %A" other
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+                testCaseTask "provider stream failures preserve execution evidence and retry headers"
+                <| fun () ->
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                        try
+                            for kind, delta in
+                                [ "openai-responses", """{"type":"response.output_text.delta","delta":"partial"}"""
+                                  "openai-chatgpt", """{"type":"response.output_text.delta","delta":"partial"}"""
+                                  "anthropic",
+                                  """{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"""
+                                  "openai-chat",
+                                  """{"choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}""" ] do
+                                for started in [ false; true ] do
+                                    let events =
+                                        [ if started && kind = "anthropic" then
+                                              yield
+                                                  """{"type":"message_start","message":{"type":"message","content":[],"stop_reason":null}}"""
+                                          if started then
+                                              yield delta
+                                          if started && kind = "anthropic" then
+                                              yield
+                                                  """{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}"""
+                                          yield
+                                              """{"type":"error","error":{"type":"overloaded_error","code":"server_error","message":"unavailable"}}""" ]
+
+                                    let payload =
+                                        events |> List.map (fun value -> "data: " + value + "\n\n") |> String.concat ""
+
+                                    let observed = ResizeArray<ModelUsage>()
+                                    let streamed = ResizeArray<TextDelta>()
+
+                                    let! outcome, _ =
+                                        serveWire
+                                            kind
+                                            "text/event-stream"
+                                            [ "request-id", "req_partial"; "Retry-After", "7" ]
+                                            payload
+                                            (context streamed.Add observed.Add)
+
+
+                                    let problem =
+                                        match started, outcome with
+                                        | true, CallOutcome.Failed problem
+                                        | false, CallOutcome.Refused problem -> problem
+                                        | _ -> failtestf "Unexpected %s stream outcome: %A" kind outcome
+
+                                    Expect.equal
+                                        problem.execution
+                                        (if started then
+                                             ExecutionEvidence.Started
+                                         else
+                                             ExecutionEvidence.Unknown)
+                                        "only observed output proves generation"
+
+                                    Expect.equal
+                                        (streamed.Count > 0)
+                                        started
+                                        (kind + " fixture exercises visible partial output")
+
+                                    Expect.all observed ((=) ModelUsage.unknown) "missing usage remains unknown"
+                                    let error = providerError problem
+                                    Expect.equal error.kind ProviderErrorKind.Unavailable "one shared classification"
+
+                                    Expect.equal
+                                        error.requestId
+                                        (Some "req_partial")
+                                        "HTTP identity survives stream errors"
+
+                                    Expect.equal
+                                        error.retryAfter
+                                        (Some(TimeSpan.FromSeconds 7.))
+                                        "actual provider delay survives stream errors"
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+                testCaseTask "Messages stream errors retain event or HTTP request IDs"
+                <| fun () ->
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                        try
+                            for header, eventId, expected in
+                                [ Some "req_http", None, "req_http"
+                                  None, Some "req_event", "req_event"
+                                  Some "req_http", Some "req_event", "req_event" ] do
+                                let payload =
+                                    "data: "
+                                    + JsonSerializer.Serialize
+                                        {| ``type`` = "error"
+                                           request_id = eventId |> Option.toObj
+                                           error =
+                                            {| ``type`` = "overloaded_error"
+                                               message = "Overloaded" |} |}
+                                    + "\n\n"
+
+                                let headers =
+                                    header |> Option.map (fun value -> "request-id", value) |> Option.toList
+
+                                let! outcome, _ =
+                                    serve 200 headers "text/event-stream" payload (fun endpoint token ->
+                                        task {
+                                            let config =
+                                                { configuration "anthropic" with
+                                                    baseUrl = endpoint }
+
+                                            let model = ProviderFixture.create limits noMedia config
+
+                                            return! (model.turn (context ignore ignore) (request "messages") token)
+
+                                        })
+
+
+                                match outcome with
+                                | CallOutcome.Refused problem ->
+                                    let detail = Content.preview problem.detail
+                                    Expect.stringContains detail ("request_id=" + expected) "request ID retained"
+                                    Expect.equal (detail.Split("request_id=").Length) 2 "request ID appears once"
+                                    Expect.stringContains detail "type=overloaded_error" "native error retained"
+
+                                    Expect.equal
+                                        (providerError problem).kind
+                                        ProviderErrorKind.Unavailable
+                                        "temporary failure stays typed"
+
+                                    Expect.isNone (providerError problem).retryAfter "missing delay stays unknown"
+                                | other -> failtestf "Unexpected stream error: %A" other
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    }
+
+                testCaseTask "HTTP status controls retries and malformed success is a failure"
+                <| fun () ->
+                    task {
+                        let prior = Environment.GetEnvironmentVariable "GALATEA_PROVIDER_TEST_KEY"
+                        Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", "fixture-token")
+
+                        try
+                            for status, payload in [ 429, "{}"; 413, "{}"; 401, "{}"; 200, "{}" ] do
+                                let! outcome, _ =
+                                    serve
+                                        status
+                                        [ "Retry-After", "2" ]
+                                        "application/json"
+                                        payload
+                                        (fun endpoint token ->
+                                            task {
+                                                let model =
+                                                    ProviderFixture.create
+                                                        limits
+                                                        noMedia
+                                                        { configuration "openai-responses" with
+                                                            baseUrl = endpoint }
+
+                                                return!
+                                                    (model.turn (context ignore ignore) (request "responses") token)
+
+                                            })
+
+
+                                match status, outcome with
+                                | 429, CallOutcome.Refused problem ->
+                                    Expect.stringContains
+                                        (Content.preview problem.detail)
+                                        "Suggested retry delay: 2 seconds."
+                                        "refusal preserves the suggested delay without scheduling work"
+                                | 413, CallOutcome.Refused problem ->
+                                    Expect.equal
+                                        (providerError problem).kind
+                                        ProviderErrorKind.RequestTooLarge
+                                        "request bytes are distinct from context pressure"
+                                | 401, CallOutcome.Refused _ -> ()
+                                | 200, CallOutcome.Failed _ -> ()
+                                | _ -> failtestf "Unexpected status mapping: %d %A" status outcome
+                        finally
+                            Environment.SetEnvironmentVariable("GALATEA_PROVIDER_TEST_KEY", prior)
+                    } ] ]
     // These fixtures share one credential variable; unrelated tests can still run concurrently.
     |> testSequencedGroup "provider-credential-environment"

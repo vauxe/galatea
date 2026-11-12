@@ -37,6 +37,7 @@ let private run argv =
               ClientRequestStateTests.tests
               ClientAdmissionTests.tests
               ClientEffectsTests.tests
+              ClientOwnerTests.tests
               ClientHostTests.tests
               CommandCompletionTests.tests
               ClientUxCompletionTests.tests
@@ -86,6 +87,7 @@ let private run argv =
 
 [<EntryPoint>]
 let main argv =
-    match AvatarWorkerTests.tryRun argv with
+    // The process entry point owns this synchronous bridge; test bodies await their work.
+    match AvatarWorkerTests.tryRun argv |> Async.AwaitTask |> Async.RunSynchronously with
     | Some code -> code
     | None -> run argv

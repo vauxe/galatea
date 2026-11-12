@@ -14,10 +14,10 @@ open Expecto
 open Galatea.Protocol
 
 let private wait (work: Task<'a>) =
-    work.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+    task { return! work.WaitAsync(TimeSpan.FromSeconds 5.) }
 
 let private waitUnit (work: Task) =
-    work.WaitAsync(TimeSpan.FromSeconds 5.).GetAwaiter().GetResult()
+    task { return! work.WaitAsync(TimeSpan.FromSeconds 5.) }
 
 let private query id =
     Request.Sessions(id, SessionsQuery.empty)
@@ -129,7 +129,12 @@ type private Backend() =
     member _.NextRequest cancellation =
         requests.Reader.ReadAsync(cancellation).AsTask()
 
-    member _.CloseEvents() = (events.Task |> wait).Close()
+    member _.CloseEvents() =
+        task {
+            let! awaited1 = events.Task |> wait
+            return (awaited1).Close()
+        }
+
     member _.Respond(context: HttpListenerContext, notification) = respond context.Response notification
     member _.Redirected = Volatile.Read(&redirected)
 
@@ -138,101 +143,146 @@ type private Backend() =
         context.Response.RedirectLocation <- discovery.endpoint + "redirect"
         context.Response.Close()
 
-    interface IDisposable with
-        member _.Dispose() =
-            listener.Close()
-            accepting |> waitUnit
-            BackendDiscovery.remove directory discovery.instance
-            Directory.Delete(directory, true)
+    interface IAsyncDisposable with
+        member _.DisposeAsync() =
+            ValueTask(
+                task {
+                    listener.Close()
+                    do! accepting |> waitUnit
+                    BackendDiscovery.remove directory discovery.instance
+                    return Directory.Delete(directory, true)
+                }
+                :> Task
+            )
 
 let private withConnection action =
-    use backend = new Backend()
-    use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
-    let connection = backend.Connect stop.Token |> wait
+    task {
+        use backend = new Backend()
+        use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
+        let! connection = backend.Connect stop.Token |> wait
 
-    try
-        action backend connection stop.Token
-    finally
-        connection.Close() |> waitUnit
+        return!
+            (Galatea.TestSupport.withAsyncCleanup
+                (fun () -> task { return! action backend connection stop.Token })
+                (fun () -> task { return! connection.Close() |> waitUnit }))
+    }
 
 let tests =
     testList
         "HTTP client connection/integration"
-        [ testCase "event EOF waits for the independently pending HTTP receipt"
+        [ testCaseTask "event EOF waits for the independently pending HTTP receipt"
           <| fun () ->
-              withConnection (fun backend connection cancellation ->
-                  let request =
-                      Protocol.decode
-                          1_048_576
-                          "{\"kind\":\"message\",\"id\":\"message\",\"session\":\"s\",\"text\":\"work\"}"
-                      |> Result.defaultWith (fun error -> failtestf "%A" error)
+              task {
+                  do!
+                      withConnection (fun backend connection cancellation ->
+                          task {
+                              let request =
+                                  Protocol.decode
+                                      1_048_576
+                                      "{\"kind\":\"message\",\"id\":\"message\",\"session\":\"s\",\"text\":\"work\"}"
+                                  |> Result.defaultWith (fun error -> failtestf "%A" error)
 
-                  let sending = connection.Send(request, cancellation)
-                  let context, id = backend.NextRequest cancellation |> wait
-                  let reading = connection.Read cancellation
-                  backend.CloseEvents()
+                              let sending = connection.Send(request, cancellation)
+                              let! context, id = backend.NextRequest cancellation |> wait
+                              let reading = connection.Read cancellation
+                              do! backend.CloseEvents()
 
-                  let prematurelyClosed =
-                      try
-                          reading.WaitAsync(TimeSpan.FromMilliseconds 100.).GetAwaiter().GetResult()
-                          |> ignore
+                              let! prematurelyClosed =
+                                  task {
+                                      try
+                                          let! awaited3 = reading.WaitAsync(TimeSpan.FromMilliseconds 100.)
+                                          awaited3 |> ignore
+                                          return true
+                                      with :? TimeoutException ->
+                                          return false
+                                  }
 
-                          true
-                      with :? TimeoutException ->
-                          false
+                              Expect.isFalse prematurelyClosed "event EOF cannot discard an independent response"
+                              backend.Respond(context, Notification.Accepted(id, "s", "input", 1L))
+                              let! awaited6 = sending |> wait
+                              Expect.equal (awaited6) (Ok()) "the pending HTTP response completes"
+                              let! awaited7 = reading |> wait
 
-                  Expect.isFalse prematurelyClosed "event EOF cannot discard an independent response"
-                  backend.Respond(context, Notification.Accepted(id, "s", "input", 1L))
-                  Expect.equal (sending |> wait) (Ok()) "the pending HTTP response completes"
+                              match awaited7 with
+                              | Some(Ok(Notification.Accepted(received, "s", "input", 1L))) ->
+                                  Expect.equal received id "the matching response precedes EOF"
+                              | result -> failtestf "Expected the matching response, got %A" result
 
-                  match reading |> wait with
-                  | Some(Ok(Notification.Accepted(received, "s", "input", 1L))) ->
-                      Expect.equal received id "the matching response precedes EOF"
-                  | result -> failtestf "Expected the matching response, got %A" result
+                              let! awaited8 = connection.Read cancellation |> wait
+                              return Expect.isNone (awaited8) "EOF follows the final response"
+                          })
 
-                  Expect.isNone (connection.Read cancellation |> wait) "EOF follows the final response")
-          testCase "quit agent bypasses a pending HTTP request and both receipts precede EOF"
+              }
+          testCaseTask "quit agent bypasses a pending HTTP request and both receipts precede EOF"
           <| fun () ->
-              withConnection (fun backend connection cancellation ->
-                  let sending = connection.Send(query "held", cancellation)
-                  let held, heldId = backend.NextRequest cancellation |> wait
-                  let quitting = connection.Send(Request.QuitAgent "quit", cancellation)
-                  let quit, quitId = backend.NextRequest cancellation |> wait
-                  Expect.equal quitId "quit" "shutdown reaches the host before the held response"
-                  backend.CloseEvents()
-                  backend.Respond(quit, Notification.Quitting quitId)
-                  Expect.equal (quitting |> wait) (Ok()) "shutdown receipt arrives"
+              task {
+                  do!
+                      withConnection (fun backend connection cancellation ->
+                          task {
+                              let sending = connection.Send(query "held", cancellation)
+                              let! held, heldId = backend.NextRequest cancellation |> wait
+                              let quitting = connection.Send(Request.QuitAgent "quit", cancellation)
+                              let! quit, quitId = backend.NextRequest cancellation |> wait
+                              Expect.equal quitId "quit" "shutdown reaches the host before the held response"
+                              do! backend.CloseEvents()
+                              backend.Respond(quit, Notification.Quitting quitId)
+                              let! awaited12 = quitting |> wait
+                              Expect.equal (awaited12) (Ok()) "shutdown receipt arrives"
+                              let! awaited13 = connection.Read cancellation |> wait
+                              Expect.equal (awaited13) (Some(Ok(Notification.Quitting quitId))) "first receipt"
+                              let reading = connection.Read cancellation
+                              backend.Respond(held, queryReply "sessions" heldId)
+                              let! awaited14 = sending |> wait
+                              Expect.equal (awaited14) (Ok()) "ordinary response still completes"
+                              let! awaited15 = reading |> wait
+                              Expect.isSome (awaited15) "second receipt survives event EOF"
+                              let! awaited16 = connection.Read cancellation |> wait
+                              return Expect.isNone (awaited16) "EOF follows both receipts"
+                          })
 
-                  Expect.equal
-                      (connection.Read cancellation |> wait)
-                      (Some(Ok(Notification.Quitting quitId)))
-                      "first receipt"
-
-                  let reading = connection.Read cancellation
-                  backend.Respond(held, queryReply "sessions" heldId)
-                  Expect.equal (sending |> wait) (Ok()) "ordinary response still completes"
-                  Expect.isSome (reading |> wait) "second receipt survives event EOF"
-                  Expect.isNone (connection.Read cancellation |> wait) "EOF follows both receipts")
-          testCase "HTTP responses must match both request kind and ID"
+              }
+          testCaseTask "HTTP responses must match both request kind and ID"
           <| fun () ->
-              for kind, id in [ "history", "query"; "sessions", "other" ] do
-                  withConnection (fun backend connection cancellation ->
-                      let sending = connection.Send(query "query", cancellation)
-                      let context, _ = backend.NextRequest cancellation |> wait
-                      backend.Respond(context, queryReply kind id)
+              task {
+                  for kind, id in [ "history", "query"; "sessions", "other" ] do
+                      do!
+                          withConnection (fun backend connection cancellation ->
+                              task {
+                                  let sending = connection.Send(query "query", cancellation)
+                                  let! context, _ = backend.NextRequest cancellation |> wait
+                                  backend.Respond(context, queryReply kind id)
 
-                      Expect.throwsT<InvalidDataException>
-                          (fun () -> sending |> wait |> ignore)
-                          "a different response cannot acknowledge this request")
-          testCase "HTTP redirects cannot forward discovered credentials"
+                                  do!
+                                      (Galatea.TestSupport.throwsTask<InvalidDataException>
+                                          (fun () ->
+                                              task {
+                                                  let! _ = sending |> wait
+                                                  return ()
+                                              })
+                                          "a different response cannot acknowledge this request")
+                              })
+
+              }
+          testCaseTask "HTTP redirects cannot forward discovered credentials"
           <| fun () ->
-              withConnection (fun backend connection cancellation ->
-                  let sending = connection.Send(query "query", cancellation)
-                  let context, _ = backend.NextRequest cancellation |> wait
-                  backend.Redirect context
+              task {
+                  do!
+                      withConnection (fun backend connection cancellation ->
+                          task {
+                              let sending = connection.Send(query "query", cancellation)
+                              let! context, _ = backend.NextRequest cancellation |> wait
+                              backend.Redirect context
 
-                  Expect.throwsT<HttpRequestException>
-                      (fun () -> sending |> wait |> ignore)
-                      "redirects fail at the original endpoint"
+                              do!
+                                  (Galatea.TestSupport.throwsTask<HttpRequestException>
+                                      (fun () ->
+                                          task {
+                                              let! _ = sending |> wait
+                                              return ()
+                                          })
+                                      "redirects fail at the original endpoint")
 
-                  Expect.equal backend.Redirected 0 "the redirect target received no request") ]
+                              return Expect.equal backend.Redirected 0 "the redirect target received no request"
+                          })
+
+              } ]

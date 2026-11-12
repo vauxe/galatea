@@ -4,6 +4,7 @@ open System
 open System.IO
 open System.Text.Json
 open System.Threading
+open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.Protocol
@@ -230,7 +231,7 @@ module internal BackendRequests =
         }
 
     /// The token ends work that outlives the client request deadline.
-    let handle (backend: Backend) request (cancellation: CancellationToken) =
+    let private handleSync (backend: Backend) request (cancellation: CancellationToken) =
         result {
             cancellation.ThrowIfCancellationRequested()
             do! check (not backend.store.IsStopping) "The host is stopping. New requests are refused."
@@ -284,3 +285,10 @@ module internal BackendRequests =
                     ClientSettings.handle backend.directory backend.config request
                     |> Result.map (fun output -> Notification.Settings(id, output))
         }
+
+    /// Keep synchronous storage and filesystem work off the client loop. Transport admission retains
+    /// its slot until this physical task ends, even when its cancellation deadline has passed.
+    let handle backend request (cancellation: CancellationToken) =
+        match request with
+        | Request.QuitAgent _ -> task { return handleSync backend request cancellation }
+        | _ -> Task.Run((fun () -> handleSync backend request cancellation), cancellation)

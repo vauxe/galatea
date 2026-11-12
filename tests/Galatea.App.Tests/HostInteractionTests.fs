@@ -28,46 +28,49 @@ let private parseLines (text: string) =
 let private kind (value: JsonElement) = value.GetProperty("kind").GetString()
 
 let private run (directory: string) text =
-    let selector = Guid.NewGuid().ToString("N")
-    let workdir = Path.GetDirectoryName directory |> Option.ofObj |> Option.get
+    task {
+        let selector = Guid.NewGuid().ToString("N")
+        let workdir = Path.GetDirectoryName directory |> Option.ofObj |> Option.get
 
-    let text =
-        (text: string).Split('\n')
-        |> Array.map (fun line ->
-            if line = "" then
-                line
-            elif line.TrimStart().StartsWith("{") then
-                match Protocol.decode 1_048_576 line with
-                | Ok(Request.Message message) ->
+        let text =
+            (text: string).Split('\n')
+            |> Array.map (fun line ->
+                if line = "" then
+                    line
+                elif line.TrimStart().StartsWith("{") then
+                    match Protocol.decode 1_048_576 line with
+                    | Ok(Request.Message message) ->
+                        Request.Message
+                            { message with
+                                target =
+                                    match message.target with
+                                    | MessageTarget.Selector(selector, None, model, effort) ->
+                                        MessageTarget.Selector(selector, Some workdir, model, effort)
+                                    | target -> target }
+                        |> ClientProtocol.encode
+                    | Ok request -> request |> ClientProtocol.encode
+                    | Error _ -> line
+                else
                     Request.Message
-                        { message with
-                            target =
-                                match message.target with
-                                | MessageTarget.Selector(selector, None, model, effort) ->
-                                    MessageTarget.Selector(selector, Some workdir, model, effort)
-                                | target -> target }
-                    |> ClientProtocol.encode
-                | Ok request -> request |> ClientProtocol.encode
-                | Error _ -> line
-            else
-                Request.Message
-                    { id = Guid.NewGuid().ToString("N")
-                      target = MessageTarget.Selector(selector, Some workdir, None, None)
-                      text = line
-                      attachments = []
-                      captures = []
-                      context_only = false
-                      capture = None }
-                |> ClientProtocol.encode)
-        |> String.concat "\n"
+                        { id = Guid.NewGuid().ToString("N")
+                          target = MessageTarget.Selector(selector, Some workdir, None, None)
+                          text = line
+                          attachments = []
+                          captures = []
+                          context_only = false
+                          capture = None }
+                    |> ClientProtocol.encode)
+            |> String.concat "\n"
 
-    use input = new MemoryStream(Encoding.UTF8.GetBytes(text))
-    use output = new StringWriter()
+        use input = new MemoryStream(Encoding.UTF8.GetBytes(text))
+        use output = new StringWriter()
 
-    BackendFixture.run directory input output CancellationToken.None
-    |> fun work -> work.GetAwaiter().GetResult() |> ok
+        let! result = BackendFixture.run directory input output CancellationToken.None
+        result |> ok
 
-    parseLines (output.ToString())
+        return parseLines (output.ToString())
+    }
+
 
 let tests =
     testList
@@ -239,298 +242,315 @@ let tests =
                             Directory.Delete(directory, true) ]
           testList
               "e2e"
-              [ testCase "host fixture drains concurrent replies before closing the store"
+              [ testCaseTask "host fixture drains concurrent replies before closing the store"
                 <| fun () ->
-                    let directory =
-                        Path.Combine(Path.GetTempPath(), "galatea-eof-" + Guid.NewGuid().ToString("N"))
+                    task {
+                        let directory =
+                            Path.Combine(Path.GetTempPath(), "galatea-eof-" + Guid.NewGuid().ToString("N"))
 
-                    Directory.CreateDirectory directory |> ignore
+                        Directory.CreateDirectory directory |> ignore
 
-                    try
-                        let messages =
-                            [ 1..32 ]
-                            |> List.map (fun index ->
+                        try
+                            let messages =
+                                [ 1..32 ]
+                                |> List.map (fun index ->
+                                    JsonSerializer.Serialize
+                                        {| kind = "message"
+                                           id = string index
+                                           session = string index
+                                           text = "Reply " + string index |})
+                                |> String.concat "\n"
+
+                            let! notifications = run directory (messages + "\n")
+                            let replies = notifications |> Array.filter (fun item -> kind item = "reply")
+
+                            Expect.equal
+                                replies.Length
+                                32
+                                "every accepted conversation reaches its reply before the fixture exits"
+
+                            Expect.equal
+                                (replies
+                                 |> Array.map (fun item -> item.GetProperty("session").GetString())
+                                 |> Array.distinct
+                                 |> Array.length)
+                                32
+                                "all conversations are represented"
+                        finally
+                            Directory.Delete(directory, true)
+                    }
+                testCaseTask "goal controls produce durable structured outcomes and reject ambiguous clearing"
+                <| fun () ->
+                    task {
+                        let directory =
+                            Path.Combine(Path.GetTempPath(), "galatea-goal-client-" + Guid.NewGuid().ToString("N"))
+
+                        Directory.CreateDirectory directory |> ignore
+
+                        try
+                            let message =
+                                """{"kind":"message","id":"start","session":"main","text":"Goal."}""" + "\n"
+
+                            let session = SessionId.ofSelector "main" |> ok |> SessionId.toText
+
+                            let goal =
                                 JsonSerializer.Serialize
-                                    {| kind = "message"
-                                       id = string index
-                                       session = string index
-                                       text = "Reply " + string index |})
-                            |> String.concat "\n"
+                                    {| kind = "control"
+                                       id = "goal"
+                                       session = session
+                                       control = "goal"
+                                       expected_revision = 0L
+                                       objective = "Finish the task" |}
+                                + "\n"
 
-                        let notifications = run directory (messages + "\n")
-                        let replies = notifications |> Array.filter (fun item -> kind item = "reply")
+                            let cancel =
+                                JsonSerializer.Serialize
+                                    {| kind = "control"
+                                       id = "cancel"
+                                       session = session
+                                       control = "cancel" |}
+                                + "\n"
 
-                        Expect.equal
-                            replies.Length
-                            32
-                            "every accepted conversation reaches its reply before the fixture exits"
+                            let! first = run directory (message + goal + cancel)
 
-                        Expect.equal
-                            (replies
-                             |> Array.map (fun item -> item.GetProperty("session").GetString())
-                             |> Array.distinct
-                             |> Array.length)
-                            32
-                            "all conversations are represented"
-                    finally
-                        Directory.Delete(directory, true)
-                testCase "goal controls produce durable structured outcomes and reject ambiguous clearing"
+                            let outcomes notifications =
+                                notifications
+                                |> Array.choose (fun item ->
+                                    if kind item = "session" then
+                                        match item.TryGetProperty "goal" with
+                                        | true, goal when
+                                            goal.ValueKind = JsonValueKind.Object
+                                            && goal.GetProperty("state").GetString() = "cancelled"
+                                            ->
+                                            Some goal
+                                        | _ -> None
+                                    else
+                                        None)
+
+                            let ended = outcomes first
+                            Expect.isNonEmpty ended "Session snapshots publish the committed cancellation"
+                            let outcome = Array.last ended
+
+                            Expect.equal
+                                (outcome.GetProperty("objective").GetString())
+                                "Finish the task"
+                                "structured authorized objective"
+
+                            Expect.equal
+                                (outcome.GetProperty("revision").GetInt64())
+                                2L
+                                "cancellation advances the goal revision"
+
+                            let! repeated = run directory goal
+                            let restored = outcomes repeated
+                            Expect.isNonEmpty restored "reconnection restores the terminal goal from its Session"
+
+                            Expect.equal
+                                ((Array.last restored).GetRawText())
+                                (outcome.GetRawText())
+                                "redelivery does not change the recorded outcome"
+
+                            let stale = goal.Replace("\"id\":\"goal\"", "\"id\":\"stale-goal\"")
+                            let! conflict = run directory stale
+
+                            Expect.isTrue
+                                (conflict
+                                 |> Array.exists (fun item ->
+                                     kind item = "problem" && item.GetProperty("id").GetString() = "stale-goal"))
+                                "an unseen revision is refused through the client protocol"
+
+                            let invalid =
+                                JsonSerializer.Serialize
+                                    {| kind = "control"
+                                       id = "bad"
+                                       session = session
+                                       control = "goal"
+                                       expected_revision = 0L
+                                       clear = true
+                                       objective = "Cannot coexist" |}
+                                + "\n"
+
+                            let! rejected = run directory invalid
+
+                            Expect.isTrue
+                                (rejected
+                                 |> Array.exists (fun item ->
+                                     kind item = "problem" && item.GetProperty("id").GetString() = "bad"))
+                                "ambiguous goal control is rejected"
+
+                            let! awaited6 = run directory ("""{"kind":"sessions","id":"snapshot"}""" + "\n")
+                            let query = awaited6 |> Array.find (fun item -> kind item = "sessions")
+
+                            Expect.equal
+                                ((query.GetProperty("items").GetProperty("entries").EnumerateArray() |> Seq.head)
+                                    .GetProperty("goal")
+                                    .GetProperty("state")
+                                    .GetString())
+                                "cancelled"
+                                "reconnection query includes recorded goal"
+                        finally
+                            Directory.Delete(directory, true)
+                    }
+                testCaseTask "reconnect snapshots expose execution state and queries do not schedule work"
                 <| fun () ->
-                    let directory =
-                        Path.Combine(Path.GetTempPath(), "galatea-goal-client-" + Guid.NewGuid().ToString("N"))
+                    task {
+                        let directory =
+                            Path.Combine(Path.GetTempPath(), "galatea-snapshot-" + Guid.NewGuid().ToString("N"))
 
-                    Directory.CreateDirectory directory |> ignore
+                        Directory.CreateDirectory directory |> ignore
 
-                    try
-                        let message =
-                            """{"kind":"message","id":"start","session":"main","text":"Goal."}""" + "\n"
+                        try
+                            let! first =
+                                run
+                                    directory
+                                    ("""{"kind":"message","id":"start","session":"main","text":"hello"}""" + "\n")
 
-                        let session = SessionId.ofSelector "main" |> ok |> SessionId.toText
 
-                        let goal =
-                            JsonSerializer.Serialize
-                                {| kind = "control"
-                                   id = "goal"
-                                   session = session
-                                   control = "goal"
-                                   expected_revision = 0L
-                                   objective = "Finish the task" |}
-                            + "\n"
+                            let settled =
+                                first |> Array.filter (fun item -> kind item = "session") |> Array.last
 
-                        let cancel =
-                            JsonSerializer.Serialize
-                                {| kind = "control"
-                                   id = "cancel"
-                                   session = session
-                                   control = "cancel" |}
-                            + "\n"
+                            Expect.equal
+                                (settled.GetProperty("state").GetString())
+                                "idle"
+                                "live snapshot reaches idle after reply delivery"
 
-                        let first = run directory (message + goal + cancel)
+                            Expect.equal (settled.GetProperty("running_calls").GetInt32()) 0 "no running Calls remain"
 
-                        let outcomes notifications =
-                            notifications
-                            |> Array.choose (fun item ->
-                                if kind item = "session" then
-                                    match item.TryGetProperty "goal" with
-                                    | true, goal when
-                                        goal.ValueKind = JsonValueKind.Object
-                                        && goal.GetProperty("state").GetString() = "cancelled"
-                                        ->
-                                        Some goal
-                                    | _ -> None
-                                else
-                                    None)
+                            Expect.equal
+                                (settled.GetProperty("binding").GetProperty("model").GetString())
+                                "stub"
+                                "binding is visible"
 
-                        let ended = outcomes first
-                        Expect.isNonEmpty ended "Session snapshots publish the committed cancellation"
-                        let outcome = Array.last ended
+                            Expect.isTrue
+                                (settled.GetProperty("context").GetProperty("estimated_tokens").GetInt64() > 0L)
+                                "the latest prepared request estimate remains available while idle"
 
-                        Expect.equal
-                            (outcome.GetProperty("objective").GetString())
-                            "Finish the task"
-                            "structured authorized objective"
+                            let budget =
+                                """{"kind":"control","id":"budget","session":"main","control":"budget","tokens":1000}"""
 
-                        Expect.equal
-                            (outcome.GetProperty("revision").GetInt64())
-                            2L
-                            "cancellation advances the goal revision"
+                            let! awaited8 = run directory (budget + "\n")
+                            awaited8 |> ignore
 
-                        let repeated = run directory goal
-                        let restored = outcomes repeated
-                        Expect.isNonEmpty restored "reconnection restores the terminal goal from its Session"
+                            let records () =
+                                use store = Store.openDirectory (Path.Combine(directory, "store")) |> ok
+                                let session = store.Sessions() |> ok |> List.exactlyOne
 
-                        Expect.equal
-                            ((Array.last restored).GetRawText())
-                            (outcome.GetRawText())
-                            "redelivery does not change the recorded outcome"
+                                (store.Calls() |> ok).Length,
+                                (store.Observations() |> ok).Length,
+                                store.PendingInputs session.id
+                                |> ok
+                                |> List.map (fun (input: Input) -> input.id)
 
-                        let stale = goal.Replace("\"id\":\"goal\"", "\"id\":\"stale-goal\"")
-                        let conflict = run directory stale
+                            let before = records ()
 
-                        Expect.isTrue
-                            (conflict
-                             |> Array.exists (fun item ->
-                                 kind item = "problem" && item.GetProperty("id").GetString() = "stale-goal"))
-                            "an unseen revision is refused through the client protocol"
+                            let! replies =
+                                run
+                                    directory
+                                    ("""{"kind":"sessions","id":"list"}"""
+                                     + "\n"
+                                     + JsonSerializer.Serialize
+                                         {| kind = "history"
+                                            id = "history"
+                                            view = "conversation"
+                                            session_id = SessionId.ofSelector "main" |> ok |> SessionId.toText
+                                            page_size = 2 |}
+                                     + "\n"
+                                     + JsonSerializer.Serialize
+                                         {| kind = "settings"
+                                            id = "catalog"
+                                            operation = "capabilities"
+                                            session_id = SessionId.ofSelector "main" |> ok |> SessionId.toText
+                                            page_size = 100 |}
+                                     + "\n")
 
-                        let invalid =
-                            JsonSerializer.Serialize
-                                {| kind = "control"
-                                   id = "bad"
-                                   session = session
-                                   control = "goal"
-                                   expected_revision = 0L
-                                   clear = true
-                                   objective = "Cannot coexist" |}
-                            + "\n"
+                            let snapshot = replies |> Array.find (fun item -> kind item = "session")
 
-                        let rejected = run directory invalid
+                            Expect.equal
+                                (snapshot.GetProperty("balance").GetInt64())
+                                1000L
+                                "reconnect includes remaining budget"
 
-                        Expect.isTrue
-                            (rejected
-                             |> Array.exists (fun item ->
-                                 kind item = "problem" && item.GetProperty("id").GetString() = "bad"))
-                            "ambiguous goal control is rejected"
+                            Expect.equal
+                                (snapshot.GetProperty("blocked_calls").GetArrayLength())
+                                0
+                                "blockers are explicit"
 
-                        let query =
-                            run directory ("""{"kind":"sessions","id":"snapshot"}""" + "\n")
-                            |> Array.find (fun item -> kind item = "sessions")
+                            let listed = replies |> Array.find (fun item -> kind item = "sessions")
 
-                        Expect.equal
-                            ((query.GetProperty("items").GetProperty("entries").EnumerateArray() |> Seq.head)
-                                .GetProperty("goal")
-                                .GetProperty("state")
-                                .GetString())
-                            "cancelled"
-                            "reconnection query includes recorded goal"
-                    finally
-                        Directory.Delete(directory, true)
-                testCase "reconnect snapshots expose execution state and queries do not schedule work"
+                            Expect.equal
+                                (listed.GetProperty("id").GetString())
+                                "list"
+                                "query correlation survives reconnect"
+
+                            let recalled = replies |> Array.find (fun item -> kind item = "history")
+
+                            Expect.equal
+                                (recalled.GetProperty("id").GetString())
+                                "history"
+                                "history query is correlated"
+
+                            let catalog = replies |> Array.find (fun item -> kind item = "settings")
+
+                            let tools =
+                                catalog.GetProperty("items").GetProperty("entries").EnumerateArray()
+                                |> Seq.map (fun item -> item.GetProperty("name").GetString())
+                                |> Set.ofSeq
+
+                            Expect.isTrue (tools.Contains "open") "ordinary content access remains registered"
+
+                            Expect.isFalse
+                                (tools.Contains "status")
+                                "model state inspection uses Runtime notices instead of a status tool"
+
+                            Expect.isFalse (tools.Contains "recall") "the host does not register a recall tool"
+                            Expect.equal (records ()) before "queries do not write Inputs, Calls, or Observations"
+
+                            Expect.isFalse
+                                (replies |> Array.exists (fun item -> kind item = "reply" || kind item = "delta"))
+                                "queries never invoke the model"
+                        finally
+                            Directory.Delete(directory, true)
+                    }
+                testCaseTask "host fixture redelivery returns one durable receipt and one reply"
                 <| fun () ->
-                    let directory =
-                        Path.Combine(Path.GetTempPath(), "galatea-snapshot-" + Guid.NewGuid().ToString("N"))
+                    task {
+                        let directory =
+                            Path.Combine(Path.GetTempPath(), "galatea-host-" + Guid.NewGuid().ToString("N"))
 
-                    Directory.CreateDirectory directory |> ignore
+                        Directory.CreateDirectory directory |> ignore
 
-                    try
-                        let first =
-                            run directory ("""{"kind":"message","id":"start","session":"main","text":"hello"}""" + "\n")
+                        try
+                            let message =
+                                "{\"kind\":\"message\",\"id\":\"request\",\"session\":\"main\",\"text\":\"你好\"}\n"
 
-                        let settled =
-                            first |> Array.filter (fun item -> kind item = "session") |> Array.last
+                            let! first = run directory (message + message)
+                            let accepted = first |> Array.filter (fun value -> kind value = "accepted")
+                            Expect.equal accepted.Length 2 "both deliveries have receipts"
 
-                        Expect.equal
-                            (settled.GetProperty("state").GetString())
-                            "idle"
-                            "live snapshot reaches idle after reply delivery"
+                            Expect.equal
+                                (accepted[0].GetRawText())
+                                (accepted[1].GetRawText())
+                                "redelivery returns original identity and position"
 
-                        Expect.equal (settled.GetProperty("running_calls").GetInt32()) 0 "no running Calls remain"
+                            let replies = first |> Array.filter (fun value -> kind value = "reply")
+                            Expect.equal replies.Length 1 "duplicate input does not execute again"
 
-                        Expect.equal
-                            (settled.GetProperty("binding").GetProperty("model").GetString())
-                            "stub"
-                            "binding is visible"
+                            Expect.equal
+                                (replies[0].GetProperty("text").GetString())
+                                "你好"
+                                "Unicode reply survives persistence and framing"
 
-                        Expect.isTrue
-                            (settled.GetProperty("context").GetProperty("estimated_tokens").GetInt64() > 0L)
-                            "the latest prepared request estimate remains available while idle"
+                            let! reopened = run directory message
 
-                        let budget =
-                            """{"kind":"control","id":"budget","session":"main","control":"budget","tokens":1000}"""
+                            Expect.isFalse
+                                (reopened |> Array.exists (fun value -> kind value = "reply"))
+                                "reopening does not redeliver replies"
 
-                        run directory (budget + "\n") |> ignore
+                            let! conflict = run directory (message.Replace("你好", "changed"))
 
-                        let records () =
-                            use store = Store.openDirectory (Path.Combine(directory, "store")) |> ok
-                            let session = store.Sessions() |> ok |> List.exactlyOne
-
-                            (store.Calls() |> ok).Length,
-                            (store.Observations() |> ok).Length,
-                            store.PendingInputs session.id
-                            |> ok
-                            |> List.map (fun (input: Input) -> input.id)
-
-                        let before = records ()
-
-                        let replies =
-                            run
-                                directory
-                                ("""{"kind":"sessions","id":"list"}"""
-                                 + "\n"
-                                 + JsonSerializer.Serialize
-                                     {| kind = "history"
-                                        id = "history"
-                                        view = "conversation"
-                                        session_id = SessionId.ofSelector "main" |> ok |> SessionId.toText
-                                        page_size = 2 |}
-                                 + "\n"
-                                 + JsonSerializer.Serialize
-                                     {| kind = "settings"
-                                        id = "catalog"
-                                        operation = "capabilities"
-                                        session_id = SessionId.ofSelector "main" |> ok |> SessionId.toText
-                                        page_size = 100 |}
-                                 + "\n")
-
-                        let snapshot = replies |> Array.find (fun item -> kind item = "session")
-
-                        Expect.equal
-                            (snapshot.GetProperty("balance").GetInt64())
-                            1000L
-                            "reconnect includes remaining budget"
-
-                        Expect.equal (snapshot.GetProperty("blocked_calls").GetArrayLength()) 0 "blockers are explicit"
-                        let listed = replies |> Array.find (fun item -> kind item = "sessions")
-
-                        Expect.equal
-                            (listed.GetProperty("id").GetString())
-                            "list"
-                            "query correlation survives reconnect"
-
-                        let recalled = replies |> Array.find (fun item -> kind item = "history")
-
-                        Expect.equal (recalled.GetProperty("id").GetString()) "history" "history query is correlated"
-
-                        let catalog = replies |> Array.find (fun item -> kind item = "settings")
-
-                        let tools =
-                            catalog.GetProperty("items").GetProperty("entries").EnumerateArray()
-                            |> Seq.map (fun item -> item.GetProperty("name").GetString())
-                            |> Set.ofSeq
-
-                        Expect.isTrue (tools.Contains "open") "ordinary content access remains registered"
-
-                        Expect.isFalse
-                            (tools.Contains "status")
-                            "model state inspection uses Runtime notices instead of a status tool"
-
-                        Expect.isFalse (tools.Contains "recall") "the host does not register a recall tool"
-
-                        Expect.equal (records ()) before "queries do not write Inputs, Calls, or Observations"
-
-                        Expect.isFalse
-                            (replies |> Array.exists (fun item -> kind item = "reply" || kind item = "delta"))
-                            "queries never invoke the model"
-                    finally
-                        Directory.Delete(directory, true)
-                testCase "host fixture redelivery returns one durable receipt and one reply"
-                <| fun () ->
-                    let directory =
-                        Path.Combine(Path.GetTempPath(), "galatea-host-" + Guid.NewGuid().ToString("N"))
-
-                    Directory.CreateDirectory directory |> ignore
-
-                    try
-                        let message =
-                            "{\"kind\":\"message\",\"id\":\"request\",\"session\":\"main\",\"text\":\"你好\"}\n"
-
-                        let first = run directory (message + message)
-                        let accepted = first |> Array.filter (fun value -> kind value = "accepted")
-                        Expect.equal accepted.Length 2 "both deliveries have receipts"
-
-                        Expect.equal
-                            (accepted[0].GetRawText())
-                            (accepted[1].GetRawText())
-                            "redelivery returns original identity and position"
-
-                        let replies = first |> Array.filter (fun value -> kind value = "reply")
-                        Expect.equal replies.Length 1 "duplicate input does not execute again"
-
-                        Expect.equal
-                            (replies[0].GetProperty("text").GetString())
-                            "你好"
-                            "Unicode reply survives persistence and framing"
-
-                        let reopened = run directory message
-
-                        Expect.isFalse
-                            (reopened |> Array.exists (fun value -> kind value = "reply"))
-                            "reopening does not redeliver replies"
-
-                        let conflict = run directory (message.Replace("你好", "changed"))
-
-                        Expect.isTrue
-                            (conflict |> Array.exists (fun value -> kind value = "problem"))
-                            "conflicting request is refused"
-                    finally
-                        Directory.Delete(directory, true) ] ]
+                            Expect.isTrue
+                                (conflict |> Array.exists (fun value -> kind value = "problem"))
+                                "conflicting request is refused"
+                        finally
+                            Directory.Delete(directory, true)
+                    } ] ]

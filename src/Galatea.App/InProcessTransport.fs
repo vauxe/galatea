@@ -96,11 +96,7 @@ module internal InProcessTransport =
                                         |> Option.defaultWith (fun () -> invalidOp "The application is not ready."))
 
                                 try
-                                    let! result =
-                                        Task.Run<Notification>(
-                                            (fun () -> current.request request linked.Token),
-                                            linked.Token
-                                        )
+                                    let! result = current.request request linked.Token
 
                                     match result with
                                     | Notification.Accepted(_, session, _, _) ->

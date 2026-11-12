@@ -23,45 +23,47 @@ let private limits =
 let private body text = Content.text limits text |> ok
 
 let private temporary action =
-    let root =
-        Path.Combine(Path.GetTempPath(), "galatea-backup-" + Guid.NewGuid().ToString("N"))
+    task {
+        let root =
+            Path.Combine(Path.GetTempPath(), "galatea-backup-" + Guid.NewGuid().ToString("N"))
 
-    try
-        let notes = Path.Combine(root, "source", "notes")
-        Directory.CreateDirectory notes |> ignore
-        File.WriteAllText(Path.Combine(notes, "index.md"), "original notes")
-        use store = Store.openDirectory (Path.Combine(root, "source", "store")) |> ok
+        try
+            let notes = Path.Combine(root, "source", "notes")
+            Directory.CreateDirectory notes |> ignore
+            File.WriteAllText(Path.Combine(notes, "index.md"), "original notes")
+            use store = Store.openDirectory (Path.Combine(root, "source", "store")) |> ok
 
-        let reference =
-            store.RetainContent(4096L, "text/plain", None, Utf8.encode "exact bytes") |> ok
+            let reference =
+                store.RetainContent(4096L, "text/plain", None, Utf8.encode "exact bytes") |> ok
 
-        let binding =
-            { model = "test"
-              dialect = "test"
-              reasoningEffort = None
-              workingDirectory = root
-              tools = Set.empty }
+            let binding =
+                { model = "test"
+                  dialect = "test"
+                  reasoningEffort = None
+                  workingDirectory = root
+                  tools = Set.empty }
 
-        let receipt =
-            store.AdmitMessage(
-                limits,
-                { requestId = "first"
-                  selector = "main"
-                  requestedWorkdir = None
-                  binding = binding
-                  content =
-                    AgentContent.tryCreate
-                        limits
-                        [ ContentPart.Text(ExactText.tryCreate 4096L "work" |> ok)
-                          ContentPart.Reference reference ]
-                    |> ok }
-            )
-            |> ok
+            let receipt =
+                store.AdmitMessage(
+                    limits,
+                    { requestId = "first"
+                      selector = "main"
+                      requestedWorkdir = None
+                      binding = binding
+                      content =
+                        AgentContent.tryCreate
+                            limits
+                            [ ContentPart.Text(ExactText.tryCreate 4096L "work" |> ok)
+                              ContentPart.Reference reference ]
+                        |> ok }
+                )
+                |> ok
 
-        action root notes store receipt reference
-    finally
-        if Directory.Exists root then
-            Directory.Delete(root, true)
+            return! action root notes store receipt reference
+        finally
+            if Directory.Exists root then
+                Directory.Delete(root, true)
+    }
 
 let private settings notifications =
     { context = ContextPolicy.defaults
@@ -97,228 +99,299 @@ let tests =
         "backup"
         [ testList
               "integration"
-              [ testCase "snapshot round trip preserves content and notes and restores Sessions paused"
+              [ testCaseTask "snapshot round trip preserves content and notes and restores Sessions paused"
                 <| fun () ->
-                    temporary (fun root notes store receipt reference ->
-                        let originalEpoch = store.PresentationEpoch receipt.session |> ok |> Option.get
+                    task {
+                        do!
+                            temporary (fun root notes store receipt reference ->
+                                task {
+                                    return!
+                                        task {
+                                            let originalEpoch =
+                                                store.PresentationEpoch receipt.session |> ok |> Option.get
 
-                        store.RecordPresentation(limits, receipt.session, originalEpoch) |> ok
+                                            store.RecordPresentation(limits, receipt.session, originalEpoch) |> ok
+                                            let archive = Path.Combine(root, "backup")
+                                            Backup.create store notes archive |> ok
 
-                        let archive = Path.Combine(root, "backup")
-                        Backup.create store notes archive |> ok
+                                            Expect.isFalse
+                                                (store.Controls receipt.session |> ok).paused
+                                                "snapshot does not pause the source"
 
-                        Expect.isFalse
-                            (store.Controls receipt.session |> ok).paused
-                            "snapshot does not pause the source"
+                                            File.WriteAllText(Path.Combine(notes, "index.md"), "later notes")
+                                            let destination = Path.Combine(root, "restored")
+                                            Backup.restore limits archive destination |> ok
 
-                        File.WriteAllText(Path.Combine(notes, "index.md"), "later notes")
-                        let destination = Path.Combine(root, "restored")
-                        Backup.restore limits archive destination |> ok
-                        use restored = Store.openDirectory (Path.Combine(destination, "store")) |> ok
+                                            use restored =
+                                                Store.openDirectory (Path.Combine(destination, "store")) |> ok
 
-                        Expect.equal
-                            (File.ReadAllText(Path.Combine(destination, "notes", "index.md")))
-                            "original notes"
-                            "notes come from the snapshot"
+                                            Expect.equal
+                                                (File.ReadAllText(Path.Combine(destination, "notes", "index.md")))
+                                                "original notes"
+                                                "notes come from the snapshot"
 
-                        Expect.equal
-                            (restored.ReadContent(reference, 0L, 100, 4096) |> ok |> Utf8.decode)
-                            "exact bytes"
-                            "references still resolve to verified bytes"
+                                            Expect.equal
+                                                (restored.ReadContent(reference, 0L, 100, 4096) |> ok |> Utf8.decode)
+                                                "exact bytes"
+                                                "references still resolve to verified bytes"
 
-                        Expect.isTrue (restored.Controls receipt.session |> ok).paused "restored state is paused"
+                                            Expect.isTrue
+                                                (restored.Controls receipt.session |> ok).paused
+                                                "restored state is paused"
+
+                                            let restoredEpoch =
+                                                restored.PresentationEpoch receipt.session |> ok |> Option.get
+
+                                            Expect.notEqual
+                                                restoredEpoch
+                                                originalEpoch
+                                                "restore starts a new presentation even before another summary"
+
+                                            restored.RecordPresentation(limits, receipt.session, restoredEpoch) |> ok
+
+                                            Expect.isNone
+                                                (restored.PresentationEpoch receipt.session |> ok)
+                                                "restored presentation is recorded once"
+
+                                            let ready =
+                                                restored.PendingInputs receipt.session
+                                                |> ok
+                                                |> List.filter (fun input -> input.kind = InputKind.Presentation)
+
+                                            Expect.isEmpty ready "restoration does not inject note files into context"
+                                            let mutable invoked = false
+                                            let execution = Execution(restored, settings (fun () -> invoked <- true))
+                                            execution.Recover()
+
+                                            do! execution.RunUntilIdle(receipt.session, CancellationToken.None)
 
 
-                        let restoredEpoch = restored.PresentationEpoch receipt.session |> ok |> Option.get
+                                            Expect.isFalse
+                                                invoked
+                                                "opening restored data does not execute pending work"
 
-                        Expect.notEqual
-                            restoredEpoch
-                            originalEpoch
-                            "restore starts a new presentation even before another summary"
+                                            Expect.isFalse
+                                                execution.HasPendingWork
+                                                "paused restored work does not keep an idle host alive"
 
-                        restored.RecordPresentation(limits, receipt.session, restoredEpoch) |> ok
+                                            return
+                                                Expect.isTrue
+                                                    (restored.PendingInputs receipt.session
+                                                     |> ok
+                                                     |> List.exists (fun input -> input.id = receipt.entry))
+                                                    "pending input survives unchanged"
+                                        }
+                                })
 
-                        Expect.isNone
-                            (restored.PresentationEpoch receipt.session |> ok)
-                            "restored presentation is recorded once"
-
-                        let ready =
-                            restored.PendingInputs receipt.session
-                            |> ok
-                            |> List.filter (fun input -> input.kind = InputKind.Presentation)
-
-                        Expect.isEmpty ready "restoration does not inject note files into context"
-
-                        let mutable invoked = false
-                        let execution = Execution(restored, settings (fun () -> invoked <- true))
-                        execution.Recover()
-                        execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
-                        Expect.isFalse invoked "opening restored data does not execute pending work"
-                        Expect.isFalse execution.HasPendingWork "paused restored work does not keep an idle host alive"
-
-                        Expect.isTrue
-                            (restored.PendingInputs receipt.session
-                             |> ok
-                             |> List.exists (fun input -> input.id = receipt.entry))
-                            "pending input survives unchanged")
-                testCase "restored unknown tool work can be observed but never blindly replayed"
+                    }
+                testCaseTask "restored unknown tool work can be observed but never blindly replayed"
                 <| fun () ->
-                    temporary (fun root notes store receipt _ ->
-                        let declaration =
-                            { name = "work"
-                              description = "work"
-                              inputSchema = ExactText.tryCreate 4096L "{}" |> ok
-                              contractKey = "work" }
+                    task {
+                        do!
+                            temporary (fun root notes store receipt _ ->
+                                task {
+                                    return!
+                                        task {
+                                            let declaration =
+                                                { name = "work"
+                                                  description = "work"
+                                                  inputSchema = ExactText.tryCreate 4096L "{}" |> ok
+                                                  contractKey = "work" }
 
-                        store.ApplyControl(
-                            limits,
-                            receipt.session,
-                            "grant-work",
-                            (InputSource.User),
-                            SessionControl.Bind
-                                { BindingChange.empty with
-                                    tools = Some(set [ "work" ]) },
-                            Instant 0L
-                        )
-                        |> ok
-                        |> ignore
+                                            store.ApplyControl(
+                                                limits,
+                                                receipt.session,
+                                                "grant-work",
+                                                (InputSource.User),
+                                                SessionControl.Bind
+                                                    { BindingChange.empty with
+                                                        tools = Some(set [ "work" ]) },
+                                                Instant 0L
+                                            )
+                                            |> ok
+                                            |> ignore
 
-                        let session = store.Session receipt.session |> ok |> Option.get
-                        let inputs = store.PendingInputs session.id |> ok
+                                            let session = store.Session receipt.session |> ok |> Option.get
+                                            let inputs = store.PendingInputs session.id |> ok
 
-                        let request =
-                            { session = session.id
-                              purpose = ModelPurpose.Respond
-                              imageDetailPolicy = ImageDetailPolicy.PerImage
-                              binding =
-                                { session.binding with
-                                    tools = set [ "work" ] }
-                              prefix = body "instructions"
-                              prefixDigest = "prefix"
-                              tools = [ declaration ]
-                              conversation = Transcript.appendInputs [] inputs
-                              envelopes = []
-                              inputs = inputs |> List.map _.id }
+                                            let request =
+                                                { session = session.id
+                                                  purpose = ModelPurpose.Respond
+                                                  imageDetailPolicy = ImageDetailPolicy.PerImage
+                                                  binding =
+                                                    { session.binding with
+                                                        tools = set [ "work" ] }
+                                                  prefix = body "instructions"
+                                                  prefixDigest = "prefix"
+                                                  tools = [ declaration ]
+                                                  conversation = Transcript.appendInputs [] inputs
+                                                  envelopes = []
+                                                  inputs = inputs |> List.map _.id }
 
-                        let _, model = store.BeginModelStep(request, Instant 1L) |> ok
+                                            let _, model = store.BeginModelStep(request, Instant 1L) |> ok
 
-                        let tool =
-                            { providerCallId = "external"
-                              name = "work"
-                              arguments = ExactText.tryCreate 4096L "{}" |> ok }
+                                            let tool =
+                                                { providerCallId = "external"
+                                                  name = "work"
+                                                  arguments = ExactText.tryCreate 4096L "{}" |> ok }
 
-                        let response =
-                            { items = [ ModelItem.ToolCall tool ]
-                              envelope = None
-                              visibleReasoning = None
-                              stopReason = StopReason.ToolUse
-                              usage = ModelUsage.unknown }
+                                            let response =
+                                                { items = [ ModelItem.ToolCall tool ]
+                                                  envelope = None
+                                                  visibleReasoning = None
+                                                  stopReason = StopReason.ToolUse
+                                                  usage = ModelUsage.unknown }
 
-                        let _, calls, _ =
-                            store.CommitTurn(
-                                limits,
-                                model.id,
-                                response,
-                                (fun _ _ -> Ok(CallResources.execution None)),
-                                Instant 2L
-                            )
-                            |> ok
+                                            let _, calls, _ =
+                                                store.CommitTurn(
+                                                    limits,
+                                                    model.id,
+                                                    response,
+                                                    (fun _ _ -> Ok(CallResources.execution None)),
+                                                    Instant 2L
+                                                )
+                                                |> ok
 
-                        store.StartTool(calls.Head.id, Instant 3L) |> ok |> ignore
-                        let archive = Path.Combine(root, "backup")
-                        Backup.create store notes archive |> ok
-                        let destination = Path.Combine(root, "restored")
-                        Backup.restore limits archive destination |> ok
-                        use restored = Store.openDirectory (Path.Combine(destination, "store")) |> ok
-                        let mutable executed = false
+                                            store.StartTool(calls.Head.id, Instant 3L) |> ok |> ignore
+                                            let archive = Path.Combine(root, "backup")
+                                            Backup.create store notes archive |> ok
+                                            let destination = Path.Combine(root, "restored")
+                                            Backup.restore limits archive destination |> ok
 
-                        let adapter =
-                            { declaration = declaration
-                              summarize = CallSummary.generic
-                              prepare =
-                                fun _ _ ->
-                                    Ok
-                                        { resources = CallResources.execution None
-                                          run =
-                                            fun _ _ ->
-                                                executed <- true
+                                            use restored =
+                                                Store.openDirectory (Path.Combine(destination, "store")) |> ok
 
-                                                Task.FromResult(
-                                                    CallOutcome.Indeterminate(Problem.create (body "unknown"))
-                                                ) } }
+                                            let mutable executed = false
 
-                        let execution =
-                            Execution(
-                                restored,
-                                { settings (fun () -> failwith "unexpected model") with
-                                    tools = [ adapter ] }
-                            )
+                                            let adapter =
+                                                { declaration = declaration
+                                                  summarize = CallSummary.generic
+                                                  prepare =
+                                                    fun _ _ ->
+                                                        Ok
+                                                            { resources = CallResources.execution None
+                                                              run =
+                                                                fun _ _ ->
+                                                                    executed <- true
 
-                        execution.Recover()
-                        execution.RunUntilIdle(receipt.session, CancellationToken.None).GetAwaiter().GetResult()
+                                                                    Task.FromResult(
+                                                                        CallOutcome.Indeterminate(
+                                                                            Problem.create (body "unknown")
+                                                                        )
+                                                                    ) } }
 
-                        Expect.equal
-                            (restored.CallState calls.Head.id |> ok)
-                            CallState.Blocked
-                            "interrupted external work remains unknown"
+                                            let execution =
+                                                Execution(
+                                                    restored,
+                                                    { settings (fun () -> failwith "unexpected model") with
+                                                        tools = [ adapter ] }
+                                                )
 
-                        Expect.isFalse executed "restart does not execute an interrupted operation")
-                testCase "corrupt bytes and existing destinations fail without publishing partial data"
+                                            execution.Recover()
+
+                                            do! execution.RunUntilIdle(receipt.session, CancellationToken.None)
+
+
+                                            Expect.equal
+                                                (restored.CallState calls.Head.id |> ok)
+                                                CallState.Blocked
+                                                "interrupted external work remains unknown"
+
+                                            return
+                                                Expect.isFalse
+                                                    executed
+                                                    "restart does not execute an interrupted operation"
+                                        }
+                                })
+
+                    }
+                testCaseTask "corrupt bytes and existing destinations fail without publishing partial data"
                 <| fun () ->
-                    temporary (fun root notes store _ _ ->
-                        let archive = Path.Combine(root, "backup")
-                        Backup.create store notes archive |> ok
+                    task {
+                        do!
+                            temporary (fun root notes store _ _ ->
+                                task {
+                                    let archive = Path.Combine(root, "backup")
+                                    Backup.create store notes archive |> ok
 
-                        Expect.isError
-                            (Backup.create store notes archive)
-                            "backup never replaces an existing destination"
+                                    Expect.isError
+                                        (Backup.create store notes archive)
+                                        "backup never replaces an existing destination"
 
-                        File.WriteAllText(Path.Combine(archive, "notes", "index.md"), "corrupted")
-                        let destination = Path.Combine(root, "restored")
-                        Expect.isError (Backup.restore limits archive destination) "digest mismatch is rejected"
-                        Expect.isFalse (Directory.Exists destination) "failed verification leaves no published restore"
+                                    File.WriteAllText(Path.Combine(archive, "notes", "index.md"), "corrupted")
+                                    let destination = Path.Combine(root, "restored")
 
-                        Expect.equal
-                            (File.ReadAllText(Path.Combine(notes, "index.md")))
-                            "original notes"
-                            "source remains intact")
-                testCase "a manifest cannot escape the restore directory"
+                                    Expect.isError
+                                        (Backup.restore limits archive destination)
+                                        "digest mismatch is rejected"
+
+                                    Expect.isFalse
+                                        (Directory.Exists destination)
+                                        "failed verification leaves no published restore"
+
+                                    return
+                                        Expect.equal
+                                            (File.ReadAllText(Path.Combine(notes, "index.md")))
+                                            "original notes"
+                                            "source remains intact"
+                                })
+
+                    }
+                testCaseTask "a manifest cannot escape the restore directory"
                 <| fun () ->
-                    temporary (fun root notes store _ _ ->
-                        let archive = Path.Combine(root, "backup")
-                        Backup.create store notes archive |> ok
-                        let path = Path.Combine(archive, "manifest.json")
-                        let manifest = JsonNode.Parse(File.ReadAllText path) |> Option.ofObj |> Option.get
-                        let files = manifest["files"] |> nonNull |> (fun node -> node.AsArray())
+                    task {
+                        do!
+                            temporary (fun root notes store _ _ ->
+                                task {
+                                    let archive = Path.Combine(root, "backup")
+                                    Backup.create store notes archive |> ok
+                                    let path = Path.Combine(archive, "manifest.json")
+                                    let manifest = JsonNode.Parse(File.ReadAllText path) |> Option.ofObj |> Option.get
+                                    let files = manifest["files"] |> nonNull |> (fun node -> node.AsArray())
 
-                        let note =
-                            files
-                            |> Seq.map nonNull
-                            |> Seq.find (fun node ->
-                                node["path"]
-                                |> nonNull
-                                |> fun value -> value.GetValue<string>() = "notes/index.md")
+                                    let note =
+                                        files
+                                        |> Seq.map nonNull
+                                        |> Seq.find (fun node ->
+                                            node["path"]
+                                            |> nonNull
+                                            |> fun value -> value.GetValue<string>() = "notes/index.md")
 
-                        note["path"] <- JsonValue.Create "../escaped"
-                        File.WriteAllText(path, manifest.ToJsonString())
-                        let destination = Path.Combine(root, "restored")
-                        Expect.isError (Backup.restore limits archive destination) "path traversal is rejected"
-                        Expect.isFalse (Directory.Exists destination) "failed restore is not published"
+                                    note["path"] <- JsonValue.Create "../escaped"
+                                    File.WriteAllText(path, manifest.ToJsonString())
+                                    let destination = Path.Combine(root, "restored")
 
-                        Expect.isFalse
-                            (File.Exists(Path.Combine(root, "escaped")))
-                            "no file escapes the staging directory")
-                testCase "notes links are refused rather than copied from outside the notes root"
+                                    Expect.isError
+                                        (Backup.restore limits archive destination)
+                                        "path traversal is rejected"
+
+                                    Expect.isFalse (Directory.Exists destination) "failed restore is not published"
+
+                                    return
+                                        Expect.isFalse
+                                            (File.Exists(Path.Combine(root, "escaped")))
+                                            "no file escapes the staging directory"
+                                })
+
+                    }
+                testCaseTask "notes links are refused rather than copied from outside the notes root"
                 <| fun () ->
-                    if not (OperatingSystem.IsWindows()) then
-                        temporary (fun root notes store _ _ ->
-                            let secret = Path.Combine(root, "outside.txt")
-                            File.WriteAllText(secret, "outside")
-                            File.CreateSymbolicLink(Path.Combine(notes, "linked.md"), secret) |> ignore
-                            let archive = Path.Combine(root, "backup")
+                    task {
+                        if not (OperatingSystem.IsWindows()) then
+                            do!
+                                temporary (fun root notes store _ _ ->
+                                    task {
+                                        let secret = Path.Combine(root, "outside.txt")
+                                        File.WriteAllText(secret, "outside")
+                                        File.CreateSymbolicLink(Path.Combine(notes, "linked.md"), secret) |> ignore
+                                        let archive = Path.Combine(root, "backup")
 
-                            Expect.isError
-                                (Backup.create store notes archive)
-                                "links do not expand the backup boundary"
+                                        Expect.isError
+                                            (Backup.create store notes archive)
+                                            "links do not expand the backup boundary"
 
-                            Expect.isFalse (Directory.Exists archive) "failed backup is not published") ] ]
+                                        return
+                                            Expect.isFalse (Directory.Exists archive) "failed backup is not published"
+                                    })
+
+                    } ] ]

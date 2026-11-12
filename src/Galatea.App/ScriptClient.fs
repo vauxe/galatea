@@ -66,16 +66,24 @@ module internal ScriptClient =
                     | None -> ()
         }
 
-    let private finishRelay finishInput quitRequested hasPending (stop: CancellationTokenSource) (receive: Task<unit>) =
+    let private finishRelay
+        finishInput
+        quitRequested
+        waitPending
+        (stop: CancellationTokenSource)
+        (receive: Task<unit>)
+        =
         task {
             // Both launch modes finish receipts before applying their EOF policy.
             let acknowledged =
                 task {
-                    while hasPending () do
-                        if receive.IsCompleted then
-                            do! receive
+                    let pending: Task<unit> = waitPending stop.Token
+                    let! _ = Task.WhenAny(pending :> Task, receive :> Task)
 
-                        do! Task.Delay(10, stop.Token)
+                    if receive.IsCompleted then
+                        do! receive
+
+                    do! pending
                 }
 
             do! acknowledged.WaitAsync(TimeSpan.FromSeconds 15., stop.Token)
@@ -108,20 +116,6 @@ module internal ScriptClient =
                 do! receive
         }
 
-    let private addPending pendingGate (pending: Dictionary<string, ResizeArray<string>>) request =
-        lock pendingGate (fun () ->
-            let id = Request.id request
-
-            let kinds =
-                match pending.TryGetValue id with
-                | true, kinds -> kinds
-                | _ ->
-                    let kinds = ResizeArray()
-                    pending[id] <- kinds
-                    kinds
-
-            kinds.Add(Request.responseKind request))
-
     let private relayCore
         (finishInput: (CancellationToken -> Task<Result<unit, string>>) option)
         workdir
@@ -141,7 +135,28 @@ module internal ScriptClient =
             let mutable quitConfirmed = false
             let mutable plainReceipt: (string * TaskCompletionSource<bool>) option = None
 
-            let addPending = addPending pendingGate pending
+            let mutable pendingCompletion =
+                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            do pendingCompletion.SetResult()
+
+            let addPending request =
+                lock pendingGate (fun () ->
+                    if pending.Count = 0 then
+                        pendingCompletion <-
+                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let id = Request.id request
+
+                    let kinds =
+                        match pending.TryGetValue id with
+                        | true, kinds -> kinds
+                        | _ ->
+                            let kinds = ResizeArray()
+                            pending[id] <- kinds
+                            kinds
+
+                    kinds.Add(Request.responseKind request))
 
             let acknowledge id (kind: string option) =
                 lock pendingGate (fun () ->
@@ -162,10 +177,17 @@ module internal ScriptClient =
 
                             if kinds.Count = 0 then
                                 pending.Remove id |> ignore
+
+                            if pending.Count = 0 then
+                                pendingCompletion.TrySetResult() |> ignore
                     | _ -> ())
 
             let hasPending () =
                 lock pendingGate (fun () -> pending.Count > 0)
+
+            let waitPending (cancellation: CancellationToken) =
+                let complete = lock pendingGate (fun () -> pendingCompletion.Task)
+                complete.WaitAsync cancellation
 
             let emit notification =
                 task {
@@ -266,7 +288,7 @@ module internal ScriptClient =
                             if plain then
                                 lock pendingGate (fun () -> plainReceipt <- None)
 
-                do! finishRelay finishInput quitRequested hasPending stop receive
+                do! finishRelay finishInput quitRequested waitPending stop receive
             finally
                 stop.Cancel()
 

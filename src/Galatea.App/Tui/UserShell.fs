@@ -28,7 +28,7 @@ type ShellResult =
     member this.output = ShellOutput.format this.stdout this.stderr
 
 /// A client-owned noninteractive command. Pipes never borrow the UI terminal.
-type UserShell(command: string, directory: string, onOutput: string -> unit) =
+type UserShell(command: string, directory: string, onOutput: string -> Task<unit>) =
     let gate = obj ()
     let mutable childProcess: ICommandProcess option = None
     let mutable interrupted = false
@@ -53,17 +53,28 @@ type UserShell(command: string, directory: string, onOutput: string -> unit) =
             let mutable lastPreview = ""
 
             let publish force =
-                lock outputGate (fun () ->
-                    let now = Environment.TickCount64
+                task {
+                    let changed =
+                        lock outputGate (fun () ->
+                            let now = Environment.TickCount64
 
-                    if force || (dirty && now >= nextPreview) then
-                        dirty <- false
-                        nextPreview <- now + 100L
-                        let text = ShellOutput.format stdout.Text stderr.Text
+                            if force || (dirty && now >= nextPreview) then
+                                dirty <- false
+                                nextPreview <- now + 100L
+                                let text = ShellOutput.format stdout.Text stderr.Text
 
-                        if text <> lastPreview then
-                            onOutput text
-                            lastPreview <- text)
+                                if text <> lastPreview then
+                                    lastPreview <- text
+                                    Some text
+                                else
+                                    None
+                            else
+                                None)
+
+                    match changed with
+                    | Some text -> do! onOutput text
+                    | None -> ()
+                }
 
             try
                 cancellation.ThrowIfCancellationRequested()
@@ -119,7 +130,7 @@ type UserShell(command: string, directory: string, onOutput: string -> unit) =
                             active <- next
 
                             if next then
-                                publish false
+                                do! publish false
                     }
 
                 let exiting = child.WaitForExitAsync CancellationToken.None
@@ -159,7 +170,7 @@ type UserShell(command: string, directory: string, onOutput: string -> unit) =
                             problem <- Some error.Message
 
                 lock gate (fun () -> childProcess <- None)
-                publish true
+                do! publish true
             with
             | :? OperationCanceledException when cancellation.IsCancellationRequested || interrupted ->
                 interrupted <- true

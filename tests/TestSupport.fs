@@ -8,39 +8,111 @@ open System.Threading
 open System.Threading.Tasks
 open Expecto
 
-// Blocking fixtures must leave pool workers available for the continuations they await.
-let private onDedicatedThread verify =
-    async {
-        do!
-            Task.Factory.StartNew(
-                Action verify,
-                CancellationToken.None,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default
-            )
-            |> Async.AwaitTask
+/// Await cleanup even when a task test fails; cleanup failures follow ordinary finally semantics.
+let withAsyncCleanup (body: unit -> Task<'T>) (cleanup: unit -> Task<unit>) =
+    task {
+        use _owned =
+            { new IAsyncDisposable with
+                member _.DisposeAsync() = ValueTask(cleanup () :> Task) }
+
+        return! body ()
     }
 
-let testCaseOnDedicatedThread name verify =
-    testCaseAsync name (onDedicatedThread verify)
+let throwsTask<'T when 'T :> exn> (action: unit -> Task<unit>) message =
+    task {
+        let! thrown =
+            task {
+                try
+                    do! action ()
+                    return None
+                with failure ->
+                    return Some failure
+            }
 
-let rec private isolateSynchronousTests =
-    function
-    | TestCase(Sync verify, state) -> TestCase(Async(onDedicatedThread verify), state)
-    | TestCase(SyncWithCancel verify, state) ->
-        TestCase(
-            Async(
-                async {
-                    let! cancellation = Async.CancellationToken
-                    do! onDedicatedThread (fun () -> verify cancellation)
-                }
-            ),
-            state
-        )
-    | TestCase _ as test -> test
-    | TestLabel(label, test, state) -> TestLabel(label, isolateSynchronousTests test, state)
-    | TestList(tests, state) -> TestList(List.map isolateSynchronousTests tests, state)
-    | Test.Sequenced(order, test) -> Test.Sequenced(order, isolateSynchronousTests test)
+        match thrown with
+        | Some(:? 'T) -> ()
+        | Some failure -> failtestf "%s Expected %s; received %O." message typeof<'T>.FullName failure
+        | None -> failtestf "%s Expected %s; no exception was raised." message typeof<'T>.FullName
+    }
+
+let waitUntil timeout (sample: unit -> Task<bool>) message =
+    task {
+        use deadline = new CancellationTokenSource(timeout: TimeSpan)
+        let mutable ready = false
+
+        try
+            while not ready do
+                let! value = sample ()
+                ready <- value
+
+                if not ready then
+                    do! Task.Delay(10, deadline.Token)
+        with :? OperationCanceledException when deadline.IsCancellationRequested ->
+            failtest message
+    }
+
+/// Await gates and deadlines without occupying a shared test worker.
+[<AbstractClass; Sealed>]
+type TestWait private () =
+    static member ForSignal(handle: WaitHandle, timeout: TimeSpan) =
+        task {
+            let completion =
+                TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+            let registration =
+                ThreadPool.RegisterWaitForSingleObject(
+                    handle,
+                    WaitOrTimerCallback(fun _ expired -> completion.TrySetResult(not expired) |> ignore),
+                    null,
+                    timeout,
+                    true
+                )
+
+            try
+                return! completion.Task
+            finally
+                registration.Unregister(null) |> ignore
+        }
+
+    static member ForTask(work: Task, timeout: TimeSpan) =
+        task {
+            use stop = new CancellationTokenSource()
+            let delay = Task.Delay(timeout, stop.Token)
+            let! finished = Task.WhenAny(work, delay)
+
+            if obj.ReferenceEquals(finished, work) then
+                stop.Cancel()
+                do! work
+                return true
+            else
+                return false
+        }
+
+    static member ForTask(work: Task, timeout: int) =
+        TestWait.ForTask(work, TimeSpan.FromMilliseconds(float timeout))
+
+    static member Until(predicate: unit -> bool, timeout: TimeSpan) =
+        task {
+            let elapsed = System.Diagnostics.Stopwatch.StartNew()
+            let mutable ready = predicate ()
+
+            while not ready && elapsed.Elapsed < timeout do
+                do! Task.Delay 1
+                ready <- predicate ()
+
+            return ready
+        }
+
+    static member Until(predicate: unit -> bool, timeout: int) =
+        TestWait.Until(predicate, TimeSpan.FromMilliseconds(float timeout))
+
+    static member ForExit(child: System.Diagnostics.Process, timeout: TimeSpan) =
+        TestWait.ForTask(child.WaitForExitAsync(), timeout)
+
+    static member ForExit(child: System.Diagnostics.Process, timeout: int) =
+        TestWait.ForExit(child, TimeSpan.FromMilliseconds(float timeout))
+
+    static member Exit(child: System.Diagnostics.Process) = child.WaitForExitAsync()
 
 let private known = set [ "unit"; "integration"; "e2e"; "live" ]
 
@@ -142,4 +214,4 @@ let runTests argv tests =
                 eprintfn "No tests match the selected kind."
                 2
             else
-                runTestsWithCLIArgs expectoDefaults remaining (isolateSynchronousTests selected)
+                runTestsWithCLIArgs expectoDefaults remaining selected

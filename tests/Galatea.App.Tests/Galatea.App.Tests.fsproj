@@ -78,6 +78,7 @@
     <Compile Include="MultiClientInteractionTests.fs" />
     <Compile Include="SessionListPanelTests.fs" />
     <Compile Include="ClientEffectsTests.fs" />
+    <Compile Include="ClientOwnerTests.fs" />
     <Compile Include="ClientArchitectureStateTests.fs" />
     <Compile Include="ClientGitTests.fs" />
     <Compile Include="ClientHostTests.fs" />

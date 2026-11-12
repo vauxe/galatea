@@ -315,89 +315,92 @@ let tests =
 
                         Expect.isTrue duplicate.duplicate "committed delivery survives later binding changes"
                         Expect.equal duplicate.entry accepted.entry "same receipt")
-                testCase "binding validation releases Store locks and rejects concurrent changes"
+                testCaseTask "binding validation releases Store locks and rejects concurrent changes"
                 <| fun () ->
-                    temporary (fun directory ->
-                        use store = Store.openDirectory directory |> ok
-                        let first = store.AdmitMessage(limits, admission directory "initial" "hello") |> ok
+                    task {
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
+                            let first = store.AdmitMessage(limits, admission directory "initial" "hello") |> ok
 
-                        let change =
-                            SessionControl.Bind
-                                { BindingChange.empty with
-                                    model = Some "requested" }
+                            let change =
+                                SessionControl.Bind
+                                    { BindingChange.empty with
+                                        model = Some "requested" }
 
-                        let validate proposed =
-                            let concurrent =
-                                Task.Run(fun () ->
-                                    store.Session first.session |> ok |> ignore
+                            // The synchronous Store callback waits for controlled concurrent work.
+                            let validate proposed =
+                                let concurrent =
+                                    Task.Run(fun () ->
+                                        store.Session first.session |> ok |> ignore
 
-                                    store.RetainContent(1024L, "text/plain", None, Utf8.encode "other work")
-                                    |> ok
-                                    |> ignore
+                                        store.RetainContent(1024L, "text/plain", None, Utf8.encode "other work")
+                                        |> ok
+                                        |> ignore
 
-                                    store.ApplyControl(
-                                        limits,
-                                        first.session,
-                                        "concurrent",
-                                        InputSource.User,
-                                        SessionControl.Bind
-                                            { BindingChange.empty with
-                                                model = Some "winner" },
-                                        Instant 1L
-                                    )
-                                    |> ok
-                                    |> ignore)
+                                        store.ApplyControl(
+                                            limits,
+                                            first.session,
+                                            "concurrent",
+                                            InputSource.User,
+                                            SessionControl.Bind
+                                                { BindingChange.empty with
+                                                    model = Some "winner" },
+                                            Instant 1L
+                                        )
+                                        |> ok
+                                        |> ignore)
 
-                            Expect.isTrue
-                                (concurrent.Wait(TimeSpan.FromSeconds 5.))
-                                "validation must not hold either Store lock"
+                                Expect.isTrue
+                                    (concurrent.Wait(TimeSpan.FromSeconds 5.))
+                                    "validation must not hold either Store lock"
 
-                            Ok proposed
+                                Ok proposed
 
-                        let refused =
-                            store.ApplyControl(
-                                limits,
-                                first.session,
-                                "change",
-                                InputSource.User,
-                                change,
-                                Instant 2L,
-                                validateBinding = validate
-                            )
+                            let refused =
+                                store.ApplyControl(
+                                    limits,
+                                    first.session,
+                                    "change",
+                                    InputSource.User,
+                                    change,
+                                    Instant 2L,
+                                    validateBinding = validate
+                                )
 
-                        Expect.isError refused "stale validation cannot overwrite a concurrent binding"
+                            Expect.isError refused "stale validation cannot overwrite a concurrent binding"
 
-                        Expect.equal
-                            (store.Session first.session |> ok |> Option.get).binding.model
-                            "winner"
-                            "winning binding preserved"
+                            Expect.equal
+                                (store.Session first.session |> ok |> Option.get).binding.model
+                                "winner"
+                                "winning binding preserved"
 
-                        let accepted =
-                            store.ApplyControl(
-                                limits,
-                                first.session,
-                                "change",
-                                InputSource.User,
-                                change,
-                                Instant 3L,
-                                validateBinding = Ok
-                            )
-                            |> ok
+                            let accepted =
+                                store.ApplyControl(
+                                    limits,
+                                    first.session,
+                                    "change",
+                                    InputSource.User,
+                                    change,
+                                    Instant 3L,
+                                    validateBinding = Ok
+                                )
+                                |> ok
 
-                        let repeated =
-                            store.ApplyControl(
-                                limits,
-                                first.session,
-                                "change",
-                                InputSource.User,
-                                change,
-                                Instant 4L,
-                                validateBinding = (fun _ -> failtest "duplicate revalidated")
-                            )
-                            |> ok
+                            let repeated =
+                                store.ApplyControl(
+                                    limits,
+                                    first.session,
+                                    "change",
+                                    InputSource.User,
+                                    change,
+                                    Instant 4L,
+                                    validateBinding = (fun _ -> failtest "duplicate revalidated")
+                                )
+                                |> ok
 
-                        Expect.isTrue repeated.duplicate "committed control does not repeat validation"
-                        Expect.equal repeated.entry accepted.entry "same control receipt")
+                            Expect.isTrue repeated.duplicate "committed control does not repeat validation"
+                            Expect.equal repeated.entry accepted.entry "same control receipt")
+                    }
                 testCase "failed message preparation releases content protection"
                 <| fun () ->
                     temporary (fun directory ->
@@ -424,33 +427,36 @@ let tests =
                         Expect.isNone
                             (store.ContentReference(ContentDigest.compute bytes) |> ok)
                             "failed preparation releases protection")
-                testCase "message capture runs without holding Store locks"
+                testCaseTask "message capture runs without holding Store locks"
                 <| fun () ->
-                    temporary (fun directory ->
-                        use store = Store.openDirectory directory |> ok
+                    task {
+                        temporary (fun directory ->
+                            use store = Store.openDirectory directory |> ok
 
-                        let earlier =
-                            store.AdmitMessage(limits, admission directory "earlier" "hello") |> ok
+                            let earlier =
+                                store.AdmitMessage(limits, admission directory "earlier" "hello") |> ok
 
-                        // Another thread reads and retains content while the capture is still running.
-                        let capture () =
-                            let concurrent =
-                                Task.Run(fun () ->
-                                    store.Session earlier.session |> ok |> ignore
-                                    store.RetainContent(1024L, "text/plain", None, Utf8.encode "attachment") |> ok)
+                            // Another thread reads and retains content while the capture is still running.
+                            // The synchronous Store callback waits for controlled concurrent work.
+                            let capture () =
+                                let concurrent =
+                                    Task.Run(fun () ->
+                                        store.Session earlier.session |> ok |> ignore
+                                        store.RetainContent(1024L, "text/plain", None, Utf8.encode "attachment") |> ok)
 
-                            if not (concurrent.Wait(TimeSpan.FromSeconds 5.)) then
-                                failtest "a capture blocked other Store users"
+                                if not (concurrent.Wait(TimeSpan.FromSeconds 5.)) then
+                                    failtest "a capture blocked other Store users"
 
-                            Ok(body "captured")
+                                Ok(body "captured")
 
-                        let receipt =
-                            store.AdmitMessage(
-                                limits,
-                                admission directory "captured" "draft",
-                                attachments = [ "file" ],
-                                capture = capture
-                            )
-                            |> ok
+                            let receipt =
+                                store.AdmitMessage(
+                                    limits,
+                                    admission directory "captured" "draft",
+                                    attachments = [ "file" ],
+                                    capture = capture
+                                )
+                                |> ok
 
-                        Expect.isFalse receipt.duplicate "the captured message is admitted") ] ]
+                            Expect.isFalse receipt.duplicate "the captured message is admitted")
+                    } ] ]

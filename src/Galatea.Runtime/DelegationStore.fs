@@ -804,38 +804,27 @@ module DelegationStore =
                     match snapshot () with
                     | Error error -> return Error error
                     | Ok(initialUnread, baseline) ->
-                        let clock = System.Diagnostics.Stopwatch.StartNew()
-                        let mutable result = if initialUnread > 0L then Some(Ok "messages") else None
+                        if initialUnread > 0L then
+                            return Ok "messages"
+                        else
+                            use deadline =
+                                System.Threading.CancellationTokenSource.CreateLinkedTokenSource cancellation
 
-                        while result.IsNone do
-                            let signal =
-                                System.Threading.Tasks.TaskCompletionSource<unit>(
-                                    System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously
-                                )
+                            deadline.CancelAfter timeoutMs
 
-                            use _subscription =
-                                this.Changed.Subscribe(fun () -> signal.TrySetResult() |> ignore)
-
-                            match snapshot () with
-                            | Error error -> result <- Some(Error error)
-                            | Ok(unread, _) when unread > 0L -> result <- Some(Ok "messages")
-                            | Ok(_, current) when current <> baseline -> result <- Some(Ok "changed")
-                            | _ ->
-                                let remaining = timeoutMs - int clock.ElapsedMilliseconds
-
-                                if remaining <= 0 then
-                                    result <- Some(Ok "timeout")
-                                else
-                                    try
-                                        do!
-                                            signal.Task.WaitAsync(
-                                                TimeSpan.FromMilliseconds(float remaining),
-                                                cancellation
-                                            )
-                                    with :? TimeoutException ->
-                                        result <- Some(Ok "timeout")
-
-                        return result.Value
+                            try
+                                return!
+                                    this.WaitUntil(
+                                        (fun () ->
+                                            match snapshot () with
+                                            | Error error -> Some(Error error)
+                                            | Ok(unread, _) when unread > 0L -> Some(Ok "messages")
+                                            | Ok(_, current) when current <> baseline -> Some(Ok "changed")
+                                            | _ -> None),
+                                        deadline.Token
+                                    )
+                            with :? OperationCanceledException when not cancellation.IsCancellationRequested ->
+                                return Ok "timeout"
             }
 
         member this.PendingChildren(session) =
