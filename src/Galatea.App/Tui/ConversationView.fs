@@ -270,13 +270,12 @@ module ConversationView =
                 |> ignore
 
     /// A focusable reading surface for a transcript. The caller supplies
-    /// clipboard behavior; copyOnSelect controls automatic pointer copies.
+    /// clipboard behavior; completing a pointer selection copies it.
     let element
         (key: string)
         (palette: TerminalPalette)
         (current: unit -> TranscriptState)
         (onChange: TranscriptState -> unit)
-        (copyOnSelect: bool)
         (onCopy: string -> unit)
         (onCopySelection: unit -> unit)
         (onExpand: string -> unit)
@@ -337,7 +336,7 @@ module ConversationView =
 
                 let selected = next.SelectedText
 
-                if selected <> "" && copyOnSelect then
+                if selected <> "" then
                     onCopy selected
                 elif selected = "" then
                     onChange (next.ClearSelection())

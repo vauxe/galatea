@@ -160,7 +160,6 @@ Recovery actions remain available while their buttons have keyboard focus.
 Completion shows complete or run actions. Other surfaces show their return action.
 
 Hints follow the focused surface, even when a work-area panel remains open.
-A configured Left binding replaces the empty-composer Sessions shortcut.
 Buttons beside the editor show their own activation hints.
 Command suggestions appear only while the editor owns focus.
 
@@ -245,7 +244,7 @@ Esc Interrupt · ← Sessions
 
 ```
 
-The example uses the effective bindings for the current focus. Recovery actions
+The example uses the bindings for the current focus. Recovery actions
 take precedence when they are needed.
 
 ### Visual roles and shared components
@@ -581,7 +580,7 @@ share the supporting row defined in [Screen](#screen). Do not reserve a second
 notice strip. In short windows, attachments use one-line summaries with details
 on demand.
 
-On narrow terminals, shorten names and paths. Hide optional status fields before
+On narrow terminals, shorten names and paths. Hide the model, effort, and context fields before
 removing the current target, execution problems, or attention marker. Keep full
 values reachable through Status.
 
@@ -829,7 +828,6 @@ The reader shows the full question and numbered choices with wrapping.
 Use Tab to focus the reader, then use PageUp and PageDown to read long content.
 Use Tab to reach `Your answer`, enter free text, and press Enter to submit it.
 Use Escape to return without answering.
-Configured panel navigation and accept bindings replace these default keys.
 Selection and focus alone never submit an answer.
 
 Pending answers remain associated with their original Session and question.
@@ -1138,9 +1136,9 @@ enters it.
 
 The empty, focused composer may expose `Left: Sessions` beside its existing
 hints. This shortcut requires no draft text, unsent reference, completion,
-selection, or paste in progress. The effective Left binding must still mean
-cursor-left. Otherwise Left keeps its editing or local navigation meaning. The
-visible Sessions action remains available without remembering this shortcut.
+selection, or paste in progress. Otherwise Left keeps its editing or local
+navigation meaning. The visible Sessions action remains available without
+remembering this shortcut.
 
 Use one overview for current and retained Sessions. Default rows summarize
 roots. Show child activity and unresolved attention in their parent's summary.
@@ -1517,17 +1515,15 @@ configuration opens Settings, closing the menu. Enter never silently changes
 new-Session defaults. Pending/rejected choices stay separate from effective
 bindings and remain available for explicit retry.
 
-Interface settings can show, hide, reorder, or reset optional model, effort,
-context, token, and budget fields. Current-Session identity, execution, and
-connection problems remain visible. Default optional content includes the model.
+Interface settings choose color, symbols, and appearance, following
+[accessibility](#appearance-and-accessibility). The footer always shows the
+model, effort, and context fields in that order, within spare space under the
+[footer rules](#screen). Current-Session identity, execution, and connection
+problems remain visible. Shell target and sharing choice remain beside its
+composer independently.
 
-Optional fields use spare space under the [footer rules](#screen). Enabling more
-fields does not create additional rows or displace a blocker. Shell target and
-sharing choice remain beside its composer independently. Appearance follows
-[accessibility](#appearance-and-accessibility).
-
-A labelled form preview shows proposed appearance and status fields using
-representative text, selection, failure, and current runtime values. Editing or
+A labelled form preview shows proposed appearance using representative text,
+selection, failure, and current runtime values. Editing or
 accepting a nested choice changes only the draft/preview. Apply changes
 effective local preferences.
 
@@ -1607,7 +1603,7 @@ resumes editing. Neither selection nor copying submits input or interrupts
 execution.
 
 Copying preserves the reading position. Returning to latest is a separate
-action. Automatic copying retains the selection.
+action. Completing a pointer selection copies it and retains the selection.
 
 Right-click copying clears only the selection that initiated the copy after
 confirmed clipboard success. Failure keeps the selection for retry, and a late
@@ -1830,17 +1826,12 @@ columns as width shrinks and retain vertical scrolling. Return restores the
 originating view and draft. Basic operation does not require enhanced keyboard
 protocols.
 
-Interface preferences map each action to one or more keys and can restore
-defaults. Region jumps and contextual-action shortcuts are optional and unbound
-by default. Ordinary use does not require function keys or extra combinations.
-Reject bindings that compete in a shared focus context. Include editing keys in
-panel fields and application keys available everywhere. Normalize terminal
-aliases such as Ctrl+I/Tab and Ctrl+M/Enter before checking conflicts.
+Key bindings are fixed. Ordinary use does not require function keys or extra
+combinations. Within one focus context, a key invokes one action. Terminal
+aliases such as Ctrl+I/Tab and Ctrl+M/Enter reach the same action as their keys.
 
-A key invokes one action. Buttons, commands, and key bindings share action
-handlers. Show effective bindings in `/help` and use the [contextual hint
-rules](#contextual-key-hints) in panels. If a terminal cannot distinguish a
-configured chord, explain that limitation and retain a usable binding.
+Buttons, commands, and key bindings share action handlers. List the bindings in
+`/help` and use the [contextual hint rules](#contextual-key-hints) in panels.
 
 ### Contextual key hints
 
@@ -1862,8 +1853,7 @@ interruption rules before labelling it. If it dismisses a picker, do not
 advertise agent cancellation. Apply the same rule when it interrupts a local
 shell.
 
-Show effective bindings rather than hard-coded defaults. Omit unavailable
-operations from key hints. Command suggestions retain them with reasons for
+Omit unavailable operations from key hints. Command suggestions retain them with reasons for
 discoverability. Hints describe existing actions and do not introduce another
 toolbar, mode, or shortcut set.
 
@@ -1888,7 +1878,7 @@ Common actions have these direct commands:
 | `/compact` | request context compaction directly |
 | `/goal` | inspect the objective, decision, and observations; explicitly edit, resume, or clear continued work |
 | `/settings` | edit current-Session settings, defaults, and interface preferences with explicit scope |
-| `/help` | show effective shortcuts and basic interaction guidance |
+| `/help` | show shortcuts and basic interaction guidance |
 | `/quit` | exit standalone mode and stop its Runtime, or close an attached TUI without stopping the shared host |
 
 Other actions remain searchable through the action menu or available in Status.

@@ -460,30 +460,17 @@ let tests =
 
                         Expect.stringContains presentation.Screen "Selected text" "preview includes a selection sample"
 
-                        Expect.stringContains
-                            presentation.Screen
-                            "Optional field order: model, reasoning, context"
-                            "preview names proposed field order"
-
                         let statusPreview () =
                             presentation.Screen.Split('\n')
                             |> Array.find (fun line ->
                                 line.TrimStart().StartsWith("Status:", StringComparison.Ordinal))
 
                         Expect.stringContains (statusPreview ()) "echo" "preview uses current model value"
-                        clickText presentation "model · shown"
+                        clickText presentation "Symbols: Unicode"
 
-                        presentation.WaitFor("Optional field order: reasoning, context", cancellation)
-                        |> waitUnit
-
-                        Expect.isFalse
-                            ((statusPreview ()).Contains "echo")
-                            "hidden field disappears from preview before Apply"
-
+                        presentation.WaitFor("> Running", cancellation) |> waitUnit
                         clickText presentation "Discard changes"
-
-                        presentation.WaitFor("Optional field order: model, reasoning, context", cancellation)
-                        |> waitUnit
+                        presentation.WaitFor("› Running", cancellation) |> waitUnit
 
                         clickText presentation "Color: Auto"
 

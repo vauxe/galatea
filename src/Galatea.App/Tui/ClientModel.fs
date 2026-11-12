@@ -1094,7 +1094,6 @@ type TerminalInteractionState =
       clipboardPending: (string * string * (ReaderKey * TranscriptState) option) option
       preferencesPending: string option
       preferencesNotice: string option
-      preferenceAction: KeyActionId
       terminal: UiInteractionState
       editors: Map<EditorKey, TextEditor>
       completions: Map<EditorKey, CommandCompletion>
@@ -1119,7 +1118,6 @@ module TerminalInteractionState =
           clipboardPending = None
           preferencesPending = None
           preferencesNotice = None
-          preferenceAction = KeyActionId.ApplicationNextRegion
           terminal = UiInteractionState.Empty
           editors = Map.empty
           completions = Map.empty
@@ -1197,7 +1195,6 @@ type ClientAction =
     | SetCompletion of key: EditorKey * completion: CommandCompletion
     | LoadPreferences of Result<ClientPreferences, string>
     | EditPreferences of ClientPreferences option
-    | SelectPreferenceAction of KeyActionId
     | ReadingRegionChanged of FocusRegion
     | RevealSearchResult of HistoryTarget
     | ReturnToSearch
@@ -1455,18 +1452,6 @@ type ClientCommand =
       purpose: string
       slash: string option
       action: ClientAction }
-
-    member this.binding =
-        match this.action with
-        | ClientAction.NewSession _ -> Some KeyActionId.ApplicationNew
-        | ClientAction.OpenPanel PanelKind.Sessions -> Some KeyActionId.ApplicationSessions
-        | ClientAction.OpenPanel PanelKind.Search -> Some KeyActionId.ApplicationSearch
-        | ClientAction.OpenPanel PanelKind.Model -> Some KeyActionId.ApplicationModel
-        | ClientAction.CopyLatest -> Some KeyActionId.ApplicationCopy
-        | ClientAction.OpenSettings -> Some KeyActionId.ApplicationSettings
-        | ClientAction.OpenPanel PanelKind.Help -> Some KeyActionId.ApplicationHelp
-        | ClientAction.Quit -> Some KeyActionId.ApplicationQuit
-        | _ -> None
 
 module ClientCommands =
     let registry =

@@ -482,42 +482,29 @@ module ClientChrome =
                   minimum = minimum
                   whole = whole })
 
-        let optional =
-            state.interaction.preferences.statusFields
-            |> List.mapi (fun index name ->
-                let value, role, whole =
-                    match name with
-                    | StatusFieldKind.Model -> model, StatusRole.Accent, false
-                    | StatusFieldKind.Reasoning -> reasoning, StatusRole.Secondary, true
-                    | StatusFieldKind.Context ->
-                        context |> Option.map fst,
-                        context |> Option.map snd |> Option.defaultValue StatusRole.Primary,
-                        true
-                    | StatusFieldKind.Tokens ->
-                        session |> Option.map (fun value -> string value.tokens_charged + " tokens"),
-                        StatusRole.Primary,
-                        true
-                    | StatusFieldKind.Budget ->
-                        session
-                        |> Option.bind (fun value ->
-                            value.balance |> Option.map (fun amount -> string amount + " left")),
-                        StatusRole.Primary,
-                        true
+        let contextField =
+            field
+                5
+                (context |> Option.map snd |> Option.defaultValue StatusRole.Primary)
+                columns
+                3
+                true
+                (context |> Option.map fst)
 
-                field (3 + index) role columns 3 whole value
-                |> Option.map (fun value -> name, value))
+        let optional =
+            [ field 3 StatusRole.Accent columns 3 false model
+              field 4 StatusRole.Secondary columns 3 true reasoning
+              contextField ]
             |> List.choose id
 
         let contextFirst =
             if exceptionState.IsSome then
-                optional
-                |> List.filter (fun candidate -> fst candidate = StatusFieldKind.Context)
-                |> List.map snd
+                Option.toList contextField
             else
                 []
 
-        // Choose compact fields by importance, then put saved optional fields
-        // back in their selected order. Numbers are either complete or absent.
+        // Choose compact fields by importance, then put the model, reasoning,
+        // and context fields back in that order. Numbers are either complete or absent.
         let candidates =
             [ field
                   101
@@ -568,7 +555,6 @@ module ClientChrome =
                 @ (field 0 StatusRole.Secondary (min 20 (max 8 (columns / 5))) 4 false (Some conversation.workdir)
                    |> Option.toList)
                 @ (optional
-                   |> List.map snd
                    |> List.filter (fun candidate -> not (List.contains candidate contextFirst)))
                 @ (field
                     1

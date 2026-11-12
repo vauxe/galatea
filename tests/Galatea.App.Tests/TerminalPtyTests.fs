@@ -1041,20 +1041,6 @@ let private runKeyboardWorkflow () =
             let written = Linux.write (master, bytes, nativeint bytes.Length)
             Expect.equal written (nativeint bytes.Length) "PTY accepted keyboard input"
 
-        let clickTextInRow button (rowLabel: string) (label: string) =
-            let rows = screen.Rows
-
-            let row =
-                rows
-                |> Array.tryFindIndex (fun line -> line.Contains(rowLabel, StringComparison.Ordinal))
-                |> Option.defaultWith (fun () -> failtestf "Missing %s. Screen:\n%s" rowLabel (String.Join("\n", rows)))
-
-            let column = rows[row].IndexOf(label, StringComparison.Ordinal)
-            Expect.isTrue (column >= 0) ("Missing " + label + " on " + rowLabel)
-            let column = column + 1
-            let line = row + 1
-            write (sprintf "\u001b[<%d;%d;%dM\u001b[<%d;%d;%dm" button column line button column line)
-
         let buttonStyle (label: string) =
             let token = "[" + label + "]"
             let rows = screen.Rows
@@ -1669,40 +1655,24 @@ let private runKeyboardWorkflow () =
 
         Expect.isTrue (interfaceFocused ()) "keyboard focus reaches Interface settings"
         write "\r"
-        until (fun () -> screen.Contains "Automatic copy:") "interface preferences"
-
-        // The appearance and status preview may put later fields below the viewport.
-        let mutable fieldScrolls = 0
-
-        while not (screen.Contains "tokens · hidden") && fieldScrolls < 8 do
-            write "\u001b[<65;5;10M"
-            settle ()
-            fieldScrolls <- fieldScrolls + 1
-
-        clickTextInRow 0 "tokens · hidden" "Move first"
-        until (fun () -> screen.Contains "tokens · shown") "tokens enabled in the preference draft"
-
+        until (fun () -> screen.Contains "Symbols: Unicode") "interface preferences"
+        clickTextButton 0 "Symbols: Unicode"
+        until (fun () -> screen.Contains "Symbols: Simple") "simple symbols in the preference draft"
         clickTextButton 0 "Apply preferences"
 
         let preferencesPath = Path.Combine(agent, "tui.json")
-        until (fun () -> File.Exists preferencesPath) "saved status order"
+        until (fun () -> File.Exists preferencesPath) "saved preferences"
         use preferences = JsonDocument.Parse(File.ReadAllText preferencesPath)
 
-        let statusOrder =
-            preferences.RootElement.GetProperty("status_fields").EnumerateArray()
-            |> Seq.map _.GetString()
-            |> Seq.toList
-
-        Expect.equal
-            statusOrder
-            [ "tokens"; "model"; "reasoning"; "context" ]
-            "interface moves tokens ahead of the new default status fields"
+        Expect.isTrue
+            (preferences.RootElement.GetProperty("simple_symbols").GetBoolean())
+            "interface saves the symbol preference"
 
         write "\u001b"
         settle ()
         write "\u001b"
         settle ()
-        until (fun () -> not (screen.Contains "Automatic copy:")) "Settings returns to the conversation"
+        until (fun () -> not (screen.Contains "Symbols: Simple")) "Settings returns to the conversation"
 
         let commandFile = Path.Combine(data, "command.txt")
 

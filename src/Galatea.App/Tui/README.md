@@ -38,7 +38,7 @@ Field editors own text and editing history. Configuration drafts identify edited
 | [ConversationView.fs](ConversationView.fs), [TerminalPanels.fs](TerminalPanels.fs) | Compose conversation, browser, reader, Settings, and preference elements and their actions. |
 | [CommandAvailability.fs](CommandAvailability.fs), [CommandCompletion.fs](CommandCompletion.fs), [ConversationLinks.fs](ConversationLinks.fs) | Define command prerequisites and suggestions. Interpret external and workspace links. |
 | [TerminalLayout.fs](TerminalLayout.fs), [TerminalTheme.fs](TerminalTheme.fs), [ElementExtensions.fs](ElementExtensions.fs) | Define screen geometry, styles, and fluent element configuration. |
-| [ClientPreferences.fs](ClientPreferences.fs), [TerminalKeys.fs](TerminalKeys.fs), [TerminalInput.fs](TerminalInput.fs) | Manage preferences, clipboard helpers, and editing bindings. Normalize terminal key aliases. |
+| [ClientPreferences.fs](ClientPreferences.fs), [TerminalKeys.fs](TerminalKeys.fs), [TerminalInput.fs](TerminalInput.fs) | Manage display preferences and clipboard helpers. Define the fixed key bindings and normalize terminal key aliases. |
 | [AvatarView.fs](AvatarView.fs) | Own optional character presentation, map assistant streaming to animation, and retain conversation operation after renderer failure. |
 | [TerminalClient.fs](TerminalClient.fs) | Own the current snapshot and host resources. Compose and prepare frames. Commit transitions and execute effects. |
 

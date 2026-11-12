@@ -1535,12 +1535,6 @@ module ClientState =
                         { state.interaction with
                             preferencesDraft = draft } },
                 []
-            | ClientAction.SelectPreferenceAction action ->
-                { state with
-                    interaction =
-                        { state.interaction with
-                            preferenceAction = action } },
-                []
             | ClientAction.ReadingRegionChanged region ->
                 if region = FocusRegion.Reader || region = FocusRegion.Conversation then
                     { state with

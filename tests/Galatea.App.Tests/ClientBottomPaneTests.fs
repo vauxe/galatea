@@ -44,7 +44,7 @@ let tests =
                                     Expect.equal shared.bottomPaddingRows full.bottomPaddingRows "bottom margin"
                                     Expect.equal shared.supportingRows full.supportingRows "supporting controls"
                                     Expect.isGreaterThanOrEqual shared.workRows 4 "readable conversation"
-                testCase "completion navigation hints omit reassigned directions"
+                testCase "completion hints advertise navigation and fit narrow overlays"
                 <| fun _ ->
                     let state = draft "/"
 
@@ -56,37 +56,12 @@ let tests =
                           run = ignore }
 
                     let completion = (CommandCompletion()).Update("/", 1, [ choice ])
-
-                    for up, down in [ false, false; true, false; false, true; true, true ] do
-                        let bindings = state.interaction.preferences.bindings
-
-                        let bindings =
-                            if up then
-                                bindings.Add(KeyActionId.ApplicationHelp, [ "Up" ])
-                            else
-                                bindings
-
-                        let bindings =
-                            if down then
-                                bindings.Add(KeyActionId.ApplicationSettings, [ "Down" ])
-                            else
-                                bindings
-
-                        let rebound =
-                            { state with
-                                interaction =
-                                    { state.interaction with
-                                        preferences =
-                                            { state.interaction.preferences with
-                                                bindings = bindings } } }
-
-                        let shown = ClientBottomPane.completionHint 80 completion rebound
-                        Expect.equal (shown.Contains "↑") (not up) "only an available Up is advertised"
-                        Expect.equal (shown.Contains "↓") (not down) "only an available Down is advertised"
-                        let compact = ClientBottomPane.completionHint 24 completion rebound
-                        Expect.stringContains compact "Enter run" "narrow hints preserve the primary action"
-                        Expect.stringContains compact "Esc back" "narrow hints preserve dismissal"
-                        Expect.isLessThanOrEqual (TextWidth.measure compact) 24 "whole hints fit the overlay"
+                    let shown = ClientBottomPane.completionHint 80 completion state
+                    Expect.stringContains shown "↑↓ select" "arrow navigation is advertised"
+                    let compact = ClientBottomPane.completionHint 24 completion state
+                    Expect.stringContains compact "Enter run" "narrow hints preserve the primary action"
+                    Expect.stringContains compact "Esc back" "narrow hints preserve dismissal"
+                    Expect.isLessThanOrEqual (TextWidth.measure compact) 24 "whole hints fit the overlay"
                 testCase "completion and send hints belong to the editor rather than its region"
                 <| fun _ ->
                     let state = draft "/"
@@ -112,23 +87,10 @@ let tests =
                         (ClientComposer.layout 40 8 (draft "text")).supportingRows
                         1
                         "compact drafts retain the Send hint"
-                testCase "draft hints follow effective send binding and focused surface"
+                testCase "draft hints follow the send binding and focused surface"
                 <| fun _ ->
                     let state = draft "Explain this code"
-
-                    let state =
-                        { state with
-                            interaction =
-                                { state.interaction with
-                                    preferences =
-                                        { state.interaction.preferences with
-                                            bindings =
-                                                state.interaction.preferences.bindings.Add(
-                                                    KeyActionId.ComposerSend,
-                                                    [ "Ctrl+S" ]
-                                                ) } } }
-
-                    Expect.equal (footer 80 state).text "Ctrl+S Send" "typing has an explicit next action"
+                    Expect.equal (footer 80 state).text "Enter Send" "typing has an explicit next action"
                     let reading = footer 80 (focus "conversation" state)
                     Expect.isFalse (reading.text.Contains "Send") "reading does not advertise a composer key"
                     Expect.stringContains reading.text "Esc Back" "reading exposes its return key"
@@ -170,24 +132,20 @@ let tests =
                                             FocusedRegion = "" } } }
 
                     Expect.equal (footer 40 focused) shown "recovery remains available while its button has focus"
-                testCase "discovery respects navigation overrides and simple symbols"
+                testCase "discovery uses simple symbols"
                 <| fun _ ->
                     let state = draft ""
-
-                    let preferences =
-                        { state.interaction.preferences with
-                            simpleSymbols = true
-                            bindings =
-                                state.interaction.preferences.bindings.Add(KeyActionId.ApplicationHelp, [ "Left" ]) }
 
                     let state =
                         { state with
                             interaction =
                                 { state.interaction with
-                                    preferences = preferences } }
+                                    preferences =
+                                        { state.interaction.preferences with
+                                            simpleSymbols = true } } }
 
-                    Expect.isFalse (ClientComposer.canOpenSessions state) "custom Left must reach its assigned action"
-                    Expect.equal (footer 80 state).text "/ commands" "no unavailable navigation shortcut is advertised"
+                    Expect.isTrue (ClientComposer.canOpenSessions state) "Left opens Sessions from an empty composer"
+                    Expect.stringContains (footer 80 state).text "Left Sessions" "simple symbols name the key"
                 testCase "complete hints fit narrow windows without partial key labels"
                 <| fun _ ->
                     for width in [ 20; 28; 40; 60; 80 ] do

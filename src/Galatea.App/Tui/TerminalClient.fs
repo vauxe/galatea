@@ -248,10 +248,6 @@ module TerminalClient =
 
             let copy text = copyWithConfirmation None text
 
-            let copySelection text =
-                if state.interaction.preferences.mouseAutoCopy then
-                    copy text
-
             let disconnected (source: IClientConnection) detail =
                 lock gate (fun () ->
                     if not stopped && obj.ReferenceEquals(source, connection) && state.connected then
@@ -632,10 +628,6 @@ module TerminalClient =
 
                     let completionVisible () = ClientComposer.completionVisible state
 
-                    let openCommands () =
-                        setEditor ((editor.SetCursor 0).Insert "/")
-                        focus FocusRegion.Composer
-
                     let canOpenSessionsFromComposer () = ClientComposer.canOpenSessions state
                     let readerKey = ReaderKey.Conversation snapshot.selected
 
@@ -654,7 +646,7 @@ module TerminalClient =
                         + (if jump then 1 else 0)
 
                     let bindAction bindings name callback =
-                        for chord in ClientPreferences.bindingsFor state.interaction.preferences name do
+                        for chord in ClientKeys.keysFor name do
                             bind bindings chord callback
 
                     let context id =
@@ -694,9 +686,7 @@ module TerminalClient =
                         act (ClientAction.OpenPanel PanelKind.Item)
 
                     let button key label action =
-                        Ui.button label action
-                        |> Ui.key key
-                        |> Ui.bind (TerminalKeys.configureControl state.interaction.preferences)
+                        Ui.button label action |> Ui.key key |> Ui.bind (TerminalKeys.configureControl)
 
                     let dismissInteraction () =
                         if completionVisible () then
@@ -743,7 +733,6 @@ module TerminalClient =
                             palette
                             (fun () -> readerFor readerKey)
                             setReader
-                            state.interaction.preferences.mouseAutoCopy
                             copy
                             (fun () -> act (ClientAction.CopySelection readerKey))
                             (ClientAction.ToggleDetails >> act)
@@ -757,7 +746,7 @@ module TerminalClient =
                                 app
                                 |> Option.iter (fun current -> current.FocusWhere(regionStart FocusRegion.Composer)))
                             (fun bindings ->
-                                TerminalKeys.configureNavigation state.interaction.preferences bindings
+                                TerminalKeys.configureNavigation bindings
                                 bindings.Remove(KeyPress.Of Key.Space)
                                 bindings.Remove(KeyPress.Of Key.Escape)
 
@@ -892,11 +881,10 @@ module TerminalClient =
                         let current = currentEditor ()
 
                         if current.HasSelection then
-                            copySelection current.SelectedText
+                            copy current.SelectedText
 
                     let configureComposer (bindings: Bindings) =
                         configureEditing
-                            state.interaction.preferences
                             editor
                             setEditor
                             interrupt
@@ -908,92 +896,84 @@ module TerminalClient =
                             escape
                             bindings
 
-                        if not (ClientPreferences.usesChord state.interaction.preferences "Backspace") then
-                            let backspace = bindings.TryFind(KeyPress.Of Key.Backspace)
+                        let backspace = bindings.TryFind(KeyPress.Of Key.Backspace)
 
-                            bindings.Bind(
-                                KeyPress.Of Key.Backspace,
-                                fun () ->
-                                    if (ClientState.conversation state).shellMode && (currentEditor ()).Length = 0 then
-                                        exitShell ()
-                                    else
-                                        backspace |> Option.iter (fun action -> action ())
-                            )
+                        bindings.Bind(
+                            KeyPress.Of Key.Backspace,
+                            fun () ->
+                                if (ClientState.conversation state).shellMode && (currentEditor ()).Length = 0 then
+                                    exitShell ()
+                                else
+                                    backspace |> Option.iter (fun action -> action ())
+                        )
 
-                        for chord, key, direction in [ "Up", Key.Up, 1; "Down", Key.Down, -1 ] do
-                            let assigned = ClientPreferences.usesChord state.interaction.preferences chord
+                        for key, direction in [ Key.Up, 1; Key.Down, -1 ] do
                             let original = bindings.TryFind(KeyPress.Of key)
 
-                            if not assigned then
-                                bindings.Bind(
-                                    KeyPress.Of key,
-                                    fun () ->
-                                        if
-                                            state.panel
-                                            |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
-                                        then
-                                            let candidates = referenceCandidates ()
-
-                                            if not candidates.IsEmpty then
-                                                let selected = referenceSelected () |> Option.map _.path
-
-                                                let index =
-                                                    candidates
-                                                    |> List.tryFindIndex (fun item -> Some(item.path) = selected)
-                                                    |> Option.defaultValue 0
-
-                                                let next = (index - direction + candidates.Length) % candidates.Length
-
-                                                actReference (fun page ->
-                                                    ClientAction.UpdatePage(
-                                                        page,
-                                                        PageAction.SelectList(
-                                                            { panel = PanelKind.Reference
-                                                              slot = PanelListSlot.Completion },
-                                                            candidates[next].path
-                                                        )
-                                                    ))
-                                        elif completionVisible () then
-                                            changeCompletion (fun value -> value.Move(-direction))
-                                        elif not (browseInput direction) then
-                                            original |> Option.iter (fun action -> action ())
-                                )
-
-                        if not (ClientPreferences.usesChord state.interaction.preferences "Left") then
-                            let left = bindings.TryFind(KeyPress.Of Key.Left)
-
                             bindings.Bind(
-                                KeyPress.Of Key.Left,
-                                fun () ->
-                                    if canOpenSessionsFromComposer () then
-                                        act (ClientAction.OpenPanel PanelKind.Sessions)
-                                    else
-                                        left |> Option.iter (fun action -> action ())
-                            )
-
-                        if ClientComposer.tabCompletes state then
-                            let tab = bindings.TryFind(KeyPress.Of Key.Tab)
-
-                            bindings.Bind(
-                                KeyPress.Of Key.Tab,
+                                KeyPress.Of key,
                                 fun () ->
                                     if
                                         state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
                                     then
-                                        acceptReference ()
+                                        let candidates = referenceCandidates ()
+
+                                        if not candidates.IsEmpty then
+                                            let selected = referenceSelected () |> Option.map _.path
+
+                                            let index =
+                                                candidates
+                                                |> List.tryFindIndex (fun item -> Some(item.path) = selected)
+                                                |> Option.defaultValue 0
+
+                                            let next = (index - direction + candidates.Length) % candidates.Length
+
+                                            actReference (fun page ->
+                                                ClientAction.UpdatePage(
+                                                    page,
+                                                    PageAction.SelectList(
+                                                        { panel = PanelKind.Reference
+                                                          slot = PanelListSlot.Completion },
+                                                        candidates[next].path
+                                                    )
+                                                ))
                                     elif completionVisible () then
-                                        (completion ()).Selected
-                                        |> Option.iter (fun choice ->
-                                            let ending = editor.Cursor
-
-                                            setEditor (
-                                                ((editor.SetCursor 0).SetCursor(ending, true))
-                                                    .Insert("/" + choice.command)
-                                            ))
-
-                                    else
-                                        tab |> Option.iter (fun action -> action ())
+                                        changeCompletion (fun value -> value.Move(-direction))
+                                    elif not (browseInput direction) then
+                                        original |> Option.iter (fun action -> action ())
                             )
+
+                        let left = bindings.TryFind(KeyPress.Of Key.Left)
+
+                        bindings.Bind(
+                            KeyPress.Of Key.Left,
+                            fun () ->
+                                if canOpenSessionsFromComposer () then
+                                    act (ClientAction.OpenPanel PanelKind.Sessions)
+                                else
+                                    left |> Option.iter (fun action -> action ())
+                        )
+
+                        let tab = bindings.TryFind(KeyPress.Of Key.Tab)
+
+                        bindings.Bind(
+                            KeyPress.Of Key.Tab,
+                            fun () ->
+                                if state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference) then
+                                    acceptReference ()
+                                elif completionVisible () then
+                                    (completion ()).Selected
+                                    |> Option.iter (fun choice ->
+                                        let ending = editor.Cursor
+
+                                        setEditor (
+                                            ((editor.SetCursor 0).SetCursor(ending, true))
+                                                .Insert("/" + choice.command)
+                                        ))
+
+                                else
+                                    tab |> Option.iter (fun action -> action ())
+                        )
 
                         // Selecting draft text with the pointer copies it on release or double-click.
                         let drag = bindings.Drag
@@ -1306,7 +1286,7 @@ module TerminalClient =
                                 |> Ui.key (regionName + ":scroll")
                                 |> Ui.fill
                                 |> Ui.bind (fun bindings ->
-                                    TerminalKeys.configureNavigation state.interaction.preferences bindings
+                                    TerminalKeys.configureNavigation bindings
                                     bindAction bindings KeyActionId.PanelDismiss escape)
                             else
                                 content.Fill()
@@ -1315,7 +1295,7 @@ module TerminalClient =
                         |> Ui.region regionName
                         |> Ui.fill
                         |> Ui.bind (fun bindings ->
-                            TerminalKeys.configureNavigation state.interaction.preferences bindings
+                            TerminalKeys.configureNavigation bindings
                             bindAction bindings KeyActionId.PanelDismiss escape)
 
                     let content =
@@ -1519,7 +1499,7 @@ module TerminalClient =
                         | Some panel when TerminalLayout.isBrowser panel.name ->
                             let backKeys =
                                 [ KeyActionId.PanelDismiss; KeyActionId.ComposerInterrupt ]
-                                |> List.collect (ClientPreferences.bindingsFor state.interaction.preferences)
+                                |> List.collect ClientKeys.keysFor
                                 |> List.distinct
                                 |> String.concat " / "
 
@@ -1588,31 +1568,18 @@ module TerminalClient =
                     |> fun content ->
                         match avatar with
                         | Some value when avatarRows > 0 ->
-                            let stage =
-                                value.Element avatarRows
-                                |> Ui.bind (fun bindings ->
-                                    for definition in ClientPreferences.actions do
-                                        if definition.scope = KeyScope.Application then
-                                            for chord in
-                                                ClientPreferences.bindingsFor
-                                                    state.interaction.preferences
-                                                    definition.id do
-                                                bindings.Remove(TerminalInput.mapChord chord: string)
-                                                bindings.Remove(chord: string))
-
-                            Ui.vertical [ stage; content |> Ui.fill ]
+                            Ui.vertical [ value.Element avatarRows; content |> Ui.fill ]
                         | _ -> content
                     |> Ui.paint
                         { Style.Default with
                             Background = palette.Background }
                     |> Ui.bind (fun bindings ->
-                        TerminalKeys.configureNavigation state.interaction.preferences bindings
+                        TerminalKeys.configureNavigation bindings
 
                         if avatarRows > 0 then
                             let reserved =
-                                ClientPreferences.actions
-                                |> List.collect (fun action ->
-                                    ClientPreferences.bindingsFor state.interaction.preferences action.id)
+                                ClientKeys.actions
+                                |> List.collect _.keys
                                 |> List.choose KeyChord.tryParse
                                 |> Set.ofList
 
@@ -1622,58 +1589,7 @@ module TerminalClient =
 
                         bindAction bindings KeyActionId.ComposerInterrupt (fun () ->
                             if not (dismissInteraction ()) && executionActive () then
-                                act ClientAction.Interrupt)
-
-                        let move direction () =
-                            let visible =
-                                app
-                                |> Option.map (fun value -> value.Targets |> List.map _.Region |> Set.ofList)
-                                |> Option.defaultValue (set [ FocusRegion.Composer.key ])
-
-                            let regions =
-                                if
-                                    snapshot.panel
-                                    |> Option.exists (fun panel ->
-                                        not (
-                                            TerminalLayout.isWorkArea panel.name
-                                            || TerminalLayout.isInline panel.name
-                                        ))
-                                then
-                                    [ FocusRegion.Panel ]
-                                else
-                                    [ FocusRegion.Conversation
-                                      FocusRegion.Reader
-                                      FocusRegion.Settings
-                                      FocusRegion.Panel
-                                      FocusRegion.Composer ]
-                                    |> List.filter (fun region -> visible.Contains region.key)
-
-                            let focused =
-                                app
-                                |> Option.bind _.FocusedRegion
-                                |> Option.map FocusRegion.ofKey
-                                |> Option.defaultValue (focusOrigin state).region
-
-                            if not regions.IsEmpty then
-                                let index = regions |> List.tryFindIndex ((=) focused) |> Option.defaultValue 0
-                                focus regions[(index + direction + regions.Length) % regions.Length]
-
-                        bindAction bindings KeyActionId.ApplicationNextRegion (move 1)
-                        bindAction bindings KeyActionId.ApplicationPreviousRegion (move -1)
-
-                        bindAction bindings KeyActionId.ApplicationActions (fun () ->
-                            let focused = app |> Option.bind _.FocusedRegion |> Option.map FocusRegion.ofKey
-
-                            if focused = Some FocusRegion.Conversation && reader.FocusedEntryId.IsSome then
-                                context reader.FocusedEntryId.Value
-                            elif focused = Some FocusRegion.Reader then
-                                act (ClientAction.OpenPanel PanelKind.ReaderActions)
-                            else
-                                openCommands ())
-
-                        for command in ClientCommands.forState snapshot do
-                            command.binding
-                            |> Option.iter (fun key -> bindAction bindings key (fun () -> act command.action))))
+                                act ClientAction.Interrupt)))
 
             let mutable failure: exn option = None
 

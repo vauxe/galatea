@@ -19,16 +19,6 @@ module ClientComposer =
         origin.region = FocusRegion.Composer
         && (origin.key.IsNone || origin.composerControl = Some ComposerControl.Editor)
 
-    let tabCompletes (state: ClientSnapshot) =
-        let preferences = state.interaction.preferences
-
-        not (
-            ClientPreferences.usesChord
-                { preferences with
-                    bindings = preferences.bindings.Remove KeyActionId.PanelNextControl }
-                "Tab"
-        )
-
     let executionActive state =
         let conversation = ClientState.conversation state
 
@@ -62,7 +52,6 @@ module ClientComposer =
         && not conversation.shellMode
         && not (completionVisible state)
         && state.panel.IsNone
-        && not (ClientPreferences.usesChord state.interaction.preferences "Left")
 
     let jumpVisible state =
         let conversation = ClientState.conversation state

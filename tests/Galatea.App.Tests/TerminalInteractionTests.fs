@@ -458,28 +458,19 @@ let private completionTests =
               Expect.isNone (ClientCommands.parse "/new") "no duplicate spelling"
               Expect.stringContains commands.Head.purpose "new conversation" "the purpose explains the action"
               Expect.stringContains commands.Head.purpose "keep history" "the purpose explains retention"
-              let help = TerminalHelp.content ClientPreferences.defaults
+              let help = TerminalHelp.content
               Expect.stringContains help "/clear" "help uses the current command"
               Expect.isFalse (help.Contains "/new") "help does not advertise the removed command"
 
-          testCase "help shows effective bindings and contextual actions"
+          testCase "help shows key bindings and contextual actions"
           <| fun _ ->
-              let preferences =
-                  { ClientPreferences.defaults with
-                      bindings =
-                          ClientPreferences.defaults.bindings
-                          |> Map.add KeyActionId.ComposerSend [ "Ctrl+S" ]
-                          |> Map.add KeyActionId.ComposerInterrupt [ "Ctrl+X" ]
-                          |> Map.add KeyActionId.PanelNextControl [ "Ctrl+N" ] }
-
-              let help = TerminalHelp.content preferences
-              Expect.stringContains help "Send or execute: Ctrl+S" "send uses the configured chord"
-              Expect.stringContains help "Interrupt, clear input, or quit: Ctrl+X" "interrupt uses the configured chord"
-              Expect.stringContains help "Next control: Ctrl+N" "the action list uses effective bindings"
+              let help = TerminalHelp.content
+              Expect.stringContains help "Send or execute: Enter" "send names its key"
+              Expect.stringContains help "Interrupt, clear input, or quit: Ctrl+C" "interrupt names its key"
+              Expect.stringContains help "Next control: Tab" "the action list names each key"
               Expect.stringContains help "pending interruption keep the draft" "pending cancel is explained"
               Expect.stringContains help "unsent reference remains" "reference draft prevents contextual exit"
-              Expect.stringContains help "Up/Down browse inputs" "composer history is explained"
-              Expect.isFalse (help.Contains "Send or execute: Enter") "default send chord is not shown as active" ]
+              Expect.stringContains help "Up/Down browse inputs" "composer history is explained" ]
 
 let tests =
     testList

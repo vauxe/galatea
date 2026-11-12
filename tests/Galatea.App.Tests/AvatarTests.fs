@@ -1085,7 +1085,7 @@ let tests =
                         ClientPreferences.save path initial |> Result.defaultWith failtest
                         let loaded = ClientPreferences.load path |> Result.defaultWith failtest
 
-                        ClientPreferences.save path { loaded with mouseAutoCopy = false }
+                        ClientPreferences.save path { loaded with simpleSymbols = true }
                         |> Result.defaultWith failtest
 
                         Expect.equal
@@ -1235,32 +1235,17 @@ let tests =
 
                         device.Push "\r appended"
                         waitFor "return to composer" (fun () -> device.Contains "retained draft appended"))
-                testCase "custom client shortcuts take priority and panels use the full terminal"
+                testCase "panels use the full terminal"
                 <| fun () ->
-                    let preferences =
-                        { ClientPreferences.defaults with
-                            bindings =
-                                ClientPreferences.defaults.bindings.Add(
-                                    KeyActionId.ApplicationSettings,
-                                    [ "F4"; "Alt+Right" ]
-                                ) }
-
-                    withClientPreferences preferences true false (fun device _ renderer _ _ ->
+                    withClientPreferences ClientPreferences.defaults true false (fun device _ _ _ _ ->
                         waitFor "avatar frame" (fun () -> device.Contains "AAAAAAAA")
-                        device.Push "\u001bOS"
+                        device.Push "/settings\r"
 
                         waitFor "settings replace avatar" (fun () ->
                             device.Contains "Settings" && not (device.Contains "AAAAAAAA"))
 
-                        Expect.equal renderer.Request.State.Expression Expression.Neutral "client binding wins"
                         device.Push "\u001b"
-                        waitFor "avatar restored" (fun () -> device.Contains "AAAAAAAA")
-                        device.Push "\u001b[<0;3;12M\u001b[<0;3;12m\u001b[1;3C"
-
-                        waitFor "application shortcut overrides canvas pan" (fun () ->
-                            device.Contains "Settings" && not (device.Contains "AAAAAAAA"))
-
-                        Expect.equal renderer.Request.State.Pan Vector3.Zero "global shortcut does not move the camera")
+                        waitFor "avatar restored" (fun () -> device.Contains "AAAAAAAA"))
                 testCase "frame metrics count written avatar frames and omit hidden or repeated frames"
                 <| fun () ->
                     temporary (fun root ->

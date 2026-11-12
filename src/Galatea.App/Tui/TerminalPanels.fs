@@ -28,15 +28,12 @@ type SessionListRow =
     override this.ToString() = this.label
 
 module TerminalHelp =
-    let content preferences =
+    let content =
         let configured action =
-            match ClientPreferences.bindingsFor preferences action with
-            | [] -> "unbound"
-            | keys -> String.concat ", " keys
+            ClientKeys.keysFor action |> String.concat ", "
 
         let shortcuts =
-            ClientPreferences.actions
-            |> List.filter (fun action -> ClientPreferences.bindingsFor preferences action.id |> List.isEmpty |> not)
+            ClientKeys.actions
             |> List.groupBy _.scope
             |> List.map (fun (scope, actions) ->
                 string scope
@@ -76,9 +73,9 @@ module TerminalHelp =
         + configured KeyActionId.ConversationSelect
         + " starts or finishes; "
         + configured KeyActionId.ConversationClearSelection
-        + " clears. Reading controls (fixed): arrows move the reader; PageUp/Down scroll; Ctrl+Home/End move to the ends; Shift+arrows extend selection. In the composer, Up/Down browse inputs from this Session and mode when empty or already browsing, and otherwise move through multiline text.\n\n"
+        + " clears. Reading controls: arrows move the reader; PageUp/Down scroll; Ctrl+Home/End move to the ends; Shift+arrows extend selection. In the composer, Up/Down browse inputs from this Session and mode when empty or already browsing, and otherwise move through multiline text.\n\n"
         + "With an empty message and no running work, press Esc twice to choose a previous prompt. Enter rewinds and restores it for editing; Esc cancels. /fork continues in a new Session. Type ! at the start to enter Shell mode. Use the Message button or Backspace on an empty shell draft to return. Commands run locally without interactive input while this client stays usable; Ctrl+C cancels a running command. Sharing records the captured result without waking the agent. @ finds files to attach. Pasting never executes commands.\n\n"
-        + "Effective key bindings\n"
+        + "Key bindings\n"
         + shortcuts
 
 module SessionListPresentation =
@@ -435,10 +432,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             projection, text
 
-    let panelEditor key =
-        (current ()).interaction.editors.TryFind key
-        |> Option.defaultWith (fun () -> TextEditor())
-
     let savedReader key =
         (current ()).interaction.readers.TryFind key
 
@@ -511,9 +504,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 reconnect = invoke actions.reconnect
                 revealResult = invoke actions.revealResult }
 
-        let setPanelEditor key editor =
-            dispatch (ClientAction.SetEditor(key, editor))
-
         let configurePanelEditor editor onChange (bindings: Bindings) =
             let dismiss () =
                 let state = current ()
@@ -524,7 +514,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     dispatch ClientAction.CloseSettings
 
             TerminalKeys.configureEditing
-                (preferences ())
                 editor
                 onChange
                 dismiss
@@ -694,7 +683,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let button label action =
             Ui.button (safeDisplay label) (invoke action)
             |> Ui.key (metricName "button" label)
-            |> Ui.bind (TerminalKeys.configureControl (preferences ()))
+            |> Ui.bind (TerminalKeys.configureControl)
 
         let buttons values = Ui.flow values
 
@@ -735,7 +724,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                   |> Ui.bind (fun bindings ->
                       configurePanelEditor editor onChange bindings
 
-                      TerminalKeys.configureEditorAccept (preferences ()) (fun () -> enterAction ()) bindings) ]
+                      TerminalKeys.configureEditorAccept (fun () -> enterAction ()) bindings) ]
             |> Ui.fixedHeight 1
 
         let entry label key value =
@@ -787,13 +776,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                     invoke activate () }
                     |> Ui.key key.terminalKey
                     |> Ui.bind (fun bindings ->
-                        TerminalKeys.configureControl (preferences ()) bindings
+                        TerminalKeys.configureControl bindings
 
                         if panel.name = PanelKind.Rewind then
                             for alias, original in [ "Left", Key.Down; "Right", Key.Up ] do
-                                if not (ClientPreferences.usesChord (preferences ()) alias) then
-                                    bindings.TryFind(KeyPress.Of original)
-                                    |> Option.iter (fun action -> TerminalKeys.bind bindings alias action))
+                                bindings.TryFind(KeyPress.Of original)
+                                |> Option.iter (fun action -> TerminalKeys.bind bindings alias action))
 
                 if fileBrowser then
                     widget.FillHeight()
@@ -960,7 +948,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 palette
                 reader
                 (replaceReader key)
-                (preferences ()).mouseAutoCopy
                 (ClientAction.Copy >> dispatch)
                 (fun () -> dispatch (ClientAction.CopySelection key))
                 ignore
@@ -1088,8 +1075,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         let action = if candidates.IsEmpty then " search" else " attach"
 
                         let keys action =
-                            ClientPreferences.bindingsFor state.interaction.preferences action
-                            |> String.concat "/"
+                            ClientKeys.keysFor action |> String.concat "/"
 
                         "References · "
                         + keys KeyActionId.ComposerSend
@@ -1190,7 +1176,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         )
                 else
                     let keys action =
-                        ClientPreferences.bindingsFor (preferences ()) action |> String.concat "/"
+                        ClientKeys.keysFor action |> String.concat "/"
 
                     rows.Add(
                         Ui.wrapped (
@@ -1243,15 +1229,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
             let previewPalette =
                 TerminalTheme.createForPreferences draft capabilities.Output.ColorDepth capabilities.Background
 
-            let keyEditor = panelEditor EditorKey.PreferenceKeys
-
             let controls =
                 [ button "Back" (fun () -> dispatch ClientAction.ClosePanel)
                   text (state.interaction.preferencesNotice |> Option.defaultValue "")
-                  button ("Automatic copy: " + string draft.mouseAutoCopy) (fun () ->
-                      editPreferences (fun draft ->
-                          { draft with
-                              mouseAutoCopy = not draft.mouseAutoCopy }))
                   button ("Color: " + if draft.colorEnabled then "Auto" else "Off") (fun () ->
                       editPreferences (fun draft ->
                           { draft with
@@ -1289,13 +1269,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                     else
                                         TextAttributes.Reverse }
                             "Selected text"
-                        Ui.text (
-                            "Optional field order: "
-                            + (if draft.statusFields.IsEmpty then
-                                   "None"
-                               else
-                                   String.concat ", " (draft.statusFields |> List.map _.key))
-                        )
                         Ui.spans
                             Clip
                             [ Ui.span "Status: " (TerminalTheme.foreground previewPalette.Muted)
@@ -1318,83 +1291,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                       dispatch (ClientAction.ChangePreferences(value, defaultArg persistPreferences false)))
                   button "Discard changes" (fun () -> dispatch (ClientAction.EditPreferences None))
-                  for name in ClientPreferences.statusOptions do
-                      Ui.flow
-                          [ button
-                                (name.key
-                                 + (if List.contains name draft.statusFields then
-                                        " · shown"
-                                    else
-                                        " · hidden"))
-                                (fun () ->
-                                    editPreferences (fun draft ->
-                                        { draft with
-                                            statusFields =
-                                                if List.contains name draft.statusFields then
-                                                    draft.statusFields |> List.filter ((<>) name)
-                                                else
-                                                    draft.statusFields @ [ name ] }))
-                            button "Move first" (fun () ->
-                                editPreferences (fun draft ->
-                                    { draft with
-                                        statusFields = name :: (draft.statusFields |> List.filter ((<>) name)) }))
-                            |> Ui.key ("preferences:button:first:" + name.key) ]
-                  Ui.text "Key bindings (comma-separated keys)"
-                  Ui.listBox
-                      { Items = ClientPreferences.actions |> List.map _.label
-                        ViewKey = None
-                        Selected =
-                          ClientPreferences.actions
-                          |> List.tryFindIndex (fun action -> action.id = state.interaction.preferenceAction)
-                          |> Option.defaultValue 0
-                        OnFocus = ignore
-                        OnActivate =
-                          fun index ->
-                              let action = ClientPreferences.actions[index].id
-
-                              dispatch (ClientAction.SelectPreferenceAction action)
-
-                              let latest = current ()
-
-                              let selected =
-                                  latest.interaction.preferencesDraft
-                                  |> Option.defaultValue latest.interaction.preferences
-
-                              let text = String.concat ", " (ClientPreferences.bindingsFor selected action)
-
-                              setPanelEditor
-                                  EditorKey.PreferenceKeys
-                                  ((panelEditor EditorKey.PreferenceKeys).Replace text) }
-                  |> Ui.key "preferences:list"
-                  |> Ui.fixedHeight 5
-                  |> Ui.bind (TerminalKeys.configureControl state.interaction.preferences)
-                  Ui.text state.interaction.preferenceAction.key
-                  Ui.editor
-                      { Editor = keyEditor
-                        OnChange = setPanelEditor EditorKey.PreferenceKeys
-                        Prompt = ""
-                        PromptStyle = Style.Default
-                        Placeholder = ""
-                        Wrap = false
-                        Multiline = false
-                        MaximumRows = 1 }
-                  |> Ui.key "preferences:entry:keys"
-                  |> Ui.fixedHeight 1
-                  |> Ui.bind (configurePanelEditor keyEditor (setPanelEditor EditorKey.PreferenceKeys))
-                  button "Apply keys" (fun () ->
-                      let action = (current ()).interaction.preferenceAction
-
-                      let keys =
-                          (panelEditor EditorKey.PreferenceKeys)
-                              .Text.Split(
-                                  ',',
-                                  StringSplitOptions.TrimEntries ||| StringSplitOptions.RemoveEmptyEntries
-                              )
-                          |> Array.toList
-
-                      editPreferences (fun draft ->
-                          { draft with
-                              bindings = draft.bindings.Add(action, keys) }))
                   button "Restore defaults" (fun () -> editPreferences (fun _ -> ClientPreferences.defaults)) ]
 
             rows.AddRange controls
@@ -2060,8 +1956,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                 if not state.connected then
                     rows.Add(button "Reconnect" actions.reconnect)
-        | PanelKind.Help ->
-            rows.Add(display ReaderSlot.Help "Keyboard and commands" (TerminalHelp.content (preferences ())))
+        | PanelKind.Help -> rows.Add(display ReaderSlot.Help "Keyboard and commands" TerminalHelp.content)
         | PanelKind.Rename ->
             rows.Add(
                 text (
@@ -2308,7 +2203,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                           slot = PanelListSlot.Main }
                             .terminalKey
                     |> Ui.fixedHeight sessionListHeight
-                    |> Ui.bind (TerminalKeys.configureControl (preferences ()))
+                    |> Ui.bind (TerminalKeys.configureControl)
                     |> Ui.bind (fun bindings ->
                         bindings.Bind(
                             KeyPress.Of Key.Right,
@@ -3593,7 +3488,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let content =
             Ui.vertical (List.ofSeq rows)
             |> Ui.fillWidth
-            |> Ui.bind (TerminalKeys.configureNavigation (preferences ()))
+            |> Ui.bind (TerminalKeys.configureNavigation)
 
         if
             panel.name = PanelKind.Sessions

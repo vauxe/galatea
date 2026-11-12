@@ -294,7 +294,7 @@ Double-click resets the camera.
 | F9 | Toggle help and renderer information |
 
 These shortcuts operate while the terminal avatar is visible.
-Configured client shortcuts and focused editor bindings take precedence.
+Client key bindings and focused editor bindings take precedence.
 Click the avatar to focus its canvas.
 With canvas focus, Tab switches framing, Ctrl+arrows orbit or zoom, and Alt+arrows pan.
 Enter or Esc returns focus to the composer without sending its draft.

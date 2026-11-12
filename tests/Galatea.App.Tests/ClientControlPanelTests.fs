@@ -192,14 +192,12 @@ let tests =
                     Expect.isNone
                         (CommandAvailability.reason state (ClientAction.ResumeAgent))
                         "stopping differs from idle"
-                testCaseOnDedicatedThread "Preferences key editor stages changes without altering the composer"
+                testCaseOnDedicatedThread "Preferences drafts stage changes without altering the composer"
                 <| fun _ ->
                     let initialState = initial PanelKind.Preferences
                     let composer = TextEditor "unsent draft"
                     let completion = CommandCompletion()
                     let history = [| "older draft" |], 0
-                    let firstAction = ClientPreferences.actions[0].id
-                    let secondAction = ClientPreferences.actions[1].id
 
                     let state =
                         { initialState with
@@ -220,56 +218,17 @@ let tests =
                                         ) } }
 
                     inspectSized 110 72 state (fun presentation token _ _ snapshot ->
-                        shown presentation token "Key bindings (comma-separated keys)"
-                        click presentation token "preferences:list"
-
-                        Expect.isTrue
-                            (SpinWait.SpinUntil(
-                                (fun () -> (fst (snapshot ())).interaction.preferenceAction = firstAction),
-                                TimeSpan.FromSeconds 2.
-                            ))
-                            "first key action is selected"
-
-                        focusEditor presentation token "preferences:entry:keys"
-                        presentation.Push "F9"
+                        shown presentation token "Symbols: Unicode"
+                        click presentation token "preferences:button:Symbols: Unicode"
 
                         Expect.isTrue
                             (SpinWait.SpinUntil(
                                 (fun () ->
-                                    (fst (snapshot ())).interaction.editors.TryFind EditorKey.PreferenceKeys
-                                    |> Option.exists (fun editor -> editor.Text = "F9")),
+                                    (fst (snapshot ())).interaction.preferencesDraft
+                                    |> Option.exists _.simpleSymbols),
                                 TimeSpan.FromSeconds 2.
                             ))
-                            "key editor receives text"
-
-                        click presentation token "preferences:button:Apply keys"
-
-                        Expect.isTrue
-                            (SpinWait.SpinUntil(
-                                (fun () ->
-                                    let current, _ = snapshot ()
-
-                                    current.interaction.preferencesDraft
-                                    |> Option.exists (fun draft ->
-                                        ClientPreferences.bindingsFor draft firstAction = [ "F9" ])),
-                                TimeSpan.FromSeconds 2.
-                            ))
-                            "Apply keys stages the selected binding"
-
-                        presentation.TabToMetric("preferences:list", token)
-                        presentation.Push "\u001b[H\u001b[B\r"
-
-                        Expect.isTrue
-                            (SpinWait.SpinUntil(
-                                (fun () ->
-                                    let current, _ = snapshot ()
-
-                                    current.interaction.preferenceAction = secondAction
-                                    && (current.interaction.editors.TryFind EditorKey.PreferenceKeys
-                                        |> Option.exists (fun editor -> editor.Text = ""))),
-                                TimeSpan.FromSeconds 2.
-                            ))
-                            "switching options loads the second action's keys"
+                            "the symbol change is staged"
 
                         click presentation token "preferences:button:Discard changes"
 
@@ -278,14 +237,14 @@ let tests =
                                 (fun () -> (fst (snapshot ())).interaction.preferencesDraft.IsNone),
                                 TimeSpan.FromSeconds 2.
                             ))
-                            "Discard clears staged bindings"
+                            "Discard clears staged preferences"
 
                         let current, _ = snapshot ()
 
                         Expect.equal
                             current.interaction.preferences
                             state.interaction.preferences
-                            "effective keys stay unchanged"
+                            "effective preferences stay unchanged"
 
                         Expect.isTrue
                             (obj.ReferenceEquals(current.interaction.editors[(EditorKey.Message "draft")], composer))

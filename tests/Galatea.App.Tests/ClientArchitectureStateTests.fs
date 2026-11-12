@@ -2439,7 +2439,16 @@ let tests =
 
                     let draft =
                         { initial.interaction.preferences with
-                            bindings = Map.ofList [ KeyActionId.ComposerSend, [ "Ctrl+Bogus" ] ] }
+                            avatar =
+                                Some
+                                    { Model = "relative-model.pmx"
+                                      Toons = None
+                                      Materials = None
+                                      Motion = None
+                                      Gpu = None
+                                      Lighting = Galatea.Avatar.AvatarLighting.Studio
+                                      RenderFps = 30.
+                                      OutputFps = 30. } }
 
                     let initial =
                         { initial with
@@ -2448,7 +2457,7 @@ let tests =
                                     preferencesDraft = Some draft } }
 
                     let rejected, effects = apply (ClientAction.ChangePreferences(draft, true)) initial
-                    Expect.isEmpty effects "invalid keys are not persisted"
+                    Expect.isEmpty effects "invalid preferences are not persisted"
 
                     Expect.equal
                         rejected.interaction.preferences

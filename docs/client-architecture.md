@@ -110,8 +110,8 @@ Labels and terminal control keys are produced at presentation boundaries.
 Fields such as goal objectives and token budgets have dedicated keys, without string-based page and scope combinations.
 
 Reader keys store their conversation, page kind, and content slot.
-Editor keys distinguish message drafts, shell drafts, and key-binding edits.
-Focus regions, key actions, and status fields retain their identities until presentation or preference serialization.
+Editor keys distinguish message drafts and shell drafts.
+Focus regions and key actions retain their identities until presentation or preference serialization.
 
 Protocol decoding converts known state and content values to explicit cases.
 Unknown response values retain their text for display.

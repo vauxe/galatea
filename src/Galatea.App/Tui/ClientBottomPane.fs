@@ -27,8 +27,8 @@ module ClientBottomPane =
         |> Seq.toArray
         |> String
 
-    let private hint (state: ClientSnapshot) action label =
-        ClientPreferences.bindingsFor state.interaction.preferences action
+    let private hint action label =
+        ClientKeys.keysFor action
         |> List.tryHead
         |> Option.map (fun key -> key + " " + label)
 
@@ -51,47 +51,26 @@ module ClientBottomPane =
                     text)
             ""
 
-    let private completionActions (completion: CommandCompletion) state =
+    let private completionActions (completion: CommandCompletion) =
         [ if
               completion.Selected
               |> Option.exists (fun choice -> choice.disabledReason.IsNone)
           then
-              hint state KeyActionId.ComposerSend "run"
-          hint state KeyActionId.PanelDismiss "back"
-          if completion.Selected.IsSome && ClientComposer.tabCompletes state then
+              hint KeyActionId.ComposerSend "run"
+          hint KeyActionId.PanelDismiss "back"
+          if completion.Selected.IsSome then
               Some "Tab complete" ]
 
     let completionHint columns completion (state: ClientSnapshot) =
-        let preferences = state.interaction.preferences
-        let up = not (ClientPreferences.usesChord preferences "Up")
-        let down = not (ClientPreferences.usesChord preferences "Down")
-
         let navigation =
-            match up, down with
-            | true, true ->
-                Some(
-                    if preferences.simpleSymbols then
-                        "Up/Down select"
-                    else
-                        "↑↓ select"
-                )
-            | true, false ->
-                Some(
-                    if preferences.simpleSymbols then
-                        "Up select"
-                    else
-                        "↑ select"
-                )
-            | false, true ->
-                Some(
-                    if preferences.simpleSymbols then
-                        "Down select"
-                    else
-                        "↓ select"
-                )
-            | false, false -> None
+            Some(
+                if state.interaction.preferences.simpleSymbols then
+                    "Up/Down select"
+                else
+                    "↑↓ select"
+            )
 
-        fitText columns (separator state) (completionActions completion state @ [ navigation ])
+        fitText columns (separator state) (completionActions completion @ [ navigation ])
 
     let supporting columns (completion: CommandCompletion) (state: ClientSnapshot) =
         let conversation = ClientState.conversation state
@@ -108,7 +87,6 @@ module ClientBottomPane =
             else
                 None
 
-        let hint = hint state
 
         let sessions () =
             if ClientComposer.canOpenSessions state then
@@ -144,7 +122,7 @@ module ClientBottomPane =
         | Some notice ->
             { text = singleLine notice
               action = Some FooterAction.Details }
-        | None when ClientComposer.completionVisible state -> fit None (completionActions completion state)
+        | None when ClientComposer.completionVisible state -> fit None (completionActions completion)
         | None when
             ClientComposer.focused state
             && state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
@@ -159,19 +137,14 @@ module ClientBottomPane =
                 fit
                     None
                     [ hint KeyActionId.ComposerSend "attach"
-                      if ClientComposer.tabCompletes state then
-                          Some "Tab attach"
+                      Some "Tab attach"
                       hint KeyActionId.PanelDismiss "back" ]
         | None when not conversation.shellMode && not state.connected ->
             fit (Some FooterAction.Reconnect) [ Some "Draft kept locally" ]
         | None when sendRestriction.IsSome ->
             { text = "Cannot send: " + singleLine sendRestriction.Value
               action = Some FooterAction.Status }
-        | None when region <> FocusRegion.Composer ->
-            fit
-                None
-                [ hint KeyActionId.PanelDismiss "Back"
-                  hint KeyActionId.ApplicationNextRegion "Next region" ]
+        | None when region <> FocusRegion.Composer -> fit None [ hint KeyActionId.PanelDismiss "Back" ]
         | None when not (ClientComposer.focused state) ->
             let label =
                 match origin.composerControl with
@@ -213,10 +186,7 @@ module ClientBottomPane =
                       sessions ()
 
                       if not (ClientComposer.executionActive state) then
-                          if
-                              ClientState.canBrowseInput 1 state
-                              && not (ClientPreferences.usesChord preferences "Up")
-                          then
+                          if ClientState.canBrowseInput 1 state then
                               Some(
                                   if preferences.simpleSymbols then
                                       "Up History"
@@ -244,9 +214,7 @@ module ClientBottomPane =
         let jump = ClientComposer.jumpVisible snapshot
 
         let button key label action =
-            Ui.button label action
-            |> Ui.key key
-            |> Ui.bind (TerminalKeys.configureControl snapshot.interaction.preferences)
+            Ui.button label action |> Ui.key key |> Ui.bind (TerminalKeys.configureControl)
 
         let safe = singleLine
 
@@ -314,7 +282,7 @@ module ClientBottomPane =
                             "Jump to latest"
                             (fun () -> actions.jumpToLatest ())
                         |> Ui.key "conversation.latest"
-                        |> Ui.bind (TerminalKeys.configureControl snapshot.interaction.preferences)
+                        |> Ui.bind (TerminalKeys.configureControl)
                         Ui.empty |> Ui.fillWidth ]
                   |> Ui.region FocusRegion.Conversation.key
                   |> Ui.fixedHeight 1
@@ -341,7 +309,7 @@ module ClientBottomPane =
                           "Message"
                       else
                           "Message"
-                          + (ClientPreferences.bindingsFor snapshot.interaction.preferences KeyActionId.PanelDismiss
+                          + (ClientKeys.keysFor KeyActionId.PanelDismiss
                              |> List.tryHead
                              |> Option.map (sprintf " (%s)")
                              |> Option.defaultValue "")
@@ -381,7 +349,7 @@ module ClientBottomPane =
                             Ui.styledButton (TerminalTheme.foreground palette.Attention) attentionLabel (fun () ->
                                 actions.dispatch ClientAction.OpenAttention)
                             |> Ui.key "status.attention"
-                            |> Ui.bind (TerminalKeys.configureControl snapshot.interaction.preferences) ])
+                            |> Ui.bind (TerminalKeys.configureControl) ])
               |> Ui.key "status"
               |> Ui.fixedHeight 1
               if layout.supportingRows > 0 then

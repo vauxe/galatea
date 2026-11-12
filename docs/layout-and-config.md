@@ -143,7 +143,8 @@ See the [new interface contract](client.md#inbound-objects) for the intended adm
 
 ## Top-level configuration
 
-The terminal client saves display and shortcut preferences in `tui.json` in the same application directory.
+The terminal client saves display preferences in `tui.json` in the same application directory.
+It accepts `appearance`, `color_enabled`, `simple_symbols`, and `avatar`; key bindings are fixed.
 Change them through `/settings` → Interface.
 They apply immediately in that client and load when another client starts.
 This file contains no model credentials or backend settings.

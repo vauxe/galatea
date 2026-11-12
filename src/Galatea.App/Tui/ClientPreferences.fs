@@ -9,246 +9,25 @@ open System.Text.Json
 open Galatea.Avatar
 open System.Threading
 
-[<RequireQualifiedAccess>]
-type KeyActionId =
-    | ApplicationNextRegion
-    | ApplicationPreviousRegion
-    | ApplicationActions
-    | ApplicationNew
-    | ApplicationSessions
-    | ApplicationSearch
-    | ApplicationModel
-    | ApplicationCopy
-    | ApplicationSettings
-    | ApplicationHelp
-    | ApplicationQuit
-    | ComposerSend
-    | ComposerNewline
-    | ComposerInterrupt
-    | ComposerExit
-    | ComposerStartLine
-    | ComposerEndLine
-    | ComposerDeleteBefore
-    | ComposerDeleteAfter
-    | ComposerDeleteWord
-    | ComposerUndo
-    | PanelAccept
-    | PanelDismiss
-    | PanelNextControl
-    | PanelPreviousControl
-    | ConversationSelect
-    | ConversationClearSelection
-
-    member this.key =
-        match this with
-        | KeyActionId.ApplicationNextRegion -> "application.next-region"
-        | KeyActionId.ApplicationPreviousRegion -> "application.previous-region"
-        | KeyActionId.ApplicationActions -> "application.actions"
-        | KeyActionId.ApplicationNew -> "application.new"
-        | KeyActionId.ApplicationSessions -> "application.sessions"
-        | KeyActionId.ApplicationSearch -> "application.search"
-        | KeyActionId.ApplicationModel -> "application.model"
-        | KeyActionId.ApplicationCopy -> "application.copy"
-        | KeyActionId.ApplicationSettings -> "application.settings"
-        | KeyActionId.ApplicationHelp -> "application.help"
-        | KeyActionId.ApplicationQuit -> "application.quit"
-        | KeyActionId.ComposerSend -> "composer.send"
-        | KeyActionId.ComposerNewline -> "composer.newline"
-        | KeyActionId.ComposerInterrupt -> "composer.interrupt"
-        | KeyActionId.ComposerExit -> "composer.exit"
-        | KeyActionId.ComposerStartLine -> "composer.start-line"
-        | KeyActionId.ComposerEndLine -> "composer.end-line"
-        | KeyActionId.ComposerDeleteBefore -> "composer.delete-before"
-        | KeyActionId.ComposerDeleteAfter -> "composer.delete-after"
-        | KeyActionId.ComposerDeleteWord -> "composer.delete-word"
-        | KeyActionId.ComposerUndo -> "composer.undo"
-        | KeyActionId.PanelAccept -> "panel.accept"
-        | KeyActionId.PanelDismiss -> "panel.dismiss"
-        | KeyActionId.PanelNextControl -> "panel.next-control"
-        | KeyActionId.PanelPreviousControl -> "panel.previous-control"
-        | KeyActionId.ConversationSelect -> "conversation.select"
-        | KeyActionId.ConversationClearSelection -> "conversation.clear-selection"
-
-[<RequireQualifiedAccess>]
-type KeyScope =
-    | Application
-    | Composer
-    | Panel
-    | Conversation
-
-[<RequireQualifiedAccess>]
-type StatusFieldKind =
-    | Model
-    | Reasoning
-    | Context
-    | Tokens
-    | Budget
-
-    member this.key =
-        match this with
-        | StatusFieldKind.Model -> "model"
-        | StatusFieldKind.Reasoning -> "reasoning"
-        | StatusFieldKind.Context -> "context"
-        | StatusFieldKind.Tokens -> "tokens"
-        | StatusFieldKind.Budget -> "budget"
-
-
-type ClientKeyAction =
-    { id: KeyActionId
-      scope: KeyScope
-      label: string
-      defaultKeys: string list }
-
 type ClientAppearance =
     | Auto
     | HighContrastDark
     | HighContrastLight
 
 type ClientPreferences =
-    { statusFields: StatusFieldKind list
-      mouseAutoCopy: bool
-      avatar: AvatarOptions option
+    { avatar: AvatarOptions option
       appearance: ClientAppearance
       colorEnabled: bool
-      simpleSymbols: bool
-      bindings: Map<KeyActionId, string list> }
+      simpleSymbols: bool }
 
 /// Local presentation preferences. Callers choose the exact path; this module
 /// neither looks up application data nor changes backend configuration.
 module ClientPreferences =
-    [<RequireQualifiedAccess>]
-    type private KeyContext =
-        | Composer
-        | PanelEditor
-        | PanelControl
-        | Panel
-        | Conversation
-
-    let statusOptions =
-        [ StatusFieldKind.Model
-          StatusFieldKind.Reasoning
-          StatusFieldKind.Context
-          StatusFieldKind.Tokens
-          StatusFieldKind.Budget ]
-
-    let actions =
-        [ { id = KeyActionId.ApplicationNextRegion
-            scope = KeyScope.Application
-            label = "Next region"
-            defaultKeys = [] }
-          { id = KeyActionId.ApplicationPreviousRegion
-            scope = KeyScope.Application
-            label = "Previous region"
-            defaultKeys = [] }
-          { id = KeyActionId.ApplicationActions
-            scope = KeyScope.Application
-            label = "Actions for focused item"
-            defaultKeys = [] }
-          { id = KeyActionId.ApplicationNew
-            scope = KeyScope.Application
-            label = "New conversation"
-            defaultKeys = [] }
-          { id = KeyActionId.ApplicationSessions
-            scope = KeyScope.Application
-            label = "Sessions"
-            defaultKeys = [] }
-          { id = KeyActionId.ApplicationSearch
-            scope = KeyScope.Application
-            label = "Search conversation"
-            defaultKeys = [] }
-          { id = KeyActionId.ApplicationModel
-            scope = KeyScope.Application
-            label = "Choose model"
-            defaultKeys = [] }
-          { id = KeyActionId.ApplicationCopy
-            scope = KeyScope.Application
-            label = "Copy latest reply"
-            defaultKeys = [] }
-          { id = KeyActionId.ApplicationSettings
-            scope = KeyScope.Application
-            label = "Settings"
-            defaultKeys = [] }
-          { id = KeyActionId.ApplicationHelp
-            scope = KeyScope.Application
-            label = "Help"
-            defaultKeys = [] }
-          { id = KeyActionId.ApplicationQuit
-            scope = KeyScope.Application
-            label = "Quit client"
-            defaultKeys = [] }
-          { id = KeyActionId.ComposerSend
-            scope = KeyScope.Composer
-            label = "Send or execute"
-            defaultKeys = [ "Enter" ] }
-          { id = KeyActionId.ComposerNewline
-            scope = KeyScope.Composer
-            label = "Insert newline"
-            defaultKeys = [ "Alt+Enter" ] }
-          { id = KeyActionId.ComposerInterrupt
-            scope = KeyScope.Composer
-            label = "Interrupt, clear input, or quit"
-            defaultKeys = [ "Ctrl+C" ] }
-          { id = KeyActionId.ComposerExit
-            scope = KeyScope.Composer
-            label = "Exit or delete forward"
-            defaultKeys = [ "Ctrl+D" ] }
-          { id = KeyActionId.ComposerStartLine
-            scope = KeyScope.Composer
-            label = "Start of line"
-            defaultKeys = [ "Ctrl+A" ] }
-          { id = KeyActionId.ComposerEndLine
-            scope = KeyScope.Composer
-            label = "End of line"
-            defaultKeys = [ "Ctrl+E" ] }
-          { id = KeyActionId.ComposerDeleteBefore
-            scope = KeyScope.Composer
-            label = "Delete before cursor"
-            defaultKeys = [ "Ctrl+U" ] }
-          { id = KeyActionId.ComposerDeleteAfter
-            scope = KeyScope.Composer
-            label = "Delete after cursor"
-            defaultKeys = [ "Ctrl+K" ] }
-          { id = KeyActionId.ComposerDeleteWord
-            scope = KeyScope.Composer
-            label = "Delete previous word"
-            defaultKeys = [ "Ctrl+W" ] }
-          { id = KeyActionId.ComposerUndo
-            scope = KeyScope.Composer
-            label = "Undo editor change"
-            defaultKeys = [ "Ctrl+_" ] }
-          { id = KeyActionId.PanelAccept
-            scope = KeyScope.Panel
-            label = "Apply focused action"
-            defaultKeys = [ "Enter" ] }
-          { id = KeyActionId.PanelDismiss
-            scope = KeyScope.Panel
-            label = "Dismiss panel"
-            defaultKeys = [ "Esc" ] }
-          { id = KeyActionId.PanelNextControl
-            scope = KeyScope.Panel
-            label = "Next control"
-            defaultKeys = [ "Tab" ] }
-          { id = KeyActionId.PanelPreviousControl
-            scope = KeyScope.Panel
-            label = "Previous control"
-            defaultKeys = [ "Shift+Tab" ] }
-          { id = KeyActionId.ConversationSelect
-            scope = KeyScope.Conversation
-            label = "Start or finish selection"
-            defaultKeys = [ "Space" ] }
-          { id = KeyActionId.ConversationClearSelection
-            scope = KeyScope.Conversation
-            label = "Clear selection"
-            defaultKeys = [ "Esc" ] } ]
-
     let defaults =
-        { statusFields = [ StatusFieldKind.Model; StatusFieldKind.Reasoning; StatusFieldKind.Context ]
-          mouseAutoCopy = true
-          avatar = None
+        { avatar = None
           appearance = Auto
           colorEnabled = true
-          simpleSymbols = false
-          bindings = actions |> List.map (fun action -> action.id, action.defaultKeys) |> Map.ofList }
+          simpleSymbols = false }
 
     let private appearanceName =
         function
@@ -266,149 +45,9 @@ module ClientPreferences =
         | "high_contrast_light" -> HighContrastLight
         | _ -> invalidOp "Unknown appearance."
 
-    let bindingsFor preferences action =
-        preferences.bindings |> Map.tryFind action |> Option.defaultValue []
-
-    let private canonicalChord (value: string) =
-        if String.IsNullOrWhiteSpace value || value.Length > 64 then
-            invalidOp "A key binding must contain 1 to 64 characters."
-
-        let physical = TerminalInput.mapChord value
-
-        let sections = physical.Split('+') |> Array.toList
-        let key = List.last sections
-        let modifiers = sections |> List.take (sections.Length - 1)
-        let allowedModifiers = [ "Ctrl"; "Alt"; "Shift" ]
-
-        if
-            modifiers
-            |> List.exists (fun modifier -> not (List.contains modifier allowedModifiers))
-        then
-            invalidOp "Unknown key modifier."
-
-        if modifiers.Length <> (modifiers |> List.distinct |> List.length) then
-            invalidOp "A key modifier is repeated."
-
-        let named =
-            [ "Enter"
-              "Backspace"
-              "Esc"
-              "Tab"
-              "Space"
-              "Up"
-              "Down"
-              "Left"
-              "Right"
-              "Home"
-              "End"
-              "PageUp"
-              "PageDown" ]
-
-        let functionKey =
-            key.StartsWith("F", StringComparison.Ordinal)
-            && (match Int32.TryParse(key.Substring(1)) with
-                | true, number -> number >= 1 && number <= 12
-                | _ -> false)
-
-        if
-            not (
-                List.contains key named
-                || functionKey
-                || key.Length = 1 && (Char.IsAsciiLetterOrDigit key[0] || key[0] = '_')
-            )
-        then
-            invalidOp "Unknown key name."
-
-        let ordered =
-            allowedModifiers
-            |> List.filter (fun modifier -> List.contains modifier modifiers)
-
-        String.concat "+" (ordered @ [ key.ToUpperInvariant() ])
-
-    /// Whether an effective physical key is claimed by any preference action.
-    /// Use this before installing optional local shortcuts such as history.
-    let usesChord preferences chord =
-        let physical = canonicalChord chord
-
-        preferences.bindings
-        |> Map.exists (fun _ keys -> keys |> List.exists (fun key -> canonicalChord key = physical))
-
     let validate preferences =
         try
             preferences.avatar |> Option.iter (AvatarOptions.validate >> ignore)
-
-            if
-                preferences.statusFields.Length
-                <> (preferences.statusFields |> List.distinct |> List.length)
-            then
-                invalidOp "Status fields must not repeat."
-
-            let actionMap = actions |> List.map (fun action -> action.id, action) |> Map.ofList
-            let occupied = Dictionary<KeyContext * string, KeyActionId>()
-
-            // Root handlers see keys from every focused region. Composer
-            // editing is also installed in panel editors, and panel dismiss
-            // bubbles from controls to the panel container.
-            let allContexts =
-                [ KeyContext.Composer
-                  KeyContext.PanelEditor
-                  KeyContext.PanelControl
-                  KeyContext.Panel
-                  KeyContext.Conversation ]
-
-            let contexts action =
-                if
-                    action.scope = KeyScope.Application
-                    || List.contains
-                        action.id
-                        [ KeyActionId.ComposerInterrupt
-                          KeyActionId.PanelNextControl
-                          KeyActionId.PanelPreviousControl ]
-                then
-                    allContexts
-                else
-                    match action.id with
-                    | KeyActionId.ComposerSend -> [ KeyContext.Composer ]
-                    | KeyActionId.PanelAccept -> [ KeyContext.PanelEditor; KeyContext.PanelControl ]
-                    | KeyActionId.PanelDismiss ->
-                        [ KeyContext.Composer
-                          KeyContext.PanelEditor
-                          KeyContext.PanelControl
-                          KeyContext.Panel ]
-                    | _ ->
-                        match action.scope with
-                        | KeyScope.Composer -> [ KeyContext.Composer; KeyContext.PanelEditor ]
-                        | KeyScope.Conversation -> [ KeyContext.Conversation ]
-                        | KeyScope.Panel -> [ KeyContext.Panel ]
-                        | KeyScope.Application -> allContexts
-
-            for KeyValue(actionId, keys) in preferences.bindings do
-                let action =
-                    actionMap
-                    |> Map.tryFind actionId
-                    |> Option.defaultWith (fun () -> invalidOp "Unknown key action.")
-
-                if keys.Length > 8 then
-                    invalidOp "An action may have at most eight shortcuts."
-
-                let normalized = keys |> List.map canonicalChord
-
-                if normalized.Length <> (normalized |> List.distinct |> List.length) then
-                    invalidOp "An action repeats the same shortcut."
-
-                for chord in normalized do
-                    for scope in contexts action do
-                        let key = scope, chord
-
-                        match occupied.TryGetValue key with
-                        | true, prior when prior <> actionId ->
-                            invalidOp ("Shortcut " + chord + " conflicts with " + prior.key + ".")
-                        | _ -> occupied[key] <- actionId
-
-            for essential in [ KeyActionId.ComposerSend; KeyActionId.ComposerInterrupt ] do
-                if bindingsFor preferences essential |> List.isEmpty then
-                    invalidOp (essential.key + " needs a shortcut.")
-
             Ok preferences
         with failure ->
             Error failure.Message
@@ -450,20 +89,7 @@ module ClientPreferences =
                     if not (seen.Add field.Name) then
                         invalidOp ("Duplicate preference: " + field.Name)
 
-                    if
-                        not (
-                            List.contains
-                                field.Name
-                                [ "status_fields"
-                                  "reasoning_collapsed"
-                                  "mouse_auto_copy"
-                                  "avatar"
-                                  "appearance"
-                                  "color_enabled"
-                                  "simple_symbols"
-                                  "bindings" ]
-                        )
-                    then
+                    if not (List.contains field.Name [ "avatar"; "appearance"; "color_enabled"; "simple_symbols" ]) then
                         invalidOp ("Unknown preference: " + field.Name)
 
                 let field name =
@@ -471,58 +97,7 @@ module ClientPreferences =
                     | true, value -> Some value
                     | _ -> None
 
-                let strings (value: JsonElement) =
-                    if value.ValueKind <> JsonValueKind.Array then
-                        invalidOp "Key and status lists must be arrays."
-
-                    value.EnumerateArray()
-                    |> Seq.map (fun item ->
-                        if item.ValueKind <> JsonValueKind.String then
-                            invalidOp "Key and status entries must be text."
-
-                        item.GetString()
-                        |> Option.ofObj
-                        |> Option.defaultWith (fun () -> invalidOp "Text cannot be null."))
-                    |> Seq.toList
-
-                let bindings =
-                    match field "bindings" with
-                    | None -> defaults.bindings
-                    | Some value ->
-                        if value.ValueKind <> JsonValueKind.Object then
-                            invalidOp "Bindings must be an object."
-
-                        let seenActions = HashSet<string>(StringComparer.Ordinal)
-
-                        value.EnumerateObject()
-                        |> Seq.fold
-                            (fun state entry ->
-                                if not (seenActions.Add entry.Name) then
-                                    invalidOp ("Duplicate key action: " + entry.Name)
-
-                                let action =
-                                    actions
-                                    |> List.tryFind (fun action -> action.id.key = entry.Name)
-                                    |> Option.defaultWith (fun () -> invalidOp "Unknown key action.")
-
-                                state |> Map.add action.id (strings entry.Value))
-                            defaults.bindings
-
-                { statusFields =
-                    field "status_fields"
-                    |> Option.map (
-                        strings
-                        >> List.map (fun name ->
-                            statusOptions
-                            |> List.tryFind (fun field -> field.key = name)
-                            |> Option.defaultWith (fun () -> invalidOp "Unknown status field."))
-                    )
-                    |> Option.defaultValue defaults.statusFields
-                  mouseAutoCopy =
-                    field "mouse_auto_copy"
-                    |> Option.map _.GetBoolean()
-                    |> Option.defaultValue defaults.mouseAutoCopy
-                  avatar = field "avatar" |> Option.bind AvatarOptions.parse
+                { avatar = field "avatar" |> Option.bind AvatarOptions.parse
                   appearance =
                     field "appearance"
                     |> Option.map parseAppearance
@@ -534,8 +109,7 @@ module ClientPreferences =
                   simpleSymbols =
                     field "simple_symbols"
                     |> Option.map _.GetBoolean()
-                    |> Option.defaultValue defaults.simpleSymbols
-                  bindings = bindings }
+                    |> Option.defaultValue defaults.simpleSymbols }
                 |> validate
         with failure ->
             Error failure.Message
@@ -557,20 +131,12 @@ module ClientPreferences =
             then
                 invalidOp "Preferences file cannot be a link."
 
-            let bindingValues = Dictionary<string, string array>()
-
-            for KeyValue(action, keys) in preferences.bindings do
-                bindingValues[action.key] <- List.toArray keys
-
             let bytes =
                 JsonSerializer.SerializeToUtf8Bytes
-                    {| status_fields = preferences.statusFields |> List.map _.key
-                       mouse_auto_copy = preferences.mouseAutoCopy
-                       avatar = AvatarOptions.toJson preferences.avatar
+                    {| avatar = AvatarOptions.toJson preferences.avatar
                        appearance = appearanceName preferences.appearance
                        color_enabled = preferences.colorEnabled
-                       simple_symbols = preferences.simpleSymbols
-                       bindings = bindingValues |}
+                       simple_symbols = preferences.simpleSymbols |}
 
             if bytes.Length > 65_536 then
                 invalidOp "Preferences exceed 64 KiB."

@@ -207,17 +207,7 @@ let tests =
                                     "main",
                                     { original.conversations["main"] with
                                         gitBranchCache = Some("/project", Some "abcd-one", Some "topic") }
-                                )
-                            interaction =
-                                { original.interaction with
-                                    preferences =
-                                        { original.interaction.preferences with
-                                            statusFields =
-                                                [ StatusFieldKind.Model
-                                                  StatusFieldKind.Reasoning
-                                                  StatusFieldKind.Context
-                                                  StatusFieldKind.Tokens
-                                                  StatusFieldKind.Budget ] } } }
+                                ) }
 
                     let palette = TerminalTheme.createWithAppearance HighContrastDark None
                     let spans = ClientChrome.statusSpans palette 180 current
@@ -233,8 +223,6 @@ let tests =
                         palette.Foreground
                         "ordinary context is primary"
 
-                    Expect.equal (field "4 tokens").Style.Foreground palette.Foreground "token usage is primary"
-                    Expect.equal (field "100 left").Style.Foreground palette.Foreground "budget is primary"
                     Expect.equal (field "/project").Style.Foreground palette.Muted "directory is secondary"
                     Expect.equal (field "git:topic").Style.Foreground palette.Muted "branch is secondary"
                     Expect.equal (field " · ").Style.Foreground palette.Muted "separator is secondary"
@@ -380,8 +368,7 @@ let tests =
                                         { original.interaction with
                                             preferences =
                                                 { original.interaction.preferences with
-                                                    simpleSymbols = simple
-                                                    statusFields = [] } } }
+                                                    simpleSymbols = simple } } }
 
                             for width in [ 38; 78; 118 ] do
                                 let line = ClientChrome.status width current
@@ -598,11 +585,6 @@ let tests =
                         { original with
                             sessions = original.sessions.Add("abcd-one", snapshot) }
 
-                    Expect.equal
-                        ClientPreferences.defaults.statusFields
-                        [ StatusFieldKind.Model; StatusFieldKind.Reasoning; StatusFieldKind.Context ]
-                        "the default footer shows current model metadata"
-
                     let wide = ClientChrome.statusWithActivity 160 true current
                     Expect.stringContains wide fullModel "the complete configured model ID is used"
                     Expect.stringContains wide "high" "the selected reasoning effort is shown"
@@ -652,7 +634,7 @@ let tests =
                     Expect.stringContains line "Context ~62%" "context remains visible with the failure"
                     Expect.isLessThanOrEqual (TextWidth.measure line) 38 "fits the row"
                     Expect.isFalse (line.Contains "Context ~6…") "the numeric value is never clipped"
-                testCase "saved optional field order controls the rendered order"
+                testCase "model, reasoning, and context render in a fixed order"
                 <| fun _ ->
                     let original = state ()
 
@@ -668,23 +650,11 @@ let tests =
                                         binding =
                                             { original.sessions["abcd-one"].binding with
                                                 reasoning_effort = Some "high" } }
-                                )
-                            interaction =
-                                { original.interaction with
-                                    preferences =
-                                        { original.interaction.preferences with
-                                            statusFields =
-                                                [ StatusFieldKind.Context
-                                                  StatusFieldKind.Model
-                                                  StatusFieldKind.Reasoning ] } } }
+                                ) }
 
                     let line = ClientChrome.statusWithActivity 120 true current
-
-                    Expect.isTrue
-                        (line.IndexOf("Context ~62%") < line.IndexOf("fixture"))
-                        "moving Context first changes footer order"
-
-                    Expect.isTrue (line.IndexOf("fixture") < line.IndexOf("high")) "remaining saved order follows"
+                    Expect.isTrue (line.IndexOf("fixture") < line.IndexOf("high")) "model precedes reasoning"
+                    Expect.isTrue (line.IndexOf("high") < line.IndexOf("Context ~62%")) "reasoning precedes context"
 
                     let ended =
                         { current with

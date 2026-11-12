@@ -117,7 +117,7 @@ Composer and bottom-pane regressions also check these observable contracts:
 
 - Measure the same editor width during transitions and rendering, including the insertion cursor at a wrap boundary.
 - Keep the draft and cursor through Help, composer focus, and compact resize.
-- Show effective Send bindings for drafts and recovery actions for disconnected input.
+- Show the Send binding for drafts and recovery actions for disconnected input.
 - Keep Reconnect and Status available through keyboard focus and activation.
 - Preserve required controls when references, Shell mode, and Jump to latest compete for rows.
 - Keep focus changes from moving the composer in short windows.

@@ -163,7 +163,6 @@ type AdmissionState =
 type EditorKey =
     | Message of conversation: string
     | Shell of conversation: string
-    | PreferenceKeys
 
     static member composer conversation shell =
         if shell then

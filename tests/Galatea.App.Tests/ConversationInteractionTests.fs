@@ -63,17 +63,7 @@ let private drag
     presentation.Push(sgr 0 endX endY 'm')
     waitUntil presentation cancellation "one copy on release" (fun () -> copies.Count = 1)
 
-let private withConversationActionsWithPalette
-    palette
-    width
-    height
-    entries
-    visible
-    withButton
-    copyOnSelect
-    onLink
-    check
-    =
+let private withConversationActionsWithPalette palette width height entries visible withButton onLink check =
     let mutable view = TranscriptState().SetEntries(entries).Layout(width, height)
     let gate = obj ()
     let current () = lock gate (fun () -> view)
@@ -117,7 +107,6 @@ let private withConversationActionsWithPalette
                 palette
                 current
                 update
-                copyOnSelect
                 copies.Enqueue
                 (fun () -> copies.Enqueue((current ()).SelectedText))
                 expand
@@ -148,20 +137,11 @@ let private withConversationActionsWithPalette
     finally
         stopView runningApp running
 
-let private withConversationActions width height entries visible withButton copyOnSelect onLink check =
-    withConversationActionsWithPalette
-        (TerminalTheme.create None)
-        width
-        height
-        entries
-        visible
-        withButton
-        copyOnSelect
-        onLink
-        check
+let private withConversationActions width height entries visible withButton onLink check =
+    withConversationActionsWithPalette (TerminalTheme.create None) width height entries visible withButton onLink check
 
 let private withConversationCore width height entries visible withButton onLink check =
-    withConversationActions width height entries visible withButton true onLink check
+    withConversationActions width height entries visible withButton onLink check
 
 let private withConversation width height entries visible check =
     withConversationCore
@@ -242,7 +222,6 @@ let tests =
                             [ reviewing ]
                             "Reviewing"
                             false
-                            true
                             ignore
                             (fun _ presentation copies expansions clicks setEntries _ cancellation ->
                                 setEntries [ approved ]
@@ -416,7 +395,6 @@ let tests =
                         [ entry "first" Message "" "alpha" true; entry "second" Message "" "beta" true ]
                         "beta"
                         true
-                        true
                         ignore
                         (fun view presentation copies _ clicks _ _ cancellation ->
                             let before = view ()
@@ -430,60 +408,57 @@ let tests =
                 testCaseOnDedicatedThread
                     "right-click requests the existing selection without clearing it before confirmation"
                 <| fun _ ->
-                    for copyOnSelect in [ false; true ] do
-                        withConversationActions
-                            24
-                            5
-                            [ entry "first" Message "" "alpha" true; entry "second" Message "" "beta" true ]
-                            "beta"
-                            false
-                            copyOnSelect
-                            ignore
-                            (fun view presentation copies _ _ _ _ cancellation ->
-                                let firstX, firstY = findText presentation "alpha"
-                                let secondX, secondY = findText presentation "beta"
-                                presentation.Push(sgr 0 firstX firstY 'M')
+                    withConversationActions
+                        24
+                        5
+                        [ entry "first" Message "" "alpha" true; entry "second" Message "" "beta" true ]
+                        "beta"
+                        false
+                        ignore
+                        (fun view presentation copies _ _ _ _ cancellation ->
+                            let firstX, firstY = findText presentation "alpha"
+                            let secondX, secondY = findText presentation "beta"
+                            presentation.Push(sgr 0 firstX firstY 'M')
 
-                                waitUntil presentation cancellation "selection start" (fun () ->
-                                    (view ()).Selection.IsSome)
+                            waitUntil presentation cancellation "selection start" (fun () ->
+                                (view ()).Selection.IsSome)
 
-                                presentation.Push(sgr 32 (firstX + 2) firstY 'M')
+                            presentation.Push(sgr 32 (firstX + 2) firstY 'M')
 
-                                waitUntil presentation cancellation "selection extension" (fun () ->
-                                    (view ()).SelectedText = "alp")
+                            waitUntil presentation cancellation "selection extension" (fun () ->
+                                (view ()).SelectedText = "alp")
 
-                                presentation.Push(sgr 0 (firstX + 2) firstY 'm')
+                            presentation.Push(sgr 0 (firstX + 2) firstY 'm')
 
-                                if copyOnSelect then
-                                    waitUntil presentation cancellation "automatic copy" (fun () -> copies.Count = 1)
+                            waitUntil presentation cancellation "automatic copy" (fun () -> copies.Count = 1)
 
-                                let before = view ()
-                                let selection = before.Selection
-                                let cursor = before.Cursor
-                                let top = before.Top
-                                let horizontal = before.HorizontalOffset
-                                let follow = before.Follow
+                            let before = view ()
+                            let selection = before.Selection
+                            let cursor = before.Cursor
+                            let top = before.Top
+                            let horizontal = before.HorizontalOffset
+                            let follow = before.Follow
 
-                                presentation.Push(sgr 2 secondX secondY 'M')
+                            presentation.Push(sgr 2 secondX secondY 'M')
 
-                                waitUntil presentation cancellation "explicit right-click copy" (fun () ->
-                                    copies.Count = if copyOnSelect then 2 else 1)
+                            waitUntil presentation cancellation "explicit right-click copy" (fun () ->
+                                copies.Count = 2)
 
-                                Expect.equal
-                                    (copies.ToArray())
-                                    (if copyOnSelect then [| "alp"; "alp" |] else [| "alp" |])
-                                    "right click copies only the existing selection"
+                            Expect.equal
+                                (copies.ToArray())
+                                [| "alp"; "alp" |]
+                                "right click copies only the existing selection"
 
-                                Expect.equal (view ()).Selection selection "right click retains the original selection"
-                                Expect.equal (view ()).Cursor cursor "right click does not retarget the reading cursor"
-                                Expect.equal (view ()).Top top "right click does not move the reading viewport"
+                            Expect.equal (view ()).Selection selection "right click retains the original selection"
+                            Expect.equal (view ()).Cursor cursor "right click does not retarget the reading cursor"
+                            Expect.equal (view ()).Top top "right click does not move the reading viewport"
 
-                                Expect.equal
-                                    (view ()).HorizontalOffset
-                                    horizontal
-                                    "right click keeps horizontal reading position"
+                            Expect.equal
+                                (view ()).HorizontalOffset
+                                horizontal
+                                "right click keeps horizontal reading position"
 
-                                Expect.equal (view ()).Follow follow "right click does not follow newer output")
+                            Expect.equal (view ()).Follow follow "right click does not follow newer output")
                 testCaseOnDedicatedThread "cross-line drag direction follows text order rather than screen columns"
                 <| fun _ ->
                     for startX, startY, endX, endY, expected in [ 3, 1, 2, 2, "cd\nef"; 2, 2, 3, 1, "cd\ne" ] do
@@ -608,7 +583,6 @@ let tests =
                               state = Galatea.Protocol.ItemState.Failed } ]
                         "approval"
                         false
-                        true
                         ignore
                         (fun _ presentation _ _ _ _ _ _ ->
                             let cellAt value =
@@ -710,7 +684,6 @@ let tests =
                         [ user; reason; tool; refused; waiting; answer ]
                         "Done"
                         false
-                        true
                         ignore
                         (fun view presentation copies _ _ _ _ cancellation ->
                             Expect.stringContains presentation.Screen "> Request" "user source retains its prompt"
