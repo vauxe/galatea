@@ -59,7 +59,7 @@ unreviewed rather than inheriting completion claims from conversation summaries.
 | M3.1 | Return typed expected failures from decisions and preserve them to the App boundary. Keep recoverable transaction rejection separate from fatal stored-data corruption. | Unreviewed. |
 | M3.2 | Audit caller-supplied values so invalid input produces refusal instead of a fatal store failure. Remove ambiguous duplicated requirement helpers. | Unreviewed. |
 | M3.3 | Catch concrete I/O failures at their owning boundaries. Restrict catch-all handling to justified lifecycle boundaries. Unexpected tool exceptions remain failures. | Unreviewed. |
-| M3.4 | Check the original zero `InvalidOperationException` catches target and restrict catch-all handling to an explicit, current allow-list. Enforce the accepted rules with source checks. Verify error identity, rollback, and failed-I/O behavior. | Unreviewed. Any retained exception to the original target needs an explicit disposition. |
+| M3.4 | Check the original zero `InvalidOperationException` catches target and restrict catch-all handling to an explicit, current allow-list. Enforce the accepted rules with source checks. Verify error identity, rollback, and failed-I/O behavior. | Implemented. `SourceConventionTests` restricts `InvalidOperationException` catches to six named BCL boundaries. The literal zero target is replaced by zero expected-business-failure throw/catch paths: malformed Unicode and process-state races require concrete BCL catches. `tools/Build/SourceChecks.fsx` parses catch patterns and checks the 139 reviewed operation, lifecycle, and cleanup/rethrow handlers in 49 files, including stale entries; `lint` runs it. Final suite verification remains. |
 
 ### M4 Typed state and stored records
 

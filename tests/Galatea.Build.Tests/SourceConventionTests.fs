@@ -15,7 +15,7 @@ let private allowed =
       "Process.Kill and Process.HasExited throw it for a process that is not running"
       "src/Galatea.App/OwnedProcess.fs", "Process.Id throws it for a process that never started"
       "src/Galatea.App/Protocol/ClientContracts.fs", "JsonElement.GetString throws it for a lone surrogate escape"
-      "src/Galatea.Runtime/StrictJson.fs", "JsonElement accessors throw it for a value of another kind" ]
+      "src/Galatea.Runtime/StrictJson.fs", "JsonElement.GetString throws it for a lone surrogate escape" ]
 
 let private pattern = ":? InvalidOperationException"
 

@@ -123,13 +123,21 @@ type HostConfiguration =
 
 /// Fixed host bounds. They protect memory, storage, and responsiveness and are not user configuration.
 module HostLimits =
+    // Bound simultaneous local clients.
     let maxClients = 32
+    // Limit one ordinary external operation.
     let operationTimeout = TimeSpan.FromMinutes 2.
+    // Keep ordinary inline tool results within context bounds.
     let inlineResultBytes = 16_384L
+    // Bound buffered provider responses.
     let providerResponseBytes = 4_194_304
+    // Bound retained native replay data.
     let modelEnvelopeBytes = 262_144
+    // Bound each MCP protocol message.
     let mcpMessageBytes = 4_194_304
+    // Limit optional server activation latency.
     let mcpDiscoveryTimeout = TimeSpan.FromSeconds 30.
+    // Limit one MCP invocation.
     let mcpCallTimeout = TimeSpan.FromMinutes 2.
 
 module Config =

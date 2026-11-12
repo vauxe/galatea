@@ -58,6 +58,8 @@ let private run argv =
 
     Target.create "analyze" (fun _ -> dotnet [ "msbuild"; solution; "-t:AnalyzeFSharpProject"; "-v:quiet"; "-m:1" ])
 
+    Target.create "source-check" (fun _ -> dotnet [ "fsi"; "tools/Build/SourceChecks.fsx" ])
+
     Target.create "lint" ignore
 
     Target.create "build" (fun _ -> dotnet [ "build"; solution; "--no-restore"; "-v"; "quiet"; "-graphBuild"; "-m:1" ])
@@ -70,6 +72,7 @@ let private run argv =
 
     Target.create "check" ignore
 
+    "source-check" ==> "lint" |> ignore
     "tools" ==> "format" |> ignore
     "tools" ==> "format-check" ==> "lint" |> ignore
     "restore" ==> "audit" ==> "lint" |> ignore

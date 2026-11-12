@@ -115,7 +115,7 @@ dotnet run --project tools/Build -- --target check
 | `build` | Locked restore and solution build |
 | `unit` | Build and unit suites |
 | `full` | Build, integration, and e2e suites |
-| `lint` | Tool restore, formatting check, locked restore, dependency audit, and F# analyzers |
+| `lint` | Tool restore, formatting check, source boundary checks, locked restore, dependency audit, and F# analyzers |
 | `check` | `lint`, `unit`, and `full`; shared dependencies run once |
 | `format` | Tool restore and Fantomas formatting of `src`, `tests`, and `tools` |
 
@@ -151,6 +151,9 @@ Ordinary suites use fake providers; live-provider checks require separate author
 ## Formatting and CI
 
 - `Directory.Build.props` treats compiler warnings as errors.
+- `tools/Build/SourceChecks.fsx` checks catch-all handlers against the reviewed boundary inventory.
+  Add handlers only at an owning operation or lifecycle boundary, or to clean up before rethrowing.
+  Expected input failures return `Result`; keep the boundary reason and inventory current.
 - Application and build dependencies use NuGet Central Package Management and committed `packages.lock.json` files.
   The Build project restores itself in locked mode.
 - `.config/dotnet-tools.json` pins Fantomas and the F# analyzer CLI.
