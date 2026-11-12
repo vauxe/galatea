@@ -592,7 +592,7 @@ type SessionState =
     | Waiting
     | Idle
 
-    /// Text used by stored list cursors and the wire.
+    /// Text used by stored Session list cursors.
     member this.key =
         match this with
         | Ended -> "ended"

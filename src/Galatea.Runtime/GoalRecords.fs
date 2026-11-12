@@ -20,10 +20,9 @@ module internal GoalRecords =
         match session.assignment with
         | None -> ()
         | Some _ ->
-            if
-                (dispatchControlsIn transaction session.id).ended
-                || ControlState.cancelsEverything (dispatchControlsIn transaction session.id)
-            then
+            let controls = dispatchControlsIn transaction session.id
+
+            if controls.ended || ControlState.cancelsEverything controls then
                 Dispatch.reject "This child Session has closed."
 
     let revision transaction session =
