@@ -142,4 +142,12 @@ let tests =
               Expect.equal
                   (retained """{"retained":{"name":"a","x":1}}""")
                   (Error "$.retained.x is not a known field")
-                  "nested unknown member" ]
+                  "nested unknown member"
+
+              let tolerant text =
+                  StrictJson.decode<Reply> text
+                  |> Result.bind (fun reply -> StrictJson.absentOrNull<Entry> "$.retained" reply.retained)
+
+              Expect.equal (tolerant "{}") (Ok None) "absent is no value"
+              Expect.equal (tolerant """{"retained":null}""") (Ok None) "null is no value"
+              Expect.equal (tolerant """{"retained":{}}""") (Error "$.retained.name is required") "value is strict" ]
