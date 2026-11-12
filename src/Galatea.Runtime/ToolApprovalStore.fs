@@ -7,6 +7,9 @@ open System.Threading.Channels
 open Galatea.Core
 open StoreRecords
 
+/// The stored form of a user's answer to an approval question.
+type ApprovalAnswer = { question_id: string; answer: string }
+
 [<AutoOpen>]
 module ToolApprovalStore =
     // Original guidance is retained separately from the working transcript. Missing evidence fails closed.
@@ -721,7 +724,7 @@ module ToolApprovalStore =
                             else
                                 None))
 
-                return result |> Result.defaultWith invalidOp
+                return result
             }
 
         /// Consume action-specific authorization before any tool effect can start. Failures never restore the grant.
@@ -812,16 +815,12 @@ module ToolApprovalStore =
                         let approved =
                             match input.source, input.kind, AgentContent.parts input.content with
                             | InputSource.User, InputKind.Message, [ ContentPart.Text text ] ->
-                                try
-                                    use doc = JsonDocument.Parse(ExactText.value text)
-
-                                    doc.RootElement.GetProperty("question_id").GetString() = CallId.toText action
-                                    && doc.RootElement.GetProperty("answer").GetString() = AuthorizationAction.answer
-                                        command
-                                with
-                                | :? JsonException
-                                | :? InvalidOperationException
-                                | :? Collections.Generic.KeyNotFoundException -> false
+                                // Any other user message is not an answer and approves nothing.
+                                match StrictJson.decode<ApprovalAnswer> (ExactText.value text) with
+                                | Ok answer ->
+                                    answer.question_id = CallId.toText action
+                                    && answer.answer = AuthorizationAction.answer command
+                                | Error _ -> false
                             | _ -> false
 
                         if not approved then
