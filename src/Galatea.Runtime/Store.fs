@@ -43,41 +43,6 @@ type MessageAdmission =
       binding: SessionBinding
       content: AgentContent }
 
-/// File read cache and incremental sweep state. Store supplies the existing locks.
-type internal ContentFileState() =
-    let mutable readCache: ((ContentDigest * int64 * DateTime * DateTime) * byte[]) option =
-        None
-
-    let mutable files: IEnumerator<string> option = None
-
-    member _.ReadCache
-        with get () = readCache
-        and set value = readCache <- value
-
-    member _.Next(directory, maximum: int) =
-        if files.IsNone && Directory.Exists directory then
-            files <- Some(Directory.EnumerateFileSystemEntries(directory).GetEnumerator())
-
-        let result = ResizeArray<string>()
-        let mutable scanning = true
-
-        while scanning && result.Count < maximum do
-            match files with
-            | Some entries when entries.MoveNext() -> result.Add entries.Current
-            | Some entries ->
-                entries.Dispose()
-                files <- None
-                scanning <- false
-            | None -> scanning <- false
-
-        List.ofSeq result
-
-    member _.ClearReadCache() = readCache <- None
-
-    interface IDisposable with
-        member _.Dispose() =
-            files |> Option.iter (fun entries -> entries.Dispose())
-
 type Store internal (connection: SqliteConnection, ownership: FileStream) =
     let gate = obj ()
     let changed = ChangeSignal()
@@ -88,9 +53,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
     let contentGate = obj ()
     let mutable contentCaptures = 0
     let mutable maximumContentBytes: int64 option = None
-    let captures = Dictionary<string, SessionId option * string * string * int64>()
-    let captureOrder = Queue<string>()
-    let mutable capturedBytes = 0L
+    let captures = ContentCaptureState()
 
     let contentFiles = new ContentFileState()
 
@@ -152,11 +115,7 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
     // Retention reads these only while holding the content lock.
     member internal _.ContentCaptureActive = contentCaptures <> 0
 
-    member internal _.PendingCaptureDigests =
-        captures.Values
-        |> Seq.map (fun (_, _, digest, _) -> digest)
-        |> Seq.distinct
-        |> Seq.toArray
+    member internal _.PendingCaptureDigests = captures.PendingDigests
 
     member internal _.MaximumContentBytes = maximumContentBytes
 
@@ -168,34 +127,10 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
 
     /// Tokens and the bytes they protect have the same Store owner and lifetime.
     member _.IssueCapture(target, workdir, digest, byteLength) =
-        lock contentGate (fun () ->
-            if byteLength < 0L || byteLength > 64L * 1024L * 1024L then
-                Error "Capture is too large for the pending capture limit."
-            else
-                while captureOrder.Count >= 128 || capturedBytes + byteLength > 64L * 1024L * 1024L do
-                    let old = captureOrder.Dequeue()
-                    let _, _, _, length = captures[old]
-                    capturedBytes <- capturedBytes - length
-                    captures.Remove old |> ignore
-
-                let token = Guid.NewGuid().ToString("N")
-                captures[token] <- target, workdir, digest, byteLength
-                captureOrder.Enqueue token
-                capturedBytes <- capturedBytes + byteLength
-                Ok token)
+        lock contentGate (fun () -> captures.Issue(target, workdir, digest, byteLength))
 
     member _.RedeemCaptures(target, workdir, tokens) =
-        lock contentGate (fun () ->
-            let rec redeem reversed =
-                function
-                | [] -> Ok(List.rev reversed)
-                | token :: rest ->
-                    match captures.TryGetValue token with
-                    | true, (selected, directory, digest, _) when selected = target && directory = workdir ->
-                        redeem (digest :: reversed) rest
-                    | _ -> Error "Captured reference is unavailable for this message target."
-
-            redeem [] tokens)
+        lock contentGate (fun () -> captures.Redeem(target, workdir, tokens))
 
     // Accessed only while holding the content lock; callers receive copied ranges.
     member internal _.ContentReadCache

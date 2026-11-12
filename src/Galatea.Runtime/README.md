@@ -117,6 +117,7 @@ Context helpers use the same records.
 | file | responsibility |
 |---|---|
 | [Store.fs](Store.fs) | Opens and owns the store. Manages transactions, locks, limits, and disposal. |
+| [ContentState.fs](ContentState.fs) | Owns pending capture bounds and tokens, the verified read cache, and the incremental content-file enumerator under Store's existing locks. |
 | [Schema.fs](Schema.fs) | Defines, creates, and validates SQLite tables and indexes. |
 | [Serialization.fs](Serialization.fs) | Encodes and decodes stored F# values as JSON bytes. |
 | [StoreRecords.fs](StoreRecords.fs) | Provides shared SQL for records, history positions, request validation, invocation observations, budgets, and cancellation. |
