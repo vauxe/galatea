@@ -115,6 +115,13 @@ Discarding a page releases its editors when no retained browser owns that identi
 One `PanelAction` route carries a typed page or conversation owner; inactive pages cannot apply actions.
 Panel variants retain accepted reply data in a discriminated union, separate from navigation metadata.
 
+The connection sender closes admission through its bounded Channel and joins the same worker on finish.
+Each user-shell pipe owns its decoder. Immutable bounded captures pass through a bounded queue to one preview consumer;
+process cancellation uses the owned token instead of sharing a process field with the UI.
+The shared glyph cache has one process-lifetime owner and one global budget across immutable reading snapshots.
+Its short critical sections protect cache lookup, eviction, and accounting only; they run no rendering, callback, or I/O.
+This resource synchronization remains separate from client state commits on the UI loop.
+
 Page kinds, settings scopes, and setting fields use closed types.
 Labels and terminal control keys are produced at presentation boundaries.
 Fields such as goal objectives and token budgets have dedicated keys, without string-based page and scope combinations.

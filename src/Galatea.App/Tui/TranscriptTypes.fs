@@ -282,7 +282,7 @@ type internal TranscriptMetric =
 
 type internal TranscriptLine = TranscriptGlyph array * bool * bool * TranscriptStyle * int * int
 
-module private TranscriptGlyphCache =
+type private TranscriptGlyphCache() =
     // Shared across conversation snapshots. The cache owns payloads, never snapshots.
     let budget = 8L * 1024L * 1024L
     let gate = obj ()
@@ -290,7 +290,7 @@ module private TranscriptGlyphCache =
     let order = LinkedList<obj * TranscriptGlyph array * int64>()
     let mutable bytes = 0L
 
-    let tryFind key =
+    member _.TryFind(key) =
         lock gate (fun () ->
             match items.TryGetValue key with
             | true, node ->
@@ -300,7 +300,7 @@ module private TranscriptGlyphCache =
                 Some data
             | _ -> None)
 
-    let retain key data size =
+    member _.Retain(key, data, size) =
         lock gate (fun () ->
             match items.TryGetValue key with
             | true, node ->
@@ -342,6 +342,9 @@ type internal TranscriptGlyphView(count: int, read: int -> TranscriptGlyph) =
         }
 
 type internal TranscriptPrepared(source: string, factory: unit -> TranscriptLine list) =
+    // One process-wide resource owner preserves the shared bound across immutable snapshots.
+    static let glyphCache = TranscriptGlyphCache()
+
     let prepared =
         lazy
             (factory ()
@@ -423,7 +426,7 @@ type internal TranscriptPrepared(source: string, factory: unit -> TranscriptLine
     member _.Glyphs(line) =
         let (metrics, _, _, _, _, _), key, read = prepared.Value[line]
 
-        match TranscriptGlyphCache.tryFind key with
+        match glyphCache.TryFind key with
         | Some glyphs -> TranscriptGlyphView(glyphs.Length, fun index -> glyphs[index])
         | None when metrics.Length <= 4096 ->
             let glyphs = Array.init metrics.Length read
@@ -435,7 +438,7 @@ type internal TranscriptPrepared(source: string, factory: unit -> TranscriptLine
                        128L
                        + int64 (glyph.text.Length + glyph.copyText.Length + glyph.link.Length) * 2L))
 
-            TranscriptGlyphCache.retain key glyphs size
+            glyphCache.Retain(key, glyphs, size)
             TranscriptGlyphView(glyphs.Length, fun index -> glyphs[index])
         | None -> TranscriptGlyphView(metrics.Length, read)
 

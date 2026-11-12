@@ -3,6 +3,7 @@ namespace Galatea.Tui
 open System
 open System.IO
 open System.Threading
+open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.Terminal
 
@@ -27,16 +28,105 @@ type ShellResult =
 
     member this.output = ShellOutput.format this.stdout this.stderr
 
+[<RequireQualifiedAccess>]
+type private ShellCaptureUpdate =
+    | Output of stderr: bool * text: string
+    | Tick
+
+/// Each pipe owns its decoder. One consumer owns combined previews.
+module private ShellCapture =
+    let read
+        isError
+        (stream: Stream)
+        (capture: TerminalOutputCapture)
+        (writer: ChannelWriter<ShellCaptureUpdate>)
+        cancellation
+        =
+        task {
+            let buffer = Array.zeroCreate<byte> 8192
+            let mutable finished = false
+
+            while not finished do
+                let! count = stream.ReadAsync(buffer.AsMemory(), cancellation)
+
+                if count = 0 then
+                    finished <- true
+                elif not capture.Truncated then
+                    capture.Feed(ReadOnlyMemory(buffer, 0, count))
+                    do! writer.WriteAsync(ShellCaptureUpdate.Output(isError, capture.Text), cancellation)
+
+            let text = capture.Complete()
+            do! writer.WriteAsync(ShellCaptureUpdate.Output(isError, text), cancellation)
+        }
+
+    let clock (writer: ChannelWriter<ShellCaptureUpdate>) cancellation =
+        task {
+            use timer = new PeriodicTimer(TimeSpan.FromMilliseconds 100.)
+
+            try
+                let mutable active = true
+
+                while active do
+                    let! next = timer.WaitForNextTickAsync(cancellation)
+                    active <- next
+
+                    if next then
+                        do! writer.WriteAsync(ShellCaptureUpdate.Tick, cancellation)
+            with
+            | :? OperationCanceledException when cancellation.IsCancellationRequested -> ()
+            | :? ChannelClosedException -> ()
+        }
+
+    let collect (reader: ChannelReader<ShellCaptureUpdate>) onOutput cancellation =
+        task {
+            let mutable stdout = ""
+            let mutable stderr = ""
+            let mutable dirty = false
+            let mutable lastPreview = ""
+
+            let publish force =
+                task {
+                    if force || dirty then
+                        dirty <- false
+                        let text = ShellOutput.format stdout stderr
+
+                        if text <> lastPreview then
+                            lastPreview <- text
+                            do! onOutput text
+                }
+
+            try
+                let mutable active = true
+
+                while active do
+                    let! available = reader.WaitToReadAsync(cancellation)
+                    active <- available
+
+                    if available then
+                        let mutable update = Unchecked.defaultof<ShellCaptureUpdate>
+
+                        while reader.TryRead(&update) do
+                            match update with
+                            | ShellCaptureUpdate.Output(isError, text) ->
+                                if isError then stderr <- text else stdout <- text
+                                dirty <- true
+                            | ShellCaptureUpdate.Tick -> do! publish false
+            with :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                ()
+
+            do! publish true
+        }
+
 /// A client-owned noninteractive command. Pipes never borrow the UI terminal.
 type UserShell(command: string, directory: string, onOutput: string -> Task<unit>) =
-    let gate = obj ()
-    let mutable childProcess: ICommandProcess option = None
-    let mutable interrupted = false
+    let stopSource = new CancellationTokenSource()
+    let stopping = stopSource.Token
 
     member _.Stop() =
-        lock gate (fun () ->
-            interrupted <- true
-            childProcess |> Option.iter _.Stop())
+        try
+            stopSource.Cancel()
+        with :? ObjectDisposedException ->
+            ()
 
     member this.Interrupt() = this.Stop()
 
@@ -44,99 +134,58 @@ type UserShell(command: string, directory: string, onOutput: string -> Task<unit
         task {
             let stdout = TerminalOutputCapture(maximumBytes = 131072)
             let stderr = TerminalOutputCapture(maximumBytes = 131072)
-            let outputGate = obj ()
             let mutable exitCode = None
             let mutable problem = None
             let mutable started = false
-            let mutable dirty = false
-            let mutable nextPreview = 0L
-            let mutable lastPreview = ""
-
-            let publish force =
-                task {
-                    let changed =
-                        lock outputGate (fun () ->
-                            let now = Environment.TickCount64
-
-                            if force || (dirty && now >= nextPreview) then
-                                dirty <- false
-                                nextPreview <- now + 100L
-                                let text = ShellOutput.format stdout.Text stderr.Text
-
-                                if text <> lastPreview then
-                                    lastPreview <- text
-                                    Some text
-                                else
-                                    None
-                            else
-                                None)
-
-                    match changed with
-                    | Some text -> do! onOutput text
-                    | None -> ()
-                }
 
             try
                 cancellation.ThrowIfCancellationRequested()
+                stopping.ThrowIfCancellationRequested()
 
                 if not (Path.IsPathFullyQualified directory && Directory.Exists directory) then
                     invalidOp "Choose an existing local directory before running a command."
 
-                use child =
-                    lock gate (fun () ->
-                        if interrupted then
-                            raise (OperationCanceledException())
-
-                        let child = CommandProcess.Start(command, directory)
-                        childProcess <- Some child
-                        child)
-
+                use child = CommandProcess.Start(command, directory)
                 started <- true
+                // Register also stops a process whose launch raced an earlier Stop.
+                use _stop = stopping.Register(fun () -> child.Stop())
                 use _cancel = cancellation.Register(fun () -> this.Stop())
                 use io = new CancellationTokenSource()
+                let options = BoundedChannelOptions 4
+                options.SingleReader <- true
+                options.SingleWriter <- false
+                options.FullMode <- BoundedChannelFullMode.Wait
+                let updates = Channel.CreateBounded<ShellCaptureUpdate> options
 
-                let read (stream: Stream) (capture: TerminalOutputCapture) =
-                    task {
-                        let buffer = Array.zeroCreate<byte> 8192
-                        let mutable finished = false
+                let outReading =
+                    ShellCapture.read false child.StandardOutput stdout updates.Writer io.Token
 
-                        while not finished do
-                            let! count = stream.ReadAsync(buffer.AsMemory(), io.Token)
+                let errReading =
+                    ShellCapture.read true child.StandardError stderr updates.Writer io.Token
 
-                            if count = 0 then
-                                finished <- true
-                            else
-                                lock outputGate (fun () ->
-                                    if not capture.Truncated then
-                                        capture.Feed(ReadOnlyMemory(buffer, 0, count))
-                                        dirty <- true)
-
-                        lock outputGate (fun () ->
-                            capture.Complete() |> ignore
-                            dirty <- true)
-                    }
-
-                let outReading = read child.StandardOutput stdout
-                let errReading = read child.StandardError stderr
                 let reading = Task.WhenAll(outReading :> Task, errReading :> Task)
 
-                let preview =
-                    task {
-                        use timer = new PeriodicTimer(TimeSpan.FromMilliseconds 100.)
-                        let mutable active = true
+                reading.ContinueWith(
+                    (fun (completed: Task) ->
+                        let error =
+                            match completed.Exception with
+                            | null -> null
+                            | failure -> failure.InnerException
 
-                        while active do
-                            let! next = timer.WaitForNextTickAsync(io.Token)
-                            active <- next
+                        updates.Writer.TryComplete error |> ignore),
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default
+                )
+                |> ignore
 
-                            if next then
-                                do! publish false
-                    }
-
+                let preview = ShellCapture.collect updates.Reader onOutput io.Token
+                let ticking = ShellCapture.clock updates.Writer io.Token
                 let exiting = child.WaitForExitAsync CancellationToken.None
 
                 try
-                    let mutable pending = [ outReading :> Task; errReading :> Task; preview :> Task ]
+                    let mutable pending =
+                        [ outReading :> Task; errReading :> Task; preview :> Task; ticking :> Task ]
 
                     while not exiting.IsCompleted && not pending.IsEmpty do
                         let! finished = Task.WhenAny(Array.ofList ((exiting :> Task) :: pending))
@@ -148,10 +197,11 @@ type UserShell(command: string, directory: string, onOutput: string -> Task<unit
 
                     let! code = exiting
                     exitCode <- Some code
-                    let! drained = Task.WhenAny(reading, Task.Delay 2000)
+                    let drained = Task.WhenAll(reading, preview :> Task)
+                    let! completed = Task.WhenAny(drained, Task.Delay 2000)
 
-                    if obj.ReferenceEquals(drained, reading) then
-                        do! reading
+                    if obj.ReferenceEquals(completed, drained) then
+                        do! drained
                     else
                         problem <- Some "Command output remained open after exit; capture is incomplete."
                 with error ->
@@ -160,7 +210,12 @@ type UserShell(command: string, directory: string, onOutput: string -> Task<unit
                 child.Stop()
                 io.Cancel()
 
-                for work in [ outReading :> Task; errReading :> Task; preview :> Task; exiting :> Task ] do
+                for work in
+                    [ outReading :> Task
+                      errReading :> Task
+                      preview :> Task
+                      ticking :> Task
+                      exiting :> Task ] do
                     try
                         do! work
                     with
@@ -168,15 +223,12 @@ type UserShell(command: string, directory: string, onOutput: string -> Task<unit
                     | error ->
                         if problem.IsNone then
                             problem <- Some error.Message
-
-                lock gate (fun () -> childProcess <- None)
-                do! publish true
             with
-            | :? OperationCanceledException when cancellation.IsCancellationRequested || interrupted ->
-                interrupted <- true
+            | :? OperationCanceledException when
+                cancellation.IsCancellationRequested || stopping.IsCancellationRequested
+                ->
+                ()
             | error -> problem <- Some error.Message
-
-            lock gate (fun () -> childProcess <- None)
 
             return
                 { command = command
@@ -184,7 +236,7 @@ type UserShell(command: string, directory: string, onOutput: string -> Task<unit
                   stdout = stdout.Complete()
                   stderr = stderr.Complete()
                   exitCode = exitCode
-                  interrupted = interrupted
+                  interrupted = cancellation.IsCancellationRequested || stopping.IsCancellationRequested
                   truncated = stdout.Truncated || stderr.Truncated
                   captured = started
                   screenOmitted = stdout.ScreenOmitted || stderr.ScreenOmitted
@@ -193,4 +245,6 @@ type UserShell(command: string, directory: string, onOutput: string -> Task<unit
         }
 
     interface IDisposable with
-        member this.Dispose() = this.Stop()
+        member this.Dispose() =
+            this.Stop()
+            stopSource.Dispose()

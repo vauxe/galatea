@@ -34,8 +34,8 @@ type OrderedConnectionSender<'connection>
         if timeout <= TimeSpan.Zero then
             invalidArg (nameof timeout) "Send timeout must be positive."
 
-    let gate = obj ()
     let lifetimeSource = CancellationTokenSource.CreateLinkedTokenSource lifetime
+    let cancellation = lifetimeSource.Token
     let options = BoundedChannelOptions capacity
 
     do
@@ -44,19 +44,17 @@ type OrderedConnectionSender<'connection>
         options.FullMode <- BoundedChannelFullMode.Wait
 
     let queue = Channel.CreateBounded<Request> options
-    let mutable accepting = true
-    let mutable aborted = false
+    let mutable aborted = 0
 
     let report request outcome =
-        if not (Volatile.Read(&aborted)) then
+        if Volatile.Read(&aborted) = 0 then
             completed connection request outcome
         else
             Task.FromResult()
 
     let sendOne request =
         task {
-            use observation =
-                CancellationTokenSource.CreateLinkedTokenSource lifetimeSource.Token
+            use observation = CancellationTokenSource.CreateLinkedTokenSource cancellation
 
             observation.CancelAfter timeout
 
@@ -72,14 +70,14 @@ type OrderedConnectionSender<'connection>
                     with
                     | :? OperationCanceledException when observation.IsCancellationRequested ->
                         return
-                            if lifetimeSource.IsCancellationRequested then
+                            if cancellation.IsCancellationRequested then
                                 SendOutcome.Failed(OperationCanceledException())
                             else
                                 SendOutcome.TimedOut
                     | error -> return SendOutcome.Failed error
                 }
 
-            if not lifetimeSource.IsCancellationRequested then
+            if not cancellation.IsCancellationRequested then
                 do! report request outcome
         }
 
@@ -89,12 +87,12 @@ type OrderedConnectionSender<'connection>
                 let mutable reading = true
 
                 while reading do
-                    let! available = queue.Reader.WaitToReadAsync(lifetimeSource.Token).AsTask()
+                    let! available = queue.Reader.WaitToReadAsync(cancellation).AsTask()
 
                     if available then
                         let mutable request = Unchecked.defaultof<Request>
 
-                        while queue.Reader.TryRead(&request) && not lifetimeSource.IsCancellationRequested do
+                        while queue.Reader.TryRead(&request) && not cancellation.IsCancellationRequested do
                             do! sendOne request
                     else
                         reading <- false
@@ -108,44 +106,27 @@ type OrderedConnectionSender<'connection>
 
     do
         worker.ContinueWith(fun (_: Task) ->
-            lock gate (fun () ->
-                accepting <- false
-                queue.Writer.TryComplete() |> ignore)
-
+            queue.Writer.TryComplete() |> ignore
             lifetimeSource.Dispose())
         |> ignore
 
     member _.TrySend(request: Request) =
-        lock gate (fun () ->
-            accepting
-            && not aborted
-            && not lifetimeSource.IsCancellationRequested
-            && queue.Writer.TryWrite request)
+        Volatile.Read(&aborted) = 0
+        && not cancellation.IsCancellationRequested
+        && queue.Writer.TryWrite request
 
     member _.Completion = worker
 
     /// Stop admitting requests and complete after every accepted send observation finishes.
     /// Close can still abort a blocked or queued write while Finish is pending.
     member _.Finish() : Task =
-        lock gate (fun () ->
-            if accepting then
-                accepting <- false
-                queue.Writer.TryComplete() |> ignore)
-
+        queue.Writer.TryComplete() |> ignore
         worker
 
     member _.Close() =
-        let cancel =
-            lock gate (fun () ->
-                if aborted then
-                    false
-                else
-                    aborted <- true
-                    accepting <- false
-                    queue.Writer.TryComplete() |> ignore
-                    true)
+        if Interlocked.Exchange(&aborted, 1) = 0 then
+            queue.Writer.TryComplete() |> ignore
 
-        if cancel then
             try
                 lifetimeSource.Cancel()
             with :? ObjectDisposedException ->
