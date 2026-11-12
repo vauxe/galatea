@@ -400,7 +400,7 @@ module WorkspaceAction =
                 | JsonValueKind.Undefined -> Error "$.source is required"
                 | _ ->
                     CaptureSource.decode wire.source
-                    |> Result.mapError (RequestChecks.under "$.source")
+                    |> Result.mapError (Galatea.Runtime.StrictJson.under "$.source")
 
             return!
                 WorkspaceAction.CaptureText(wire.text, source)

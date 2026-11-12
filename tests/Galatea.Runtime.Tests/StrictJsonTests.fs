@@ -13,6 +13,8 @@ type Settings =
 
 type Document = { settings: Settings }
 
+type Reply = { retained: JsonElement }
+
 type Run = { operation: string; command: string }
 
 type Stop = { operation: string; session: string }
@@ -125,4 +127,19 @@ let tests =
 
               Expect.equal (decode """{"operation":1}""") (Error "$.operation has the wrong value type") "tag type"
               Expect.equal (decode "[]") (Error "$ must be an object") "not an object"
-              Expect.isError (decode """{"operation":"run","operation":"stop"}""") "repeated tag" ]
+              Expect.isError (decode """{"operation":"run","operation":"stop"}""") "repeated tag"
+          testCase "members decode under their path and nullable members must be explicit"
+          <| fun () ->
+              let retained text =
+                  StrictJson.decode<Reply> text
+                  |> Result.bind (fun reply -> StrictJson.nullable<Entry> "$.retained" reply.retained)
+
+              Expect.equal (retained """{"retained":null}""") (Ok None) "explicit null"
+              Expect.equal (retained """{"retained":{"name":"a"}}""") (Ok(Some { name = "a"; note = None })) "value"
+              Expect.equal (retained "{}") (Error "$.retained is required") "absent"
+              Expect.equal (retained """{"retained":{}}""") (Error "$.retained.name is required") "nested path"
+
+              Expect.equal
+                  (retained """{"retained":{"name":"a","x":1}}""")
+                  (Error "$.retained.x is not a known field")
+                  "nested unknown member" ]

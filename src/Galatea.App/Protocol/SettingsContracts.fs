@@ -149,8 +149,7 @@ module SettingEdit =
             do! check (values.ValueKind = JsonValueKind.Object) "$.values must be an object."
 
             do!
-                Galatea.Runtime.StrictJson.decodeElement<SettingsWire.Values> values
-                |> Result.mapError (RequestChecks.under "$.values")
+                Galatea.Runtime.StrictJson.decodeMember<SettingsWire.Values> "$.values" values
                 |> Result.map ignore
 
             let! edits = values.EnumerateObject() |> Seq.toList |> traverse edit

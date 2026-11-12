@@ -104,8 +104,7 @@ module internal DelegateTool =
             content limits "$.inputs" (value.GetString() |> nonNull)
             |> Result.map (fun text -> { text = text; references = [] })
         | Some value ->
-            StrictJson.decodeElement<DelegateArguments.Brief> value
-            |> Result.mapError (fun error -> "$.inputs" + error.Substring 1)
+            StrictJson.decodeMember<DelegateArguments.Brief> "$.inputs" value
             |> Result.bind (fun brief ->
                 result {
                     let! text = content limits "$.inputs.text" (Option.defaultValue "" brief.text)

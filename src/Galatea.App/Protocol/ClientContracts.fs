@@ -100,12 +100,6 @@ module internal RequestChecks =
         | JsonValueKind.String -> tryText element |> ofOption (path + " must be valid text.") |> Result.map Some
         | _ -> Error(path + " must be text or null.")
 
-    /// Moves an error from a nested decoder under the member that held the element.
-    let under (prefix: string) (message: string) =
-        if message.StartsWith("$", StringComparison.Ordinal) then
-            prefix + message.Substring 1
-        else
-            prefix + " " + message
 
 /// Stable filters for an authorized, paged Session listing.
 type SessionsQuery =
