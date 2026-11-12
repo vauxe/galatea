@@ -315,13 +315,13 @@ let private serveAdapter status headers payload (config: ProviderConfiguration) 
                     baseUrl = endpoint
                     authFile = Some authPath }
 
-            let model = ProviderFactory.create limits noMedia selected
+            let model = ProviderFixture.create limits noMedia selected
 
             model.turn (context ignore observe) turn token
             |> fun work -> work.GetAwaiter().GetResult())
     else
         serve status headers "application/json" payload (fun endpoint token ->
-            let model = ProviderFactory.create limits noMedia { config with baseUrl = endpoint }
+            let model = ProviderFixture.create limits noMedia { config with baseUrl = endpoint }
 
             model.turn (context ignore observe) turn token
             |> fun work -> work.GetAwaiter().GetResult())
@@ -337,7 +337,8 @@ let private serveWire kind media headers payload context =
         let source: ChatGptAuth.Source =
             { authorize = fun _ -> Task.FromResult { headers = []; onUnauthorized = None } }
 
-        use scope = new ProviderFactory.Scope(fun _ -> Some source)
+        use scope =
+            new ProviderFactory.Scope((fun _ -> Some source), ExecutionLimits.defaults.maxProviderTurns)
 
         let config =
             { configuration kind with
@@ -2177,7 +2178,7 @@ let tests =
                 testCase "a changed model binding is refused before credential lookup or network access"
                 <| fun () ->
                     let config = configuration "openai-responses"
-                    let model = ProviderFactory.create limits noMedia config
+                    let model = ProviderFixture.create limits noMedia config
                     let original = request "responses"
 
                     for binding in
@@ -3327,7 +3328,12 @@ let tests =
                     try
                         let invoke endpoint token =
                             let config = configuration "openai-responses"
-                            use scope = new ProviderFactory.Scope()
+
+                            use scope =
+                                new ProviderFactory.Scope(
+                                    ChatGptAuth.createSource,
+                                    ExecutionLimits.defaults.maxProviderTurns
+                                )
 
                             let adapter =
                                 scope.Create
@@ -3529,7 +3535,7 @@ let tests =
                             let outcome, _ =
                                 serve 200 [] contentType payload (fun endpoint cancellation ->
                                     let adapter =
-                                        ProviderFactory.create
+                                        ProviderFixture.create
                                             limits
                                             noMedia
                                             { configuration "openai-responses" with
@@ -3737,7 +3743,7 @@ let tests =
                             let outcome, (sent, _) =
                                 serve 200 [] "application/json" payload (fun endpoint token ->
                                     let model =
-                                        ProviderFactory.create
+                                        ProviderFixture.create
                                             limits
                                             noMedia
                                             { configuration kind with
@@ -3771,7 +3777,7 @@ let tests =
                         let outcome, _ =
                             serve 200 [] "text/event-stream" event (fun endpoint token ->
                                 let model =
-                                    ProviderFactory.create
+                                    ProviderFixture.create
                                         limits
                                         noMedia
                                         { configuration "openai-responses" with
@@ -3794,7 +3800,7 @@ let tests =
                         let outcome, (sent, _) =
                             serve 200 [] "application/json" responseJson (fun endpoint token ->
                                 let family =
-                                    ProviderFactory.family
+                                    ProviderFixture.family
                                         limits
                                         noMedia
                                         { configuration "openai-responses" with
@@ -3853,7 +3859,7 @@ let tests =
                                         { configuration kind with
                                             baseUrl = endpoint }
 
-                                    let model = ProviderFactory.create limits noMedia config
+                                    let model = ProviderFixture.create limits noMedia config
 
                                     model.turn (context ignore ignore) (request (ProviderJson.dialect config)) token
                                     |> fun work -> work.GetAwaiter().GetResult())
@@ -3895,7 +3901,7 @@ let tests =
                                         { configuration kind with
                                             baseUrl = endpoint }
 
-                                    let model = ProviderFactory.create limits noMedia config
+                                    let model = ProviderFixture.create limits noMedia config
 
                                     model.turn (context ignore ignore) (request (ProviderJson.dialect config)) token
                                     |> fun work -> work.GetAwaiter().GetResult())
@@ -4008,7 +4014,7 @@ let tests =
                                         { configuration "anthropic" with
                                             baseUrl = endpoint }
 
-                                    let model = ProviderFactory.create limits noMedia config
+                                    let model = ProviderFixture.create limits noMedia config
 
                                     model.turn (context ignore ignore) (request "messages") token
                                     |> fun pending -> pending.GetAwaiter().GetResult())
@@ -4040,7 +4046,7 @@ let tests =
                             let outcome, _ =
                                 serve status [ "Retry-After", "2" ] "application/json" payload (fun endpoint token ->
                                     let model =
-                                        ProviderFactory.create
+                                        ProviderFixture.create
                                             limits
                                             noMedia
                                             { configuration "openai-responses" with

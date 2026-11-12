@@ -645,7 +645,7 @@ let tests =
                     { configured with
                         model = "unknown-model" }
                     configuration ] do
-                  let adapter = ProviderFactory.create limits (fun _ -> Ok bytes) config
+                  let adapter = ProviderFixture.create limits (fun _ -> Ok bytes) config
 
                   for part in
                       [ ContentPart.Media reference

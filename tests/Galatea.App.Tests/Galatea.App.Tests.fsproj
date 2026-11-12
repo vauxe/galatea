@@ -16,6 +16,7 @@
     <Compile Include="QueryResponseFixtures.fs" />
     <Compile Include="HistoryResponseFixtures.fs" />
     <Compile Include="BackendFixture.fs" />
+    <Compile Include="ProviderFixture.fs" />
     <Compile Include="WorkspaceResponseFixtures.fs" />
     <Compile Include="HostLifecycleTests.fs" />
     <Compile Include="HostConfigurationTests.fs" />

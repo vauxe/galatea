@@ -264,10 +264,6 @@ module internal ProviderFactory =
                     sources.Add(path, source)
                     source)
 
-        new() = new Scope(ChatGptAuth.createSource, ExecutionLimits.defaults.maxProviderTurns)
-
-        new(createSource) = new Scope(createSource, ExecutionLimits.defaults.maxProviderTurns)
-
         new(maximumIdleConnections: int) = new Scope(ChatGptAuth.createSource, maximumIdleConnections)
 
         member _.ForgetSession session = connections.ForgetSession session
@@ -290,9 +286,3 @@ module internal ProviderFactory =
 
         interface IDisposable with
             member _.Dispose() = (connections :> IDisposable).Dispose()
-
-    let create limits resolve configuration =
-        (new Scope(ChatGptAuth.createSource, 0)).Create limits resolve configuration
-
-    let family limits resolve configuration =
-        (new Scope(ChatGptAuth.createSource, 0)).Family limits resolve configuration
