@@ -114,3 +114,27 @@ module StrictJson =
             JsonSerializer.Deserialize(element, typeof<'T>, options) |> complete<'T>
         with :? JsonException as failure ->
             Error(describe failure)
+
+    let private documentOptions = JsonDocumentOptions(AllowDuplicateProperties = false)
+
+    /// Decode an object whose string member `tag` selects the case decoder.
+    /// Each case decoder receives the whole object, so its record includes the tag member.
+    let decodeTagged (tag: string) (cases: (string * (JsonElement -> Result<'T, string>)) list) (json: string) =
+        try
+            use document = JsonDocument.Parse(json, documentOptions)
+            let root = document.RootElement
+
+            if root.ValueKind <> JsonValueKind.Object then
+                Error "$ must be an object"
+            else
+                match root.TryGetProperty tag with
+                | true, value when value.ValueKind = JsonValueKind.String ->
+                    let name = value.GetString() |> nonNull
+
+                    match cases |> List.tryFind (fun (case, _) -> case = name) with
+                    | Some(_, decodeCase) -> decodeCase root
+                    | None -> Error($"$.{tag} must be one of: " + (cases |> List.map fst |> String.concat ", "))
+                | true, _ -> Error($"$.{tag} has the wrong value type")
+                | false, _ -> Error($"$.{tag} is required")
+        with :? JsonException as failure ->
+            Error(describe failure)

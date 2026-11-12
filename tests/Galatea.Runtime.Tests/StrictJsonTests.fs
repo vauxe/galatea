@@ -13,6 +13,14 @@ type Settings =
 
 type Document = { settings: Settings }
 
+type Run = { operation: string; command: string }
+
+type Stop = { operation: string; session: string }
+
+type Operation =
+    | Run of Run
+    | Stop of Stop
+
 let private decode text = StrictJson.decode<Document> text
 
 let private failsWith (expected: string) text =
@@ -71,4 +79,32 @@ let tests =
               Expect.equal
                   (StrictJson.decodeElement<Settings> invalid.RootElement)
                   (Error "$.kind is required")
-                  "element path" ]
+                  "element path"
+          testCase "tagged objects select their case decoder"
+          <| fun () ->
+              let decode =
+                  StrictJson.decodeTagged
+                      "operation"
+                      [ "run", StrictJson.decodeElement<Run> >> Result.map Run
+                        "stop", StrictJson.decodeElement<Stop> >> Result.map Stop ]
+
+              Expect.equal
+                  (decode """{"operation":"run","command":"ls"}""")
+                  (Ok(Run { operation = "run"; command = "ls" }))
+                  "run case"
+
+              Expect.equal
+                  (decode """{"operation":"stop","command":"ls"}""")
+                  (Error "$.command is not a known field")
+                  "fields belong to their case"
+
+              Expect.equal (decode """{"command":"ls"}""") (Error "$.operation is required") "missing tag"
+
+              Expect.equal
+                  (decode """{"operation":"jump"}""")
+                  (Error "$.operation must be one of: run, stop")
+                  "unknown tag"
+
+              Expect.equal (decode """{"operation":1}""") (Error "$.operation has the wrong value type") "tag type"
+              Expect.equal (decode "[]") (Error "$ must be an object") "not an object"
+              Expect.isError (decode """{"operation":"run","operation":"stop"}""") "repeated tag" ]
