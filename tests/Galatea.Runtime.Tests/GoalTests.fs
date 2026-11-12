@@ -766,4 +766,16 @@ let tests =
 
                             if Utf8.byteCount (String.replicate size unit) > 256 then
                                 Expect.stringContains notice "bytes]" "omission is stated"
-                                Expect.stringContains notice "[omitted " "omission is stated" ] ]
+                                Expect.stringContains notice "[omitted " "omission is stated"
+
+                    for size in [ 3; 300 ] do
+                        let unpaired = String.replicate size "a" + "\ud800"
+
+                        let notice =
+                            StoreRecords.notice
+                                { small with
+                                    maxPreviewUtf8Bytes = 1024L }
+                                unpaired
+                            |> textOf
+
+                        Expect.isLessThanOrEqual (Utf8.byteCount notice) 256 "a lone surrogate never fails the notice" ] ]

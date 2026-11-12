@@ -1057,7 +1057,8 @@ module internal StoreRecords =
         match tryContent limits text with
         | Ok content -> content
         | Error _ ->
-            let bytes = Utf8.encode text
+            // External text can hold lone surrogates; replace them instead of failing the write.
+            let bytes = Text.Encoding.UTF8.GetBytes text
             let marker (omitted: int) = $"\n[omitted %d{omitted} bytes]"
             let reserved = (Utf8.encode (marker bytes.Length)).Length
             let budget = int (min limits.maxInlineUtf8Bytes (int64 Int32.MaxValue)) - reserved
@@ -1066,7 +1067,7 @@ module internal StoreRecords =
             while cut > 0 && cut < bytes.Length && bytes[cut] &&& 0xC0uy = 0x80uy do
                 cut <- cut - 1
 
-            let kept = Utf8.decode bytes[.. cut - 1]
+            let kept = Text.Encoding.UTF8.GetString bytes[.. cut - 1]
             tryContent limits (kept + marker (bytes.Length - cut)) |> Stored.corruptOnError
 
     let boundedModelOutcomeIn transaction limits observationId outcome =
