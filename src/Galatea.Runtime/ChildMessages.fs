@@ -82,23 +82,12 @@ module internal ChildMessages =
         appendInput transaction input kind
 
         let metadata =
-            recordMetadata
-                transaction
-                input.session
-                input
-                kind
-                (Some input.source)
-                (Some origin)
-                None
-                None
-                None
-                None
-                None
+            entryMetadata transaction input.session input kind (Some input.source) (Some origin) None
 
         execute
             transaction
             "UPDATE entries SET metadata = @metadata WHERE id = @id;"
-            [ "@metadata", metadata; "@id", box (EntryId.toText input.id) ]
+            [ "@metadata", Database.blob metadata; "@id", box (EntryId.toText input.id) ]
         |> ignore
 
     let sendNotice transaction session source identity body =

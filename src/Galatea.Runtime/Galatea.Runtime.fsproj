@@ -22,6 +22,7 @@
     <Compile Include="HostExecutionRequest.fs" />
     <Compile Include="ToolAuthorization.fs" />
     <Compile Include="UserQuestions.fs" />
+    <Compile Include="StoreMetadata.fs" />
     <Compile Include="StoreRecords.fs" />
     <Compile Include="SessionContext.fs" />
     <Compile Include="ConversationPath.fs" />

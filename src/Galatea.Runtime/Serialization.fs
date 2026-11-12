@@ -80,6 +80,10 @@ module internal Serialization =
     let encode value =
         JsonSerializer.SerializeToUtf8Bytes(value, options)
 
+    /// Typed values that a view embeds in a response keep their stored member names.
+    let toElement value =
+        JsonSerializer.SerializeToElement(value, options)
+
     let decode<'a> (bytes: byte array) =
         match JsonSerializer.Deserialize(bytes, typeof<'a>, options) with
         | null -> raise (JsonException "Null stored record.")

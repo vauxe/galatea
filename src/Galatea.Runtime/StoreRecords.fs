@@ -61,6 +61,10 @@ module internal Database =
 
     let blob value = Serialization.encode value |> box
 
+    /// JSON text for `json(@parameter)` when SQL updates one member of a metadata column.
+    let json value =
+        Serialization.encode value |> Utf8.decode |> box
+
     let optionalText value =
         value |> Option.map box |> Option.defaultValue (box DBNull.Value)
 
@@ -255,23 +259,24 @@ module internal StoreRecords =
         | CallOutcome.Failed _ -> "failed"
         | CallOutcome.Indeterminate _ -> "indeterminate"
 
-    let recordMetadata transaction session value name source parent outcome usage started completed covered =
+    /// Digest and byte length of the exact stored record that its metadata describes.
+    let private sealedRecord transaction session value =
         if (sessionIn transaction session).IsNone then
             Dispatch.reject "Session not found."
 
         let bytes = Serialization.encode value
+        ContentDigest.compute bytes |> ContentDigest.toText, bytes.LongLength
 
-        Database.blob
-            {| digest = ContentDigest.compute bytes |> ContentDigest.toText
-               byteLength = bytes.LongLength
-               source = source |> Option.map InputSource.key
-               parent = parent |> Option.map CallId.toText
-               name = name
-               outcome = outcome
-               usage = usage
-               startedAt = started
-               completedAt = completed
-               coveredThrough = covered |}
+    let entryMetadata transaction session value name source parent covered : EntryMetadata =
+        let digest, byteLength = sealedRecord transaction session value
+
+        { digest = digest
+          byteLength = byteLength
+          source = source |> Option.map InputSource.key
+          parent = parent
+          name = name
+          coveredThrough = covered
+          history_count = None }
 
     let inputMetadata transaction (input: Input) =
         let parent =
@@ -284,61 +289,59 @@ module internal StoreRecords =
             | InputKind.Summary position -> Some position
             | _ -> None
 
-        recordMetadata
-            transaction
-            input.session
-            input
-            (InputKind.key input.kind)
-            (Some input.source)
-            parent
-            None
-            None
-            None
-            None
-            covered
+        entryMetadata transaction input.session input (InputKind.key input.kind) (Some input.source) parent covered
 
-    let callMetadata transaction (call: Call) =
+    let callMetadata transaction (call: Call) : CallMetadata =
         let name =
             match call.target with
             | CallTarget.Model -> "model"
             | CallTarget.Tool(tool, _) -> tool.name
 
-        recordMetadata transaction call.session call name None call.parent None None None None None
+        let digest, byteLength = sealedRecord transaction call.session call
 
-    let observationMetadata transaction (observation: CallObservation) =
+        { digest = digest
+          byteLength = byteLength
+          parent = call.parent
+          name = name
+          purpose = None
+          approval = None
+          approval_host = None
+          answer_entry = None
+          review_revision = None
+          review_call = None
+          execution_call = None
+          tool_authority = None
+          authorization_source = None
+          host_workspace = None
+          host_launch = None }
+
+    let private observationMetadataIn transaction id =
+        query
+            transaction
+            "SELECT metadata FROM observations WHERE id = @id;"
+            [ "@id", box (CallId.toText id) ]
+            (fun reader -> Serialization.decode<ObservationMetadata> (reader.GetFieldValue<byte[]> 0))
+        |> List.tryHead
+
+    let observationMetadata transaction (observation: CallObservation) : ObservationMetadata =
         let call, _ = callIn transaction observation.id
-
-        let metadata =
-            recordMetadata
-                transaction
-                call.session
-                observation
-                "execution"
-                None
-                (Some call.id)
-                (observation.outcome |> Option.map outcomeName)
-                (Some observation.usage)
-                observation.startedAt
-                observation.completedAt
-                None
+        let digest, byteLength = sealedRecord transaction call.session observation
 
         // Preserve the bounded estimate captured at dispatch across usage and completion updates.
         let prior =
-            scalar
-                transaction
-                "SELECT json_extract(metadata, '$.request_diagnostics') FROM observations WHERE id = @id;"
-                [ "@id", box (CallId.toText observation.id) ]
+            observationMetadataIn transaction observation.id
+            |> Option.bind _.request_diagnostics
 
-        match prior with
-        | :? string as details ->
-            let node =
-                (System.Text.Json.Nodes.JsonNode.Parse(Utf8.decode (unbox<byte[]> metadata))
-                 |> nonNull)
-                    .AsObject()
-
-            node["request_diagnostics"] <- System.Text.Json.Nodes.JsonNode.Parse details
-            node.ToJsonString() |> Utf8.encode |> box
-        | _ -> metadata
+        { digest = digest
+          byteLength = byteLength
+          parent = call.id
+          name = "execution"
+          outcome = observation.outcome |> Option.map outcomeName
+          usage = observation.usage
+          startedAt = observation.startedAt
+          completedAt = observation.completedAt
+          request_diagnostics = prior
+          compaction_result = None }
 
     let rememberContent transaction kind identity contents =
         execute
@@ -393,22 +396,18 @@ module internal StoreRecords =
                   | InputKind.Notice -> 0
                   | _ -> 1
               )
-              "@metadata", inputMetadata transaction input
+              "@metadata", Database.blob (inputMetadata transaction input)
               "@payload", Database.blob input ]
         |> ignore
 
     let appendControl transaction (record: ControlRecord) meaning =
         let metadata =
-            recordMetadata
+            entryMetadata
                 transaction
                 record.session
                 record
                 (SessionControl.name record.operation)
                 (Some record.source)
-                None
-                None
-                None
-                None
                 None
                 None
 
@@ -419,7 +418,7 @@ module internal StoreRecords =
               "@session", box (SessionId.toText record.session)
               "@position", box record.position
               "@meaning", box meaning
-              "@metadata", metadata
+              "@metadata", Database.blob metadata
               "@payload", Database.blob record ]
         |> ignore
 
@@ -460,62 +459,30 @@ module internal StoreRecords =
                   | CallTarget.Tool(_, None) -> 1
                   | _ -> 0
               )
-              "@metadata", callMetadata transaction call
+              "@metadata", Database.blob (callMetadata transaction call)
               "@payload", Database.blob call ]
         |> ignore
 
-    let toolApprovalIn transaction call =
-        query
-            transaction
-            "SELECT json_extract(metadata, '$.approval') FROM calls WHERE id = @id;"
-            [ "@id", box (CallId.toText call) ]
-            (fun reader ->
-                if reader.IsDBNull 0 then
-                    None
-                else
-                    Some(Serialization.decode<ToolApproval> (Utf8.encode (reader.GetString 0))))
+    let callMetadataIn transaction id =
+        query transaction "SELECT metadata FROM calls WHERE id = @id;" [ "@id", box (CallId.toText id) ] (fun reader ->
+            Serialization.decode<CallMetadata> (reader.GetFieldValue<byte[]> 0))
         |> List.tryHead
-        |> Option.flatten
+
+    let toolApprovalIn transaction call =
+        callMetadataIn transaction call |> Option.bind _.approval
 
     let setToolApprovalIn transaction call (approval: ToolApproval) =
         execute
             transaction
             "UPDATE calls SET metadata = CAST(json_set(metadata, '$.approval', json(@approval)) AS BLOB) WHERE id = @id;"
-            [ "@id", box (CallId.toText call)
-              "@approval", box (Serialization.encode approval |> Utf8.decode) ]
+            [ "@id", box (CallId.toText call); "@approval", Database.json approval ]
         |> ignore
 
     /// Reconstruct authority from retained arguments and the recorded workspace and launch references.
     let private hostReferencesIn transaction id =
-        let workspace, launch =
-            query
-                transaction
-                "SELECT metadata FROM calls WHERE id = @id;"
-                [ "@id", box (CallId.toText id) ]
-                (fun reader ->
-                    use document = System.Text.Json.JsonDocument.Parse(reader.GetFieldValue<byte[]> 0)
-                    let root = document.RootElement
-
-                    let workspace =
-                        match root.TryGetProperty "host_workspace" with
-                        | true, value -> Some(value.GetString() |> nonNull)
-                        | _ -> None
-
-                    let launch =
-                        match root.TryGetProperty "host_launch" with
-                        | true, value ->
-                            Some(
-                                CallId.tryParse (value.GetString() |> nonNull)
-                                |> Result.mapError _.Message
-                                |> Dispatch.rejectOnError
-                            )
-                        | _ -> None
-
-                    workspace, launch)
-            |> List.tryHead
-            |> Option.defaultWith (fun () -> Dispatch.reject "Call not found.")
-
-        workspace, launch
+        callMetadataIn transaction id
+        |> Option.map (fun metadata -> metadata.host_workspace, metadata.host_launch)
+        |> Option.defaultWith (fun () -> Dispatch.reject "Call not found.")
 
     /// Reconstruct authority from retained arguments, with exactly one launch reference.
     let hostActionIn transaction id =
@@ -547,22 +514,17 @@ module internal StoreRecords =
             | _ -> Dispatch.reject "Expected input for a retained host launch in this Session."
 
     let authorizationActionIn transaction id =
-        let scope =
-            scalar
-                transaction
-                "SELECT json_extract(metadata, '$.tool_authority') FROM calls WHERE id = @id;"
-                [ "@id", box (CallId.toText id) ]
+        let scope = callMetadataIn transaction id |> Option.bind _.tool_authority
 
         match scope with
-        | :? string as encoded ->
-            let authorization = Serialization.decode<ToolAuthorization> (Utf8.encode encoded)
+        | Some authorization ->
             let call, _ = callIn transaction id
 
             match call.target with
             | CallTarget.Tool(request, _) when request.name = authorization.authority.declaration.name ->
                 AuthorizationAction.Tool(authorization, request)
             | _ -> Dispatch.reject "Authorization does not match the retained tool."
-        | _ -> AuthorizationAction.Host(hostActionIn transaction id)
+        | None -> AuthorizationAction.Host(hostActionIn transaction id)
 
     let pendingQuestionDataIn transaction session maximum =
         let controls = dispatchControlsIn transaction session
@@ -800,7 +762,7 @@ module internal StoreRecords =
                   | ModelPurpose.Respond -> "respond"
                   | ModelPurpose.Compact _ -> "compact")
               |> Database.optionalText
-              "@metadata", observationMetadata transaction observation
+              "@metadata", Database.blob (observationMetadata transaction observation)
               "@payload", Database.blob observation ]
         |> ignore
 
@@ -864,18 +826,17 @@ module internal StoreRecords =
         let observation =
             recordStart transaction call (Some(ModelRequestRecord.ofRequest request)) estimate now
 
-        let details =
-            System.Text.Json.JsonSerializer.Serialize
-                {| estimator = "utf8-conservative-v1"
-                   input = breakdown
-                   output_allowance = transaction.limits.maxOutputTokens
-                   conversation_items = request.conversation.Length
-                   native_envelopes = request.envelopes.Length |}
+        let details: RequestDiagnostics =
+            { estimator = "utf8-conservative-v1"
+              input = breakdown
+              output_allowance = transaction.limits.maxOutputTokens
+              conversation_items = request.conversation.Length
+              native_envelopes = request.envelopes.Length }
 
         execute
             transaction
             "UPDATE observations SET metadata = CAST(json_set(metadata, '$.request_diagnostics', json(@details)) AS BLOB) WHERE id = @id;"
-            [ "@id", box (CallId.toText call.id); "@details", box details ]
+            [ "@id", box (CallId.toText call.id); "@details", Database.json details ]
         |> ignore
 
         observation
@@ -935,7 +896,7 @@ module internal StoreRecords =
                 transaction
                 "UPDATE observations SET metadata = @metadata, payload = @payload, charge = MAX(charge, @observed) WHERE id = @id AND completed = 0;"
                 [ "@id", box (CallId.toText observationId)
-                  "@metadata", observationMetadata transaction { observation with usage = usage }
+                  "@metadata", Database.blob (observationMetadata transaction { observation with usage = usage })
                   "@payload", Database.blob { observation with usage = usage }
                   "@observed", box lowerBound ]
             |> ignore
@@ -972,7 +933,7 @@ module internal StoreRecords =
                 transaction
                 "UPDATE observations SET position = @position, completed = 1, recorded_at = CAST(unixepoch('subsec') * 1000 AS INTEGER), metadata = @metadata, payload = @payload WHERE id = @id AND completed = 0;"
                 [ "@position", box completed.position
-                  "@metadata", observationMetadata transaction completed
+                  "@metadata", Database.blob (observationMetadata transaction completed)
                   "@payload", Database.blob completed
                   "@id", box (CallId.toText completed.id) ]
 
@@ -1233,7 +1194,7 @@ module internal StoreRecords =
                     [ "@id", box (CallId.toText observation.id)
                       "@call", box (CallId.toText call.id)
                       "@position", box observation.position
-                      "@metadata", observationMetadata transaction observation
+                      "@metadata", Database.blob (observationMetadata transaction observation)
                       "@payload", Database.blob observation ]
                 |> ignore
 

@@ -131,8 +131,8 @@ module ToolApprovalStore =
 
         execute
             transaction
-            "UPDATE calls SET metadata = CAST(json_set(metadata, '$.approval_host', @host) AS BLOB) WHERE id = @id;"
-            [ "@id", box (CallId.toText request); "@host", box hostInstance ]
+            "UPDATE calls SET metadata = CAST(json_set(metadata, '$.approval_host', json(@host)) AS BLOB) WHERE id = @id;"
+            [ "@id", box (CallId.toText request); "@host", Database.json hostInstance ]
         |> ignore
 
         setToolApprovalIn
@@ -233,16 +233,19 @@ module ToolApprovalStore =
                 if mode = ApprovalMode.User then
                     HostExecutionAction.question request action |> ignore
 
-                let field, value =
-                    match action with
-                    | HostExecutionAction.Run(_, workspace) -> "$.host_workspace", workspace
-                    | HostExecutionAction.Input(launch, _, _, _) -> "$.host_launch", CallId.toText launch
-
-                execute
-                    transaction
-                    "UPDATE calls SET metadata = CAST(json_set(metadata, @field, @value) AS BLOB) WHERE id = @id;"
-                    [ "@id", box (CallId.toText request); "@field", box field; "@value", box value ]
-                |> ignore
+                match action with
+                | HostExecutionAction.Run(_, workspace) ->
+                    execute
+                        transaction
+                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.host_workspace', json(@value)) AS BLOB) WHERE id = @id;"
+                        [ "@id", box (CallId.toText request); "@value", Database.json workspace ]
+                    |> ignore
+                | HostExecutionAction.Input(launch, _, _, _) ->
+                    execute
+                        transaction
+                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.host_launch', json(@value)) AS BLOB) WHERE id = @id;"
+                        [ "@id", box (CallId.toText request); "@value", Database.json launch ]
+                    |> ignore
 
                 ())
 
@@ -291,8 +294,7 @@ module ToolApprovalStore =
                 execute
                     transaction
                     "UPDATE calls SET metadata = CAST(json_set(metadata, '$.tool_authority', json(@scope)) AS BLOB) WHERE id = @id;"
-                    [ "@id", box (CallId.toText request)
-                      "@scope", box (Serialization.encode scope |> Utf8.decode) ]
+                    [ "@id", box (CallId.toText request); "@scope", Database.json scope ]
                 |> ignore
 
                 match source with
@@ -302,8 +304,8 @@ module ToolApprovalStore =
 
                     execute
                         transaction
-                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.authorization_source', @source) AS BLOB) WHERE id = @id;"
-                        [ "@id", box (CallId.toText request); "@source", box (CallId.toText source) ]
+                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.authorization_source', json(@source)) AS BLOB) WHERE id = @id;"
+                        [ "@id", box (CallId.toText request); "@source", Database.json source ]
                     |> ignore
 
                     setToolApprovalIn
@@ -372,8 +374,8 @@ module ToolApprovalStore =
 
                     execute
                         transaction
-                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.review_revision', @revision) AS BLOB) WHERE id = @id;"
-                        [ "@id", box (CallId.toText approval); "@revision", box revision ]
+                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.review_revision', json(@revision)) AS BLOB) WHERE id = @id;"
+                        [ "@id", box (CallId.toText approval); "@revision", Database.json revision ]
                     |> ignore
 
                     let transcript, _ = SessionContext.read transaction parent.session
@@ -454,15 +456,15 @@ module ToolApprovalStore =
 
                     execute
                         transaction
-                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.purpose', @purpose) AS BLOB) WHERE id = @id;"
+                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.purpose', json(@purpose)) AS BLOB) WHERE id = @id;"
                         [ "@id", box (CallId.toText call.id)
-                          "@purpose", box (CallPurpose.key CallPurpose.HostReview) ]
+                          "@purpose", Database.json (CallPurpose.key CallPurpose.HostReview) ]
                     |> ignore
 
                     execute
                         transaction
-                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.review_call', @review) AS BLOB) WHERE id = @id;"
-                        [ "@id", box (CallId.toText approval); "@review", box (CallId.toText call.id) ]
+                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.review_call', json(@review)) AS BLOB) WHERE id = @id;"
+                        [ "@id", box (CallId.toText approval); "@review", Database.json call.id ]
                     |> ignore
 
                     Some
@@ -654,9 +656,9 @@ module ToolApprovalStore =
 
                 execute
                     tx
-                    "UPDATE calls SET metadata = CAST(json_set(metadata, '$.purpose', @purpose) AS BLOB) WHERE id = @id;"
+                    "UPDATE calls SET metadata = CAST(json_set(metadata, '$.purpose', json(@purpose)) AS BLOB) WHERE id = @id;"
                     [ "@id", box (CallId.toText call.id)
-                      "@purpose", box (CallPurpose.key CallPurpose.HostReview) ]
+                      "@purpose", Database.json (CallPurpose.key CallPurpose.HostReview) ]
                 |> ignore
 
                 call, observation)
@@ -843,8 +845,8 @@ module ToolApprovalStore =
 
                     execute
                         transaction
-                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.execution_call', @id) AS BLOB) WHERE id = @id;"
-                        [ "@id", box (CallId.toText action) ]
+                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.execution_call', json(@execution)) AS BLOB) WHERE id = @id;"
+                        [ "@id", box (CallId.toText action); "@execution", Database.json action ]
                     |> ignore
 
                     Some command)

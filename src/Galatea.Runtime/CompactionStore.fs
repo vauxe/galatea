@@ -348,8 +348,9 @@ module CompactionStore =
 
                             execute
                                 transaction
-                                "UPDATE entries SET metadata = CAST(json_set(metadata, '$.history_count', @count) AS BLOB) WHERE id = @input;"
-                                [ "@count", box historyCount; "@input", box (EntryId.toText input.id) ]
+                                "UPDATE entries SET metadata = CAST(json_set(metadata, '$.history_count', json(@count)) AS BLOB) WHERE id = @input;"
+                                [ "@count", Database.json historyCount
+                                  "@input", box (EntryId.toText input.id) ]
                             |> ignore
 
                             SessionContext.compact transaction call.session cut retainedUsers input
@@ -357,25 +358,24 @@ module CompactionStore =
 
                     | _ -> None, None
 
-                let diagnostics =
-                    {| status =
+                let diagnostics: CompactionResult =
+                    { status =
                         if cancelled then "cancelled"
                         elif installed.IsSome then "installed"
                         else "failed"
-                       failure = failure
-                       summary_utf8_bytes = summary |> Option.map Utf8.byteCount
-                       estimated_input_tokens_after = installed |> Option.map fst
-                       retained_user_items = installed |> Option.map (snd >> List.truncate 32)
-                       retained_user_items_more =
+                      failure = failure
+                      summary_utf8_bytes = summary |> Option.map Utf8.byteCount
+                      estimated_input_tokens_after = installed |> Option.map fst
+                      retained_user_items = installed |> Option.map (snd >> List.truncate 32)
+                      retained_user_items_more =
                         installed |> Option.map (snd >> List.length >> (fun count -> count > 32))
-                       retained_user_count = installed |> Option.map (snd >> List.length) |}
-                    |> Serialization.encode
-                    |> Utf8.decode
+                      retained_user_count = installed |> Option.map (snd >> List.length) }
 
                 execute
                     transaction
                     "UPDATE observations SET metadata = CAST(json_set(metadata, '$.compaction_result', json(@details)) AS BLOB) WHERE id = @id;"
-                    [ "@id", box (CallId.toText observationId); "@details", box diagnostics ]
+                    [ "@id", box (CallId.toText observationId)
+                      "@details", Database.json diagnostics ]
                 |> ignore
 
                 completed)

@@ -735,7 +735,7 @@ let tests =
                         store.Transact(fun tx ->
                             StoreRecords.execute
                                 tx
-                                "UPDATE observations SET metadata = CAST(json_remove(metadata, '$.request_diagnostics') AS BLOB) WHERE id = @id;"
+                                "UPDATE observations SET metadata = CAST(json_set(metadata, '$.request_diagnostics', NULL) AS BLOB) WHERE id = @id;"
                                 [ "@id", box (CallId.toText call) ]
                             |> ignore)
                         |> ok

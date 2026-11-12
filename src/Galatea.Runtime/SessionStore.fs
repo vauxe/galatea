@@ -449,8 +449,8 @@ module SessionStore =
                     |> Option.iter (fun id ->
                         execute
                             transaction
-                            "UPDATE calls SET metadata = CAST(json_set(metadata, '$.answer_entry', @answer) AS BLOB) WHERE id = @id;"
-                            [ "@id", box (CallId.toText id); "@answer", box (EntryId.toText input.id) ]
+                            "UPDATE calls SET metadata = CAST(json_set(metadata, '$.answer_entry', json(@answer)) AS BLOB) WHERE id = @id;"
+                            [ "@id", box (CallId.toText id); "@answer", Database.json input.id ]
                         |> ignore)
 
                     if contextOnly.IsNone then
