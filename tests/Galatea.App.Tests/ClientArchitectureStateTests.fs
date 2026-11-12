@@ -1159,7 +1159,7 @@ let tests =
 
                     let decoded =
                         use wire = JsonDocument.Parse(JsonSerializer.Serialize source)
-                        HistoryItem.ofJson wire.RootElement
+                        (HistoryItem.decode wire.RootElement |> Result.defaultWith failwith)
 
                     metadata.Dispose()
                     Expect.equal decoded.id source.id "identity survives"
@@ -1175,7 +1175,9 @@ let tests =
                     use compact =
                         JsonDocument.Parse """{"id":"minimal","kind":"assistant","text":"preview","sequence":3}"""
 
-                    let minimal = HistoryItem.ofJson compact.RootElement
+                    let minimal =
+                        (HistoryItem.decode compact.RootElement |> Result.defaultWith failwith)
+
                     Expect.equal minimal.parts [] "omitted parts remain an empty list"
                     Expect.isNone minimal.record "omitted provenance stays unavailable"
                     Expect.equal minimal.part_count 0 "omitted counts use the decoded parts"
@@ -1184,7 +1186,7 @@ let tests =
                         JsonDocument.Parse """{"id":"parts","parts":[{"kind":"text","text":"hello"}]}"""
 
                     Expect.equal
-                        (HistoryItem.ofJson legacyParts.RootElement).part_count
+                        ((HistoryItem.decode legacyParts.RootElement |> Result.defaultWith failwith)).part_count
                         1
                         "an omitted count preserves the client fallback"
 
@@ -1192,14 +1194,15 @@ let tests =
                         JsonDocument.Parse """{"id":"parts","parts":[{"kind":"text","text":"hello"}],"part_count":0}"""
 
                     Expect.equal
-                        (HistoryItem.ofJson explicitCount.RootElement).part_count
+                        ((HistoryItem.decode explicitCount.RootElement |> Result.defaultWith failwith)).part_count
                         0
                         "an explicit count remains authoritative"
 
                     use absent = JsonDocument.Parse "null"
 
-                    Expect.throwsT<JsonException>
-                        (fun () -> HistoryItem.ofJson absent.RootElement |> ignore)
+                    Expect.equal
+                        (HistoryItem.decode absent.RootElement)
+                        (Error "$ must be an object")
                         "a missing item fails as a wire problem"
 
                 testCase "the complete transition owns navigation shell history and Git refresh decisions"
@@ -1901,7 +1904,7 @@ let tests =
 
                     use newPage =
                         JsonDocument.Parse
-                            "{\"session_id\":\"s\",\"version\":\"v2\",\"entries\":[{\"id\":\"new\",\"kind\":\"tool\",\"name\":\"new\",\"description\":\"\",\"shortened\":false}],\"cursor\":\"next\",\"binding\":{\"model\":\"test\",\"workdir\":\"/project\",\"tools\":[]}}"
+                            "{\"session_id\":\"s\",\"version\":\"v2\",\"entries\":[{\"id\":\"new\",\"kind\":\"tool\",\"name\":\"new\",\"description\":\"\",\"source\":null,\"contract_key\":null,\"selected\":null,\"available\":null,\"activation\":null,\"reason\":null,\"shortened\":false}],\"cursor\":\"next\",\"binding\":{\"model\":\"test\",\"reasoning_effort\":null,\"workdir\":\"/project\",\"tools\":[]}}"
 
                     let loaded, _ =
                         (ClientTransition.update 120 40)

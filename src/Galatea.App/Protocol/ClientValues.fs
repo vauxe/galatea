@@ -442,12 +442,16 @@ type DiffComparison =
         | DiffComparison.IndexToWorkingTree -> "index to working tree"
         | DiffComparison.EmptyToWorkingTree -> "empty to working tree"
 
-    static member ofKey =
+    static member tryOfKey =
         function
-        | "HEAD to index" -> DiffComparison.HeadToIndex
-        | "index to working tree" -> DiffComparison.IndexToWorkingTree
-        | "empty to working tree" -> DiffComparison.EmptyToWorkingTree
-        | _ -> invalidOp "Unknown DiffComparison."
+        | "HEAD to index" -> Some DiffComparison.HeadToIndex
+        | "index to working tree" -> Some DiffComparison.IndexToWorkingTree
+        | "empty to working tree" -> Some DiffComparison.EmptyToWorkingTree
+        | _ -> None
+
+    static member ofKey(value: string) =
+        DiffComparison.tryOfKey value
+        |> Option.defaultWith (fun () -> invalidOp "Unknown DiffComparison.")
 
 and DiffComparisonConverter() =
     inherit WireValueConverter<DiffComparison>()
@@ -466,12 +470,16 @@ type SearchHitKind =
         | SearchHitKind.Directory -> "Directory"
         | SearchHitKind.Text -> "Text"
 
-    static member ofKey =
+    static member tryOfKey =
         function
-        | "File" -> SearchHitKind.File
-        | "Directory" -> SearchHitKind.Directory
-        | "Text" -> SearchHitKind.Text
-        | _ -> invalidOp "Unknown SearchHitKind."
+        | "File" -> Some SearchHitKind.File
+        | "Directory" -> Some SearchHitKind.Directory
+        | "Text" -> Some SearchHitKind.Text
+        | _ -> None
+
+    static member ofKey(value: string) =
+        SearchHitKind.tryOfKey value
+        |> Option.defaultWith (fun () -> invalidOp "Unknown SearchHitKind.")
 
 and SearchHitKindConverter() =
     inherit WireValueConverter<SearchHitKind>()

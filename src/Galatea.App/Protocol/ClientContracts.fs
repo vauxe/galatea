@@ -6,42 +6,6 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.App.ResultWorkflow
 
-/// Strict readers for client wire objects. A JSON null equals an absent field, and
-/// each error names the field it rejects.
-module WireJson =
-    let optionalText (root: JsonElement) (name: string) =
-        match root.TryGetProperty name with
-        | false, _ -> None
-        | true, value when value.ValueKind = JsonValueKind.Null -> None
-        | true, value when value.ValueKind = JsonValueKind.String -> value.GetString() |> Option.ofObj
-        | _ -> invalidOp (name + " must be text.")
-
-    let text root name =
-        optionalText root name
-        |> Option.defaultWith (fun () -> invalidOp (name + " is required."))
-
-    let optionalInt64 (root: JsonElement) (name: string) =
-        match root.TryGetProperty name with
-        | false, _ -> None
-        | true, value ->
-            let mutable number = 0L
-
-            if value.ValueKind <> JsonValueKind.Number || not (value.TryGetInt64(&number)) then
-                invalidOp (name + " must be an integer.")
-
-            Some number
-
-    /// Rejects duplicate and unknown members of one object kind.
-    let fields (kind: string) (allowed: Set<string>) (root: JsonElement) =
-        let names = root.EnumerateObject() |> Seq.map _.Name |> Seq.toList
-
-        if (Set.ofList names).Count <> names.Length then
-            invalidOp ("Duplicate " + kind + " field.")
-
-        if names |> List.exists (fun name -> not (Set.contains name allowed)) then
-            invalidOp ("Unknown " + kind + " field.")
-
-
 /// Checks shared by the client request decoders. Every error starts with its JSON path.
 module internal RequestChecks =
     let private strictUtf8 = UTF8Encoding(false, true)
@@ -99,6 +63,55 @@ module internal RequestChecks =
         | JsonValueKind.Null -> Ok None
         | JsonValueKind.String -> tryText element |> ofOption (path + " must be valid text.") |> Result.map Some
         | _ -> Error(path + " must be text or null.")
+
+
+/// Checks shared by the host reply decoders. Every error starts with its JSON path.
+module internal ReplyChecks =
+    let at (path: string) (name: string) = path + "." + name
+
+    let atIndex (path: string) (index: int) = path + "[" + string index + "]"
+
+    /// Decodes an object element under `path`; any other value is an error.
+    let wire<'T> (path: string) (element: JsonElement) : Result<'T, string> =
+        if element.ValueKind = JsonValueKind.Object then
+            Galatea.Runtime.StrictJson.decodeMember<'T> path element
+        else
+            Error(path + " must be an object")
+
+    /// A `JsonElement` member that must be present, whatever its value.
+    let present (path: string) (name: string) (element: JsonElement) =
+        check (element.ValueKind <> JsonValueKind.Undefined) (at path name + " is required")
+        |> Result.map (fun () -> element)
+
+    /// A member that must be present and may be null.
+    let nullable<'T> (path: string) (name: string) (element: JsonElement) =
+        Galatea.Runtime.StrictJson.nullable<'T> (at path name) element
+
+    /// A member that older messages may omit or write as null.
+    let tolerant<'T> (path: string) (name: string) (element: JsonElement) =
+        Galatea.Runtime.StrictJson.absentOrNull<'T> (at path name) element
+
+    let nonBlank (path: string) (name: string) (value: string) =
+        check (not (String.IsNullOrWhiteSpace value)) (at path name + " must not be empty.")
+        |> Result.map (fun () -> value)
+
+    let nonnegative (path: string) (name: string) (value: int64) =
+        check (value >= 0L) (at path name + " must be a nonnegative integer.")
+        |> Result.map (fun () -> value)
+
+    let recordId (path: string) (name: string) (value: string) =
+        nonBlank path name value |> Result.map RecordId.create
+
+    /// Applies `decode` to each item with the item's indexed path.
+    let traverseAt (path: string) (name: string) (decode: string -> 'a -> Result<'b, string>) (items: 'a list) =
+        items
+        |> List.indexed
+        |> traverse (fun (index, item) -> decode (atIndex (at path name) index) item)
+
+    let nonBlankCursor (path: string) (name: string) (cursor: string option) =
+        match cursor with
+        | Some value when String.IsNullOrWhiteSpace value -> Error(at path name + " must not be empty.")
+        | _ -> Ok cursor
 
 
 /// Stable filters for an authorized, paged Session listing.
@@ -216,44 +229,124 @@ type HistoryItem =
       metadata: JsonElement option
       availability: ContentAvailability }
 
+/// Shape of a retained history item. Older messages omit most members, so only `id` is required
+/// and the others are `JsonElement` members that accept absent and null.
+module HistoryItemWire =
+    type Part =
+        { kind: string
+          text: JsonElement
+          digest: JsonElement
+          media_type: JsonElement
+          byte_length: JsonElement
+          preview: JsonElement }
+
+    type Item =
+        { id: string
+          record: JsonElement
+          session: JsonElement
+          sequence: JsonElement
+          recorded_at_ms: JsonElement
+          kind: JsonElement
+          label: JsonElement
+          tool: JsonElement
+          text: JsonElement
+          state: JsonElement
+          call: JsonElement
+          turn: JsonElement
+          source: JsonElement
+          parts: JsonElement
+          part_count: JsonElement
+          arguments: JsonElement
+          metadata: JsonElement
+          availability: JsonElement }
+
 module HistoryItem =
-    let ofJson (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.Object then
-            raise (JsonException "A history item must be an object.")
+    open ReplyChecks
 
-        let decoded =
-            value.Deserialize<HistoryItem>()
-            |> Option.ofObj
-            |> Option.defaultWith (fun () -> raise (JsonException "A history item is required."))
+    let private decodePart (path: string) (wire: HistoryItemWire.Part) =
+        result {
+            let! text = tolerant<string> path "text" wire.text
+            let! digest = tolerant<string> path "digest" wire.digest
+            let! mediaType = tolerant<string> path "media_type" wire.media_type
+            let! byteLength = tolerant<int64> path "byte_length" wire.byte_length
+            let! preview = tolerant<string> path "preview" wire.preview
 
-        let text (value: string | null) =
-            match value with
-            | null -> ""
-            | value -> value
+            return
+                { kind = ContentPartKind.ofKey wire.kind
+                  text = text
+                  digest = digest
+                  media_type = mediaType
+                  byte_length = byteLength
+                  preview = preview }
+        }
 
-        let parts = if isNull (box decoded.parts) then [] else decoded.parts
+    let private parts (path: string) (wire: HistoryItemWire.Item) =
+        result {
+            match! tolerant<HistoryItemWire.Part list> path "parts" wire.parts with
+            | None -> return []
+            | Some parts -> return! traverseAt path "parts" decodePart parts
+        }
 
-        let partCount =
-            match value.TryGetProperty "part_count" with
-            | true, _ -> decoded.part_count
-            | false, _ -> parts.Length
+    let private record (path: string) (wire: HistoryItemWire.Item) =
+        result {
+            match! tolerant<string> path "record" wire.record with
+            | None -> return None
+            | Some value ->
+                let! id = recordId path "record" value
+                return Some id
+        }
 
-        { decoded with
-            id = text decoded.id
-            session = text decoded.session
-            kind =
-                if isNull (box decoded.kind) then
-                    ItemKind.Other ""
-                else
-                    decoded.kind
-            label = text decoded.label
-            availability =
-                if isNull (box decoded.availability) then
-                    ContentAvailability.Other ""
-                else
-                    decoded.availability
-            parts = parts
-            part_count = partCount }
+    let private metadata (wire: HistoryItemWire.Item) =
+        match wire.metadata.ValueKind with
+        | JsonValueKind.Undefined
+        | JsonValueKind.Null -> None
+        | _ -> Some(wire.metadata.Clone())
+
+    let private decodeItem (path: string) (wire: HistoryItemWire.Item) =
+        result {
+            let! record = record path wire
+            let! parts = parts path wire
+            let! session = tolerant<string> path "session" wire.session
+            let! sequence = tolerant<int64> path "sequence" wire.sequence
+            let! recordedAt = tolerant<int64> path "recorded_at_ms" wire.recorded_at_ms
+            let! kind = tolerant<string> path "kind" wire.kind
+            let! label = tolerant<string> path "label" wire.label
+            let! tool = tolerant<string> path "tool" wire.tool
+            let! text = tolerant<string> path "text" wire.text
+            let! state = tolerant<string> path "state" wire.state
+            let! call = tolerant<string> path "call" wire.call
+            let! turn = tolerant<string> path "turn" wire.turn
+            let! source = tolerant<string> path "source" wire.source
+            let! partCount = tolerant<int> path "part_count" wire.part_count
+            let! arguments = tolerant<string> path "arguments" wire.arguments
+            let! availability = tolerant<string> path "availability" wire.availability
+
+            return
+                { id = wire.id
+                  record = record
+                  session = defaultArg session ""
+                  sequence = defaultArg sequence 0L
+                  recorded_at_ms = defaultArg recordedAt 0L
+                  kind = ItemKind.ofKey (defaultArg kind "")
+                  label = defaultArg label ""
+                  tool = tool
+                  text = text
+                  state = state |> Option.map ItemState.ofKey
+                  call = call
+                  turn = turn
+                  source = source
+                  parts = parts
+                  part_count = defaultArg partCount parts.Length
+                  arguments = arguments
+                  metadata = metadata wire
+                  availability = ContentAvailability.ofKey (defaultArg availability "") }
+        }
+
+    /// Decodes one item. Error paths start at `path`.
+    let decodeAt (path: string) (element: JsonElement) =
+        wire<HistoryItemWire.Item> path element |> Result.bind (decodeItem path)
+
+    let decode (element: JsonElement) = decodeAt "$" element
 
 /// A complete goal definition submitted by a client.
 type GoalDefinitionRequest = { objective: string }

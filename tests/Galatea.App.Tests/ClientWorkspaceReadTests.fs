@@ -245,7 +245,7 @@ let tests =
                           "total_bytes"
                           "complete" ] do
                         Expect.isError
-                            (WorkspaceText.tryDecode WorkspaceOperation.GitDiff (change name None valid))
+                            (WorkspaceResponse.decode WorkspaceOperation.GitDiff (change name None valid))
                             ("required " + name)
 
                     for name in [ "range_start"; "range_end"; "total_bytes" ] do
@@ -257,7 +257,7 @@ let tests =
                               json -1L
                               json System.UInt64.MaxValue ] do
                             Expect.isError
-                                (WorkspaceText.tryDecode WorkspaceOperation.GitDiff (change name (Some value) valid))
+                                (WorkspaceResponse.decode WorkspaceOperation.GitDiff (change name (Some value) valid))
                                 ("integer " + name)
 
                     for name, value in
@@ -269,7 +269,7 @@ let tests =
                           "diff", json "a"
                           "range_end", json 7L ] do
                         Expect.isError
-                            (WorkspaceText.tryDecode WorkspaceOperation.GitDiff (change name (Some value) valid))
+                            (WorkspaceResponse.decode WorkspaceOperation.GitDiff (change name (Some value) valid))
                             ("consistent " + name)
 
                 testCase "duplicate coordinates and empty incomplete pages are refused"
@@ -280,13 +280,15 @@ let tests =
                         JsonDocument.Parse(valid.GetRawText().TrimEnd('}') + ",\"range_start\":0}")
 
                     Expect.isError
-                        (WorkspaceText.tryDecode WorkspaceOperation.GitDiff duplicate.RootElement)
+                        (WorkspaceResponse.decode WorkspaceOperation.GitDiff duplicate.RootElement)
                         "duplicate field"
 
-                    Expect.isError (WorkspaceText.tryDecode WorkspaceOperation.GitDiff (diff 0L 0L 6L "")) "no progress"
+                    Expect.isError
+                        (WorkspaceResponse.decode WorkspaceOperation.GitDiff (diff 0L 0L 6L ""))
+                        "no progress"
 
                     Expect.isOk
-                        (WorkspaceText.tryDecode WorkspaceOperation.GitDiff (diff 0L 0L 0L ""))
+                        (WorkspaceResponse.decode WorkspaceOperation.GitDiff (diff 0L 0L 0L ""))
                         "empty complete diff"
 
                 testCase "preview distinguishes unavailable bytes from empty or malformed text"
@@ -294,19 +296,19 @@ let tests =
                     let binary = preview 0L 3L 3L (None: string option)
 
                     Expect.isOk
-                        (WorkspaceText.tryDecode WorkspaceOperation.Preview binary)
+                        (WorkspaceResponse.decode WorkspaceOperation.Preview binary)
                         "binary range has explicit null text"
 
                     Expect.isError
-                        (WorkspaceText.tryDecode WorkspaceOperation.Preview (change "text" None binary))
+                        (WorkspaceResponse.decode WorkspaceOperation.Preview (change "text" None binary))
                         "missing text is not binary"
 
                     Expect.isError
-                        (WorkspaceText.tryDecode WorkspaceOperation.Preview (preview 0L 3L 3L (Some "a")))
+                        (WorkspaceResponse.decode WorkspaceOperation.Preview (preview 0L 3L 3L (Some "a")))
                         "UTF-8 length agrees"
 
                     Expect.isOk
-                        (WorkspaceText.tryDecode WorkspaceOperation.Preview (preview 0L 0L 0L (Some "")))
+                        (WorkspaceResponse.decode WorkspaceOperation.Preview (preview 0L 0L 0L (Some "")))
                         "empty file"
 
                 testCase "malformed workspace replies preserve the reader and finish with an error"

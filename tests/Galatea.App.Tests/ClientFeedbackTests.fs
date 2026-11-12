@@ -420,7 +420,7 @@ let tests =
 
                     Expect.stringContains
                         condition.text
-                        "Malformed workspace response"
+                        "$.items.token must not be empty."
                         "validation failure remains inspectable"
 
                     let progressed = failed |> act (ClientAction.Progress "Loading another view")
@@ -487,7 +487,7 @@ let tests =
                         failed |> captureFile "a-retry" "a.txt" |> captured "a-retry" "token-a"
 
                     Expect.equal retried.feedback.conditions.Count 1 "retry resolves only A"
-                    Expect.stringContains retried.notice.Value "Malformed workspace response" "B remains unresolved"
+                    Expect.stringContains retried.notice.Value "$.items.token must not be empty." "B remains unresolved"
 
                     let captureText id version reversed state =
                         let fields =
@@ -520,7 +520,7 @@ let tests =
 
                     Expect.stringContains
                         textRetried.notice.Value
-                        "Malformed workspace response"
+                        "$.items.token must not be empty."
                         "B remains after C retry"
 
                 testCase "successful rename clears its validation without clearing unrelated feedback"

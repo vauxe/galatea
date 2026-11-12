@@ -44,6 +44,7 @@
     <Compile Include="BindingTests.fs" />
     <Compile Include="ClientTransportTests.fs" />
     <Compile Include="RequestDecodingTests.fs" />
+    <Compile Include="ReplyDecodingTests.fs" />
     <Compile Include="InProcessTransportTests.fs" />
     <Compile Include="HttpInputTests.fs" />
     <Compile Include="ClientLayoutStateTests.fs" />

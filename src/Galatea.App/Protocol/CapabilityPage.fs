@@ -2,6 +2,7 @@ namespace Galatea.Protocol
 
 open System
 open System.Text.Json
+open Galatea.App.ResultWorkflow
 
 type CapabilityEntry =
     { id: string
@@ -23,89 +24,96 @@ type CapabilityPage =
       entries: CapabilityEntry list
       cursor: string option }
 
+/// Shape of a capability page. Field names are the JSON member names.
+/// A `JsonElement` member is written even when it has no value, so it must be present and may be null.
+module CapabilityWire =
+    type Entry =
+        { id: string
+          kind: string
+          name: string
+          description: string
+          source: JsonElement
+          contract_key: JsonElement
+          selected: JsonElement
+          available: JsonElement
+          activation: JsonElement
+          reason: JsonElement
+          shortened: bool }
+
+    type Page =
+        { session_id: string
+          version: string
+          binding: SnapshotWire.Binding
+          entries: Entry list
+          cursor: JsonElement }
+
 module CapabilityPage =
-    let decode (root: JsonElement) =
-        try
-            let require condition message =
-                if not condition then
-                    invalidOp message
+    open ReplyChecks
 
-            let fields names (value: JsonElement) =
-                require (value.ValueKind = JsonValueKind.Object) "Capability data must be an object."
-                WireJson.fields "capability" (Set.ofList names) value
+    let private entry (path: string) (wire: CapabilityWire.Entry) : Result<CapabilityEntry, string> =
+        result {
+            let! id = nonBlank path "id" wire.id
+            let! kind = nonBlank path "kind" wire.kind
+            let! name = nonBlank path "name" wire.name
+            let! source = nullable<string> path "source" wire.source
+            let! contractKey = nullable<string> path "contract_key" wire.contract_key
+            let! selected = nullable<bool> path "selected" wire.selected
+            let! available = nullable<bool> path "available" wire.available
+            let! activation = nullable<string> path "activation" wire.activation
+            let! reason = nullable<string> path "reason" wire.reason
 
-            let required name value =
-                let text = WireJson.text value name
-                require (not (String.IsNullOrWhiteSpace text)) (name + " must not be empty.")
-                text
+            return
+                { id = id
+                  kind = CapabilityKind.ofKey kind
+                  name = name
+                  description = wire.description
+                  source = source
+                  contract_key = contractKey
+                  selected = selected
+                  available = available
+                  activation = activation |> Option.map ActivationState.ofKey
+                  reason = reason
+                  shortened = wire.shortened }
+        }
 
-            let array name (value: JsonElement) =
-                let items = value.GetProperty(name: string)
-                require (items.ValueKind = JsonValueKind.Array) (name + " must be an array.")
-                items.EnumerateArray() |> Seq.toList
+    let private binding (wire: SnapshotWire.Binding) : Result<BindingSnapshot, string> =
+        result {
+            let! model = nonBlank "$.binding" "model" wire.model
+            let! workdir = nonBlank "$.binding" "workdir" wire.workdir
+            let! effort = nullable<string> "$.binding" "reasoning_effort" wire.reasoning_effort
 
-            let optionalFlag name (value: JsonElement) =
-                match value.TryGetProperty(name: string) with
-                | false, _ -> None
-                | true, item when item.ValueKind = JsonValueKind.Null -> None
-                | true, item -> Some(item.GetBoolean())
+            return
+                { model = model
+                  reasoning_effort = effort
+                  workdir = workdir
+                  tools = wire.tools }
+        }
 
-            let entry value =
-                fields
-                    [ "id"
-                      "kind"
-                      "name"
-                      "description"
-                      "source"
-                      "contract_key"
-                      "selected"
-                      "available"
-                      "activation"
-                      "reason"
-                      "shortened" ]
-                    value
+    let private page (wire: CapabilityWire.Page) : Result<CapabilityPage, string> =
+        result {
+            let! sessionId = nonBlank "$" "session_id" wire.session_id
+            let! version = nonBlank "$" "version" wire.version
+            let! binding = binding wire.binding
+            do! check (wire.entries.Length <= 100) "$.entries exceeds its entry limit."
+            let! entries = traverseAt "$" "entries" entry wire.entries
 
-                let kind = required "kind" value |> CapabilityKind.ofKey
+            do!
+                check
+                    ((entries |> List.map _.id |> Set.ofList).Count = entries.Length)
+                    "$.entries repeats a capability entry."
 
-                { id = required "id" value
-                  kind = kind
-                  name = required "name" value
-                  description = WireJson.text value "description"
-                  source = WireJson.optionalText value "source"
-                  contract_key = WireJson.optionalText value "contract_key"
-                  selected = optionalFlag "selected" value
-                  available = optionalFlag "available" value
-                  activation = WireJson.optionalText value "activation" |> Option.map ActivationState.ofKey
-                  reason = WireJson.optionalText value "reason"
-                  shortened = value.GetProperty("shortened").GetBoolean() }
+            let! cursor = nullable<string> "$" "cursor" wire.cursor
+            let! cursor = nonBlankCursor "$" "cursor" cursor
+            do! check (cursor.IsNone || not entries.IsEmpty) "$.cursor makes no progress."
 
-            fields [ "session_id"; "version"; "binding"; "entries"; "cursor" ] root
-            let binding = root.GetProperty "binding"
-            fields [ "model"; "reasoning_effort"; "workdir"; "tools" ] binding
-
-            let strings name =
-                array name binding
-                |> List.map (fun item ->
-                    require (item.ValueKind = JsonValueKind.String) (name + " must contain text.")
-                    item.GetString() |> nonNull)
-
-            let entries = array "entries" root |> List.map entry
-            require (entries.Length <= 100) "Capability page exceeds its entry limit."
-            require ((entries |> List.map _.id |> Set.ofList).Count = entries.Length) "Duplicate capability entry."
-            let cursor = WireJson.optionalText root "cursor"
-            require (cursor |> Option.forall (String.IsNullOrWhiteSpace >> not)) "Capability cursor must not be empty."
-            require (cursor.IsNone || not entries.IsEmpty) "Capability page makes no progress."
-
-            Ok
-                { session_id = required "session_id" root
-                  version = required "version" root
-                  binding =
-                    { model = required "model" binding
-                      reasoning_effort = WireJson.optionalText binding "reasoning_effort"
-                      workdir = required "workdir" binding
-                      tools = strings "tools" }
+            return
+                { session_id = sessionId
+                  version = version
+                  binding = binding
                   entries = entries
                   cursor = cursor }
-        with
-        | :? InvalidOperationException as error -> Error error.Message
-        | :? Collections.Generic.KeyNotFoundException as error -> Error error.Message
+        }
+
+    /// Decodes a capability page. Error paths start at `$`.
+    let decode (root: JsonElement) : Result<CapabilityPage, string> =
+        wire<CapabilityWire.Page> "$" root |> Result.bind page

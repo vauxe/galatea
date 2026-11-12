@@ -3,6 +3,8 @@ namespace Galatea.Protocol
 open System
 open System.Text
 open System.Text.Json
+open Galatea.Runtime
+open Galatea.App.ResultWorkflow
 
 /// Validated retained-text response. Request ownership remains a client concern.
 type RecordTextSlice =
@@ -25,26 +27,31 @@ type ContentSlice =
       text: string option
       base64: string }
 
-module private SliceJson =
-    let utf8 = UTF8Encoding(false, true)
+/// Shapes of the retained-content responses. Field names are the JSON member names.
+/// Content text accepts absence and null: both mean the bytes have no text form.
+module SliceWire =
+    type RecordText =
+        { entry: string
+          field: string
+          range_start: int64
+          range_end: int64
+          total_bytes: int64
+          complete: bool
+          text: string }
 
-    let text name (root: JsonElement) = WireJson.text root name
+    type Content =
+        { digest: string
+          media_type: string
+          range_start: int64
+          range_end: int64
+          byte_length: int64
+          complete: bool
+          text: JsonElement
+          base64: string }
 
-    let range totalField (root: JsonElement) =
-        let number name =
-            let value = root.GetProperty(name: string)
-            let mutable number = 0L
-
-            if value.ValueKind <> JsonValueKind.Number || not (value.TryGetInt64(&number)) then
-                invalidOp (name + " must be a 64-bit integer.")
-
-            number
-
-        let start = number "range_start"
-        let finish = number "range_end"
-        let total = number totalField
-        let complete = root.GetProperty("complete").GetBoolean()
-
+module private SliceChecks =
+    /// Checks a byte range and returns it with its completeness.
+    let range start finish total complete =
         if
             start < 0L
             || finish < start
@@ -53,78 +60,72 @@ module private SliceJson =
             || complete <> (finish = total)
             || (not complete && finish = start)
         then
-            invalidOp "Invalid retained-content range."
+            Error "$ has an invalid retained-content range."
+        else
+            Ok()
 
-        start, finish, total, complete
+    let bytes (base64: string) =
+        let buffer = Array.zeroCreate<byte> (base64.Length / 4 * 3 + 3)
+        let mutable written = 0
 
-    let decode parse (root: JsonElement) =
-        try
-            if root.ValueKind <> JsonValueKind.Object then
-                invalidOp "A retained-content response must be an object."
-
-            let names = root.EnumerateObject() |> Seq.map _.Name |> Seq.toList
-
-            if (Set.ofList names).Count <> names.Length then
-                invalidOp "Duplicate retained-content property."
-
-            Ok(parse root)
-        with
-        | :? JsonException
-        | :? InvalidOperationException
-        | :? Collections.Generic.KeyNotFoundException
-        | :? FormatException
-        | :? EncoderFallbackException -> Error "Malformed retained-content response."
+        if Convert.TryFromBase64String(base64, Span<byte> buffer, &written) then
+            Ok(Array.sub buffer 0 written)
+        else
+            Error "$.base64 must be valid base64 text."
 
 module RecordTextSlice =
-    let tryDecode root =
-        SliceJson.decode
-            (fun root ->
-                let start, finish, total, complete = SliceJson.range "total_bytes" root
-                let text = SliceJson.text "text" root
+    let private validate (wire: SliceWire.RecordText) =
+        result {
+            do! SliceChecks.range wire.range_start wire.range_end wire.total_bytes wire.complete
 
-                if int64 (SliceJson.utf8.GetByteCount text) <> finish - start then
-                    invalidOp "Text does not match its byte range."
+            do!
+                check
+                    (int64 (Encoding.UTF8.GetByteCount wire.text) = wire.range_end - wire.range_start)
+                    "$.text does not match its byte range."
 
-                { entry = SliceJson.text "entry" root
-                  field = RecordField.ofKey (SliceJson.text "field" root)
-                  range_start = start
-                  range_end = finish
-                  total_bytes = total
-                  complete = complete
-                  text = text })
-            root
+            let! field =
+                RecordField.tryOfKey wire.field
+                |> Result.mapError (fun reason -> "$.field " + reason)
+
+            return
+                { entry = wire.entry
+                  field = field
+                  range_start = wire.range_start
+                  range_end = wire.range_end
+                  total_bytes = wire.total_bytes
+                  complete = wire.complete
+                  text = wire.text }
+        }
+
+    /// Decodes a retained-text response. Error paths start at `$`.
+    let tryDecode (root: JsonElement) =
+        ReplyChecks.wire<SliceWire.RecordText> "$" root |> Result.bind validate
 
 module ContentSlice =
-    let tryDecode root =
-        SliceJson.decode
-            (fun root ->
-                let start, finish, total, complete = SliceJson.range "byte_length" root
-                let mediaType = SliceJson.text "media_type" root
+    let private validate (wire: SliceWire.Content) =
+        result {
+            do! SliceChecks.range wire.range_start wire.range_end wire.byte_length wire.complete
+            do! check (not (String.IsNullOrWhiteSpace wire.media_type)) "$.media_type must not be empty."
+            let! bytes = SliceChecks.bytes wire.base64
+            let! text = ReplyChecks.tolerant<string> "$" "text" wire.text
 
-                if String.IsNullOrWhiteSpace mediaType then
-                    invalidOp "Content media type must not be empty."
+            do!
+                check
+                    (int64 bytes.Length = wire.range_end - wire.range_start
+                     && text |> Option.forall (fun value -> Encoding.UTF8.GetBytes value = bytes))
+                    "$.base64 does not match its byte range."
 
-                let base64 = SliceJson.text "base64" root
-                let bytes = Convert.FromBase64String base64
-
-                let text =
-                    match root.TryGetProperty "text" with
-                    | false, _ -> None
-                    | true, value when value.ValueKind = JsonValueKind.Null -> None
-                    | _ -> Some(SliceJson.text "text" root)
-
-                if
-                    int64 bytes.Length <> finish - start
-                    || (text |> Option.exists (fun value -> SliceJson.utf8.GetBytes value <> bytes))
-                then
-                    invalidOp "Content does not match its byte range."
-
-                { digest = SliceJson.text "digest" root
-                  media_type = mediaType
-                  range_start = start
-                  range_end = finish
-                  byte_length = total
-                  complete = complete
+            return
+                { digest = wire.digest
+                  media_type = wire.media_type
+                  range_start = wire.range_start
+                  range_end = wire.range_end
+                  byte_length = wire.byte_length
+                  complete = wire.complete
                   text = text
-                  base64 = base64 })
-            root
+                  base64 = wire.base64 }
+        }
+
+    /// Decodes a content response. Error paths start at `$`.
+    let tryDecode (root: JsonElement) =
+        ReplyChecks.wire<SliceWire.Content> "$" root |> Result.bind validate

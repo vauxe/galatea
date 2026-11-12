@@ -265,112 +265,120 @@ type SettingsSnapshot =
       local: LocalSettings
       restart_required: bool }
 
+/// Shape of a settings reply. Field names are the JSON member names.
+/// A `JsonElement` member is written even when it has no value, so it must be present and may be null.
+module SettingsReplyWire =
+    type Provider =
+        { kind: string
+          model: string
+          base_url: string
+          key_env: JsonElement
+          auth_file: JsonElement
+          context_window: int64
+          max_tokens: int64
+          reasoning_effort: JsonElement }
+
+    type Project =
+        { workdir: string
+          model: string
+          reasoning_effort: JsonElement }
+
+    type Local =
+        { saved_enabled: bool
+          saved_root: JsonElement
+          effective_enabled: bool
+          effective_root: JsonElement }
+
+    type Snapshot =
+        { version: string
+          saved: Provider
+          effective: Provider
+          project: JsonElement
+          model_choices: string list
+          reasoning_choices: string list
+          reasoning_free_text: bool
+          local: Local
+          restart_required: bool }
+
 module SettingsSnapshot =
-    let decode (root: JsonElement) =
-        try
-            let fields names (value: JsonElement) =
-                if value.ValueKind <> JsonValueKind.Object then
-                    invalidOp "Settings data must be an object."
+    open ReplyChecks
 
-                WireJson.fields "settings" (Set.ofList names) value
+    let private positive (path: string) (name: string) (value: int64) =
+        check (value >= 1L) (at path name + " must be positive.")
+        |> Result.map (fun () -> value)
 
-                for name in names do
-                    value.GetProperty(name: string) |> ignore
+    let private provider (path: string) (wire: SettingsReplyWire.Provider) : Result<ProviderSettings, string> =
+        result {
+            let! kind =
+                ProviderKind.tryParse wire.kind
+                |> Result.mapError (fun _ -> at path "kind" + " is not a known model dialect.")
 
-            let required value name =
-                let text = WireJson.text value name
+            let! model = nonBlank path "model" wire.model
+            let! keyEnv = nullable<string> path "key_env" wire.key_env
+            let! authFile = nullable<string> path "auth_file" wire.auth_file
+            let! contextWindow = positive path "context_window" wire.context_window
+            let! maxTokens = positive path "max_tokens" wire.max_tokens
+            let! effort = nullable<string> path "reasoning_effort" wire.reasoning_effort
 
-                if String.IsNullOrWhiteSpace text then
-                    invalidOp (name + " must not be empty.")
+            return
+                { kind = kind
+                  model = model
+                  base_url = wire.base_url
+                  key_env = keyEnv
+                  auth_file = authFile
+                  context_window = contextWindow
+                  max_tokens = maxTokens
+                  reasoning_effort = effort }
+        }
 
-                text
+    let private project (wire: SettingsReplyWire.Snapshot) : Result<ProjectSettings option, string> =
+        result {
+            match! nullable<SettingsReplyWire.Project> "$" "project" wire.project with
+            | None -> return None
+            | Some project ->
+                let! workdir = nonBlank "$.project" "workdir" project.workdir
+                let! model = nonBlank "$.project" "model" project.model
+                let! effort = nullable<string> "$.project" "reasoning_effort" project.reasoning_effort
 
-            let positive value name =
-                let number =
-                    WireJson.optionalInt64 value name
-                    |> Option.defaultWith (fun () -> invalidOp (name + " is required."))
-
-                if number < 1L then
-                    invalidOp (name + " must be positive.")
-
-                number
-
-            let provider value =
-                fields
-                    [ "kind"
-                      "model"
-                      "base_url"
-                      "key_env"
-                      "auth_file"
-                      "context_window"
-                      "max_tokens"
-                      "reasoning_effort" ]
-                    value
-
-                { kind = ProviderKind.ofKey (required value "kind")
-                  model = required value "model"
-                  base_url = WireJson.text value "base_url"
-                  key_env = WireJson.optionalText value "key_env"
-                  auth_file = WireJson.optionalText value "auth_file"
-                  context_window = positive value "context_window"
-                  max_tokens = positive value "max_tokens"
-                  reasoning_effort = WireJson.optionalText value "reasoning_effort" }
-
-            let strings name =
-                let value = root.GetProperty(name: string)
-
-                if value.ValueKind <> JsonValueKind.Array then
-                    invalidOp (name + " must be an array.")
-
-                value.EnumerateArray()
-                |> Seq.map (fun item ->
-                    if item.ValueKind <> JsonValueKind.String then
-                        invalidOp (name + " must contain text.")
-
-                    item.GetString() |> nonNull)
-                |> Seq.toList
-
-            fields
-                [ "version"
-                  "saved"
-                  "effective"
-                  "project"
-                  "model_choices"
-                  "reasoning_choices"
-                  "reasoning_free_text"
-                  "local"
-                  "restart_required" ]
-                root
-
-            let project = root.GetProperty "project"
-
-            let project =
-                if project.ValueKind = JsonValueKind.Null then
-                    None
-                else
-                    fields [ "workdir"; "model"; "reasoning_effort" ] project
-
+                return
                     Some
-                        { workdir = required project "workdir"
-                          model = required project "model"
-                          reasoning_effort = WireJson.optionalText project "reasoning_effort" }
+                        { workdir = workdir
+                          model = model
+                          reasoning_effort = effort }
+        }
 
-            let local = root.GetProperty "local"
-            fields [ "saved_enabled"; "saved_root"; "effective_enabled"; "effective_root" ] local
+    let private local (wire: SettingsReplyWire.Local) : Result<LocalSettings, string> =
+        result {
+            let! savedRoot = nullable<string> "$.local" "saved_root" wire.saved_root
+            let! effectiveRoot = nullable<string> "$.local" "effective_root" wire.effective_root
 
-            Ok
-                { version = required root "version"
-                  saved = provider (root.GetProperty "saved")
-                  effective = provider (root.GetProperty "effective")
+            return
+                { saved_enabled = wire.saved_enabled
+                  saved_root = savedRoot
+                  effective_enabled = wire.effective_enabled
+                  effective_root = effectiveRoot }
+        }
+
+    let private snapshot (wire: SettingsReplyWire.Snapshot) : Result<SettingsSnapshot, string> =
+        result {
+            let! version = nonBlank "$" "version" wire.version
+            let! saved = provider "$.saved" wire.saved
+            let! effective = provider "$.effective" wire.effective
+            let! project = project wire
+            let! local = local wire.local
+
+            return
+                { version = version
+                  saved = saved
+                  effective = effective
                   project = project
-                  model_choices = strings "model_choices"
-                  reasoning_choices = strings "reasoning_choices"
-                  reasoning_free_text = (root.GetProperty "reasoning_free_text").GetBoolean()
-                  local =
-                    { saved_enabled = (local.GetProperty "saved_enabled").GetBoolean()
-                      saved_root = WireJson.optionalText local "saved_root"
-                      effective_enabled = (local.GetProperty "effective_enabled").GetBoolean()
-                      effective_root = WireJson.optionalText local "effective_root" }
-                  restart_required = (root.GetProperty "restart_required").GetBoolean() }
-        with failure ->
-            Error failure.Message
+                  model_choices = wire.model_choices
+                  reasoning_choices = wire.reasoning_choices
+                  reasoning_free_text = wire.reasoning_free_text
+                  local = local
+                  restart_required = wire.restart_required }
+        }
+
+    /// Decodes a settings reply. Error paths start at `$`.
+    let decode (root: JsonElement) : Result<SettingsSnapshot, string> =
+        wire<SettingsReplyWire.Snapshot> "$" root |> Result.bind snapshot

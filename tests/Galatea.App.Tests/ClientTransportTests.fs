@@ -325,14 +325,22 @@ let tests =
                         Expect.isError (Protocol.decode 4096 packet) "invalid source cannot enter backend handling"
 
                         let page =
-                            JsonSerializer.SerializeToElement {| entries = [| {| id = "display"; record = value |} |] |}
+                            JsonSerializer.SerializeToElement
+                                {| entries = [| {| id = "display"; record = value |} |]
+                                   snapshot = (None: int64 option)
+                                   cursor = (None: string option) |}
 
                         Expect.isError
                             (HistoryReply.decode "conversation" page)
                             "invalid source cannot enter client state"
 
                     for fields in [ ""; ",\"record\":null" ] do
-                        use page = JsonDocument.Parse("{\"entries\":[{\"id\":\"display\"" + fields + "}]}")
+                        use page =
+                            JsonDocument.Parse(
+                                "{\"entries\":[{\"id\":\"display\""
+                                + fields
+                                + "}],\"snapshot\":null,\"cursor\":null}"
+                            )
 
                         match HistoryReply.decode "conversation" page.RootElement |> ok with
                         | HistoryReply.Conversation page ->

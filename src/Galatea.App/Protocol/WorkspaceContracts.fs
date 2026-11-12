@@ -18,16 +18,17 @@ type WorkspaceOperation =
     | Capture
 
 module WorkspaceOperation =
+    /// Maps a wire operation name. The error path names the `operation` member of the reply.
     let parse =
         function
-        | "list" -> WorkspaceOperation.List
-        | "search" -> WorkspaceOperation.Search
-        | "preview" -> WorkspaceOperation.Preview
-        | "git_status" -> WorkspaceOperation.GitStatus
-        | "git_diff" -> WorkspaceOperation.GitDiff
-        | "mkdir" -> WorkspaceOperation.Mkdir
-        | "capture" -> WorkspaceOperation.Capture
-        | _ -> invalidOp "Unknown workspace operation."
+        | "list" -> Ok WorkspaceOperation.List
+        | "search" -> Ok WorkspaceOperation.Search
+        | "preview" -> Ok WorkspaceOperation.Preview
+        | "git_status" -> Ok WorkspaceOperation.GitStatus
+        | "git_diff" -> Ok WorkspaceOperation.GitDiff
+        | "mkdir" -> Ok WorkspaceOperation.Mkdir
+        | "capture" -> Ok WorkspaceOperation.Capture
+        | _ -> Error "$.operation is not a known workspace operation."
 
     let name =
         function

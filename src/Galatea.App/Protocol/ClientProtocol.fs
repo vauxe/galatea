@@ -4,6 +4,83 @@ open System
 open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
+open Galatea.App.ResultWorkflow
+open Galatea.Runtime
+
+/// Shapes of the host notifications. Field names are the JSON member names.
+/// A reply keeps its `items` as a `JsonElement`; the reply decoders own its shape.
+module NotificationWire =
+    type Diagnostics =
+        { kind: string
+          id: string
+          data: JsonElement }
+
+    type Quitting = { kind: string; id: string }
+
+    type Host =
+        { kind: string
+          instance: string
+          mode: string
+          protocol_version: int64 option }
+
+    type Accepted =
+        { kind: string
+          id: string
+          session: string
+          input: string
+          sequence: int64 }
+
+    type Control =
+        { kind: string
+          session: string
+          input: string
+          sequence: int64
+          text: string }
+
+    type Reply =
+        { kind: string
+          session: string
+          call: string
+          sequence: int64
+          text: string
+          turn: string option }
+
+    type Delta =
+        { kind: string
+          session: string
+          turn: string
+          content_kind: string
+          text: string }
+
+    type Problem =
+        { kind: string
+          id: string option
+          session: string option
+          text: string }
+
+    type HistoryLimit =
+        { kind: string
+          retained_bytes: JsonElement }
+
+    type History =
+        { kind: string
+          id: string
+          view: string
+          items: JsonElement }
+
+    type Workspace =
+        { kind: string
+          id: string
+          operation: string
+          items: JsonElement }
+
+    /// The sessions, settings, and renamed replies.
+    type Items =
+        { kind: string
+          id: string
+          items: JsonElement }
+
+    type Rename = { session: string }
 
 /// Client encoding and notification decoding for the shared HTTP protocol.
 module ClientProtocol =
@@ -61,186 +138,201 @@ module ClientProtocol =
 
             root.ToJsonString()
 
-    let decode maximumBytes (line: string) =
-        try
-            if UTF8Encoding(false, true).GetByteCount line > maximumBytes then
-                invalidOp "Notification exceeds its byte limit."
+    let private correlationId (root: JsonElement) =
+        match root.TryGetProperty "id" with
+        | true, value when value.ValueKind = JsonValueKind.String -> RequestChecks.tryText value
+        | _ -> None
 
-            use document = JsonDocument.Parse line
-            let root = document.RootElement
-
-            if root.ValueKind <> JsonValueKind.Object then
-                invalidOp "A notification must be an object."
-
-            let names = root.EnumerateObject() |> Seq.map _.Name |> Seq.toList
-
-            if (Set.ofList names).Count <> names.Length then
-                invalidOp "Duplicate notification property."
-
-            let text = WireJson.text root
-            let optional = WireJson.optionalText root
-
-            let sequence () = root.GetProperty("sequence").GetInt64()
-            let session () = text "session"
-
-            match text "kind" with
-            | "diagnostics" ->
-                WireJson.fields "diagnostics" (set [ "kind"; "id"; "data" ]) root
-                Notification.Diagnostics(text "id", (root.GetProperty "data").Clone())
-            | "quitting" ->
-                WireJson.fields "quitting" (set [ "kind"; "id" ]) root
-                let id = text "id"
-
-                if String.IsNullOrWhiteSpace id || Encoding.UTF8.GetByteCount id > 256 then
-                    invalidOp "Quit response identity is invalid."
-
-                Notification.Quitting id
-            | "host" ->
-                WireJson.fields "host" (set [ "kind"; "instance"; "mode"; "protocol_version" ]) root
-
-                if WireJson.optionalInt64 root "protocol_version" <> Some WireProtocol.version then
-                    invalidOp "Unsupported client protocol. Run matching host and client versions."
-
-                let instance = text "instance"
-
-                if String.IsNullOrWhiteSpace instance then
-                    invalidOp "Host instance must not be empty."
-
-                let mode =
-                    match text "mode" with
-                    | "standalone" -> HostMode.Standalone
-                    | "shared" -> HostMode.Shared
-                    | _ -> invalidOp "Unknown host launch mode."
-
-                Notification.Host { instance = instance; mode = mode }
-            | "accepted" -> Notification.Accepted(text "id", session (), text "input", sequence ())
-            | "session" ->
-                SessionSnapshot.decode root
-                |> Result.defaultWith invalidOp
-                |> Notification.Session
-            | "call" -> Notification.Call(root.Deserialize<CallSnapshot>() |> Option.ofObj |> Option.get)
-            | "control" -> Notification.Control(session (), text "input", sequence (), text "text")
-            | "reply" -> Notification.Reply(session (), text "call", sequence (), text "text", optional "turn")
-            | "delta" ->
-                let kind = text "content_kind"
-
-                if kind <> "text" && kind <> "reasoning" then
-                    invalidOp "Unknown delta content kind."
-
-                Notification.Delta(session (), text "turn", (kind = "reasoning"), text "text")
-            | "problem" ->
+    /// A reply that answers a request reports its decoding failure as a `problem` for that request.
+    let private correlated (decodeReply: JsonElement -> Result<Notification, string>) (root: JsonElement) =
+        match decodeReply root, correlationId root with
+        | Ok notification, _ -> Ok notification
+        | Error text, Some id ->
+            Ok(
                 Notification.Problem
-                    { id = optional "id"
-                      session = optional "session"
-                      text = text "text" }
-            | "history_limit" ->
-                let value = root.GetProperty "retained_bytes"
+                    { id = Some id
+                      session = None
+                      text = text }
+            )
+        | Error text, None -> Error text
 
-                if value.ValueKind = JsonValueKind.Null then
-                    Notification.HistoryLimit None
+    let private diagnostics (root: JsonElement) =
+        result {
+            let! wire = StrictJson.decodeElement<NotificationWire.Diagnostics> root
+            let! data = ReplyChecks.present "$" "data" wire.data
+            return Notification.Diagnostics(wire.id, data)
+        }
+
+    let private quitting (root: JsonElement) =
+        result {
+            let! wire = StrictJson.decodeElement<NotificationWire.Quitting> root
+            let! id = RequestChecks.identity "$.id" wire.id
+            return Notification.Quitting id
+        }
+
+    let private host (root: JsonElement) =
+        result {
+            let! wire = StrictJson.decodeElement<NotificationWire.Host> root
+
+            do!
+                check
+                    (wire.protocol_version = Some WireProtocol.version)
+                    "$.protocol_version is not supported. Run matching host and client versions."
+
+            let! instance = ReplyChecks.nonBlank "$" "instance" wire.instance
+
+            let! mode =
+                match wire.mode with
+                | "standalone" -> Ok HostMode.Standalone
+                | "shared" -> Ok HostMode.Shared
+                | _ -> Error "$.mode must be one of: standalone, shared."
+
+            return Notification.Host { instance = instance; mode = mode }
+        }
+
+    let private accepted (root: JsonElement) =
+        StrictJson.decodeElement<NotificationWire.Accepted> root
+        |> Result.map (fun wire -> Notification.Accepted(wire.id, wire.session, wire.input, wire.sequence))
+
+    let private control (root: JsonElement) =
+        StrictJson.decodeElement<NotificationWire.Control> root
+        |> Result.map (fun wire -> Notification.Control(wire.session, wire.input, wire.sequence, wire.text))
+
+    let private reply (root: JsonElement) =
+        StrictJson.decodeElement<NotificationWire.Reply> root
+        |> Result.map (fun wire -> Notification.Reply(wire.session, wire.call, wire.sequence, wire.text, wire.turn))
+
+    let private delta (root: JsonElement) =
+        result {
+            let! wire = StrictJson.decodeElement<NotificationWire.Delta> root
+
+            let! reasoning =
+                match wire.content_kind with
+                | "text" -> Ok false
+                | "reasoning" -> Ok true
+                | _ -> Error "$.content_kind must be one of: text, reasoning."
+
+            return Notification.Delta(wire.session, wire.turn, reasoning, wire.text)
+        }
+
+    let private problem (root: JsonElement) =
+        StrictJson.decodeElement<NotificationWire.Problem> root
+        |> Result.map (fun wire ->
+            Notification.Problem
+                { id = wire.id
+                  session = wire.session
+                  text = wire.text })
+
+    let private historyLimit (root: JsonElement) =
+        result {
+            let! wire = StrictJson.decodeElement<NotificationWire.HistoryLimit> root
+            let! retained = ReplyChecks.nullable<int64> "$" "retained_bytes" wire.retained_bytes
+
+            do! check (retained |> Option.forall (fun count -> count >= 0L)) "$.retained_bytes must be nonnegative."
+
+            return Notification.HistoryLimit retained
+        }
+
+    let private history =
+        correlated (fun root ->
+            result {
+                let! wire = StrictJson.decodeElement<NotificationWire.History> root
+                let! items = ReplyChecks.present "$" "items" wire.items
+
+                do!
+                    check
+                        (List.contains wire.view HistoryReply.views)
+                        ("$.view must be one of: " + String.concat ", " HistoryReply.views)
+
+                let! reply =
+                    HistoryReply.decode wire.view items
+                    |> Result.mapError (StrictJson.under "$.items")
+
+                return Notification.History(wire.id, reply)
+            })
+
+    let private sessions =
+        correlated (fun root ->
+            result {
+                let! wire = StrictJson.decodeElement<NotificationWire.Items> root
+                let! items = ReplyChecks.present "$" "items" wire.items
+                let! page = SessionPage.decode items |> Result.mapError (StrictJson.under "$.items")
+                return Notification.Sessions(wire.id, page)
+            })
+
+    let private workspace =
+        correlated (fun root ->
+            result {
+                let! wire = StrictJson.decodeElement<NotificationWire.Workspace> root
+                let! operation = WorkspaceOperation.parse wire.operation
+                let! items = ReplyChecks.present "$" "items" wire.items
+
+                let! reply =
+                    WorkspaceResponse.decode operation items
+                    |> Result.mapError (StrictJson.under "$.items")
+
+                return Notification.Workspace(wire.id, reply)
+            })
+
+    let private isCapabilityPage (items: JsonElement) =
+        items.ValueKind = JsonValueKind.Object && fst (items.TryGetProperty "entries")
+
+    let private settings =
+        correlated (fun root ->
+            result {
+                let! wire = StrictJson.decodeElement<NotificationWire.Items> root
+                let! items = ReplyChecks.present "$" "items" wire.items
+
+                if isCapabilityPage items then
+                    let! page = CapabilityPage.decode items |> Result.mapError (StrictJson.under "$.items")
+                    return Notification.Capabilities(wire.id, page)
                 else
-                    let count = value.GetInt64()
+                    let! snapshot = SettingsSnapshot.decode items |> Result.mapError (StrictJson.under "$.items")
+                    return Notification.Settings(wire.id, snapshot)
+            })
 
-                    if count < 0L then
-                        invalidOp "retained_bytes must be nonnegative."
+    let private renamed =
+        correlated (fun root ->
+            result {
+                let! wire = StrictJson.decodeElement<NotificationWire.Items> root
+                let! items = ReplyChecks.present "$" "items" wire.items
 
-                    Notification.HistoryLimit(Some count)
-            | "history" ->
-                let id = text "id"
+                let! rename = ReplyChecks.wire<NotificationWire.Rename> "$.items" items
 
-                let decoded =
-                    try
-                        HistoryReply.decode (optional "view" |> Option.defaultValue "") (root.GetProperty "items")
-                    with
-                    | :? InvalidOperationException as error -> Error error.Message
-                    | :? Collections.Generic.KeyNotFoundException -> Error "A history response property is missing."
+                let! session = ReplyChecks.nonBlank "$.items" "session" rename.session
+                return Notification.Renamed(wire.id, session)
+            })
 
-                match decoded with
-                | Ok reply -> Notification.History(id, reply)
-                | Error error ->
-                    Notification.Problem
-                        { id = Some id
-                          session = None
-                          text = error }
-            | "sessions" ->
-                let id = text "id"
+    let private cases =
+        [ "diagnostics", diagnostics
+          "quitting", quitting
+          "host", host
+          "accepted", accepted
+          "session", (fun root -> SessionSnapshot.decodeNotification root |> Result.map Notification.Session)
+          "call",
+          (fun root ->
+              ReplyChecks.wire<SnapshotWire.Call> "$" root
+              |> Result.bind (CallSnapshotDecoder.decode "$")
+              |> Result.map Notification.Call)
+          "control", control
+          "reply", reply
+          "delta", delta
+          "problem", problem
+          "history_limit", historyLimit
+          "history", history
+          "sessions", sessions
+          "workspace", workspace
+          "settings", settings
+          "renamed", renamed ]
 
-                let decoded =
-                    try
-                        SessionPage.decode (root.GetProperty "items")
-                    with :? Collections.Generic.KeyNotFoundException ->
-                        Error "A Session page property is missing."
-
-                match decoded with
-                | Ok page -> Notification.Sessions(id, page)
-                | Error error ->
-                    Notification.Problem
-                        { id = Some id
-                          session = None
-                          text = error }
-            | "workspace" ->
-                let id = text "id"
-
-                let decoded =
-                    try
-                        let operation = text "operation" |> WorkspaceOperation.parse
-                        WorkspaceResponse.decode operation (root.GetProperty "items")
-                    with
-                    | :? InvalidOperationException as error -> Error error.Message
-                    | :? Collections.Generic.KeyNotFoundException -> Error "A workspace response property is missing."
-
-                match decoded with
-                | Ok reply -> Notification.Workspace(id, reply)
-                | Error error ->
-                    Notification.Problem
-                        { id = Some id
-                          session = None
-                          text = error }
-            | "settings" ->
-                let id = text "id"
-
-                let decoded =
-                    try
-                        let items = root.GetProperty "items"
-
-                        if items.TryGetProperty("entries") |> fst then
-                            CapabilityPage.decode items
-                            |> Result.map (fun page -> Notification.Capabilities(id, page))
-                        else
-                            SettingsSnapshot.decode items
-                            |> Result.map (fun snapshot -> Notification.Settings(id, snapshot))
-                    with failure ->
-                        Error failure.Message
-
-                match decoded with
-                | Ok reply -> reply
-                | Error error ->
-                    Notification.Problem
-                        { id = Some id
-                          session = None
-                          text = error }
-            | "renamed" ->
-                let id = text "id"
-
-                try
-                    let items = root.GetProperty "items"
-                    WireJson.fields "rename response" (set [ "session" ]) items
-                    let session = WireJson.text items "session"
-
-                    if String.IsNullOrWhiteSpace session then
-                        invalidOp "Rename response Session is missing."
-
-                    Notification.Renamed(id, session)
-                with failure ->
-                    Notification.Problem
-                        { id = Some id
-                          session = None
-                          text = failure.Message }
-            | _ -> invalidOp "Unknown notification kind."
-            |> Ok
-        with
-        | :? JsonException as error -> Error error.Message
-        | :? InvalidOperationException as error -> Error error.Message
-        | :? Collections.Generic.KeyNotFoundException -> Error "A notification property is missing."
-        | :? EncoderFallbackException -> Error "Notification is not valid UTF-8 text."
-        | :? FormatException -> Error "Invalid notification number."
+    /// Decodes one notification line. A reply to a request reports a malformed body as a `problem`.
+    let decode maximumBytes (line: string) : Result<Notification, string> =
+        match RequestChecks.utf8Length line with
+        | None -> Error "Notification is not valid UTF-8 text."
+        | Some length when length > maximumBytes -> Error "Notification exceeds its byte limit."
+        | Some _ ->
+            try
+                use document = JsonDocument.Parse line
+                StrictJson.decodeTaggedElement "kind" cases document.RootElement
+            with :? JsonException as failure ->
+                Error failure.Message

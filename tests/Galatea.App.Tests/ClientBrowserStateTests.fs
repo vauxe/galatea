@@ -289,7 +289,7 @@ let tests =
                     use wire =
                         JsonDocument.Parse """{"id":"stream:display","label":"Found text","text":"preview"}"""
 
-                    let result = HistoryItem.ofJson wire.RootElement
+                    let result = (HistoryItem.decode wire.RootElement |> Result.defaultWith failwith)
                     let initial = ClientState.create (absolutePath "/project") "main"
                     let opened = ClientPanels.openPanel PanelKind.Search None initial
 

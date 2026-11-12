@@ -3,6 +3,7 @@ namespace Galatea.Protocol
 open System
 open System.Text
 open System.Text.Json
+open Galatea.App.ResultWorkflow
 
 /// A validated file preview or Git diff. Offsets count UTF-8 bytes, not characters.
 type WorkspaceText =
@@ -18,106 +19,103 @@ type WorkspaceText =
 
     member this.complete = this.rangeEnd = this.totalBytes
 
+/// Shapes of the file preview and Git diff replies. Field names are the JSON member names.
+/// A preview may omit `line_start` when it has no line, so that member also accepts absence.
+module WorkspaceTextWire =
+    type Preview =
+        { path: string
+          source_version: string
+          file_byte_length: int64
+          range_start: int64
+          range_end: int64
+          line_start: JsonElement
+          complete: bool
+          text: JsonElement
+          media_type: string }
+
+    type Diff =
+        { repository: string
+          path: string
+          comparison: string
+          diff: string
+          range_start: int64
+          range_end: int64
+          total_bytes: int64
+          source_version: string
+          complete: bool }
+
 module WorkspaceText =
-    let tryDecode operation (root: JsonElement) =
-        try
-            if root.ValueKind <> JsonValueKind.Object then
-                invalidOp "Workspace text must be an object."
+    open ReplyChecks
 
-            let names = root.EnumerateObject() |> Seq.map _.Name |> Seq.toList
+    let private checkRange start ending total complete diff =
+        check
+            (start >= 0L
+             && ending >= start
+             && ending <= total
+             && complete = (ending = total)
+             && not (ending = start && ending < total)
+             && not (diff && (ending - start > 262_144L || total > 1_048_576L)))
+            "$ has an invalid workspace text range."
 
-            if (Set.ofList names).Count <> names.Length then
-                invalidOp "Duplicate workspace text property."
+    let private checkBytes (text: string option) start ending =
+        check
+            (text
+             |> Option.forall (fun value -> int64 (Encoding.UTF8.GetByteCount value) = ending - start))
+            "$.text does not match its byte range."
 
-            let text name =
-                let value = root.GetProperty(name: string)
+    let private previewValue (wire: WorkspaceTextWire.Preview) =
+        result {
+            do! checkRange wire.range_start wire.range_end wire.file_byte_length wire.complete false
+            let! text = nullable<string> "$" "text" wire.text
+            do! checkBytes text wire.range_start wire.range_end
+            let! line = tolerant<int64> "$" "line_start" wire.line_start
+            do! check (line |> Option.forall (fun value -> value >= 1L)) "$.line_start must be positive."
+            let! path = nonBlank "$" "path" wire.path
+            let! version = nonBlank "$" "source_version" wire.source_version
+            let! mediaType = nonBlank "$" "media_type" wire.media_type
 
-                if value.ValueKind <> JsonValueKind.String then
-                    invalidOp (name + " must be text.")
-
-                value.GetString() |> Option.ofObj |> Option.get
-
-            let required name =
-                let value = text name
-
-                if String.IsNullOrWhiteSpace value then
-                    invalidOp (name + " must not be empty.")
-
-                value
-
-            let number name =
-                let value = root.GetProperty(name: string)
-                let mutable number = 0L
-
-                if value.ValueKind <> JsonValueKind.Number || not (value.TryGetInt64(&number)) then
-                    invalidOp (name + " must be a 64-bit integer.")
-
-                number
-
-            let diff = operation = WorkspaceOperation.GitDiff
-
-            if not diff && operation <> WorkspaceOperation.Preview then
-                invalidOp "Not a workspace text operation."
-
-            let start = number "range_start"
-            let ending = number "range_end"
-            let total = number (if diff then "total_bytes" else "file_byte_length")
-
-            if
-                start < 0L
-                || ending < start
-                || ending > total
-                || root.GetProperty("complete").GetBoolean() <> (ending = total)
-                || (ending = start && ending < total)
-                || (diff && (ending - start > 262_144L || total > 1_048_576L))
-            then
-                invalidOp "Invalid workspace text range."
-
-            let content =
-                if diff then
-                    Some(text "diff")
-                elif root.GetProperty("text").ValueKind = JsonValueKind.Null then
-                    None
-                else
-                    Some(text "text")
-
-            if
-                content
-                |> Option.exists (fun value -> int64 (UTF8Encoding(false, true).GetByteCount value) <> ending - start)
-            then
-                invalidOp "Workspace text does not match its byte range."
-
-            let line =
-                match root.TryGetProperty "line_start" with
-                | false, _ -> None
-                | true, value when value.ValueKind = JsonValueKind.Null -> None
-                | _ ->
-                    let line = number "line_start"
-
-                    if line < 1L then
-                        invalidOp "Invalid preview line."
-
-                    Some line
-
-            let comparison =
-                if diff then
-                    Some(DiffComparison.ofKey (required "comparison"))
-                else
-                    None
-
-            Ok
-                { path = required "path"
-                  version = required "source_version"
-                  text = content
-                  rangeStart = start
-                  rangeEnd = ending
-                  totalBytes = total
-                  comparison = comparison
-                  mediaType = if diff then None else Some(required "media_type")
+            return
+                { path = path
+                  version = version
+                  text = text
+                  rangeStart = wire.range_start
+                  rangeEnd = wire.range_end
+                  totalBytes = wire.file_byte_length
+                  comparison = None
+                  mediaType = Some mediaType
                   lineStart = line }
-        with
-        | :? JsonException
-        | :? InvalidOperationException
-        | :? Collections.Generic.KeyNotFoundException
-        | :? FormatException
-        | :? EncoderFallbackException -> Error "Malformed workspace text response."
+        }
+
+    let private diffValue (wire: WorkspaceTextWire.Diff) =
+        result {
+            do! checkRange wire.range_start wire.range_end wire.total_bytes wire.complete true
+            do! checkBytes (Some wire.diff) wire.range_start wire.range_end
+            let! path = nonBlank "$" "path" wire.path
+            let! version = nonBlank "$" "source_version" wire.source_version
+            let! repository = nonBlank "$" "repository" wire.repository
+            let! comparison = nonBlank "$" "comparison" wire.comparison
+
+            let! comparison =
+                DiffComparison.tryOfKey comparison
+                |> ofOption "$.comparison is not a known comparison."
+
+            return
+                repository,
+                { path = path
+                  version = version
+                  text = Some wire.diff
+                  rangeStart = wire.range_start
+                  rangeEnd = wire.range_end
+                  totalBytes = wire.total_bytes
+                  comparison = Some comparison
+                  mediaType = None
+                  lineStart = None }
+        }
+
+    /// Decodes a file preview reply. Error paths start at `$`.
+    let decodePreview (root: JsonElement) =
+        wire<WorkspaceTextWire.Preview> "$" root |> Result.bind previewValue
+
+    /// Decodes a Git diff reply into its repository and text. Error paths start at `$`.
+    let decodeDiff (root: JsonElement) =
+        wire<WorkspaceTextWire.Diff> "$" root |> Result.bind diffValue

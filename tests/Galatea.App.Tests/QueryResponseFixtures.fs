@@ -87,10 +87,14 @@ let private entryJson (data: JsonElement) =
 let entry data =
     let value = entryJson data
 
-    { snapshot = SessionSnapshot.decode value |> Result.defaultWith failwith
-      activity = value.GetProperty("activity").GetString() |> nonNull
-      priority = value.GetProperty("priority").GetInt64()
-      last_activity = value.GetProperty("last_activity").GetInt64() }
+    let page =
+        JsonSerializer.SerializeToElement
+            {| entries = [ value ]
+               cursor = (None: string option) |}
+
+    match SessionPage.decode page with
+    | Ok page -> List.exactlyOne page.entries
+    | Error error -> failwith error
 
 let sessionPage (data: JsonElement) =
     let node = (JsonNode.Parse(data.GetRawText()) |> nonNull).AsObject()
