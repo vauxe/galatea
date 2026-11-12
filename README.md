@@ -58,4 +58,4 @@ It is disabled by default and requires user-supplied model assets and a compatib
   [Protocol](src/Galatea.App/Protocol/README.md), [Terminal](src/Galatea.App/Terminal/README.md),
   [Tui](src/Galatea.App/Tui/README.md).
 
-Contributing: [workflow and checks](AGENTS.md), [contribution guide](CONTRIBUTING.md).
+Contributing: [workflow and checks](AGENTS.md), [testing](docs/testing.md), [contribution guide](CONTRIBUTING.md).

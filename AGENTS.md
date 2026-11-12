@@ -22,6 +22,7 @@ This file defines development workflow. [CONTRIBUTING.md](CONTRIBUTING.md) defin
 | client state, effects, and rendering | [Client architecture](docs/client-architecture.md) |
 | terminal interaction | [Terminal client](docs/terminal-client.md) |
 | avatar assets, rendering, lifecycle, and native builds | [Terminal avatar](docs/avatar.md) |
+| test organization, runner, and process fixtures | [Testing](docs/testing.md) |
 | client regression tests and terminal acceptance | [Client testing and acceptance](docs/client-acceptance.md) |
 | the gap between design and code | [Implementation status](docs/status.md) |
 | task evaluation and strategy comparisons | [Evaluation](docs/evaluation.md) |
@@ -30,32 +31,31 @@ This file defines development workflow. [CONTRIBUTING.md](CONTRIBUTING.md) defin
 [Architecture](ARCHITECTURE.md#responsibilities-and-dependencies) owns module boundaries.
 The [source maps](README.md#documentation) identify implementation files.
 
+## Implementation rules
+
+- Parse external input once; pass typed values inside the boundary.
+- Return `Result` for expected refusals. Use exceptions for bugs and failed I/O.
+- Give each mutable state and resource one owner. Bound queues and I/O.
+- Keep decisions pure and transaction reads and writes together.
+- Use modules for logic and concrete owner types for resource lifetimes.
+- Keep each contract in one place. Add public APIs and configuration only for a concrete consumer.
+
 ## Documentation rules
 
 - Give each document one primary job.
   README owns first launch and navigation; AGENTS owns development workflow; CONTRIBUTING owns contribution procedure; SECURITY owns security policy.
   Architecture explains design choices. Subsystem documents own exact contracts and procedures.
-- Write plain, direct English.
-  Prefer short sentences and active voice.
-  Use a longer sentence when it explains a cause or trade-off more clearly.
-  Keep each paragraph on one topic.
-- Use established technical terms consistently.
-  Chinese translations use the same clarity principles, with natural Chinese grammar.
-- State what happens before explaining why.
-  Explain technical details where readers need them. Use sentence-case English headings.
-- Define a project-specific term when it first appears.
-  Keep real type and field names in code style. Explain their meaning in ordinary language.
-  In Chinese translations, retain English terms when they are clearer than a literal translation.
-  Distinguish hashes from text summaries.
-- Use a single source of truth for each contract; link to its owning document.
-  When changing a contract, check its root-document summaries and links for stale statements.
-- Architecture and the subsystem design documents define intended behavior.
-  These include Context and memory, Provider boundary, Tool interface, Delegation, and Evaluation.
-  Client protocol, Client architecture, Terminal client, and Client testing and acceptance also define intended behavior.
-- Operational documents describe the running code.
-  These include the README quick start, Layout and configuration, Common operations, Shell, Process and network boundary, Terminal avatar, and Security.
-  Only `docs/status.md` records gaps between design and implementation.
-  When code or design changes a gap, update that page in the same change.
+- Write plain, direct English with active voice and one topic per paragraph.
+  Prefer short sentences; use a longer one to explain a cause or trade-off clearly.
+  Use sentence-case English headings.
+- Define project terms on first use. Keep real type and field names in code style;
+  explain them in ordinary language and distinguish digests from summaries.
+- State behavior before explaining details or reasons. Use established terms consistently,
+  including in translations; retain English technical terms when clearer.
+- Give each contract one owning document and link to it. Check root summaries and links when it changes.
+  Architecture and subsystem design documents define intended behavior.
+  README launch instructions, configuration, operations, shell, sandbox, avatar, and security describe running code.
+  Only `docs/status.md` records implementation or acceptance gaps; update it when those gaps change.
 - English documents are the committed source. Optional `*.zh-CN.md`
   translations stay local and are not required or checked by CI.
 - Keep entry points and policy at the repository root. Put detailed subsystem
@@ -122,56 +122,12 @@ Choose verification for the changed contract:
 [CI](.github/workflows/ci.yml) runs native builds and glyph reproduction separately; platform jobs do not establish hardware or live-provider acceptance.
 Report checks that were not run and their effect on acceptance.
 
-| test kind | scope |
-|---|---|
-| `unit` | fast and CI-suitable; App tests may use temporary files, environment variables, and local process state |
-| `integration` | real filesystem, process, or local HTTP behavior |
-| `e2e` | fully wired Runtime with a scripted or fake model adapter |
-| `live` | separately authorized real-provider checks; none belong to the ordinary suite |
-
-Keep test projects in the solution's `tests/` folder; the build discovers them through `galatea.slnx`.
-Every test must have exactly one kind in its ancestor list labels: `unit`, `integration`, `e2e`, or `live`.
-Use a dedicated kind label or a slash- or dot-separated label such as `workspace/integration`.
-The shared runner rejects missing kinds, conflicting kinds, empty suites, and focused tests before discovery or execution.
-
-Test projects run one at a time, with four Expecto workers per project.
-The shared runner executes synchronous test bodies on dedicated threads.
-Their waits must leave shared thread-pool workers available for application continuations.
-
-Keep independent tests parallel.
-Use `testSequenced` for tests that change process-wide state read by other tests, including inherited environment variables.
-Use `testSequencedGroup` when only tests sharing a named resource need serialization.
-Restore changed state in `finally` blocks.
-
-Pass `--sequenced` to a test executable when investigating concurrency failures.
-Pass `--parallel-workers N` to override its worker count.
-Build targets read validated kinds through `--list-test-kinds` once and skip project-kind pairs without tests.
-Each test run prints counts and elapsed time.
-
-Build targets save per-test timings and results to `artifacts/test-results/<project>-<kind>.xml`.
-They stream stdout and stderr into `<project>-<kind>.log`, including partial lines.
-Failed runs print their captured output and log path.
-Discovery has a 30-second deadline; each suite has a 10-minute deadline.
-
-Each command runs under a dedicated process owner.
-Command exit or timeout stops owned descendants and retains the existing log.
-Linux uses the [existing process owner](docs/sandbox.md#host-side-adapters), including its kernel and procfs requirements.
-Windows uses a Job Object; macOS uses an isolated process group.
-On macOS, fixtures must not create another session or leave that group.
-
-Git setup fixtures use `tests/GitFixture.fs`.
-The helper isolates inherited Git environment variables and system and global configuration without changing the parent process.
-Repository configuration remains available for explicit test cases.
-
-Use property-based testing for Core contracts with FsCheck and Expecto.
-Bound case counts and generated input sizes.
-Preserve shrinking and failure replay diagnostics.
-Keep specific interruption and recovery cases as example tests.
-
-Tests for Unix behavior are skipped elsewhere; shell resolution remains platform-aware.
-Full App tests bind loopback fake servers.
-If sandbox restrictions cause `TcpListener` to report `SocketException (13)`, rerun those tests with the required permissions.
-Optional tools under ignored `eval/` are outside the solution and CI.
+Read [Testing](docs/testing.md) when adding tests or changing their runner.
+It defines kind labels, parallelism, process ownership, timeouts, logs, and platform fixtures.
+Keep independent tests parallel; serialize shared process state and restore it in `finally`.
+Use bounded FsCheck properties for Core contracts, preserving shrinking and replay diagnostics.
+Keep interruption and recovery scenarios as examples.
+Ordinary suites use fake providers; live-provider checks require separate authorization.
 
 ## Formatting and CI
 
