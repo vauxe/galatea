@@ -40,6 +40,25 @@ The [source maps](README.md#documentation) identify implementation files.
 - Use modules for logic and concrete owner types for resource lifetimes.
 - Keep each contract in one place. Add public APIs and configuration only for a concrete consumer.
 
+## Complete multi-step changes
+
+Keep the agreed deliverables and acceptance criteria under stable identifiers.
+For the current refactor, use the [acceptance inventory](docs/status.md#refactor-acceptance).
+Read the complete inventory when starting or resuming work. A conversation summary or a successful build does not replace it.
+
+Track implementation and acceptance separately. Record the implementation location, reviewed code revision,
+and relevant structural, automated, and manual evidence before closing an item.
+Keep partial, unreviewed, and untested requirements open. Existing commits do not establish completeness.
+Update the inventory with each affected change; retain the original criteria when recording progress.
+
+Record a proposed scope change against its original requirement, with its reason and consequences.
+Do not silently drop a deliverable or count a deferred item as complete.
+Routine implementation choices remain within the existing authorization.
+
+Before reporting overall completion, compare every original requirement with the final code revision,
+review the complete diff for regressions, and run the required checks for that revision.
+Report any missing acceptance explicitly; describe partial completion at its actual scope.
+
 ## Documentation rules
 
 - Give each document one primary job.

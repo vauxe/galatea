@@ -14,6 +14,126 @@ Stores require the exact current schema and store format version.
 No automatic migration or importer exists; incompatible stores are rejected without modification.
 Retain the matching build for old history, or select a fresh data directory.
 
+## Refactor acceptance
+
+The M1–M9 refactor is incomplete. This inventory preserves the original requirements from
+Claude session `1853acd7-fd22-4873-b691-a59e1946bc77`, including the subsequent decisions to remove durable shell
+and custom key bindings, retain Avatar, reduce configuration, and use plain English.
+The user requires solo execution and local commits without pushing.
+The working checkout is the shared `refactor/m1-surface` branch.
+
+An item is **unreviewed** until its implementation and acceptance have been checked against the original requirement.
+**Partial** means a confirmed implementation gap remains. **Implemented** means structural review is complete
+but required execution evidence is missing. **Verified** requires the implementation location, reviewed revision,
+and relevant test or manual evidence. Record those beside the item when its state changes.
+Retain every identifier and criterion, including verified items, until the entire refactor is accepted.
+
+Existing commits and passing macOS and Linux suites are candidate evidence for this review.
+They do not close the structural requirements below. The initial inventory deliberately leaves earlier work
+unreviewed rather than inheriting completion claims from conversation summaries.
+
+### M1 Surface and deployment facts
+
+| ID | Required result and acceptance | State and evidence |
+|---|---|---|
+| M1.1 | Remove unused Store members, test-only paired APIs and constructors, obsolete configuration aliases, and removed-option compatibility messages. Check references across the repository. | Unreviewed. |
+| M1.2 | Keep user and deployment facts configurable; move internal safety and scheduling limits into constants with a concrete owner. Review each retained key and its consumer. | Unreviewed. |
+| M1.3 | Keep appearance, color, simple symbols, and Avatar preferences. Remove customizable bindings and fixed internal preference knobs. Verify the fixed shortcut table and preference validation. | Unreviewed. |
+| M1.4 | Replace durable shell workers and restart recovery with host-owned in-memory command sessions. Remove worker protocols, state files, launch modes, and obsolete codecs. Verify shutdown, output bounds, stale handles, and retained tool operations. | Unreviewed. |
+| M1.5 | Keep implementation gaps in this page and move the Avatar research log outside committed subsystem documentation. | Unreviewed. |
+
+### M2 Strict boundaries
+
+| ID | Required result and acceptance | State and evidence |
+|---|---|---|
+| M2.1 | Share one strict JSON kernel between Runtime and App. Separate structural decoding from pure semantic validation and preserve JSON error paths. | Unreviewed. |
+| M2.2 | Use shared converters for closed sets and for open sets that retain unknown values. Audit both round trips and invalid values. | Unreviewed. |
+| M2.3 | Decode configuration into typed DTOs and return validation errors. Cover empty objects, invalid types, unknown fields, duplicate fields, required members, and explicit null. | Unreviewed. |
+| M2.4 | Decode client requests and host replies strictly by their tagged shapes. Apply the agreed absent/null rules and keep one protocol-version definition. | Unreviewed. |
+| M2.5 | Migrate remaining Runtime boundary validators and remove duplicate member checks, obsolete JSON helper groups, and replaced converters. Worker-state decoding is removed with M1.4. Provider codecs retain their external API compatibility policy. | Unreviewed. |
+
+### M3 Failure values and exception boundaries
+
+| ID | Required result and acceptance | State and evidence |
+|---|---|---|
+| M3.1 | Return typed expected failures from decisions and preserve them to the App boundary. Keep recoverable transaction rejection separate from fatal stored-data corruption. | Unreviewed. |
+| M3.2 | Audit caller-supplied values so invalid input produces refusal instead of a fatal store failure. Remove ambiguous duplicated requirement helpers. | Unreviewed. |
+| M3.3 | Catch concrete I/O failures at their owning boundaries. Restrict catch-all handling to justified lifecycle boundaries. Unexpected tool exceptions remain failures. | Unreviewed. |
+| M3.4 | Check the original zero `InvalidOperationException` catches target and restrict catch-all handling to an explicit, current allow-list. Enforce the accepted rules with source checks. Verify error identity, rollback, and failed-I/O behavior. | Unreviewed. Any retained exception to the original target needs an explicit disposition. |
+
+### M4 Typed state and stored records
+
+| ID | Required result and acceptance | State and evidence |
+|---|---|---|
+| M4.1 | Represent closed approval, worker, dialect, Session activity, cancellation, and Goal states with typed cases and explicit stored keys where applicable. Account for worker removal under M1.4. | Unreviewed. |
+| M4.2 | Replace the original flag/sentinel control representation with explicit state and named cancellation operations. Remove duplicated predicates. Verify pause, stop, cancellation, and dispatch combinations. | Unreviewed. |
+| M4.3 | Resolve the original host-permission representation against the implemented unrestricted-host and Docker boundaries. Record any scope adjustment and verify that typed authority cannot widen execution access. | Unreviewed. |
+| M4.4 | Compose turn requests from shared typed values instead of duplicated fields. Use typed metadata records and one codec instead of positional metadata construction. | Unreviewed. |
+| M4.5 | Centralize persisted JSON paths, ID parameters, payload reads, and scalar helpers. Do not write debug formatting as stored state. | Unreviewed. |
+| M4.6 | Keep one unpublished storage change at format 12. Verify strict records, backup, retention, recovery, and incompatible-store rejection with fresh temporary stores. | Unreviewed. |
+
+### M5 Tool knowledge and protocol
+
+| ID | Required result and acceptance | State and evidence |
+|---|---|---|
+| M5.1 | Prepare each tool Call once and reuse its typed resources and execution closure through authorization and execution. Test preparation refusal and failure. | Unreviewed. |
+| M5.2 | Build Call summaries in the tool owner and carry them over the protocol. The original proposal includes a closed presentation category plus action and target; compare the implemented contract with those requirements and record any adjustment explicitly. | Unreviewed. |
+| M5.3 | Render summaries generically in Tui. Remove tool-name-specific argument interpretation and obsolete tool formatting. Audit remaining JSON access and isolate generic fallback or retained metadata handling. | Unreviewed. |
+| M5.4 | Keep protocol version 5 and one definition. Verify strict absent/null behavior, reply shapes, and compatibility rejection end to end. | Unreviewed. |
+
+### M6 Pure decisions and decomposition
+
+| ID | Required result and acceptance | State and evidence |
+|---|---|---|
+| M6.1 | Separate reads, pure decisions, and writes in prepared controls, turn commit, compaction completion, and history cleanup. Keep transactional reads and writes together and verify rollback and recovery. | Unreviewed. |
+| M6.2 | Move capture caches, content enumeration, and read caches from Store into concrete resource owners. Preserve the Store member API and bounded lifetimes. | Unreviewed. |
+| M6.3 | Assemble AgentHost in dependency order and give constructed resources explicit shutdown owners. Remove mutable forward wiring. | Unreviewed. |
+| M6.4 | Separate MCP HTTP, shell execution, and approval review decisions from their I/O loops. Unify genuinely duplicate bounded reads; review the original `/proc` merge proposal against the distinct readers before treating it as resolved. | Unreviewed. |
+| M6.5 | Give panel variants a discriminated union and focused state/update/view modules. Consolidate the three editor maps and duplicated page/panel action plumbing while preserving covered-page and per-conversation drafts. | Partial. [ClientModel.fs](../src/Galatea.App/Tui/ClientModel.fs) still has a shared `ClientPanel` record, separate page/panel editor maps, and separate `PageAction` and `TerminalPanelAction` paths. |
+| M6.6 | Split client updates by message family and call direct handlers instead of redispatching synthetic action events. Preserve feedback and request invalidation. | Unreviewed. |
+| M6.7 | Keep TerminalClient to assembly and its event loop. Split transcript Markdown classification, layout, and selection/scrolling responsibilities. | Unreviewed. |
+| M6.8 | Review functions against the original approximate 200-line size target. Decompose by decisions and data flow; mechanical relocation alone does not satisfy this criterion. | Unreviewed. |
+| M6.9 | Pass client regression and PTY journeys, then perform the required real-terminal acceptance. Record OS, terminal, build, and tested journeys. | Partial. Automated suites pass at code revision `657962b`; human real-terminal acceptance remains pending under [Verification](#verification). |
+
+### M7 State and resource owners
+
+| ID | Required result and acceptance | State and evidence |
+|---|---|---|
+| M7.1 | Commit client state on one event loop through a bounded Channel. Deliver worker results and view feedback through that owner; verify producer backpressure, ordering, cancellation, and shutdown. | Unreviewed. |
+| M7.2 | Remove whole-state reconcile traversals and single-flight helper classes by assigning updates to their concrete state owners. Preserve selection, unread state, focus, layout, and late-result identity. | Partial. [ClientPresentation.fs](../src/Galatea.App/Tui/ClientPresentation.fs) and `TerminalPanelState.reconcileReaders` still traverse state. Preserving unchanged map identities does not establish removal. |
+| M7.3 | Make request handling task-returning and Git queries asynchronous. Audit Avatar worker blocking waits while retaining Avatar. Await real physical completion without blocking the UI owner. | Unreviewed. |
+| M7.4 | Give Store-change waiting one owned mechanism and replace busy polling with completion signals. Verify changes during sampling, independent waiters, cancellation, and claim/registration races. | Unreviewed. |
+| M7.5 | Give MCP connections and transports explicit idempotent resource lifetimes. Review existing concrete owners before adding disposal interfaces or wrappers. | Unreviewed. |
+| M7.6 | Audit every Tui lock against the original zero-shared-state-lock goal, excluding terminal-device I/O. Give remaining mutable state a concrete owner; justify any required cross-thread I/O synchronization explicitly. | Unreviewed. Locks remain in sender, glyph-cache, and user-shell code; an ownership audit is still required. |
+| M7.7 | Pass lifecycle and multiple-client tests, plus the real-terminal journeys required by M6.9. Check reconnect, blocked effects, exit, and late callbacks. | Partial. Existing automated results do not establish human acceptance. |
+
+### M8 Native asynchronous tests
+
+| ID | Required result and acceptance | State and evidence |
+|---|---|---|
+| M8.1 | Use native asynchronous test bodies for task-returning operations. Remove blocking task waits in test bodies and the dedicated-thread compensation runner. | Unreviewed. The implementation uses Expecto `testCaseTask` with native F# tasks; verify the actual waits and runner before closing this item. |
+| M8.2 | Await asynchronous helpers, callbacks, gates, deadlines, and cleanup. Preserve assertions, all fixture inputs, test kinds, sequencing, and cancellation/error identity. Audit discarded Tasks, including higher-order helper calls. | Unreviewed. Commit `657962b` fixed one omitted helper await; passing suites do not replace the remaining source review. |
+| M8.3 | Retain only justified synchronous process entry, bounded setup, and intentionally blocked native/I/O fixtures. Verify continuation progress without dedicated-worker compensation. | Unreviewed. |
+
+### M9 Configuration and documentation
+
+| ID | Required result and acceptance | State and evidence |
+|---|---|---|
+| M9.1 | Recheck retained configuration against M1.2, including capability overrides, resource limits, and `local.enabled`. Record each concrete user/deployment need or a justified adjustment to the original removal proposal. | Unreviewed. Prior reasoning alone has not closed the original criteria. |
+| M9.2 | Keep design, external contracts, operations, and implementation gaps with one owner each. Compress the terminal guide without losing behavior or navigation. Check local links and agreement with code. | Unreviewed. |
+| M9.3 | Resolve the original move of client architecture into `Tui/README.md` against the current documentation ownership rules. Record and justify the selected organization instead of silently treating the move as complete. | Unreviewed. The architecture document remains under `docs/`. |
+| M9.4 | Keep the six implementation principles in AGENTS and move detailed testing procedures to their owner. Use plain English and update all runner descriptions after M8. | Partial. [Client acceptance](client-acceptance.md#tests) still describes the removed dedicated-thread runner. |
+
+### Final acceptance
+
+Close each row only with evidence for its own criterion and the reviewed code revision.
+Run the required affected tests during changes, the complete macOS `check`, and Linux `unit` and `full`
+against the final code revision. Check document links, compatibility versions, and the final diff.
+An implementation change invalidates earlier evidence for the behavior it affects.
+Document-only changes require the checks in [AGENTS](../AGENTS.md#build-test-and-run), without another application build.
+Do not report overall completion while any row is unreviewed, partial, or awaiting required acceptance.
+Record a scope adjustment with its reason and authority; a proposed or deferred adjustment stays open.
+
 ## Runtime and storage
 
 - Root Sessions support rewind and fork at retained initial user-message boundaries.
