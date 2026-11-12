@@ -1,14 +1,18 @@
 namespace Galatea.Runtime
 
 open System
-open System.Collections.Generic
-open System.Text.Json
 open Galatea.Core
 
 /// Runtime owns question admission and the retained arguments used by answer and recovery operations.
 module UserQuestions =
     let toolName = "ask_user"
     let maximumPending = 32
+
+    /// Shape of the `ask_user` arguments. Field names are the JSON member names.
+    type QuestionArguments =
+        { question: string
+          options: string list option }
+
 
     let declaration =
         ToolDeclaration.create
@@ -19,46 +23,39 @@ module UserQuestions =
                 """{"type":"object","properties":{"question":{"type":"string","minLength":1,"description":"At most 4096 UTF-8 bytes."},"options":{"type":"array","maxItems":6,"uniqueItems":true,"items":{"type":"string","minLength":1,"description":"At most 256 UTF-8 bytes."}}},"required":["question"],"additionalProperties":false}"""
              |> Result.defaultWith (fun error -> invalidOp error.Message))
 
+    let private validateText path maximum (text: string) =
+        if String.IsNullOrWhiteSpace text || Utf8.byteCount text > maximum then
+            Error(sprintf "%s must be nonempty and at most %d UTF-8 bytes." path maximum)
+        else
+            Ok text
+
+    let private validateOptions (options: string list) =
+        options
+        |> List.mapi (fun index option -> validateText (sprintf "$.options[%d]" index) 256 option)
+        |> List.fold
+            (fun state next ->
+                match state, next with
+                | Ok items, Ok item -> Ok(item :: items)
+                | Error error, _
+                | _, Error error -> Error error)
+            (Ok [])
+        |> Result.map List.rev
+        |> Result.bind (fun items ->
+            if items.Length > 6 || (List.distinct items).Length <> items.Length then
+                Error "$.options must contain at most six distinct choices."
+            else
+                Ok items)
+
     let decode id (arguments: ExactText) =
-        try
-            use document = JsonDocument.Parse(ExactText.value arguments)
-            let root = document.RootElement
-            let names = HashSet<string>(StringComparer.Ordinal)
-
-            for field in root.EnumerateObject() do
-                if not (names.Add field.Name) then
-                    invalidOp ("Duplicate question field: " + field.Name)
-
-                if field.Name <> "question" && field.Name <> "options" then
-                    invalidOp ("Unknown question field: " + field.Name)
-
-            let text maximum (value: JsonElement) =
-                let text = value.GetString() |> Option.ofObj |> Option.defaultValue ""
-
-                if String.IsNullOrWhiteSpace text || Utf8.byteCount text > maximum then
-                    invalidOp (sprintf "Question text must be nonempty and at most %d UTF-8 bytes." maximum)
-
-                text
-
-            let question = root.GetProperty "question" |> text 4096
-
-            let options =
-                match root.TryGetProperty "options" with
-                | true, value -> value.EnumerateArray() |> Seq.map (text 256) |> Seq.toList
-                | _ -> []
-
-            if options.Length > 6 || (List.distinct options).Length <> options.Length then
-                invalidOp "options must contain at most six distinct choices."
-
-            Ok
-                { id = id
-                  text = question
-                  options = options }
-        with
-        | :? JsonException
-        | :? InvalidOperationException
-        | :? KeyNotFoundException
-        | :? ArgumentException as error -> Error error.Message
+        StrictJson.decode<QuestionArguments> (ExactText.value arguments)
+        |> Result.bind (fun dto ->
+            validateText "$.question" 4096 dto.question
+            |> Result.bind (fun question ->
+                validateOptions (Option.defaultValue [] dto.options)
+                |> Result.map (fun options ->
+                    { id = id
+                      text = question
+                      options = options })))
 
     /// Only recognized, validated tool requests can become user questions.
     let decodeTool id (tool: ToolRequest) =

@@ -21,6 +21,11 @@ type Operation =
     | Run of Run
     | Stop of Stop
 
+type Counted =
+    { revision: int64
+      flag: bool
+      label: string option }
+
 let private decode text = StrictJson.decode<Document> text
 
 let private failsWith (expected: string) text =
@@ -66,6 +71,18 @@ let tests =
                   """{"settings":{"kind":"a","entries":[{"name":"x"},{}]}}"""
 
               failsWith "$.settings.named.k.name is required" """{"settings":{"kind":"a","named":{"k":{}}}}"""
+          testCase "missing required value members are reported"
+          <| fun () ->
+              Expect.equal (StrictJson.decode<Counted> """{"flag":true}""") (Error "$.revision is required") "int64"
+              Expect.equal (StrictJson.decode<Counted> """{"revision":0}""") (Error "$.flag is required") "bool"
+
+              Expect.equal
+                  (StrictJson.decode<Counted> """{"revision":0,"flag":false}""")
+                  (Ok
+                      { revision = 0L
+                        flag = false
+                        label = None })
+                  "present zero values decode"
           testCase "elements decode with the same rules"
           <| fun () ->
               use document = JsonDocument.Parse """{"kind":"a","count":2}"""

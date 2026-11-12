@@ -1,9 +1,13 @@
 namespace Galatea.Runtime
 
-open System
-open System.Collections.Generic
-open System.Text.Json
 open Galatea.Core
+
+/// Shape of the `goal_decide` arguments. Field names are the JSON member names.
+module GoalToolArguments =
+    type Decision =
+        { action: string
+          reason: string
+          observations: string list option }
 
 module internal GoalTool =
     let toolName = "goal_decide"
@@ -18,83 +22,48 @@ module internal GoalTool =
              |> Result.defaultWith (fun error -> invalidOp error.Message))
 
 
-    let private string (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.String then
-            invalidOp "Expected a string."
+    let private action =
+        function
+        | "wait" -> Ok GoalAction.Wait
+        | "complete" -> Ok GoalAction.Complete
+        | "fail" -> Ok GoalAction.Fail
+        | _ -> Error "$.action must be one of: wait, complete, fail."
 
-        value.GetString()
-        |> Option.ofObj
-        |> Option.defaultWith (fun () -> invalidOp "Expected a string.")
+    let private observation index (value: string) =
+        CallId.tryParse value
+        |> Result.mapError (fun error -> sprintf "$.observations[%d] %s" index error.Message)
 
-    let rec private distinctFields (value: JsonElement) =
-        match value.ValueKind with
-        | JsonValueKind.Object ->
-            let names = HashSet<string>(StringComparer.Ordinal)
+    let private observations (values: string list) =
+        values
+        |> List.mapi observation
+        |> List.fold
+            (fun state next ->
+                match state, next with
+                | Ok items, Ok item -> Ok(item :: items)
+                | Error error, _
+                | _, Error error -> Error error)
+            (Ok [])
+        |> Result.map (List.rev >> List.distinct)
 
-            for field in value.EnumerateObject() do
-                if not (names.Add field.Name) then
-                    invalidOp ("Duplicate goal decision field: " + field.Name)
+    let private validate limits (dto: GoalToolArguments.Decision) =
+        action dto.action
+        |> Result.bind (fun selected ->
+            ExactText.tryCreate limits.maxInlineUtf8Bytes dto.reason
+            |> Result.mapError (fun error -> "$.reason " + error.Message)
+            |> Result.bind (fun reason ->
+                observations (Option.defaultValue [] dto.observations)
+                |> Result.map (fun calls ->
+                    let decision: GoalDecision =
+                        { action = selected
+                          reason = reason
+                          observations = calls }
 
-                distinctFields field.Value
-        | JsonValueKind.Array ->
-            for item in value.EnumerateArray() do
-                distinctFields item
-        | _ -> ()
+                    decision)))
 
     let decodeArguments limits (arguments: ExactText) =
-        try
-            let raw = ExactText.value arguments
+        let raw = ExactText.value arguments
 
-            ExactText.tryCreate limits.maxInlineUtf8Bytes raw
-            |> Result.mapError _.Message
-            |> Result.defaultWith invalidOp
-            |> ignore
-
-            use document = JsonDocument.Parse raw
-            let root = document.RootElement
-
-            if root.ValueKind <> JsonValueKind.Object then
-                invalidOp "A goal decision must return a JSON object."
-
-            distinctFields root
-            let action = root.GetProperty "action" |> string
-
-            let fields = set [ "action"; "reason"; "observations" ]
-
-            for field in root.EnumerateObject() do
-                if not (Set.contains field.Name fields) then
-                    invalidOp ("Unexpected goal decision field: " + field.Name)
-
-            let text field =
-                root.GetProperty(field: string)
-                |> string
-                |> ExactText.tryCreate limits.maxInlineUtf8Bytes
-                |> Result.mapError _.Message
-                |> Result.defaultWith invalidOp
-
-            let calls field =
-                root.GetProperty(field: string).EnumerateArray()
-                |> Seq.map (
-                    string
-                    >> CallId.tryParse
-                    >> Result.mapError _.Message
-                    >> Result.defaultWith invalidOp
-                )
-                |> Seq.toList
-
-            let selected =
-                match action with
-                | "wait" -> GoalAction.Wait
-                | "complete" -> GoalAction.Complete
-                | "fail" -> GoalAction.Fail
-                | _ -> invalidOp "Unknown goal action."
-
-            Ok
-                { action = selected
-                  reason = text "reason"
-                  observations =
-                    match root.TryGetProperty "observations" with
-                    | true, _ -> calls "observations" |> List.distinct
-                    | _ -> [] }
-        with failure ->
-            Error failure.Message
+        ExactText.tryCreate limits.maxInlineUtf8Bytes raw
+        |> Result.mapError _.Message
+        |> Result.bind (fun _ -> StrictJson.decode<GoalToolArguments.Decision> raw)
+        |> Result.bind (validate limits)

@@ -176,12 +176,132 @@ let private compact (store: Store) session =
     |> ok
     |> ignore
 
+let private isOption (field: Reflection.PropertyInfo) =
+    field.PropertyType.IsGenericType
+    && field.PropertyType.GetGenericTypeDefinition() = typedefof<option<_>>
+
+let private recordFields (record: Type) =
+    Microsoft.FSharp.Reflection.FSharpType.GetRecordFields record
+
+/// The argument record must list the same members as the published operation.
+let private operationDrift tool (operation: ToolContracts.Operation, record: Type) =
+    let names = recordFields record |> Array.map _.Name |> Array.sort |> Array.toList
+
+    Expect.equal
+        names
+        ("operation" :: operation.required @ operation.optional |> List.sort)
+        (tool + " " + operation.name + " fields match its operation")
+
+    let required =
+        recordFields record
+        |> Array.filter (isOption >> not)
+        |> Array.map _.Name
+        |> Array.sort
+        |> Array.toList
+
+    Expect.equal
+        required
+        ("operation" :: operation.required |> List.sort)
+        (tool + " " + operation.name + " required members match its operation")
+
+/// The argument record must list the same members as the declared schema.
+let private schemaDrift (declaration: ToolDeclaration) (record: Type) =
+    let schema = json (ExactText.value declaration.inputSchema)
+
+    let properties =
+        schema.GetProperty("properties").EnumerateObject()
+        |> Seq.map _.Name
+        |> Seq.sort
+        |> Seq.toList
+
+    let required =
+        match schema.TryGetProperty "required" with
+        | true, items ->
+            items.EnumerateArray()
+            |> Seq.map (fun item -> item.GetString() |> nonNull)
+            |> Seq.sort
+            |> Seq.toList
+        | _ -> []
+
+    let fields = recordFields record
+
+    Expect.equal
+        (fields |> Array.map _.Name |> Array.sort |> Array.toList)
+        properties
+        (declaration.name + " fields match its schema properties")
+
+    Expect.equal
+        (fields
+         |> Array.filter (isOption >> not)
+         |> Array.map _.Name
+         |> Array.sort
+         |> Array.toList)
+        required
+        (declaration.name + " required members match its schema")
+
+let private expectPath (reason: string) (expected: string) =
+    Expect.stringContains reason expected "refusal names the JSON path"
+
+
 let tests =
     testList
         "interaction contracts"
         [ testList
               "unit"
-              [ testCase "operation schema and validation describe the same allowed fields"
+              [ testCase "argument records list the members of their declared schemas"
+                <| fun () ->
+                    let operations tool (items: ToolContracts.Operation list) (records: Type list) =
+                        List.zip items records |> List.iter (operationDrift tool)
+
+                    operations
+                        "shell"
+                        Shell.operations
+                        [ typeof<ShellArguments.Run>
+                          typeof<ShellArguments.Interact>
+                          typeof<ShellArguments.Terminate> ]
+
+                    operations
+                        "delegate"
+                        DelegateTool.operations
+                        [ typeof<DelegateArguments.Start>
+                          typeof<DelegateArguments.Message>
+                          typeof<DelegateArguments.Followup>
+                          typeof<DelegateArguments.Target>
+                          typeof<DelegateArguments.Wait>
+                          typeof<DelegateArguments.Target> ]
+
+                    operations
+                        "skill"
+                        Skills.operations
+                        [ typeof<SkillArguments.Catalog>
+                          typeof<SkillArguments.Load>
+                          typeof<SkillArguments.Resource> ]
+
+                    schemaDrift UserQuestions.declaration typeof<UserQuestions.QuestionArguments>
+                    schemaDrift GoalTool.declaration typeof<GoalToolArguments.Decision>
+                    schemaDrift ContentTool.declaration typeof<ContentArguments.Open>
+                    schemaDrift ViewImageTool.declaration typeof<ViewImageArguments.ViewImage>
+                    schemaDrift ReviewFiles.declaration typeof<ReviewFilesArguments.ReviewFiles>
+                testCase "question arguments name the JSON path of structural and semantic failures"
+                <| fun () ->
+                    let id = CallId.derive [ "question" ] |> ok
+
+                    for raw, expected in
+                        [ """{"options":["A"]}""", "$.question is required"
+                          """{"question":"Which?","extra":1}""", "$.extra is not a known field"
+                          """{"question":"Which?","options":null}""", "$.options cannot be null"
+                          """{"question":"Which?","options":["A",7]}""", "$.options[1] has the wrong value type"
+                          """{"question":" "}""", "$.question must be nonempty"
+                          """{"question":"Which?","options":["A"," "]}""", "$.options[1] must be nonempty"
+                          """{"question":"Which?","options":["A","A"]}""", "$.options must contain" ] do
+                        match UserQuestions.decode id (exact raw) with
+                        | Error reason -> expectPath reason expected
+                        | Ok value -> failtestf "Expected refusal for %s: %A" raw value
+
+                    Expect.isOk
+                        (UserQuestions.decode id (exact """{"question":"Which?","options":["A","B"]}"""))
+                        "valid question survives"
+                testCase "operation schema selects the permitted fields of each operation"
                 <| fun () ->
                     let operations: ToolContracts.Operation list =
                         [ { name = "read"
@@ -205,18 +325,6 @@ let tests =
                     Expect.isFalse
                         (fst (read.GetProperty("properties").TryGetProperty "offset"))
                         "list field is excluded"
-
-                    for raw in
-                        [ """{"operation":"read"}"""
-                          """{"operation":"read","path":"x","offset":0}"""
-                          """{"operation":"unknown"}""" ] do
-                        Expect.isError
-                            (ToolContracts.parseOperation "fixture" operations (exact raw))
-                            "invalid operation refuses before dispatch"
-
-                    Expect.isOk
-                        (ToolContracts.parseOperation "fixture" operations (exact """{"operation":"read","path":"x"}"""))
-                        "valid operation survives"
 
                     for dialect in [ "responses"; "messages" ] do
                         Expect.isFalse
@@ -274,7 +382,52 @@ let tests =
                     Expect.stringContains text "Open Answer question" "answer controls are discoverable" ]
           testList
               "integration"
-              [ testCase "delegate validates operation arguments before dispatch and preserves cancellation"
+              [ testCase "shell and delegate arguments name the JSON path of structural and semantic failures"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+
+                        use mount =
+                            Shell.createWithHost ShellLimits.defaults limits None false None store |> ok
+
+                        let delegateTool = DelegateTool.create limits store Map.empty
+                        let callId = CallId.derive [ "arguments" ] |> ok
+
+                        let reason (adapter: ToolAdapter) (tool: string) (raw: string) =
+                            match adapter.resources callId { name = tool; arguments = exact raw } with
+                            | Error diagnostic -> JsonValue.stringField (json diagnostic) "reason"
+                            | Ok _ -> failtestf "Expected argument rejection: %s" raw
+
+                        for raw, expected in
+                            [ """{"command":"true"}""", "$.operation is required"
+                              """{"operation":"run"}""", "$.command is required"
+                              """{"operation":"run","command":"true","extra":1}""", "$.extra is not a known field"
+                              """{"operation":"run","command":"true","cwd":null}""", "$.cwd cannot be null"
+                              """{"operation":"run","command":"true","wait_ms":60001}""", "$.wait_ms must be"
+                              """{"operation":"run","command":"true","reason":"why"}""", "$.reason and $.permissions"
+                              """{"operation":"run","command":"true","target":"cloud"}""", "$.target must be"
+                              """{"operation":"interact"}""", "$.session is required"
+                              """{"operation":"interact","session":"x","input":"\ud800"}""", "$.input"
+                              """{"operation":"terminate","session":"not-a-handle"}""", "$.session is not a shell"
+                              """{"operation":"other"}""", "$.operation must be one of" ] do
+                            expectPath (reason mount.adapter "shell" raw) expected
+
+                        for raw, expected in
+                            [ """{"operation":"send","target":"main"}""", "$.message is required"
+                              """{"operation":"start","objective":"Review","extra":1}""",
+                              "$.extra is not a known field"
+                              """{"operation":"start","objective":"Review","inputs":null}""", "$.inputs cannot be null"
+                              """{"operation":"start","objective":"Review","inputs":{"unknown":true}}""",
+                              "$.inputs.unknown is not a known field"
+                              """{"operation":"wait","timeout_ms":0}""", "$.timeout_ms must be between"
+                              """{"operation":"status","target":"missing"}""", "$.target"
+                              """{"operation":"followup","target":"main","message":"m","goal_change":{"action":"clear"}}""",
+                              "$.goal_change.expected_revision is required" ] do
+                            let target =
+                                JsonSerializer.Serialize(SessionId.toText (SessionId.ofSelector "main" |> ok))
+
+                            expectPath (reason delegateTool "delegate" (raw.Replace("\"main\"", target))) expected)
+                testCase "delegate validates operation arguments before dispatch and preserves cancellation"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok

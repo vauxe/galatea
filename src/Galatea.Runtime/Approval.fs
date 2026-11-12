@@ -1,8 +1,6 @@
 namespace Galatea.Runtime
 
 open System
-open System.IO
-open System.Text.Json
 open Galatea.Core
 
 [<RequireQualifiedAccess>]
@@ -38,6 +36,9 @@ type ApprovalTurn =
       refreshed: bool }
 
 module ApprovalDecision =
+    /// Shape of the reviewer's JSON response. Field names are the JSON member names.
+    type ReviewerResponse = { outcome: string; rationale: string }
+
     let deny reason =
         { status = "denied"
           rationale = reason }
@@ -50,49 +51,41 @@ module ApprovalDecision =
         { status = "cancelled"
           rationale = reason }
 
-    let parse (response: TurnResponse) =
-        try
-            if response.stopReason <> StopReason.Natural then
-                invalidOp "Reviewer did not finish normally."
+    let private reviewText (response: TurnResponse) =
+        if response.stopReason <> StopReason.Natural then
+            Error "Reviewer did not finish normally."
+        else
+            match response.items with
+            | [ ModelItem.Text content ] ->
+                match AgentContent.parts content with
+                | [ ContentPart.Text text ] ->
+                    let text = ExactText.value text
 
-            let text =
-                match response.items with
-                | [ ModelItem.Text content ] ->
-                    match AgentContent.parts content with
-                    | [ ContentPart.Text text ] -> ExactText.value text
-                    | _ -> invalidOp "Reviewer must return one text response."
-                | _ -> invalidOp "Reviewer must return one JSON response without tool calls."
+                    if Utf8.byteCount text > 4096 then
+                        Error "Reviewer response exceeds 4096 UTF-8 bytes."
+                    else
+                        Ok text
+                | _ -> Error "Reviewer must return one text response."
+            | _ -> Error "Reviewer must return one JSON response without tool calls."
 
-            if Utf8.byteCount text > 4096 then
-                invalidOp "Reviewer response exceeds 4096 UTF-8 bytes."
-
-            use doc = JsonDocument.Parse text
-
-            let fields =
-                doc.RootElement.EnumerateObject() |> Seq.map _.Name |> Seq.sort |> Seq.toList
-
-            if fields <> [ "outcome"; "rationale" ] then
-                invalidOp "Invalid reviewer response fields."
-
-            let rationale =
-                doc.RootElement.GetProperty("rationale").GetString()
-                |> Option.ofObj
-                |> Option.defaultValue ""
-
-            if String.IsNullOrWhiteSpace rationale then
-                invalidOp "Reviewer must explain its decision."
-
-            match doc.RootElement.GetProperty("outcome").GetString() with
+    let private decide (dto: ReviewerResponse) =
+        if String.IsNullOrWhiteSpace dto.rationale then
+            Error "$.rationale must explain the decision."
+        else
+            match dto.outcome with
             | "allow" ->
-                { status = "approved"
-                  rationale = rationale }
-            | "deny" -> deny rationale
-            | _ -> invalidOp "Reviewer must return allow or deny."
-        with
-        | :? JsonException
-        | :? InvalidOperationException
-        | :? Collections.Generic.KeyNotFoundException
-        | :? ArgumentException as error -> failed ("Review failed: " + error.Message)
+                Ok
+                    { status = "approved"
+                      rationale = dto.rationale }
+            | "deny" -> Ok(deny dto.rationale)
+            | _ -> Error "$.outcome must be allow or deny."
+
+    let parse (response: TurnResponse) =
+        reviewText response
+        |> Result.bind StrictJson.decode<ReviewerResponse>
+        |> Result.bind decide
+        |> Result.defaultWith (fun reason -> failed ("Review failed: " + reason))
+
 
 module ToolApprovalReview =
     /// Deterministic identity prevents duplicate reviewer invocations.

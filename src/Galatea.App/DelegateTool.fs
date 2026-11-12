@@ -6,8 +6,46 @@ open Galatea.Core
 open Galatea.Runtime
 open ResultWorkflow
 
+/// Shapes of the `delegate` arguments. Field names are the JSON member names.
+module DelegateArguments =
+    type Brief =
+        { text: string option
+          references: string list option }
+
+    type Start =
+        { operation: string
+          objective: string
+          inputs: JsonElement option
+          tools: string list option
+          workdir: string option
+          goal: bool option
+          preset: string option }
+
+    type Message =
+        { operation: string
+          target: string
+          message: string }
+
+    type GoalChange =
+        { action: string
+          expected_revision: int64
+          objective: string option }
+
+    type Followup =
+        { operation: string
+          target: string
+          message: string
+          goal_change: GoalChange option }
+
+    type Target = { operation: string; target: string }
+
+    type Wait =
+        { operation: string
+          target: string option
+          timeout_ms: int option }
+
 module internal DelegateTool =
-    let private operations: ToolContracts.Operation list =
+    let internal operations: ToolContracts.Operation list =
         [ { name = "start"
             required = [ "objective" ]
             optional = [ "inputs"; "tools"; "workdir"; "goal"; "preset" ] }
@@ -46,117 +84,129 @@ module internal DelegateTool =
         | Wait of SessionId option * int
         | Cancel of SessionId
 
-    // Only syntax readers throw here. Store operations keep their Result contract.
-    let private decode limits input =
-        ToolContracts.parseOperation "delegate" operations input
-        |> Result.bind (fun root ->
-            try
-                let require value =
-                    Result.defaultWith (JsonValue.InvalidJson >> raise) value
+    let private identity path value =
+        SessionId.tryParse value
+        |> Result.mapError (fun error -> path + " " + error.Message)
 
-                let text name = JsonValue.stringField root name
-                let optional name = JsonValue.optionalString root name
+    let private content limits path value =
+        Content.text limits value |> Result.mapError (fun error -> path + " " + error)
 
-                let strings name =
-                    JsonValue.field root name
-                    |> Option.map (JsonValue.items >> List.map JsonValue.asString)
+    let private definition limits path value =
+        ExactText.tryCreate limits.maxInlineUtf8Bytes value
+        |> Result.mapError (fun error -> path + " " + error.Message)
 
-                let identity value =
-                    SessionId.tryParse value |> Result.mapError _.Message |> require
+    let private briefInput limits (value: JsonElement option) =
+        match value with
+        | None ->
+            content limits "$.inputs" ""
+            |> Result.map (fun text -> { text = text; references = [] })
+        | Some value when value.ValueKind = JsonValueKind.String ->
+            content limits "$.inputs" (value.GetString() |> nonNull)
+            |> Result.map (fun text -> { text = text; references = [] })
+        | Some value ->
+            StrictJson.decodeElement<DelegateArguments.Brief> value
+            |> Result.mapError (fun error -> "$.inputs" + error.Substring 1)
+            |> Result.bind (fun brief ->
+                result {
+                    let! text = content limits "$.inputs.text" (Option.defaultValue "" brief.text)
 
-                let content value = Content.text limits value |> require
+                    let! references =
+                        brief.references
+                        |> Option.defaultValue []
+                        |> List.mapi (fun index digest ->
+                            ContentDigest.tryParse digest
+                            |> Result.mapError (fun error -> sprintf "$.inputs.references[%d] %s" index error.Message))
+                        |> traverse id
 
-                let definition value =
-                    ExactText.tryCreate limits.maxInlineUtf8Bytes value
-                    |> Result.mapError _.Message
-                    |> require
+                    return { text = text; references = references }
+                })
 
-                let fields allowed value =
-                    for field in (JsonValue.asObject value).EnumerateObject() do
-                        if not (List.contains field.Name allowed) then
-                            raise (JsonValue.InvalidJson("Unknown field: " + field.Name))
+    let private goalChange limits (change: DelegateArguments.GoalChange) =
+        result {
+            do! check (change.expected_revision >= 0L) "$.goal_change.expected_revision cannot be negative."
 
-                let briefInput (value: JsonElement option) =
-                    match value with
-                    | Some value when value.ValueKind = JsonValueKind.Object ->
-                        fields [ "text"; "references" ] value
+            do!
+                check
+                    (change.action = "set" || change.objective.IsNone)
+                    "$.goal_change.objective is accepted only by set."
 
-                        { text = JsonValue.optionalString value "text" |> Option.defaultValue "" |> content
-                          references =
-                            JsonValue.field value "references"
-                            |> Option.map JsonValue.items
-                            |> Option.defaultValue []
-                            |> List.map (
-                                JsonValue.asString
-                                >> ContentDigest.tryParse
-                                >> Result.mapError _.Message
-                                >> require
-                            ) }
-                    | value ->
-                        { text = value |> Option.map JsonValue.asString |> Option.defaultValue "" |> content
-                          references = [] }
+            let! action =
+                match change.action, change.objective with
+                | "set", Some objective ->
+                    definition limits "$.goal_change.objective" objective
+                    |> Result.map ChildGoalAction.Set
+                | "set", None -> Error "$.goal_change.objective is required."
+                | "clear", _ -> Ok ChildGoalAction.Clear
+                | "reactivate", _ -> Ok ChildGoalAction.Reactivate
+                | _ -> Error "$.goal_change.action must be one of: set, clear, reactivate."
 
-                let goalChange value =
-                    fields [ "action"; "expected_revision"; "objective" ] value
-                    let action = JsonValue.stringField value "action"
-                    let revision = (JsonValue.requiredField value "expected_revision").GetInt64()
+            return
+                { expectedRevision = change.expected_revision
+                  action = action }
+        }
 
-                    if revision < 0L then
-                        raise (JsonValue.InvalidJson "expected_revision cannot be negative.")
+    let private decodeStart limits (root: JsonElement) =
+        StrictJson.decodeElement<DelegateArguments.Start> root
+        |> Result.bind (fun dto ->
+            result {
+                let! objective = definition limits "$.objective" dto.objective
+                let! inputs = briefInput limits dto.inputs
 
-                    if action <> "set" && (JsonValue.field value "objective").IsSome then
-                        raise (JsonValue.InvalidJson "Only set accepts an objective.")
+                return
+                    Start
+                        { definition = objective
+                          inputs = inputs
+                          binding =
+                            { BindingChange.empty with
+                                workingDirectory = dto.workdir
+                                tools = dto.tools |> Option.map Set.ofList }
+                          preset = dto.preset
+                          goal = Option.defaultValue false dto.goal }
+            })
 
-                    { expectedRevision = revision
-                      action =
-                        match action with
-                        | "set" -> ChildGoalAction.Set(definition (JsonValue.stringField value "objective"))
-                        | "clear" -> ChildGoalAction.Clear
-                        | "reactivate" -> ChildGoalAction.Reactivate
-                        | _ -> raise (JsonValue.InvalidJson "Unknown Goal change action.") }
+    let private decodeSend limits (root: JsonElement) =
+        StrictJson.decodeElement<DelegateArguments.Message> root
+        |> Result.bind (fun dto ->
+            result {
+                let! target = identity "$.target" dto.target
+                let! message = content limits "$.message" dto.message
+                return Send(target, message)
+            })
 
-                match text "operation" with
-                | "start" ->
-                    Ok(
-                        Start
-                            { definition = definition (text "objective")
-                              inputs = briefInput (JsonValue.field root "inputs")
-                              binding =
-                                { BindingChange.empty with
-                                    workingDirectory = optional "workdir"
-                                    tools = strings "tools" |> Option.map Set.ofList }
-                              preset = optional "preset"
-                              goal =
-                                JsonValue.field root "goal"
-                                |> Option.map JsonValue.asBoolean
-                                |> Option.defaultValue false }
-                    )
-                | "send" -> Ok(Send(identity (text "target"), content (text "message")))
-                | "followup" ->
-                    Ok(
-                        Followup(
-                            identity (text "target"),
-                            content (text "message"),
-                            JsonValue.field root "goal_change" |> Option.map goalChange
-                        )
-                    )
-                | "status" -> Ok(Status(identity (text "target")))
-                | "wait" ->
-                    let timeout =
-                        JsonValue.field root "timeout_ms"
-                        |> Option.map JsonValue.asInt32
-                        |> Option.defaultValue 30000
+    let private decodeFollowup limits (root: JsonElement) =
+        StrictJson.decodeElement<DelegateArguments.Followup> root
+        |> Result.bind (fun dto ->
+            result {
+                let! target = identity "$.target" dto.target
+                let! message = content limits "$.message" dto.message
+                let! change = dto.goal_change |> traverseOption (goalChange limits)
+                return Followup(target, message, change)
+            })
 
-                    if timeout < 1 || timeout > 60000 then
-                        Error "timeout_ms must be between 1 and 60000."
-                    else
-                        Ok(Wait(optional "target" |> Option.map identity, timeout))
-                | "cancel" -> Ok(Cancel(identity (text "target")))
-                | _ -> Error "Unknown delegation operation."
-            with
-            | JsonValue.InvalidJson reason -> Error reason
-            | :? InvalidOperationException as error -> Error error.Message
-            | :? FormatException as error -> Error error.Message)
+    let private decodeTarget build (root: JsonElement) =
+        StrictJson.decodeElement<DelegateArguments.Target> root
+        |> Result.bind (fun dto -> identity "$.target" dto.target |> Result.map build)
+
+    let private decodeWait (root: JsonElement) =
+        StrictJson.decodeElement<DelegateArguments.Wait> root
+        |> Result.bind (fun dto ->
+            result {
+                let timeout = Option.defaultValue 30000 dto.timeout_ms
+                do! check (timeout >= 1 && timeout <= 60000) "$.timeout_ms must be between 1 and 60000."
+                let! target = dto.target |> traverseOption (identity "$.target")
+                return Wait(target, timeout)
+            })
+
+    let private decode limits (input: ExactText) =
+        StrictJson.decodeTagged
+            "operation"
+            [ "start", decodeStart limits
+              "send", decodeSend limits
+              "followup", decodeFollowup limits
+              "status", decodeTarget Status
+              "wait", decodeWait
+              "cancel", decodeTarget Cancel ]
+            (ExactText.value input)
 
     let create limits (store: Store) (presets: Map<string, DelegationPreset>) =
         let declaration =

@@ -43,6 +43,20 @@ type SkillActivation =
       catalog: SkillCatalogEntry list
       notices: SkillNotice list }
 
+/// Shapes of the `skill` arguments. Field names are the JSON member names.
+module SkillArguments =
+    type Catalog =
+        { operation: string
+          offset: int option
+          page_size: int option }
+
+    type Load = { operation: string; name: string }
+
+    type Resource =
+        { operation: string
+          name: string
+          path: string }
+
 module Skills =
 
     [<Literal>]
@@ -265,7 +279,7 @@ module Skills =
             AgentContent.tryCreate limits [ ContentPart.Text text ]
             |> Result.mapError _.Message)
 
-    let private operations: ToolContracts.Operation list =
+    let internal operations: ToolContracts.Operation list =
         [ { name = "catalog"
             required = []
             optional = [ "offset"; "page_size" ] }
@@ -276,71 +290,79 @@ module Skills =
             required = [ "name"; "path" ]
             optional = [] } ]
 
-    let private requiredString (name: string) (root: JsonElement) =
-        match root.TryGetProperty name with
-        | true, value -> JsonValue.toResult (sprintf "skill input requires string field '%s'" name) value
-        | _ -> Error(sprintf "skill input requires string field '%s'" name)
+    type private Request =
+        | Catalog of offset: int * pageSize: int
+        | Load of name: string
+        | Resource of name: string * path: string
 
-    let private optionalInt (name: string) minimum maximum fallback (root: JsonElement) =
-        match root.TryGetProperty name with
-        | false, _ -> Ok fallback
-        | true, value ->
-            let mutable parsed = 0
+    let private bounded name minimum maximum fallback (value: int option) =
+        match value with
+        | None -> Ok fallback
+        | Some parsed when parsed >= minimum && parsed <= maximum -> Ok parsed
+        | Some _ -> Error(sprintf "$.%s must be from %d through %d." name minimum maximum)
 
-            if
-                value.ValueKind = JsonValueKind.Number
-                && value.TryGetInt32(&parsed)
-                && parsed >= minimum
-                && parsed <= maximum
-            then
-                Ok parsed
+    let private decodeCatalog (root: JsonElement) =
+        StrictJson.decodeElement<SkillArguments.Catalog> root
+        |> Result.bind (fun dto ->
+            bounded "offset" 0 Int32.MaxValue 0 dto.offset
+            |> Result.bind (fun offset ->
+                bounded "page_size" 1 32 16 dto.page_size
+                |> Result.map (fun pageSize -> Catalog(offset, pageSize))))
+
+    let private decodeLoad (root: JsonElement) =
+        StrictJson.decodeElement<SkillArguments.Load> root
+        |> Result.map (fun dto -> Load dto.name)
+
+    let private decodeResource (root: JsonElement) =
+        StrictJson.decodeElement<SkillArguments.Resource> root
+        |> Result.map (fun dto -> Resource(dto.name, dto.path))
+
+    let private parse (input: ExactText) =
+        StrictJson.decodeTagged
+            "operation"
+            [ "catalog", decodeCatalog; "load", decodeLoad; "resource", decodeResource ]
+            (ExactText.value input)
+
+    let private catalog limits skills offset pageSize =
+        let page = skills |> List.skip (min offset skills.Length) |> List.truncate pageSize
+        let items = JsonArray()
+
+        for skill in page do
+            let item = JsonObject()
+            item["name"] <- JsonValue.Create skill.name
+            item["description"] <- JsonValue.Create skill.description
+            items.Add item
+
+        let result = JsonObject()
+        result["status"] <- JsonValue.Create "ok"
+        result["skills"] <- items
+
+        let rec fit () =
+            let next = offset + items.Count
+
+            if next < skills.Length then
+                result["next_offset"] <- JsonValue.Create next
+
+                result["next_read"] <-
+                    JsonSerializer.SerializeToNode
+                        {| operation = "catalog"
+                           offset = next
+                           page_size = pageSize |}
             else
-                Error(sprintf "skill %s must be from %d through %d" name minimum maximum)
+                result.Remove "next_offset" |> ignore
+                result.Remove "next_read" |> ignore
 
-    let private catalog limits skills root =
-        match optionalInt "offset" 0 Int32.MaxValue 0 root, optionalInt "page_size" 1 32 16 root with
-        | Ok offset, Ok pageSize ->
-            let page = skills |> List.skip (min offset skills.Length) |> List.truncate pageSize
-            let items = JsonArray()
+            let encoded = result.ToJsonString()
 
-            for skill in page do
-                let item = JsonObject()
-                item["name"] <- JsonValue.Create skill.name
-                item["description"] <- JsonValue.Create skill.description
-                items.Add item
+            if int64 (Utf8.byteCount encoded) <= limits.maxInlineUtf8Bytes then
+                content limits encoded
+            elif items.Count > 1 then
+                items.RemoveAt(items.Count - 1)
+                fit ()
+            else
+                Error "A skill catalog entry exceeds the response byte limit."
 
-            let result = JsonObject()
-            result["status"] <- JsonValue.Create "ok"
-            result["skills"] <- items
-
-            let rec fit () =
-                let next = offset + items.Count
-
-                if next < skills.Length then
-                    result["next_offset"] <- JsonValue.Create next
-
-                    result["next_read"] <-
-                        JsonSerializer.SerializeToNode
-                            {| operation = "catalog"
-                               offset = next
-                               page_size = pageSize |}
-                else
-                    result.Remove "next_offset" |> ignore
-                    result.Remove "next_read" |> ignore
-
-                let encoded = result.ToJsonString()
-
-                if int64 (Utf8.byteCount encoded) <= limits.maxInlineUtf8Bytes then
-                    content limits encoded
-                elif items.Count > 1 then
-                    items.RemoveAt(items.Count - 1)
-                    fit ()
-                else
-                    Error "A skill catalog entry exceeds the response byte limit."
-
-            fit ()
-        | Error failure, _
-        | _, Error failure -> Error failure
+        fit ()
 
     let private findSkill skills name =
         skills
@@ -348,9 +370,8 @@ module Skills =
         |> Option.map Ok
         |> Option.defaultValue (Error(sprintf "unknown skill '%s'" name))
 
-    let private load maximumBytes limits skills root =
-        requiredString "name" root
-        |> Result.bind (findSkill skills)
+    let private load maximumBytes limits skills name =
+        findSkill skills name
         |> Result.bind (fun skill ->
             readInstructions maximumBytes skill.instructions
             |> Result.mapError _.Message
@@ -408,66 +429,59 @@ module Skills =
         | ".webp" -> "image/webp"
         | _ -> "application/octet-stream"
 
-    let private resource limits (store: Store) skills root =
-        match requiredString "name" root, requiredString "path" root with
-        | Ok name, Ok requested ->
-            findSkill skills name
-            |> Result.bind (fun skill -> resourcePath skill requested |> Result.map (fun path -> skill, path))
-            |> Result.bind (fun (skill, path) ->
-                try
-                    if not (File.Exists path) then
-                        Error "skill resource is missing or is not a regular file"
-                    else
-                        let bytes = BoundedIO.readDirectFile maximumResourceBytes "skill resource" path
+    let private resource limits (store: Store) skills name requested =
+        findSkill skills name
+        |> Result.bind (fun skill -> resourcePath skill requested |> Result.map (fun path -> skill, path))
+        |> Result.bind (fun (skill, path) ->
+            try
+                if not (File.Exists path) then
+                    Error "skill resource is missing or is not a regular file"
+                else
+                    let bytes = BoundedIO.readDirectFile maximumResourceBytes "skill resource" path
 
-                        let resourceDigest = ContentDigest.compute bytes
+                    let resourceDigest = ContentDigest.compute bytes
 
-                        let inlineText =
-                            try
-                                Some(UTF8Encoding(false, true).GetString bytes)
-                            with :? DecoderFallbackException ->
-                                None
+                    let inlineText =
+                        try
+                            Some(UTF8Encoding(false, true).GetString bytes)
+                        with :? DecoderFallbackException ->
+                            None
 
-                        let reference mediaType =
-                            let captured = store.CaptureContent(limits, mediaType, bytes)
+                    let reference mediaType =
+                        let captured = store.CaptureContent(limits, mediaType, bytes)
 
-                            AgentContent.tryCreate limits [ ContentPart.Reference captured ]
-                            |> Result.mapError _.Message
+                        AgentContent.tryCreate limits [ ContentPart.Reference captured ]
+                        |> Result.mapError _.Message
 
-                        match inlineText with
-                        | Some body ->
-                            let presentation =
-                                "source="
-                                + JsonSerializer.Serialize path
-                                + "\nskill_digest="
-                                + ContentDigest.toText skill.digest
-                                + "\nresource_digest="
-                                + ContentDigest.toText resourceDigest
-                                + "\n"
-                                + body
+                    match inlineText with
+                    | Some body ->
+                        let presentation =
+                            "source="
+                            + JsonSerializer.Serialize path
+                            + "\nskill_digest="
+                            + ContentDigest.toText skill.digest
+                            + "\nresource_digest="
+                            + ContentDigest.toText resourceDigest
+                            + "\n"
+                            + body
 
-                            if int64 (Utf8.byteCount presentation) <= limits.maxInlineUtf8Bytes then
-                                content limits presentation
-                            else
-                                reference "text/plain; charset=utf-8"
-                        | None -> reference (mediaType path)
-                with
-                | :? InvalidOperationException as failure -> Error failure.Message
-                | :? InvalidDataException as failure -> Error failure.Message
-                | :? IOException as failure -> Error failure.Message
-                | :? UnauthorizedAccessException as failure -> Error failure.Message)
-        | Error failure, _
-        | _, Error failure -> Error failure
+                        if int64 (Utf8.byteCount presentation) <= limits.maxInlineUtf8Bytes then
+                            content limits presentation
+                        else
+                            reference "text/plain; charset=utf-8"
+                    | None -> reference (mediaType path)
+            with
+            | :? InvalidOperationException as failure -> Error failure.Message
+            | :? InvalidDataException as failure -> Error failure.Message
+            | :? IOException as failure -> Error failure.Message
+            | :? UnauthorizedAccessException as failure -> Error failure.Message)
 
     let private invoke maximumBytes limits store skills input =
-        ToolContracts.parseOperation "skill" operations input
-        |> Result.bind (fun root ->
-            requiredString "operation" root
-            |> Result.bind (function
-                | "catalog" -> catalog limits skills root
-                | "load" -> load maximumBytes limits skills root
-                | "resource" -> resource limits store skills root
-                | _ -> Error "skill operation must be catalog, load, or resource"))
+        parse input
+        |> Result.bind (function
+            | Catalog(offset, pageSize) -> catalog limits skills offset pageSize
+            | Load name -> load maximumBytes limits skills name
+            | Resource(name, path) -> resource limits store skills name path)
 
     let activate directories limits store =
         if
@@ -519,7 +533,7 @@ module Skills =
                             { declaration = declaration
                               resources =
                                 (fun _ call ->
-                                    ToolContracts.parseOperation "skill" operations call.arguments
+                                    parse call.arguments
                                     |> Result.map (fun _ -> CallResources.execution None)
                                     |> Result.mapError (ToolContracts.diagnosticText "skill" "invalid_arguments"))
 

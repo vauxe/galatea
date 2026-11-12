@@ -7,20 +7,44 @@ open System.Threading
 open Galatea.Core
 open Galatea.Runtime
 
+/// Shape of the `open` arguments. Field names are the JSON member names.
+module ContentArguments =
+    type Open =
+        { digest: string option
+          entry_id: string option
+          part: int64 option
+          offset: int64 option
+          max_bytes: int64 option }
+
+
 /// Read evidence retained in the single-user store.
 module internal ContentTool =
+    let private validate (dto: ContentArguments.Open) =
+        let offset = Option.defaultValue 0L dto.offset
+        let count = Option.defaultValue 16_384L dto.max_bytes
 
-    let private optional (name: string) (root: JsonElement) =
-        match root.TryGetProperty name with
-        | true, value when value.ValueKind <> JsonValueKind.Null -> Some value
-        | _ -> None
+        if offset < 0L then
+            Error "$.offset must be nonnegative."
+        elif count < 1L || count > 262_144L then
+            Error "$.max_bytes is outside the read limit."
+        elif dto.part.IsSome && dto.entry_id.IsNone then
+            Error "$.part requires $.entry_id."
+        elif Option.exists (fun part -> part < 0L) dto.part then
+            Error "$.part must be nonnegative."
+        elif dto.digest.IsSome = dto.entry_id.IsSome then
+            Error "Specify exactly one of $.digest or $.entry_id."
+        else
+            Ok(dto, offset, count)
 
-    let private text name root =
-        optional name root
-        |> Option.map (fun value -> value.GetString() |> Option.ofObj |> Option.defaultValue "")
+    let private parse (arguments: ExactText) =
+        StrictJson.decode<ContentArguments.Open> (ExactText.value arguments)
+        |> Result.bind validate
 
-    let private number name fallback root =
-        optional name root |> Option.map _.GetInt64() |> Option.defaultValue fallback
+    let declaration =
+        ToolContracts.declaration
+            "open"
+            "Read retained content from any Session by digest or entry_id. Entry reads without part return bounded part metadata. Use next_read to continue the original source. This tool cannot read filesystem paths; use shell for workspace files."
+            """{"type":"object","properties":{"digest":{"type":"string"},"entry_id":{"type":"string"},"part":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":262144}},"additionalProperties":false}"""
 
     let create contentLimits (store: Store) =
         let body text =
@@ -104,25 +128,8 @@ module internal ContentTool =
             |> Some
             |> CallOutcome.Returned
 
-        let read (root: JsonElement) =
-            let offset = number "offset" 0L root
-            let count = number "max_bytes" 16_384L root
-
-            if offset < 0L then
-                invalidOp "offset must be nonnegative."
-
-            if count < 1L || count > 262_144L then
-                invalidOp "max_bytes is outside the read limit."
-
-            let hasPart = JsonValue.field root "part" |> Option.isSome
-
-            if hasPart && (text "entry_id" root).IsNone then
-                invalidOp "part requires entry_id."
-
-            if hasPart && number "part" -1L root < 0L then
-                invalidOp "part must be nonnegative."
-
-            match text "digest" root, text "entry_id" root with
+        let read (dto: ContentArguments.Open, offset: int64, count: int64) =
+            match dto.digest, dto.entry_id with
             | Some digest, None ->
                 let parsedDigest =
                     ContentDigest.tryParse digest
@@ -155,7 +162,7 @@ module internal ContentTool =
                     | ContentPart.Media reference
                     | ContentPart.Reference reference -> ExactContentRef.byteLength reference
 
-                let part = number "part" -1L root
+                let part = Option.defaultValue -1L dto.part
 
                 if part < -1L || part >= int64 parts.Length then
                     invalidOp "Entry part is outside the retained content."
@@ -212,14 +219,6 @@ module internal ContentTool =
                         bytes
             | _ -> invalidOp "Specify exactly one of digest or entry_id."
 
-        let declaration =
-            ToolContracts.declaration
-                "open"
-                "Read retained content from any Session by digest or entry_id. Entry reads without part return bounded part metadata. Use next_read to continue the original source. This tool cannot read filesystem paths; use shell for workspace files."
-                """{"type":"object","properties":{"digest":{"type":"string"},"entry_id":{"type":"string"},"part":{"type":"integer","minimum":0},"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":262144}},"additionalProperties":false}"""
-
-        let arguments = ToolContracts.objectArguments declaration
-
         { declaration = declaration
           resources = ((fun _ _ -> Ok(CallResources.execution None)))
 
@@ -229,12 +228,11 @@ module internal ContentTool =
                     cancellation.ThrowIfCancellationRequested()
 
                     try
-                        let root = arguments call.arguments |> Result.defaultWith invalidOp
-                        return read root
+                        match parse call.arguments with
+                        | Ok request -> return read request
+                        | Error message -> return CallOutcome.Refused(problem message)
                     with
                     | :? OperationCanceledException -> return raise (OperationCanceledException(cancellation))
                     | :? StoreFailure as failure -> return raise failure
                     | :? InvalidOperationException as failure -> return CallOutcome.Refused(problem failure.Message)
-                    | :? JsonException as failure -> return CallOutcome.Refused(problem failure.Message)
-                    | :? FormatException as failure -> return CallOutcome.Refused(problem failure.Message)
                 } }

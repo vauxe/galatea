@@ -9,6 +9,7 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
+open ResultWorkflow
 
 [<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type ShellFailure =
@@ -22,9 +23,33 @@ type ShellFailure =
         | ShellFailure.InvalidContentLimits -> "The shell content limits are invalid."
         | ShellFailure.InvalidObservationLimit -> "The shell observation limit is invalid."
 
+/// Shapes of the `shell` arguments. Field names are the JSON member names.
+module ShellArguments =
+    type Run =
+        { operation: string
+          command: string
+          cwd: string option
+          wait_ms: int option
+          target: string option
+          reason: string option
+          permissions: HostPermissions.HostPermissionsArguments option }
+
+    type Interact =
+        { operation: string
+          session: string
+          input: string option
+          eof: bool option
+          wait_ms: int option
+          reason: string option }
+
+    type Terminate =
+        { operation: string
+          session: string
+          wait_ms: int option }
+
 module Shell =
 
-    let private operations: ToolContracts.Operation list =
+    let internal operations: ToolContracts.Operation list =
         [ { name = "run"
             required = [ "command" ]
             optional = [ "cwd"; "wait_ms"; "target"; "reason"; "permissions" ] }
@@ -64,115 +89,74 @@ module Shell =
             |> Result.defaultWith (fun failure -> invalidOp ("invalid shell diagnostic: " + failure)))
         |> Problem.create
 
-    let private required (name: string) (root: JsonElement) =
-        match root.TryGetProperty name with
-        | true, value -> Ok value
-        | false, _ -> Error(sprintf "field '%s' is required" name)
+    let private waitMilliseconds (value: int option) =
+        match value with
+        | None -> Ok 0
+        | Some wait when wait >= 0 && wait <= 60000 -> Ok wait
+        | Some _ -> Error "$.wait_ms must be an integer from 0 through 60000."
 
-    let private stringValue name (value: JsonElement) =
-        JsonValue.toResult (sprintf "field '%s' must be a string" name) value
-
-    let private nonBlank name value =
-        stringValue name value
-        |> Result.bind (fun text ->
-            if String.IsNullOrWhiteSpace text then
-                Error(sprintf "field '%s' must not be blank" name)
-            else
-                Ok text)
-
-    let private boolean name (value: JsonElement) =
-        match value.ValueKind with
-        | JsonValueKind.True -> Ok true
-        | JsonValueKind.False -> Ok false
-        | _ -> Error(sprintf "field '%s' must be a boolean" name)
-
-    let private integer32 name (value: JsonElement) =
-        let mutable parsed = 0
-
-        if
-            value.ValueKind = JsonValueKind.Number
-            && value.TryGetInt32(&parsed)
-            && parsed >= 0
-            && parsed <= 60000
-        then
-            Ok parsed
+    let private session (value: string) =
+        if String.IsNullOrWhiteSpace value then
+            Error "$.session must not be blank."
+        elif not (ShellHandle.valid value) then
+            Error "$.session is not a shell session identity."
         else
-            Error(sprintf "field '%s' must be an integer from 0 through 60000" name)
+            Ok value
 
-    let private optional (name: string) parse (root: JsonElement) =
-        match root.TryGetProperty name with
-        | false, _ -> Ok None
-        | true, value -> parse name value |> Result.map Some
+    let private encodeInput (value: string option) =
+        try
+            Ok(value |> Option.map Utf8.encode)
+        with :? EncoderFallbackException ->
+            Error "$.input must be valid UTF-8."
 
-    let private parseRun (root: JsonElement) =
-        match
-            required "command" root |> Result.bind (nonBlank "command"),
-            optional "cwd" stringValue root,
-            optional "wait_ms" integer32 root
-        with
-        | Ok command, Ok directory, Ok wait -> Ok(Run(command, directory, Option.defaultValue 0 wait))
-        | Error failure, _, _
-        | _, Error failure, _
-        | _, _, Error failure -> Error failure
+    let private decodeRun (input: ExactText) (root: JsonElement) =
+        StrictJson.decodeElement<ShellArguments.Run> root
+        |> Result.bind (fun dto ->
+            result {
+                let! wait = waitMilliseconds dto.wait_ms
 
-    let private parseInteract (root: JsonElement) =
-        match
-            required "session" root |> Result.bind (nonBlank "session"),
-            optional "input" stringValue root,
-            optional "eof" boolean root,
-            optional "wait_ms" integer32 root
-        with
-        | Ok session, Ok input, Ok eof, Ok wait when ShellHandle.valid session ->
-            try
-                Ok(
-                    Interact(
-                        session,
-                        input |> Option.map Utf8.encode,
-                        Option.defaultValue false eof,
-                        Option.defaultValue 0 wait
-                    )
-                )
-            with :? EncoderFallbackException ->
-                Error "field 'input' must be valid UTF-8"
-        | Ok _, Ok _, Ok _, Ok _ -> Error "field 'session' is not a shell session identity"
-        | Error failure, _, _, _
-        | _, Error failure, _, _
-        | _, _, Error failure, _
-        | _, _, _, Error failure -> Error failure
+                match dto.target with
+                | Some "host" ->
+                    let! request = HostExecutionRequest.decodeForExecution input
+                    return RunHost(request, wait)
+                | None
+                | Some "sandbox" ->
+                    do!
+                        check
+                            (dto.reason.IsNone && dto.permissions.IsNone)
+                            "$.reason and $.permissions require $.target host."
 
-    let private parseTerminate (root: JsonElement) =
-        match required "session" root |> Result.bind (nonBlank "session"), optional "wait_ms" integer32 root with
-        | Ok session, Ok wait when ShellHandle.valid session -> Ok(Terminate(session, Option.defaultValue 0 wait))
-        | Ok _, Ok _ -> Error "field 'session' is not a shell session identity"
-        | Error failure, _
-        | _, Error failure -> Error failure
+                    do! check (not (String.IsNullOrWhiteSpace dto.command)) "$.command must not be blank."
+                    return Run(dto.command, dto.cwd, wait)
+                | Some _ -> return! Error "$.target must be sandbox or host."
+            })
 
-    let private parse input =
-        ToolContracts.parseOperation "shell" operations input
-        |> Result.bind (fun root ->
-            match required "operation" root |> Result.bind (nonBlank "operation") with
-            | Ok "run" ->
-                match optional "target" stringValue root with
-                | Ok(Some "host") ->
-                    match HostExecutionRequest.decodeForExecution input, optional "wait_ms" integer32 root with
-                    | Ok request, Ok wait -> Ok(RunHost(request, defaultArg wait 0))
-                    | Error error, _
-                    | _, Error error -> Error error
-                | Ok None
-                | Ok(Some "sandbox") ->
-                    if
-                        (root.TryGetProperty("reason") |> fst)
-                        || (root.TryGetProperty("permissions") |> fst)
-                    then
-                        Error "reason and permissions require target host."
-                    else
-                        parseRun root
-                | Ok _ -> Error "target must be sandbox or host."
-                | Error error -> Error error
-            | Ok "interact" -> parseInteract root
-            | Ok "terminate" -> parseTerminate root
-            | Ok _ -> Error "Unsupported shell operation"
-            | Error failure -> Error failure)
+    let private decodeInteract (root: JsonElement) =
+        StrictJson.decodeElement<ShellArguments.Interact> root
+        |> Result.bind (fun dto ->
+            result {
+                let! handle = session dto.session
+                let! wait = waitMilliseconds dto.wait_ms
+                let! bytes = encodeInput dto.input
+                return Interact(handle, bytes, Option.defaultValue false dto.eof, wait)
+            })
+
+    let private decodeTerminate (root: JsonElement) =
+        StrictJson.decodeElement<ShellArguments.Terminate> root
+        |> Result.bind (fun dto ->
+            result {
+                let! handle = session dto.session
+                let! wait = waitMilliseconds dto.wait_ms
+                return Terminate(handle, wait)
+            })
+
+    let private parse (input: ExactText) =
+        StrictJson.decodeTagged
+            "operation"
+            [ "run", decodeRun input
+              "interact", decodeInteract
+              "terminate", decodeTerminate ]
+            (ExactText.value input)
 
     let private commandState =
         function

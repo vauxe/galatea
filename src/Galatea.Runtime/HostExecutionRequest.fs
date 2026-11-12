@@ -19,63 +19,55 @@ module HostPermissions =
           network = false
           unrestricted = false }
 
-    let decode (root: JsonElement) =
-        let names = root.EnumerateObject() |> Seq.map _.Name |> Seq.toList
+    /// Shape of the `permissions` argument. Field names are the JSON member names.
+    /// The restricted members `read`, `write`, and `network` remain readable for retained requests.
+    type HostPermissionsArguments =
+        { read: string list option
+          write: string list option
+          network: bool option
+          unrestricted: bool option }
 
-        if
-            names.Length <> (Set.ofList names).Count
-            || names
-               |> List.exists (fun n -> not (List.contains n [ "read"; "write"; "network"; "unrestricted" ]))
-        then
-            invalidOp "Invalid permission fields."
 
-        let paths (name: string) =
-            match root.TryGetProperty name with
-            | false, _ -> []
-            | true, value ->
-                let paths =
-                    value.EnumerateArray()
-                    |> Seq.map (fun item -> item.GetString() |> nonNull)
-                    |> Seq.toList
-
-                if paths.Length > 32 then
-                    invalidOp "At most 32 paths are permitted per access mode."
-
+    let private validatePaths path (paths: string list option) =
+        match paths with
+        | None -> Ok []
+        | Some paths when paths.Length > 32 -> Error(path + " must contain at most 32 paths.")
+        | Some paths ->
+            let invalid =
                 paths
-                |> List.map (fun path ->
-                    if
-                        String.IsNullOrWhiteSpace path
-                        || path.Contains '\000'
-                        || not (Path.IsPathFullyQualified path)
-                    then
-                        invalidOp "Permission paths must be absolute, nonempty paths without NUL."
+                |> List.tryFindIndex (fun item ->
+                    String.IsNullOrWhiteSpace item
+                    || item.Contains '\000'
+                    || not (Path.IsPathFullyQualified item))
 
-                    Path.GetFullPath path)
-                |> List.distinct
-                |> List.sort
+            match invalid with
+            | Some index -> Error(sprintf "%s[%d] must be an absolute, nonempty path without NUL." path index)
+            | None -> paths |> List.map Path.GetFullPath |> List.distinct |> List.sort |> Ok
 
-        let flag (name: string) =
-            match root.TryGetProperty name with
-            | false, _ -> false
-            | true, value -> value.GetBoolean()
+    let internal validate path (dto: HostPermissionsArguments) =
+        validatePaths (path + ".read") dto.read
+        |> Result.bind (fun read ->
+            validatePaths (path + ".write") dto.write
+            |> Result.bind (fun write ->
+                let permissions: HostPermissions =
+                    { read = read
+                      write = write
+                      network = Option.defaultValue false dto.network
+                      unrestricted = Option.defaultValue false dto.unrestricted }
 
-        let permissions =
-            { read = paths "read"
-              write = paths "write"
-              network = flag "network"
-              unrestricted = flag "unrestricted" }
+                if
+                    permissions.unrestricted
+                    && (not read.IsEmpty || not write.IsEmpty || permissions.network)
+                then
+                    Error(path + ".unrestricted cannot be combined with resource grants.")
+                else
+                    Ok permissions))
 
-        if
-            permissions.unrestricted
-            && (not permissions.read.IsEmpty
-                || not permissions.write.IsEmpty
-                || permissions.network)
-        then
-            invalidOp "Unrestricted mode cannot be combined with resource grants."
+    let decode (root: JsonElement) =
+        StrictJson.decodeElement<HostPermissionsArguments> root
+        |> Result.bind (validate "$")
 
-        permissions
-
-    let describe permissions =
+    let describe (permissions: HostPermissions) =
         if permissions.unrestricted then
             "Unrestricted backend account access and inherited environment."
         else
@@ -125,111 +117,103 @@ type HostExecutionAction =
 module HostExecutionRequest =
     let approvalAnswer = "Approve once"
 
+    /// Shape of a host `run` request. Field names are the JSON member names.
+    type HostRunArguments =
+        { operation: string
+          target: string
+          command: string
+          cwd: string
+          reason: string
+          permissions: HostPermissions.HostPermissionsArguments option
+          wait_ms: int option }
+
+    /// Shape of a host `interact` request. Field names are the JSON member names.
+    type HostInteractArguments =
+        { operation: string
+          session: string
+          input: string option
+          eof: bool option
+          reason: string
+          wait_ms: int option }
+
+
     // Retained arguments keep their original meaning. Never widen an old restricted request.
-    let requireAccountAccess request =
+    let requireAccountAccess (request: HostExecutionRequest) =
         if request.permissions.unrestricted then
             Ok request
         else
             Error
                 "Per-command resource grants are no longer supported. Use the task's configured Docker Sandbox. Host execution requires explicit permissions.unrestricted:true and approval."
 
+    let private text path (value: string) =
+        if String.IsNullOrWhiteSpace value || value.Contains '\000' then
+            Error(path + " must be nonempty text without NUL.")
+        else
+            Ok value
+
+    let private validateRun (raw: string) (dto: HostRunArguments) =
+        text "$.operation" dto.operation
+        |> Result.bind (fun operation ->
+            text "$.target" dto.target
+            |> Result.bind (fun target ->
+                if operation <> "run" || target <> "host" then
+                    Error "$.operation must be run with $.target host."
+                else
+                    Ok()))
+        |> Result.bind (fun () ->
+            text "$.command" dto.command
+            |> Result.bind (fun command ->
+                text "$.cwd" dto.cwd
+                |> Result.bind (fun cwd ->
+                    text "$.reason" dto.reason |> Result.map (fun reason -> command, cwd, reason))))
+        |> Result.bind (fun (command, cwd, reason) ->
+            match dto.permissions |> Option.map (HostPermissions.validate "$.permissions") with
+            | Some(Error error) -> Error error
+            | permissions ->
+                if not (Path.IsPathFullyQualified cwd) then
+                    Error "$.cwd must be absolute."
+                elif Utf8.byteCount raw > 8192 then
+                    Error "Host command arguments exceed 8192 UTF-8 bytes."
+                else
+                    let request: HostExecutionRequest =
+                        { command = command
+                          workingDirectory = cwd
+                          reason = reason
+                          permissions =
+                            match permissions with
+                            | Some(Ok value) -> value
+                            | _ -> HostPermissions.restricted }
+
+                    Ok request)
+
     let decode (arguments: ExactText) =
-        try
-            use document = JsonDocument.Parse(ExactText.value arguments)
-            let root = document.RootElement
-            let fields = root.EnumerateObject() |> Seq.map _.Name |> Seq.toList
-            let required = [ "command"; "cwd"; "operation"; "reason"; "target" ]
-            let allowed = [ "wait_ms"; "permissions" ] @ required
-
-            if
-                fields.Length <> (Set.ofList fields).Count
-                || not (required |> List.forall (fun name -> List.contains name fields))
-                || not (fields |> List.forall (fun name -> List.contains name allowed))
-            then
-                invalidOp
-                    "Host run requires operation, target, command, cwd, reason, and optional permissions and wait_ms."
-
-            let text name =
-                let value = root.GetProperty(name: string).GetString() |> nonNull
-
-                if String.IsNullOrWhiteSpace value || value.Contains '\000' then
-                    invalidOp (name + " must be nonempty text without NUL.")
-
-                value
-
-            if text "operation" <> "run" || text "target" <> "host" then
-                invalidOp "Expected run with target host."
-
-            let request =
-                { command = text "command"
-                  workingDirectory = text "cwd"
-                  reason = text "reason"
-                  permissions =
-                    match root.TryGetProperty "permissions" with
-                    | false, _ -> HostPermissions.restricted
-                    | true, value -> HostPermissions.decode value }
-
-            if not (Path.IsPathFullyQualified request.workingDirectory) then
-                invalidOp "Host cwd must be absolute."
-
-            if Utf8.byteCount (ExactText.value arguments) > 8192 then
-                invalidOp "Host command arguments exceed 8192 UTF-8 bytes."
-
-            Ok request
-        with
-        | :? JsonException
-        | :? InvalidOperationException
-        | :? Collections.Generic.KeyNotFoundException
-        | :? ArgumentException as error -> Error error.Message
+        let raw = ExactText.value arguments
+        StrictJson.decode<HostRunArguments> raw |> Result.bind (validateRun raw)
 
     let decodeForExecution arguments =
         decode arguments |> Result.bind requireAccountAccess
 
-    let decodeInput (arguments: ExactText) =
-        try
-            use document = JsonDocument.Parse(ExactText.value arguments)
-            let root = document.RootElement
-            let fields = root.EnumerateObject() |> Seq.map _.Name |> Seq.toList
-
-            if
-                fields.Length <> (Set.ofList fields).Count
-                || fields
-                   |> List.exists (fun field ->
-                       not (List.contains field [ "operation"; "session"; "input"; "eof"; "reason"; "wait_ms" ]))
-            then
-                invalidOp "Invalid host input fields."
-
-            if root.GetProperty("operation").GetString() <> "interact" then
-                invalidOp "Expected interact."
-
-            let reason = root.GetProperty("reason").GetString() |> nonNull
-
-            if String.IsNullOrWhiteSpace reason then
-                invalidOp "Host input needs a reason."
-
+    let private validateInput (dto: HostInteractArguments) =
+        if dto.operation <> "interact" then
+            Error "$.operation must be interact."
+        elif String.IsNullOrWhiteSpace dto.reason then
+            Error "$.reason must explain the input."
+        else
             let input =
-                { session = root.GetProperty("session").GetString() |> nonNull
-                  text =
-                    match root.TryGetProperty "input" with
-                    | false, _ -> ""
-                    | true, value -> value.GetString() |> nonNull
-                  eof =
-                    match root.TryGetProperty "eof" with
-                    | false, _ -> false
-                    | true, value -> value.GetBoolean() }
+                { session = dto.session
+                  text = Option.defaultValue "" dto.input
+                  eof = Option.defaultValue false dto.eof }
 
-            if Utf8.byteCount input.text > 4096 || Utf8.byteCount reason > 1024 then
-                invalidOp "Host input or reason exceeds its review limit."
+            if Utf8.byteCount input.text > 4096 || Utf8.byteCount dto.reason > 1024 then
+                Error "$.input or $.reason exceeds its review limit."
+            elif not input.eof && dto.input.IsNone then
+                Error "$.input or $.eof must be provided."
+            else
+                Ok(input, dto.reason)
 
-            if not input.eof && not (List.contains "input" fields) then
-                invalidOp "No input or EOF was requested."
-
-            Ok(input, reason)
-        with
-        | :? JsonException
-        | :? InvalidOperationException
-        | :? Collections.Generic.KeyNotFoundException
-        | :? ArgumentException as error -> Error error.Message
+    let decodeInput (arguments: ExactText) =
+        StrictJson.decode<HostInteractArguments> (ExactText.value arguments)
+        |> Result.bind validateInput
 
 module HostExecutionAction =
     // Independent presentation bound; launch arguments plus full stdin and scope fit without truncation.

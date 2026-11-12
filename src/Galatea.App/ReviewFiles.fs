@@ -96,6 +96,13 @@ module private ReviewWorkspace =
             handle.Dispose()
             reraise ()
 
+/// Shape of the `review_files` arguments. Field names are the JSON member names.
+module ReviewFilesArguments =
+    type ReviewFiles =
+        { operation: string
+          path: string
+          offset: int option }
+
 /// Independent inspection authority: root workspace read-only, no host account authority or network.
 module internal ReviewFiles =
     let declaration =
@@ -104,121 +111,113 @@ module internal ReviewFiles =
             "Inspect untrusted evidence inside the session workspace. Read UTF-8 regular files or list directory entry names. No writes, network, commands, or access outside the workspace. Paths with symlink components are refused. Output is bounded; use byte offset for subsequent reads."
             """{"type":"object","properties":{"operation":{"type":"string","enum":["read","list"]},"path":{"type":"string"},"offset":{"type":"integer","minimum":0,"maximum":1048576}},"required":["operation","path"],"additionalProperties":false}"""
 
+    let private parse (arguments: ExactText) =
+        StrictJson.decode<ReviewFilesArguments.ReviewFiles> (ExactText.value arguments)
+        |> Result.bind (fun dto ->
+            let offset = Option.defaultValue 0 dto.offset
+
+            if dto.operation <> "read" && dto.operation <> "list" then
+                Error "$.operation must be read or list."
+            elif String.IsNullOrWhiteSpace dto.path || dto.path.Contains '\000' then
+                Error "$.path must be nonempty text without NUL."
+            elif offset < 0 || offset > 1048576 then
+                Error "$.offset must be between 0 and 1048576."
+            elif dto.operation = "list" && offset <> 0 then
+                Error "$.offset is not accepted by list."
+            else
+                Ok(dto.operation, dto.path, offset))
+
     let execute limits (store: Store) (workspace: string) (arguments: ExactText) (cancellation: CancellationToken) =
         task {
             let content text =
                 Content.text limits text |> Result.defaultWith invalidOp
 
+            let refuse reason =
+                Problem.create (content ("Inspection refused: " + UnicodeText.prefixUtf8Bytes 512L reason))
+
             try
-                let root =
-                    ToolContracts.objectArguments declaration arguments
-                    |> Result.defaultWith invalidOp
+                match parse arguments with
+                | Error message -> return CallOutcome.Refused(refuse message)
+                | Ok(operation, requested, offset) ->
+                    let path = Path.GetFullPath(requested, workspace)
+                    let workspace = Path.GetFullPath(workspace).TrimEnd('/')
 
-                let operation = root.GetProperty("operation").GetString() |> nonNull
-                let requested = root.GetProperty("path").GetString() |> nonNull
+                    cancellation.ThrowIfCancellationRequested()
+                    let directory = operation = "list"
 
-                if String.IsNullOrWhiteSpace requested || requested.Contains '\000' then
-                    invalidOp "Invalid inspection path."
+                    use handle =
+                        ReviewWorkspace.openRead
+                            ((Directory.GetParent(store.Directory) |> nonNull).FullName)
+                            workspace
+                            path
+                            directory
 
-                let path = Path.GetFullPath(requested, workspace)
-                let workspace = Path.GetFullPath(workspace).TrimEnd('/')
+                    let bytes =
+                        if directory then
+                            use output = new MemoryStream()
+                            let descriptor = "/proc/self/fd/" + string (int (handle.DangerousGetHandle()))
+                            use entries = Directory.EnumerateFileSystemEntries(descriptor).GetEnumerator()
 
-                let offset =
-                    match root.TryGetProperty "offset" with
-                    | true, value -> value.GetInt32()
-                    | _ -> 0
+                            while output.Length <= 4096L && entries.MoveNext() do
+                                cancellation.ThrowIfCancellationRequested()
+                                let name = Path.GetFileName(entries.Current) |> nonNull |> Utf8.encode
+                                output.Write(name)
+                                output.WriteByte 0uy
 
-                if offset < 0 || offset > 1048576 then
-                    invalidOp "Inspection offset is outside its bound."
+                            let bytes = output.ToArray()
+                            if bytes.Length > 4097 then bytes[..4096] else bytes
+                        else
+                            use stream = new FileStream(handle, FileAccess.Read)
+                            stream.Seek(int64 offset, SeekOrigin.Begin) |> ignore
+                            let bytes = Array.zeroCreate<byte> 4097
+                            let mutable count = 0
+                            let mutable ended = false
 
-                cancellation.ThrowIfCancellationRequested()
-                let directory = operation = "list"
+                            while count < bytes.Length && not ended do
+                                cancellation.ThrowIfCancellationRequested()
+                                let read = stream.Read(bytes, count, bytes.Length - count)
+                                count <- count + read
+                                ended <- read = 0
 
-                if operation <> "read" && not directory then
-                    invalidOp "Expected read or list."
+                            bytes[.. count - 1]
 
-                if directory && offset <> 0 then
-                    invalidOp "Directory listings do not accept offsets."
+                    let truncated = bytes.Length > 4096
+                    let maximum = min 4096 bytes.Length
+                    let mutable length = 0
+                    let mutable reading = true
 
-                use handle =
-                    ReviewWorkspace.openRead
-                        ((Directory.GetParent(store.Directory) |> nonNull).FullName)
-                        workspace
-                        path
-                        directory
+                    while length < maximum && reading do
+                        let mutable rune = Unchecked.defaultof<Text.Rune>
+                        let mutable consumed = 0
 
-                let bytes =
-                    if directory then
-                        use output = new MemoryStream()
-                        let descriptor = "/proc/self/fd/" + string (int (handle.DangerousGetHandle()))
-                        use entries = Directory.EnumerateFileSystemEntries(descriptor).GetEnumerator()
+                        match Text.Rune.DecodeFromUtf8(bytes.AsSpan(length, maximum - length), &rune, &consumed) with
+                        | Buffers.OperationStatus.Done -> length <- length + consumed
+                        | Buffers.OperationStatus.NeedMoreData when truncated -> reading <- false
+                        | _ -> invalidOp "Inspection requires UTF-8 text and a code-point-aligned offset."
 
-                        while output.Length <= 4096L && entries.MoveNext() do
-                            cancellation.ThrowIfCancellationRequested()
-                            let name = Path.GetFileName(entries.Current) |> nonNull |> Utf8.encode
-                            output.Write(name)
-                            output.WriteByte 0uy
+                    if operation = "list" && truncated then
+                        length <- Array.LastIndexOf(bytes, 0uy, max 0 (length - 1), length) + 1
 
-                        let bytes = output.ToArray()
-                        if bytes.Length > 4097 then bytes[..4096] else bytes
-                    else
-                        use stream = new FileStream(handle, FileAccess.Read)
-                        stream.Seek(int64 offset, SeekOrigin.Begin) |> ignore
-                        let bytes = Array.zeroCreate<byte> 4097
-                        let mutable count = 0
-                        let mutable ended = false
+                    let bytes = bytes[.. length - 1]
+                    let text = Utf8.decode bytes
 
-                        while count < bytes.Length && not ended do
-                            cancellation.ThrowIfCancellationRequested()
-                            let read = stream.Read(bytes, count, bytes.Length - count)
-                            count <- count + read
-                            ended <- read = 0
+                    let output =
+                        if operation = "list" then
+                            JsonSerializer.Serialize
+                                {| path = path
+                                   entries = text.Split('\000', StringSplitOptions.RemoveEmptyEntries)
+                                   truncated = truncated |}
+                        else
+                            JsonSerializer.Serialize
+                                {| path = path
+                                   offset = offset
+                                   next_offset = offset + bytes.Length
+                                   text = text
+                                   truncated = truncated |}
 
-                        bytes[.. count - 1]
-
-                let truncated = bytes.Length > 4096
-                let maximum = min 4096 bytes.Length
-                let mutable length = 0
-                let mutable reading = true
-
-                while length < maximum && reading do
-                    let mutable rune = Unchecked.defaultof<Text.Rune>
-                    let mutable consumed = 0
-
-                    match Text.Rune.DecodeFromUtf8(bytes.AsSpan(length, maximum - length), &rune, &consumed) with
-                    | Buffers.OperationStatus.Done -> length <- length + consumed
-                    | Buffers.OperationStatus.NeedMoreData when truncated -> reading <- false
-                    | _ -> invalidOp "Inspection requires UTF-8 text and a code-point-aligned offset."
-
-                if operation = "list" && truncated then
-                    length <- Array.LastIndexOf(bytes, 0uy, max 0 (length - 1), length) + 1
-
-                let bytes = bytes[.. length - 1]
-                let text = Utf8.decode bytes
-
-                let output =
-                    if operation = "list" then
-                        JsonSerializer.Serialize
-                            {| path = path
-                               entries = text.Split('\000', StringSplitOptions.RemoveEmptyEntries)
-                               truncated = truncated |}
-                    else
-                        JsonSerializer.Serialize
-                            {| path = path
-                               offset = offset
-                               next_offset = offset + bytes.Length
-                               text = text
-                               truncated = truncated |}
-
-                return CallOutcome.Returned(Some(content output))
+                    return CallOutcome.Returned(Some(content output))
             with
             | :? StoreFailure as error -> return raise error
             | :? OperationCanceledException -> return raise (OperationCanceledException(cancellation))
-            | error ->
-                return
-                    CallOutcome.Refused(
-                        Problem.create (
-                            content ("Inspection refused: " + UnicodeText.prefixUtf8Bytes 512L error.Message)
-                        )
-                    )
+            | error -> return CallOutcome.Refused(refuse error.Message)
         }

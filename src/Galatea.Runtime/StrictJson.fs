@@ -82,25 +82,40 @@ module StrictJson =
                 |> Seq.tryPick (fun (index, item) -> missing (path + "[" + string index + "]") item element)
         | _ -> None
 
-    /// The path of the first explicit null on an option member. Required members reject null while decoding.
-    let rec private explicitNull (path: string) (element: JsonElement) (target: Type) : string option =
+    /// The first explicit null on an option member, or with `required` the first absent non-option member.
+    /// Run it before decoding for nulls and after decoding for absent members, so type errors come first.
+    let rec private structure (required: bool) (path: string) (element: JsonElement) (target: Type) : string option =
         if target = typeof<JsonElement> then
             None
         elif element.ValueKind = JsonValueKind.Null then
-            if isOption target then Some path else None
+            if isOption target then
+                Some(path + " cannot be null")
+            else
+                None
         elif isOption target then
-            explicitNull path element (target.GetGenericArguments()[0])
+            structure required path element (target.GetGenericArguments()[0])
         elif FSharpType.IsRecord(target, true) && element.ValueKind = JsonValueKind.Object then
             let fields =
                 FSharpType.GetRecordFields(target, true)
                 |> Array.map (fun field -> memberName field, field.PropertyType)
                 |> dict
 
-            element.EnumerateObject()
-            |> Seq.tryPick (fun property ->
-                match fields.TryGetValue property.Name with
-                | true, fieldType -> explicitNull (path + "." + property.Name) property.Value fieldType
-                | false, _ -> None)
+            let absent =
+                fields
+                |> Seq.tryFind (fun field ->
+                    required
+                    && not (isOption field.Value)
+                    && field.Value <> typeof<JsonElement>
+                    && not (fst (element.TryGetProperty field.Key)))
+
+            match absent with
+            | Some field -> Some(path + "." + field.Key + " is required")
+            | None ->
+                element.EnumerateObject()
+                |> Seq.tryPick (fun property ->
+                    match fields.TryGetValue property.Name with
+                    | true, fieldType -> structure required (path + "." + property.Name) property.Value fieldType
+                    | false, _ -> None)
         elif target <> typeof<string> && typeof<IEnumerable>.IsAssignableFrom target then
             let item = elementType target
 
@@ -109,11 +124,12 @@ module StrictJson =
                 let valueType = item.GetGenericArguments()[1]
 
                 element.EnumerateObject()
-                |> Seq.tryPick (fun property -> explicitNull (path + "." + property.Name) property.Value valueType)
+                |> Seq.tryPick (fun property ->
+                    structure required (path + "." + property.Name) property.Value valueType)
             | JsonValueKind.Array ->
                 element.EnumerateArray()
                 |> Seq.indexed
-                |> Seq.tryPick (fun (index, value) -> explicitNull (path + "[" + string index + "]") value item)
+                |> Seq.tryPick (fun (index, value) -> structure required (path + "[" + string index + "]") value item)
             | _ -> None
         else
             None
@@ -137,14 +153,15 @@ module StrictJson =
     /// Decode an element that an outer decoder has already parsed.
     let decodeElement<'T> (element: JsonElement) : Result<'T, string> =
         try
-            match explicitNull "$" element typeof<'T> with
-            | Some path -> Error(path + " cannot be null")
+            match structure false "$" element typeof<'T> with
+            | Some message -> Error message
             | None ->
                 let value = JsonSerializer.Deserialize(element, typeof<'T>, options)
 
-                match missing "$" value typeof<'T> with
-                | Some path -> Error(path + " is required")
-                | None -> Ok(unbox<'T> value)
+                match structure true "$" element typeof<'T>, missing "$" value typeof<'T> with
+                | Some message, _ -> Error message
+                | None, Some path -> Error(path + " is required")
+                | None, None -> Ok(unbox<'T> value)
         with :? JsonException as failure ->
             Error(describe failure)
 
