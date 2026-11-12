@@ -6,6 +6,164 @@ open StoreRecords
 
 [<AutoOpen>]
 module CallStore =
+    let private commitResponseContextIn
+        transaction
+        observationId
+        (call: Call)
+        (completed: CallObservation)
+        (request: TurnRequest)
+        (response: TurnResponse)
+        actions
+        =
+        for input in request.inputs do
+            let changed =
+                execute
+                    transaction
+                    "UPDATE entries SET consumed_by = @call WHERE id = @id AND consumed_by IS NULL;"
+                    [ "@call", box (CallId.toText call.id); "@id", box (EntryId.toText input) ]
+
+            if changed <> 1 then
+                invalidOp "Input was already consumed."
+
+
+        execute
+            transaction
+            "UPDATE observations SET context_committed = 1 WHERE id = @id;"
+            [ "@id", box (CallId.toText observationId) ]
+        |> ignore
+
+        let resultInputs =
+            SessionContext.readInputs transaction call.session request.inputs
+            |> List.filter (fun input ->
+                match input.kind with
+                | InputKind.ToolResult _ -> true
+                | _ -> false)
+
+        let boundary =
+            request.conversation.Length - request.inputs.Length + resultInputs.Length
+
+        let before = request.conversation |> List.take boundary
+
+        let addCut count position =
+            if count > 0 then
+                execute
+                    transaction
+                    "INSERT OR IGNORE INTO context_cuts(session_id, position, item_count) VALUES (@session, @position, @count);"
+                    [ "@session", box (SessionId.toText call.session)
+                      "@position", box position
+                      "@count", box count ]
+                |> ignore
+
+        if not resultInputs.IsEmpty && Context.closed before then
+            addCut boundary (resultInputs |> List.maxBy _.position).position
+
+        let indices = Transcript.responseIndices response actions
+        SessionContext.append transaction call.session completed request.inputs response indices
+        ConversationPath.appendResponse transaction call.session completed indices
+        let history = request.conversation @ Transcript.response actions
+
+        if Context.closed history then
+            addCut history.Length completed.position
+
+    let private admitResponseActionsIn transaction limits (call: Call) (request: TurnRequest) toolResources actions =
+        actions
+        |> List.mapi (fun ordinal action ->
+            let create identity target resources =
+                let child =
+                    { id =
+                        CallId.derive [ CallId.toText call.id; identity ]
+                        |> Result.mapError _.Message
+                        |> Stored.corruptOnError
+                      session = call.session
+                      position = nextPosition transaction
+                      parent = Some call.id
+                      target = target
+                      binding = request.binding
+                      resources = resources }
+
+                enqueueTool transaction child
+                Some child
+
+            match action with
+            | ItemAdmission.Reply _ -> None
+            | ItemAdmission.Tool(_, tool) ->
+                let toolId =
+                    CallId.derive [ CallId.toText call.id; "tool:" + tool.providerCallId ]
+                    |> Result.mapError _.Message
+                    |> Stored.corruptOnError
+
+                match toolResources toolId (ToolRequest.ofNative tool) with
+                | Ok resources -> create ("tool:" + tool.providerCallId) (CallTarget.nativeTool tool) resources
+                | Error reason ->
+                    derivedInput
+                        transaction
+                        call.session
+                        call.id
+                        ("refusal:" + tool.providerCallId)
+                        (InputKind.ToolResult tool.providerCallId)
+                        (notice limits reason)
+                    |> ignore
+
+                    None
+            | ItemAdmission.RejectedTool(tool, reason) ->
+                derivedInput
+                    transaction
+                    call.session
+                    call.id
+                    ("refusal:" + tool.providerCallId)
+                    (InputKind.ToolResult tool.providerCallId)
+                    (notice limits reason)
+                |> ignore
+
+                None
+            | ItemAdmission.Diagnostic reason ->
+                derivedInput
+                    transaction
+                    call.session
+                    call.id
+                    ("diagnostic:" + string (ordinal: int))
+                    InputKind.Continuation
+                    (notice limits reason)
+                |> ignore
+
+                None)
+        |> List.choose id
+
+    let private updateOutputLimitIn
+        transaction
+        limits
+        (call: Call)
+        (controls: ControlState)
+        (response: TurnResponse)
+        cancelled
+        =
+        let limited =
+            response.stopReason = StopReason.OutputLimit
+            || response.stopReason = StopReason.ContextLimit
+
+        let repairs = if limited then controls.outputRepairs + 1 else 0
+
+        if not cancelled then
+            let own = controlsIn transaction call.session
+
+            saveControls
+                transaction
+                call.session
+                { own with
+                    outputRepairs = repairs
+                    compactRequested = own.compactRequested || response.stopReason = StopReason.ContextLimit
+                    paused = own.paused || repairs >= transaction.limits.maxOutputRepairs }
+
+        if not cancelled && limited && repairs < transaction.limits.maxOutputRepairs then
+            derivedInput
+                transaction
+                call.session
+                call.id
+                "output-limit"
+                InputKind.Continuation
+                (content limits "Continue the interrupted response.")
+            |> ignore
+
     type Store with
         member internal this.BeginModelStep(request: TurnRequest, now, ?expectedCancelPosition: int64) =
             this.TransactDispatch(fun transaction ->
@@ -107,55 +265,7 @@ module CallStore =
                             Admission.items limits request.tools response
 
                     if not cancelled then
-                        for input in request.inputs do
-                            let changed =
-                                execute
-                                    transaction
-                                    "UPDATE entries SET consumed_by = @call WHERE id = @id AND consumed_by IS NULL;"
-                                    [ "@call", box (CallId.toText call.id); "@id", box (EntryId.toText input) ]
-
-                            if changed <> 1 then
-                                invalidOp "Input was already consumed."
-
-                    if not cancelled then
-                        execute
-                            transaction
-                            "UPDATE observations SET context_committed = 1 WHERE id = @id;"
-                            [ "@id", box (CallId.toText observationId) ]
-                        |> ignore
-
-                        let resultInputs =
-                            SessionContext.readInputs transaction call.session request.inputs
-                            |> List.filter (fun input ->
-                                match input.kind with
-                                | InputKind.ToolResult _ -> true
-                                | _ -> false)
-
-                        let boundary =
-                            request.conversation.Length - request.inputs.Length + resultInputs.Length
-
-                        let before = request.conversation |> List.take boundary
-
-                        let addCut count position =
-                            if count > 0 then
-                                execute
-                                    transaction
-                                    "INSERT OR IGNORE INTO context_cuts(session_id, position, item_count) VALUES (@session, @position, @count);"
-                                    [ "@session", box (SessionId.toText call.session)
-                                      "@position", box position
-                                      "@count", box count ]
-                                |> ignore
-
-                        if not resultInputs.IsEmpty && Context.closed before then
-                            addCut boundary (resultInputs |> List.maxBy _.position).position
-
-                        let indices = Transcript.responseIndices response actions
-                        SessionContext.append transaction call.session completed request.inputs response indices
-                        ConversationPath.appendResponse transaction call.session completed indices
-                        let history = request.conversation @ Transcript.response actions
-
-                        if Context.closed history then
-                            addCut history.Length completed.position
+                        commitResponseContextIn transaction observationId call completed request response actions
 
                     let replies =
                         actions
@@ -164,97 +274,9 @@ module CallStore =
                             | _ -> None)
 
                     let admitted =
-                        actions
-                        |> List.mapi (fun ordinal action ->
-                            let create identity target resources =
-                                let child =
-                                    { id =
-                                        CallId.derive [ CallId.toText call.id; identity ]
-                                        |> Result.mapError _.Message
-                                        |> Stored.corruptOnError
-                                      session = call.session
-                                      position = nextPosition transaction
-                                      parent = Some call.id
-                                      target = target
-                                      binding = request.binding
-                                      resources = resources }
+                        admitResponseActionsIn transaction limits call request toolResources actions
 
-                                enqueueTool transaction child
-                                Some child
-
-                            match action with
-                            | ItemAdmission.Reply _ -> None
-                            | ItemAdmission.Tool(_, tool) ->
-                                let toolId =
-                                    CallId.derive [ CallId.toText call.id; "tool:" + tool.providerCallId ]
-                                    |> Result.mapError _.Message
-                                    |> Stored.corruptOnError
-
-                                match toolResources toolId (ToolRequest.ofNative tool) with
-                                | Ok resources ->
-                                    create ("tool:" + tool.providerCallId) (CallTarget.nativeTool tool) resources
-                                | Error reason ->
-                                    derivedInput
-                                        transaction
-                                        call.session
-                                        call.id
-                                        ("refusal:" + tool.providerCallId)
-                                        (InputKind.ToolResult tool.providerCallId)
-                                        (notice limits reason)
-                                    |> ignore
-
-                                    None
-                            | ItemAdmission.RejectedTool(tool, reason) ->
-                                derivedInput
-                                    transaction
-                                    call.session
-                                    call.id
-                                    ("refusal:" + tool.providerCallId)
-                                    (InputKind.ToolResult tool.providerCallId)
-                                    (notice limits reason)
-                                |> ignore
-
-                                None
-                            | ItemAdmission.Diagnostic reason ->
-                                derivedInput
-                                    transaction
-                                    call.session
-                                    call.id
-                                    ("diagnostic:" + string (ordinal: int))
-                                    InputKind.Continuation
-                                    (notice limits reason)
-                                |> ignore
-
-                                None)
-                        |> List.choose id
-
-                    let limited =
-                        response.stopReason = StopReason.OutputLimit
-                        || response.stopReason = StopReason.ContextLimit
-
-                    let repairs = if limited then controls.outputRepairs + 1 else 0
-
-                    if not cancelled then
-                        let own = controlsIn transaction call.session
-
-                        saveControls
-                            transaction
-                            call.session
-                            { own with
-                                outputRepairs = repairs
-                                compactRequested =
-                                    own.compactRequested || response.stopReason = StopReason.ContextLimit
-                                paused = own.paused || repairs >= transaction.limits.maxOutputRepairs }
-
-                    if not cancelled && limited && repairs < transaction.limits.maxOutputRepairs then
-                        derivedInput
-                            transaction
-                            call.session
-                            call.id
-                            "output-limit"
-                            InputKind.Continuation
-                            (content limits "Continue the interrupted response.")
-                        |> ignore
+                    updateOutputLimitIn transaction limits call controls response cancelled
 
                     if not cancelled then
                         ConversationPath.finishIfIdle transaction call.session

@@ -219,6 +219,120 @@ module internal Delegation =
 
 [<AutoOpen>]
 module DelegationStore =
+    let private childReportContentIn
+        (store: Store)
+        transaction
+        limits
+        (child: Session)
+        (state: Delegation.ReportState)
+        status
+        reason
+        =
+        let active = state.activeSample
+        let latest = state.latest
+        let goal = GoalRecords.read transaction child.id
+
+        let unresolved =
+            active
+            |> List.choose (fun (id, kind, state) ->
+                if kind = "tool" && (state = "running" || state = "blocked") then
+                    Some id
+                else
+                    None)
+
+        let finalSources =
+            latest
+            |> Option.map (fun observation ->
+                match observation.outcome with
+                | Some(CallOutcome.Returned(InvocationOutput.Model response)) ->
+                    response.items
+                    |> List.choose (function
+                        | ModelItem.Text body -> Some body
+                        | _ -> None)
+                | _ -> [])
+            |> Option.defaultValue []
+
+        let finalOutput =
+            if finalSources.IsEmpty then
+                None
+            else
+                let exact =
+                    finalSources
+                    |> List.collect AgentContent.parts
+                    |> Serialization.encode
+                    |> Utf8.decode
+
+                let body =
+                    store.TextContentIn(transaction, { limits with maxInlineUtf8Bytes = 0L }, "application/json", exact)
+
+                Some body
+
+        let report =
+            System.Text.Json.JsonSerializer.Serialize
+                {| status = status
+                   execution = string state.executionPosition
+                   source_invocation = CallId.toText state.execution
+                   source_response = latest |> Option.map (fun value -> CallId.toText value.id)
+                   child = SessionId.toText child.id
+                   output =
+                    finalOutput
+                    |> Option.map (fun body ->
+                        AgentContent.references body
+                        |> List.map (fun reference -> ContentDigest.toText (ExactContentRef.digest reference)))
+                   goal =
+                    goal
+                    |> Option.map (fun goal ->
+                        {| revision = goal.revision
+                           state = Goal.stateName goal.state
+                           reason = ExactText.value goal.reason
+                           evidence = goal.observations |> List.map CallId.toText |})
+                   reason = reason
+                   unresolved = List.truncate 32 unresolved
+                   unresolved_more = unresolved.Length > 32 |}
+            |> fun value -> store.TextContentIn(transaction, limits, "application/json", value)
+
+        report, finalOutput, finalSources
+
+    let private updateChildGoalIn transaction limits target id (change: ChildGoalChange) =
+        match change.action with
+        | ChildGoalAction.Set definition -> GoalRecords.start transaction limits target id definition
+        | ChildGoalAction.Reactivate ->
+            let goal =
+                GoalRecords.read transaction target
+                |> Option.defaultWith (fun () -> Dispatch.reject "No Goal exists to reactivate.")
+
+            GoalRecords.start transaction limits target id goal.definition
+        | ChildGoalAction.Clear ->
+            GoalRecords.retireContinuation transaction target
+            // Keep a revision tombstone so stale edits cannot recreate a cleared Goal.
+            let previous = GoalRecords.read transaction target
+
+            match previous with
+            | Some goal ->
+                GoalRecords.save
+                    transaction
+                    target
+                    { goal with
+                        revision = change.expectedRevision + 1L
+                        state = GoalState.Cancelled }
+            | None ->
+                GoalRecords.start
+                    transaction
+                    limits
+                    target
+                    id
+                    (ExactText.tryCreate limits.maxInlineUtf8Bytes "Cleared goal."
+                     |> Result.mapError _.Message
+                     |> Stored.corruptOnError)
+
+                GoalRecords.retireContinuation transaction target
+
+            execute
+                transaction
+                "UPDATE goals SET payload = NULL, state = 'cancelled' WHERE session_id = @session;"
+                [ "@session", box (SessionId.toText target) ]
+            |> ignore
+
     type Store with
         member this.HasPendingChildReport(?includeSuspended: bool) =
             this.Transact(fun transaction -> Delegation.hasPendingReport transaction (defaultArg includeSuspended true))
@@ -327,7 +441,6 @@ module DelegationStore =
                     let assignment = state.assignment
                     let sourceCancelled = state.sourceCancelled
                     let cancelled = state.cancelled
-                    let active = state.activeSample
                     let latest = state.latest
 
                     if cancelled then
@@ -341,72 +454,8 @@ module DelegationStore =
                          || ((sourceState = "settled" || sourceState = "blocked") && initial = 1L))
                         && (cancelled || canClose child.id (latest |> Option.map _.id))
                         ->
-                        let goal = GoalRecords.read transaction child.id
-
-                        let unresolved =
-                            active
-                            |> List.choose (fun (id, kind, state) ->
-                                if kind = "tool" && (state = "running" || state = "blocked") then
-                                    Some id
-                                else
-                                    None)
-
-                        let finalSources =
-                            latest
-                            |> Option.map (fun observation ->
-                                match observation.outcome with
-                                | Some(CallOutcome.Returned(InvocationOutput.Model response)) ->
-                                    response.items
-                                    |> List.choose (function
-                                        | ModelItem.Text body -> Some body
-                                        | _ -> None)
-                                | _ -> [])
-                            |> Option.defaultValue []
-
-                        let finalOutput =
-                            if finalSources.IsEmpty then
-                                None
-                            else
-                                let exact =
-                                    finalSources
-                                    |> List.collect AgentContent.parts
-                                    |> Serialization.encode
-                                    |> Utf8.decode
-
-                                let body =
-                                    this.TextContentIn(
-                                        transaction,
-                                        { limits with maxInlineUtf8Bytes = 0L },
-                                        "application/json",
-                                        exact
-                                    )
-
-                                Some body
-
-                        let report =
-                            System.Text.Json.JsonSerializer.Serialize
-                                {| status = status
-                                   execution = string state.executionPosition
-                                   source_invocation = CallId.toText state.execution
-                                   source_response = latest |> Option.map (fun value -> CallId.toText value.id)
-                                   child = SessionId.toText child.id
-                                   output =
-                                    finalOutput
-                                    |> Option.map (fun body ->
-                                        AgentContent.references body
-                                        |> List.map (fun reference ->
-                                            ContentDigest.toText (ExactContentRef.digest reference)))
-                                   goal =
-                                    goal
-                                    |> Option.map (fun goal ->
-                                        {| revision = goal.revision
-                                           state = Goal.stateName goal.state
-                                           reason = ExactText.value goal.reason
-                                           evidence = goal.observations |> List.map CallId.toText |})
-                                   reason = reason
-                                   unresolved = List.truncate 32 unresolved
-                                   unresolved_more = unresolved.Length > 32 |}
-                            |> fun value -> this.TextContentIn(transaction, limits, "application/json", value)
+                        let report, finalOutput, finalSources =
+                            childReportContentIn this transaction limits child state status reason
 
                         let boundary = nextPosition transaction
 
@@ -663,47 +712,7 @@ module DelegationStore =
                                 stopped = false
                                 outputRepairs = 0 }
 
-                        goalChange
-                        |> Option.iter (fun change ->
-                            match change.action with
-                            | ChildGoalAction.Set definition ->
-                                GoalRecords.start transaction limits target id definition
-                            | ChildGoalAction.Reactivate ->
-                                let goal =
-                                    GoalRecords.read transaction target
-                                    |> Option.defaultWith (fun () -> Dispatch.reject "No Goal exists to reactivate.")
-
-                                GoalRecords.start transaction limits target id goal.definition
-                            | ChildGoalAction.Clear ->
-                                GoalRecords.retireContinuation transaction target
-                                // Keep a revision tombstone so stale edits cannot recreate a cleared Goal.
-                                let previous = GoalRecords.read transaction target
-
-                                match previous with
-                                | Some goal ->
-                                    GoalRecords.save
-                                        transaction
-                                        target
-                                        { goal with
-                                            revision = change.expectedRevision + 1L
-                                            state = GoalState.Cancelled }
-                                | None ->
-                                    GoalRecords.start
-                                        transaction
-                                        limits
-                                        target
-                                        id
-                                        (ExactText.tryCreate limits.maxInlineUtf8Bytes "Cleared goal."
-                                         |> Result.mapError _.Message
-                                         |> Stored.corruptOnError)
-
-                                    GoalRecords.retireContinuation transaction target
-
-                                execute
-                                    transaction
-                                    "UPDATE goals SET payload = NULL, state = 'cancelled' WHERE session_id = @session;"
-                                    [ "@session", box (SessionId.toText target) ]
-                                |> ignore)
+                        goalChange |> Option.iter (updateChildGoalIn transaction limits target id)
                     else
                         ChildMessages.applyWake transaction input
 

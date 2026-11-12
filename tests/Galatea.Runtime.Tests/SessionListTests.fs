@@ -63,7 +63,66 @@ let tests =
         "session list"
         [ testList
               "integration"
-              [ testCase "exact retained Session read preserves ended metadata"
+              [ testCase "budget refusals preserve controls and history while equal budgets clear the block"
+                <| fun () ->
+                    temporary (fun store admit _ ->
+                        let receipt = admit "budget" "seed" None
+
+                        let budget request amount =
+                            store.ApplyControl(
+                                limits,
+                                receipt.session,
+                                request,
+                                source,
+                                SessionControl.Budget amount,
+                                Instant 1L
+                            )
+
+                        budget "zero" 0L |> ok |> ignore
+
+                        Expect.equal
+                            (store.Controls receipt.session |> ok).budget
+                            (Some 0L)
+                            "zero is a valid first ceiling"
+
+                        budget "initial" 1200L |> ok |> ignore
+                        store.PauseBudget receipt.session |> ok |> ignore
+                        let before = store.Controls receipt.session |> ok
+
+                        let position =
+                            (store.SessionStatus receipt.session |> ok |> Option.get).historyPosition
+
+                        Expect.isTrue before.budgetPaused "the exhausted ceiling is blocked"
+
+                        for request, amount in [ "negative", -1L; "decrease", 1199L ] do
+                            Expect.equal
+                                (budget request amount)
+                                (Error "Budget must be nonnegative and cannot decrease.")
+                                "invalid ceilings are recoverable refusals"
+
+                            Expect.equal
+                                (store.Controls receipt.session |> ok)
+                                before
+                                "refusal preserves the block and ceiling"
+
+                            Expect.equal
+                                (store.SessionStatus receipt.session |> ok |> Option.get).historyPosition
+                                position
+                                "refusal commits no control record"
+
+                        budget "equal" 1200L |> ok |> ignore
+
+                        Expect.isFalse
+                            (store.Controls receipt.session |> ok).budgetPaused
+                            "an equal ceiling permits another capacity check"
+
+                        budget "increase" 2000L |> ok |> ignore
+
+                        Expect.equal
+                            (store.Controls receipt.session |> ok).budget
+                            (Some 2000L)
+                            "a larger ceiling is committed")
+                testCase "exact retained Session read preserves ended metadata"
                 <| fun () ->
                     temporary (fun store admit directory ->
                         let receipt = admit "archived" "seed" (Some "shell")

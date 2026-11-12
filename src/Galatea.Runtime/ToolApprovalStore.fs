@@ -179,6 +179,68 @@ module ToolApprovalStore =
                     && source.binding = (effectiveSessionIn transaction root |> Option.get).binding
                 | _ -> false)
 
+    let private fitReviewRequest
+        maximumBytes
+        maxOutputTokens
+        windowTokens
+        remainingTokens
+        (payload: TranscriptItem list -> string)
+        (makeRequest: TranscriptItem list -> TurnRequest)
+        transcript
+        =
+        let fits items =
+            int64 (Utf8.byteCount (payload items)) <= maximumBytes
+            && Context.estimate (makeRequest items) + maxOutputTokens <= windowTokens
+
+        if not (fits []) then
+            Error "Original authorization exceeds the configured review context capacity. Use user approval."
+        else
+            let rec recent selected remaining =
+                match remaining with
+                | item :: rest when fits (item :: selected) -> recent (item :: selected) rest
+                | _ -> selected
+
+            let request = makeRequest (recent [] (List.rev transcript))
+            let tokenReservation = Context.estimate request + maxOutputTokens
+
+            if tokenReservation > remainingTokens then
+                Error "Review incomplete: token reservation budget exhausted."
+            else
+                Ok(request, tokenReservation)
+
+    let private beginReviewIn transaction approval round (parent: Call) (request: TurnRequest) now =
+        let call =
+            { id =
+                if round = 0 then
+                    ToolApprovalReview.callId approval
+                else
+                    CallId.derive [ "host-review"; CallId.toText approval; string (round: int) ]
+                    |> Result.mapError _.Message
+                    |> Dispatch.rejectOnError
+              session = parent.session
+              position = nextPosition transaction
+              parent = Some approval
+              target = CallTarget.Model
+              binding = request.binding
+              resources = CallResources.subscription }
+
+        beginModelIn transaction call request now |> ignore
+
+        execute
+            transaction
+            "UPDATE calls SET metadata = CAST(json_set(metadata, '$.purpose', json(@purpose)) AS BLOB) WHERE id = @id;"
+            [ "@id", box (CallId.toText call.id)
+              "@purpose", Database.json (CallPurpose.key CallPurpose.HostReview) ]
+        |> ignore
+
+        execute
+            transaction
+            "UPDATE calls SET metadata = CAST(json_set(metadata, '$.review_call', json(@review)) AS BLOB) WHERE id = @id;"
+            [ "@id", box (CallId.toText approval); "@review", Database.json call.id ]
+        |> ignore
+
+        call
+
     type Store with
         member this.RegisterHostExecution(session, request, hostInstance: string, mode: ApprovalMode, ?launch: CallId) =
             this.Transact(fun transaction ->
@@ -417,55 +479,18 @@ module ToolApprovalStore =
                           envelopes = []
                           inputs = [] }
 
-                    let fits items =
-                        int64 (Utf8.byteCount (payload items)) <= limits.maxInlineUtf8Bytes
-                        && Context.estimate (makeRequest items) + transaction.limits.maxOutputTokens
-                           <= windowTokens
+                    let request, tokenReservation =
+                        fitReviewRequest
+                            limits.maxInlineUtf8Bytes
+                            transaction.limits.maxOutputTokens
+                            windowTokens
+                            remainingTokens
+                            payload
+                            makeRequest
+                            transcript
+                        |> Dispatch.rejectOnError
 
-                    if not (fits []) then
-                        Dispatch.reject
-                            "Original authorization exceeds the configured review context capacity. Use user approval."
-
-                    let rec recent selected remaining =
-                        match remaining with
-                        | item :: rest when fits (item :: selected) -> recent (item :: selected) rest
-                        | _ -> selected
-
-                    let request = makeRequest (recent [] (List.rev transcript))
-                    let tokenReservation = Context.estimate request + transaction.limits.maxOutputTokens
-
-                    if tokenReservation > remainingTokens then
-                        Dispatch.reject "Review incomplete: token reservation budget exhausted."
-
-                    let call =
-                        { id =
-                            if round = 0 then
-                                ToolApprovalReview.callId approval
-                            else
-                                CallId.derive [ "host-review"; CallId.toText approval; string (round: int) ]
-                                |> Result.mapError _.Message
-                                |> Dispatch.rejectOnError
-                          session = parent.session
-                          position = nextPosition transaction
-                          parent = Some approval
-                          target = CallTarget.Model
-                          binding = binding
-                          resources = CallResources.subscription }
-
-                    beginModelIn transaction call request now |> ignore
-
-                    execute
-                        transaction
-                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.purpose', json(@purpose)) AS BLOB) WHERE id = @id;"
-                        [ "@id", box (CallId.toText call.id)
-                          "@purpose", Database.json (CallPurpose.key CallPurpose.HostReview) ]
-                    |> ignore
-
-                    execute
-                        transaction
-                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.review_call', json(@review)) AS BLOB) WHERE id = @id;"
-                        [ "@id", box (CallId.toText approval); "@review", Database.json call.id ]
-                    |> ignore
+                    let call = beginReviewIn transaction approval round parent request now
 
                     Some
                         { call = call

@@ -303,6 +303,420 @@ module SessionStore =
 
         session, id, meaning
 
+    let private controlTargetIn transaction original source (session: Session) control =
+        match control with
+        | SessionControl.Fork(selector, before) ->
+            if String.IsNullOrWhiteSpace selector then
+                Dispatch.reject "A fork requires a nonblank Session selector."
+
+            if source <> InputSource.User || session.assignment.IsSome then
+                Dispatch.reject "Only the user can fork a root Session."
+
+            let target =
+                SessionId.ofSelector selector
+                |> Result.mapError _.Message
+                |> Dispatch.rejectOnError
+
+            if sessionIn transaction target |> Option.isSome then
+                Dispatch.reject "The fork selector already exists."
+
+            let count = ConversationPath.boundary transaction original before
+
+            let roots =
+                scalar transaction "SELECT COUNT(*) FROM sessions WHERE id = root_id AND ended = 0;" []
+                |> unbox<int64>
+
+            if roots >= int64 transaction.limits.maxRootSessions then
+                Dispatch.reject "Root Session capacity is full."
+
+            let fork =
+                { session with
+                    id = target
+                    selector = selector
+                    title = None
+                    preview = None
+                    assignment = None }
+
+            execute
+                transaction
+                "INSERT INTO sessions(id, root_id, selector, controls, payload, history_path) SELECT @id, @id, @selector, @controls, @payload, history_path FROM sessions WHERE id = @source;"
+                [ "@id", box (SessionId.toText target)
+                  "@source", box (SessionId.toText original)
+                  "@selector", box selector
+                  "@controls",
+                  Database.blob
+                      { ControlState.initial with
+                          budget = (controlsIn transaction original).budget }
+                  "@payload", Database.blob fork ]
+            |> ignore
+
+            target, fork, Some count
+        | SessionControl.Rewind before ->
+            if source <> InputSource.User || session.assignment.IsSome then
+                Dispatch.reject "Only the user can rewind a root Session."
+
+            original, session, Some(ConversationPath.boundary transaction original (Some before))
+        | _ -> original, session, None
+
+    let private withdrawInputIn transaction sessionId inputId =
+        let row =
+            query
+                transaction
+                "SELECT payload, dispatched_by, consumed_by, retired FROM entries WHERE id = @input AND session_id = @session AND kind = 'message';"
+                [ "@input", box (EntryId.toText inputId)
+                  "@session", box (SessionId.toText sessionId) ]
+                (fun reader ->
+                    (if reader.IsDBNull 0 then
+                         None
+                     else
+                         Some(Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))),
+                    not (reader.IsDBNull 1) || not (reader.IsDBNull 2),
+                    reader.GetInt64 3 = 1L)
+            |> List.tryHead
+            |> Option.defaultWith (fun () -> Dispatch.reject "User input is unavailable in this Session.")
+
+        let input, dispatched, _ = row
+
+        if input |> Option.forall (fun input -> input.source <> InputSource.User) then
+            Dispatch.reject "Only retained user messages can be withdrawn."
+
+        if dispatched then
+            Dispatch.reject "Input was already reserved for model dispatch and cannot be withdrawn."
+
+        execute
+            transaction
+            "UPDATE entries SET retired = 1 WHERE id = @input;"
+            [ "@input", box (EntryId.toText inputId) ]
+        |> ignore
+
+    let private resumeInputsIn transaction sessionId position =
+        let pending =
+            scalar
+                transaction
+                "SELECT COUNT(*) FROM entries WHERE session_id = @session AND kind IN ('message', 'observation') AND consumed_by IS NULL AND retired = 0;"
+                [ "@session", box (SessionId.toText sessionId) ]
+            |> unbox<int64>
+
+        if pending > 0L then
+            ChildMessages.activate transaction sessionId position
+
+        execute
+            transaction
+            "UPDATE entries SET useful = 1 WHERE session_id = @session AND kind IN ('message', 'observation') AND consumed_by IS NULL AND retired = 0;"
+            [ "@session", box (SessionId.toText sessionId) ]
+        |> ignore
+
+    let private bindSessionIn
+        transaction
+        (session: Session)
+        (preparedBinding: (SessionBinding * SessionBinding) option)
+        =
+        let sessionId = session.id
+
+        let binding =
+            match preparedBinding with
+            | Some(expected, binding) when session.binding = expected -> binding
+            | _ -> Dispatch.reject "Session binding changed during validation. Submit the change again."
+
+        if
+            String.IsNullOrWhiteSpace binding.model
+            || not (IO.Path.IsPathFullyQualified binding.workingDirectory)
+        then
+            Dispatch.reject "A binding requires a model and an absolute working directory."
+
+        match session.assignment with
+        | Some assignment ->
+            ChildBinding.validateChild (effectiveSessionIn transaction assignment.parent |> Option.get).binding binding
+        | None -> ()
+
+        let active =
+            scalar
+                transaction
+                "SELECT COUNT(*) FROM calls WHERE session_id = @session AND kind = 'model' AND state = 'running';"
+                [ "@session", box (SessionId.toText sessionId) ]
+            |> unbox<int64>
+
+        if active <> 0L then
+            Dispatch.reject "Binding can change only between turns."
+
+        execute
+            transaction
+            "UPDATE sessions SET payload = @payload WHERE id = @id;"
+            [ "@id", box (SessionId.toText sessionId)
+              "@payload", Database.blob { session with binding = binding } ]
+        |> ignore
+
+    let private budgetChange (session: Session) amount (controls: ControlState) =
+        if session.assignment.IsSome then
+            Error "Set the token budget on the root Session."
+        elif amount < 0L || controls.budget |> Option.exists (fun prior -> amount < prior) then
+            Error "Budget must be nonnegative and cannot decrease."
+        else
+            Ok
+                { controls with
+                    budget = Some amount
+                    budgetPaused = false }
+
+    let private controlStateIn
+        transaction
+        (session: Session)
+        (controls: ControlState)
+        control
+        position
+        preparedBinding
+        =
+        let sessionId = session.id
+
+        match control with
+        | SessionControl.Fork _ -> controls
+        | SessionControl.Rewind _ ->
+            { controls with
+                cancelPosition = position
+                stopped = true
+                compactRequested = false
+                outputRepairs = 0 }
+        | SessionControl.Compact ->
+            { controls with
+                compactRequested = true }
+        | SessionControl.WithdrawInput inputId ->
+            withdrawInputIn transaction sessionId inputId
+            controls
+        | SessionControl.Pause -> { controls with paused = true }
+        | SessionControl.Resume ->
+            resumeInputsIn transaction sessionId position
+
+            { controls with
+                paused = false
+                stopped = false
+                outputRepairs = 0 }
+        | SessionControl.Cancel ->
+            { controls with
+                cancelPosition = position
+                stopped = true
+                compactRequested = false }
+        | SessionControl.Close ->
+            { controls with
+                cancelPosition = position
+                stopped = true
+                ended = true
+                compactRequested = false }
+        | SessionControl.Budget amount -> budgetChange session amount controls |> Dispatch.rejectOnError
+        | SessionControl.Goal(_, Some _) ->
+            ChildMessages.activate transaction sessionId position
+            { controls with stopped = false }
+        | SessionControl.Goal(_, None) -> controls
+        | SessionControl.Bind _ ->
+            bindSessionIn transaction session preparedBinding
+            controls
+
+    let private updateControlGoalIn transaction contentLimits sessionId id control =
+        match control with
+        | SessionControl.Goal(_, definition) -> GoalRecords.set transaction contentLimits sessionId id definition
+        | SessionControl.Rewind _
+        | SessionControl.Cancel
+        | SessionControl.Close -> GoalRecords.cancel transaction contentLimits sessionId "Goal was cancelled."
+        | SessionControl.Resume ->
+            GoalRecords.read transaction sessionId
+            |> Option.filter Goal.isOpen
+            |> Option.iter (fun goal ->
+                GoalRecords.save
+                    transaction
+                    sessionId
+                    { Goal.resume goal.reason goal with
+                        continuations = 0 })
+        | _ -> ()
+
+    let private validateQuestionAnswerIn transaction sessionId id =
+        let call, state = callIn transaction id
+        let controls = dispatchControlsIn transaction sessionId
+
+        if call.session <> sessionId || call.position <= controls.cancelPosition then
+            Dispatch.reject
+                "Question is unavailable or predates the current stop boundary. Submit a new message instead."
+
+        match call.target, (observationIn transaction id).outcome with
+        | CallTarget.Tool(tool, _), Some(CallOutcome.Returned _) when
+            tool.name = UserQuestions.toolName && state = CallState.Settled
+            ->
+            ()
+        | CallTarget.Tool _, _ when
+            state = CallState.Running
+            && (toolApprovalIn transaction id
+                |> Option.exists (fun approval -> approval.status = ApprovalStatus.AwaitingUser))
+            ->
+            ()
+        | _ -> Dispatch.reject "The selected invocation is not awaiting a user answer."
+
+        let answered =
+            scalar
+                transaction
+                "SELECT json_extract(metadata, '$.answer_entry') FROM calls WHERE id = @id;"
+                [ "@id", box (CallId.toText id) ]
+
+        if answered <> null && answered <> box System.DBNull.Value then
+            Dispatch.reject "This question already has an answer. Submit a new message to correct it."
+
+    let private admitSessionIn
+        transaction
+        (admission: MessageAdmission)
+        sessionId
+        (target: SessionId option)
+        (contextOnly: string option)
+        =
+        match sessionIn transaction sessionId with
+        | Some _ when (controlsIn transaction sessionId).ended -> Dispatch.reject "Session has ended."
+        | Some _ when admission.requestedWorkdir.IsSome ->
+            Dispatch.reject "workdir is accepted only when creating a Session."
+        | Some session ->
+            GoalRecords.requireOpenAssignment transaction session
+
+            if contextOnly.IsNone && session.preview.IsNone then
+                match normalizedPreview admission.content with
+                | Some preview ->
+                    execute
+                        transaction
+                        "UPDATE sessions SET payload = @payload WHERE id = @id;"
+                        [ "@id", box (SessionId.toText sessionId)
+                          "@payload", Database.blob { session with preview = Some preview } ]
+                    |> ignore
+                | None -> ()
+        | None ->
+            if target.IsSome then
+                Dispatch.reject "Session is unavailable."
+
+            let active =
+                query transaction "SELECT controls FROM sessions WHERE id = root_id;" [] (fun reader ->
+                    Serialization.decode<ControlState> (reader.GetFieldValue<byte[]> 0))
+                |> List.filter (fun control -> not control.ended)
+
+            if active.Length >= transaction.limits.maxRootSessions then
+                Dispatch.reject "Root Session capacity is full."
+
+            let session =
+                { id = sessionId
+                  selector = admission.selector
+                  title = None
+                  preview =
+                    if contextOnly.IsNone then
+                        normalizedPreview admission.content
+                    else
+                        None
+                  binding = admission.binding
+                  assignment = None }
+
+            execute
+                transaction
+                "INSERT INTO conversation_paths DEFAULT VALUES; INSERT INTO sessions(id, root_id, selector, controls, payload, history_path) VALUES (@id, @id, @selector, @controls, @payload, last_insert_rowid());"
+                [ "@id", box (SessionId.toText sessionId)
+                  "@selector", box session.selector
+                  "@controls", Database.blob ControlState.initial
+                  "@payload", Database.blob session ]
+            |> ignore
+
+    let private sessionCursor filter sessionMaximum historyMaximum cursorText =
+        match cursorText with
+        | None ->
+            { filter = filter
+              sessionSnapshot = sessionMaximum
+              historySnapshot = historyMaximum
+              revision = ""
+              beforePriority = -1
+              beforeActivity = 0L
+              beforeRow = 0L }
+        | Some value ->
+            let parsed = Serialization.decodeCursor<SessionCursor> "Session" value
+
+            if
+                parsed.filter <> filter
+                || parsed.sessionSnapshot < 0L
+                || parsed.sessionSnapshot > sessionMaximum
+                || parsed.historySnapshot < 0L
+                || parsed.historySnapshot > historyMaximum
+                || parsed.beforePriority < -1
+                || parsed.beforePriority > 2
+                || parsed.beforeActivity < 0L
+                || parsed.beforeActivity > parsed.historySnapshot
+                || parsed.beforeRow < 0L
+                || parsed.beforeRow > parsed.sessionSnapshot
+            then
+                Dispatch.reject "Session cursor does not match this query."
+
+            parsed
+
+    let private sessionListIn
+        transaction
+        (cursor: SessionCursor)
+        sessionId
+        includeEnded
+        attentionOnly
+        directoryFilter
+        stateFilter
+        (search: string option)
+        =
+        let rows =
+            query
+                transaction
+                """
+                SELECT s.rowid, s.id,
+                  max(
+                    COALESCE((SELECT MAX(position) FROM entries WHERE session_id = s.id AND position <= @history), 0),
+                    COALESCE((SELECT MAX(position) FROM calls WHERE session_id = s.id AND position <= @history), 0),
+                    COALESCE((SELECT MAX(a.position) FROM observations a JOIN calls c ON c.id = a.id WHERE c.session_id = s.id AND a.position <= @history), 0)
+                  )
+                FROM sessions s WHERE s.rowid <= @sessions
+                  AND (@session IS NULL OR s.id = @session)
+                  AND (@ended = 1 OR s.ended = 0);
+                """
+                [ "@history", box cursor.historySnapshot
+                  "@sessions", box cursor.sessionSnapshot
+                  "@session",
+                  (sessionId
+                   |> Option.map (SessionId.toText >> box)
+                   |> Option.defaultValue (box DBNull.Value))
+                  "@ended", box (if includeEnded then 1 else 0) ]
+                (fun reader ->
+                    reader.GetInt64 0,
+                    SessionId.tryParse (reader.GetString 1)
+                    |> Result.mapError _.Message
+                    |> Stored.corruptOnError,
+                    reader.GetInt64 2)
+
+        let ordered =
+            rows
+            |> List.choose (fun (row, id, lastActivity) ->
+                effectiveSessionIn transaction id
+                |> Option.bind (fun session ->
+                    let state, priority, activity = sessionActivityIn transaction id
+
+                    if
+                        (attentionOnly && priority <> 0)
+                        || (not includeEnded && state = SessionState.Ended)
+                        || (directoryFilter
+                            |> Option.exists (fun value -> session.binding.workingDirectory <> value))
+                        || (stateFilter |> Option.exists ((<>) state))
+                        || (search
+                            |> Option.exists (fun value ->
+                                not (
+                                    (SessionId.toText session.id).Contains value
+                                    || session.selector.Contains value
+                                    || (session.title |> Option.exists _.Contains(value))
+                                    || (sessionPreviewIn session |> Option.exists _.Contains(value))
+                                )))
+                    then
+                        None
+                    else
+                        Some(
+                            row,
+                            { session = session
+                              state = state
+                              activity = activity
+                              lastActivity = lastActivity
+                              priority = priority }
+                        )))
+            |> List.sortBy (fun (row, entry) -> entry.priority, -entry.lastActivity, -row)
+
+        ordered
+
     type Store with
         member private this.AdmitPreparedMessage
             (
@@ -345,89 +759,12 @@ module SessionStore =
                     if currentBinding <> expectedBinding then
                         Dispatch.reject "Session binding changed during message preparation. Submit the message again."
 
-                    question
-                    |> Option.iter (fun id ->
-                        let call, state = callIn transaction id
-                        let controls = dispatchControlsIn transaction sessionId
-
-                        if call.session <> sessionId || call.position <= controls.cancelPosition then
-                            Dispatch.reject
-                                "Question is unavailable or predates the current stop boundary. Submit a new message instead."
-
-                        match call.target, (observationIn transaction id).outcome with
-                        | CallTarget.Tool(tool, _), Some(CallOutcome.Returned _) when
-                            tool.name = UserQuestions.toolName && state = CallState.Settled
-                            ->
-                            ()
-                        | CallTarget.Tool _, _ when
-                            state = CallState.Running
-                            && (toolApprovalIn transaction id
-                                |> Option.exists (fun approval -> approval.status = ApprovalStatus.AwaitingUser))
-                            ->
-                            ()
-                        | _ -> Dispatch.reject "The selected invocation is not awaiting a user answer."
-
-                        let answered =
-                            scalar
-                                transaction
-                                "SELECT json_extract(metadata, '$.answer_entry') FROM calls WHERE id = @id;"
-                                [ "@id", box (CallId.toText id) ]
-
-                        if answered <> null && answered <> box System.DBNull.Value then
-                            Dispatch.reject "This question already has an answer. Submit a new message to correct it.")
+                    question |> Option.iter (validateQuestionAnswerIn transaction sessionId)
 
                     if not (ChildMessages.capacity transaction sessionId) then
                         Dispatch.reject "Pending input capacity is full."
 
-                    match sessionIn transaction sessionId with
-                    | Some _ when (controlsIn transaction sessionId).ended -> Dispatch.reject "Session has ended."
-                    | Some _ when admission.requestedWorkdir.IsSome ->
-                        Dispatch.reject "workdir is accepted only when creating a Session."
-                    | Some session ->
-                        GoalRecords.requireOpenAssignment transaction session
-
-                        if contextOnly.IsNone && session.preview.IsNone then
-                            match normalizedPreview admission.content with
-                            | Some preview ->
-                                execute
-                                    transaction
-                                    "UPDATE sessions SET payload = @payload WHERE id = @id;"
-                                    [ "@id", box (SessionId.toText sessionId)
-                                      "@payload", Database.blob { session with preview = Some preview } ]
-                                |> ignore
-                            | None -> ()
-                    | None ->
-                        if target.IsSome then
-                            Dispatch.reject "Session is unavailable."
-
-                        let active =
-                            query transaction "SELECT controls FROM sessions WHERE id = root_id;" [] (fun reader ->
-                                Serialization.decode<ControlState> (reader.GetFieldValue<byte[]> 0))
-                            |> List.filter (fun control -> not control.ended)
-
-                        if active.Length >= transaction.limits.maxRootSessions then
-                            Dispatch.reject "Root Session capacity is full."
-
-                        let session =
-                            { id = sessionId
-                              selector = admission.selector
-                              title = None
-                              preview =
-                                if contextOnly.IsNone then
-                                    normalizedPreview admission.content
-                                else
-                                    None
-                              binding = admission.binding
-                              assignment = None }
-
-                        execute
-                            transaction
-                            "INSERT INTO conversation_paths DEFAULT VALUES; INSERT INTO sessions(id, root_id, selector, controls, payload, history_path) VALUES (@id, @id, @selector, @controls, @payload, last_insert_rowid());"
-                            [ "@id", box (SessionId.toText sessionId)
-                              "@selector", box session.selector
-                              "@controls", Database.blob ControlState.initial
-                              "@payload", Database.blob session ]
-                        |> ignore
+                    admitSessionIn transaction admission sessionId target contextOnly
 
                     let input =
                         { id = inputId
@@ -688,97 +1025,18 @@ module SessionStore =
                     scalar transaction "SELECT next_position - 1 FROM metadata WHERE id = 1;" []
                     |> unbox<int64>
 
-                let cursor =
-                    match cursorText with
-                    | None ->
-                        { filter = filter
-                          sessionSnapshot = sessionMaximum
-                          historySnapshot = historyMaximum
-                          revision = ""
-                          beforePriority = -1
-                          beforeActivity = 0L
-                          beforeRow = 0L }
-                    | Some value ->
-                        let parsed = Serialization.decodeCursor<SessionCursor> "Session" value
-
-                        if
-                            parsed.filter <> filter
-                            || parsed.sessionSnapshot < 0L
-                            || parsed.sessionSnapshot > sessionMaximum
-                            || parsed.historySnapshot < 0L
-                            || parsed.historySnapshot > historyMaximum
-                            || parsed.beforePriority < -1
-                            || parsed.beforePriority > 2
-                            || parsed.beforeActivity < 0L
-                            || parsed.beforeActivity > parsed.historySnapshot
-                            || parsed.beforeRow < 0L
-                            || parsed.beforeRow > parsed.sessionSnapshot
-                        then
-                            Dispatch.reject "Session cursor does not match this query."
-
-                        parsed
-
-                let rows =
-                    query
-                        transaction
-                        """
-                        SELECT s.rowid, s.id,
-                          max(
-                            COALESCE((SELECT MAX(position) FROM entries WHERE session_id = s.id AND position <= @history), 0),
-                            COALESCE((SELECT MAX(position) FROM calls WHERE session_id = s.id AND position <= @history), 0),
-                            COALESCE((SELECT MAX(a.position) FROM observations a JOIN calls c ON c.id = a.id WHERE c.session_id = s.id AND a.position <= @history), 0)
-                          )
-                        FROM sessions s WHERE s.rowid <= @sessions
-                          AND (@session IS NULL OR s.id = @session)
-                          AND (@ended = 1 OR s.ended = 0);
-                        """
-                        [ "@history", box cursor.historySnapshot
-                          "@sessions", box cursor.sessionSnapshot
-                          "@session",
-                          (sessionId
-                           |> Option.map (SessionId.toText >> box)
-                           |> Option.defaultValue (box DBNull.Value))
-                          "@ended", box (if includeEnded then 1 else 0) ]
-                        (fun reader ->
-                            reader.GetInt64 0,
-                            SessionId.tryParse (reader.GetString 1)
-                            |> Result.mapError _.Message
-                            |> Stored.corruptOnError,
-                            reader.GetInt64 2)
+                let cursor = sessionCursor filter sessionMaximum historyMaximum cursorText
 
                 let ordered =
-                    rows
-                    |> List.choose (fun (row, id, lastActivity) ->
-                        effectiveSessionIn transaction id
-                        |> Option.bind (fun session ->
-                            let state, priority, activity = sessionActivityIn transaction id
-
-                            if
-                                (attentionOnly && priority <> 0)
-                                || (not includeEnded && state = SessionState.Ended)
-                                || (directoryFilter
-                                    |> Option.exists (fun value -> session.binding.workingDirectory <> value))
-                                || (stateFilter |> Option.exists ((<>) state))
-                                || (search
-                                    |> Option.exists (fun value ->
-                                        not (
-                                            (SessionId.toText session.id).Contains value
-                                            || session.selector.Contains value
-                                            || (session.title |> Option.exists _.Contains(value))
-                                            || (sessionPreviewIn session |> Option.exists _.Contains(value))
-                                        )))
-                            then
-                                None
-                            else
-                                Some(
-                                    row,
-                                    { session = session
-                                      state = state
-                                      activity = activity
-                                      lastActivity = lastActivity
-                                      priority = priority }
-                                )))
-                    |> List.sortBy (fun (row, entry) -> entry.priority, -entry.lastActivity, -row)
+                    sessionListIn
+                        transaction
+                        cursor
+                        sessionId
+                        includeEnded
+                        attentionOnly
+                        directoryFilter
+                        stateFilter
+                        search
 
                 let revision =
                     ordered
@@ -922,59 +1180,7 @@ module SessionStore =
                     let original = sessionId
 
                     let sessionId, session, prefix =
-                        match control with
-                        | SessionControl.Fork(selector, before) ->
-                            if String.IsNullOrWhiteSpace selector then
-                                Dispatch.reject "A fork requires a nonblank Session selector."
-
-                            if source <> InputSource.User || session.assignment.IsSome then
-                                Dispatch.reject "Only the user can fork a root Session."
-
-                            let target =
-                                SessionId.ofSelector selector
-                                |> Result.mapError _.Message
-                                |> Dispatch.rejectOnError
-
-                            if sessionIn transaction target |> Option.isSome then
-                                Dispatch.reject "The fork selector already exists."
-
-                            let count = ConversationPath.boundary transaction original before
-
-                            let roots =
-                                scalar transaction "SELECT COUNT(*) FROM sessions WHERE id = root_id AND ended = 0;" []
-                                |> unbox<int64>
-
-                            if roots >= int64 transaction.limits.maxRootSessions then
-                                Dispatch.reject "Root Session capacity is full."
-
-                            let fork =
-                                { session with
-                                    id = target
-                                    selector = selector
-                                    title = None
-                                    preview = None
-                                    assignment = None }
-
-                            execute
-                                transaction
-                                "INSERT INTO sessions(id, root_id, selector, controls, payload, history_path) SELECT @id, @id, @selector, @controls, @payload, history_path FROM sessions WHERE id = @source;"
-                                [ "@id", box (SessionId.toText target)
-                                  "@source", box (SessionId.toText original)
-                                  "@selector", box selector
-                                  "@controls",
-                                  Database.blob
-                                      { ControlState.initial with
-                                          budget = (controlsIn transaction original).budget }
-                                  "@payload", Database.blob fork ]
-                            |> ignore
-
-                            target, fork, Some count
-                        | SessionControl.Rewind before ->
-                            if source <> InputSource.User || session.assignment.IsSome then
-                                Dispatch.reject "Only the user can rewind a root Session."
-
-                            sessionId, session, Some(ConversationPath.boundary transaction sessionId (Some before))
-                        | _ -> sessionId, session, None
+                        controlTargetIn transaction original source session control
 
                     let controls = controlsIn transaction sessionId
 
@@ -992,137 +1198,7 @@ module SessionStore =
                     let position = nextPosition transaction
 
                     let updated =
-                        match control with
-                        | SessionControl.Fork _ -> controls
-                        | SessionControl.Rewind _ ->
-                            { controls with
-                                cancelPosition = position
-                                stopped = true
-                                compactRequested = false
-                                outputRepairs = 0 }
-                        | SessionControl.Compact ->
-                            { controls with
-                                compactRequested = true }
-                        | SessionControl.WithdrawInput inputId ->
-                            let row =
-                                query
-                                    transaction
-                                    "SELECT payload, dispatched_by, consumed_by, retired FROM entries WHERE id = @input AND session_id = @session AND kind = 'message';"
-                                    [ "@input", box (EntryId.toText inputId)
-                                      "@session", box (SessionId.toText sessionId) ]
-                                    (fun reader ->
-                                        (if reader.IsDBNull 0 then
-                                             None
-                                         else
-                                             Some(Serialization.decode<Input> (reader.GetFieldValue<byte[]> 0))),
-                                        not (reader.IsDBNull 1) || not (reader.IsDBNull 2),
-                                        reader.GetInt64 3 = 1L)
-                                |> List.tryHead
-                                |> Option.defaultWith (fun () ->
-                                    Dispatch.reject "User input is unavailable in this Session.")
-
-                            let input, dispatched, _ = row
-
-                            if input |> Option.forall (fun input -> input.source <> InputSource.User) then
-                                Dispatch.reject "Only retained user messages can be withdrawn."
-
-                            if dispatched then
-                                Dispatch.reject
-                                    "Input was already reserved for model dispatch and cannot be withdrawn."
-
-                            execute
-                                transaction
-                                "UPDATE entries SET retired = 1 WHERE id = @input;"
-                                [ "@input", box (EntryId.toText inputId) ]
-                            |> ignore
-
-                            controls
-                        | SessionControl.Pause -> { controls with paused = true }
-                        | SessionControl.Resume ->
-                            let pending =
-                                scalar
-                                    transaction
-                                    "SELECT COUNT(*) FROM entries WHERE session_id = @session AND kind IN ('message', 'observation') AND consumed_by IS NULL AND retired = 0;"
-                                    [ "@session", box (SessionId.toText sessionId) ]
-                                |> unbox<int64>
-
-                            if pending > 0L then
-                                ChildMessages.activate transaction sessionId position
-
-                            execute
-                                transaction
-                                "UPDATE entries SET useful = 1 WHERE session_id = @session AND kind IN ('message', 'observation') AND consumed_by IS NULL AND retired = 0;"
-                                [ "@session", box (SessionId.toText sessionId) ]
-                            |> ignore
-
-                            { controls with
-                                paused = false
-                                stopped = false
-                                outputRepairs = 0 }
-                        | SessionControl.Cancel ->
-                            { controls with
-                                cancelPosition = position
-                                stopped = true
-                                compactRequested = false }
-                        | SessionControl.Close ->
-                            { controls with
-                                cancelPosition = position
-                                stopped = true
-                                ended = true
-                                compactRequested = false }
-                        | SessionControl.Budget amount ->
-                            if session.assignment.IsSome then
-                                Dispatch.reject "Set the token budget on the root Session."
-
-                            if amount < 0L || controls.budget |> Option.exists (fun prior -> amount < prior) then
-                                Dispatch.reject "Budget must be nonnegative and cannot decrease."
-
-                            { controls with
-                                budget = Some amount
-                                budgetPaused = false }
-                        | SessionControl.Goal(_, Some _) ->
-                            ChildMessages.activate transaction sessionId position
-                            { controls with stopped = false }
-                        | SessionControl.Goal(_, None) -> controls
-                        | SessionControl.Bind _ ->
-                            let binding =
-                                match preparedBinding with
-                                | Some(expected, binding) when session.binding = expected -> binding
-                                | _ ->
-                                    Dispatch.reject
-                                        "Session binding changed during validation. Submit the change again."
-
-                            if
-                                String.IsNullOrWhiteSpace binding.model
-                                || not (IO.Path.IsPathFullyQualified binding.workingDirectory)
-                            then
-                                Dispatch.reject "A binding requires a model and an absolute working directory."
-
-                            match session.assignment with
-                            | Some assignment ->
-                                ChildBinding.validateChild
-                                    (effectiveSessionIn transaction assignment.parent |> Option.get).binding
-                                    binding
-                            | None -> ()
-
-                            let active =
-                                scalar
-                                    transaction
-                                    "SELECT COUNT(*) FROM calls WHERE session_id = @session AND kind = 'model' AND state = 'running';"
-                                    [ "@session", box (SessionId.toText sessionId) ]
-                                |> unbox<int64>
-
-                            if active <> 0L then
-                                Dispatch.reject "Binding can change only between turns."
-
-                            execute
-                                transaction
-                                "UPDATE sessions SET payload = @payload WHERE id = @id;"
-                                [ "@id", box (SessionId.toText sessionId)
-                                  "@payload", Database.blob { session with binding = binding } ]
-                            |> ignore
-
-                            controls
+                        controlStateIn transaction session controls control position preparedBinding
 
                     saveControls transaction sessionId updated
 
@@ -1162,23 +1238,7 @@ module SessionStore =
                         |> ignore
                     | _ -> ()
 
-                    match control with
-                    | SessionControl.Goal(_, definition) ->
-                        GoalRecords.set transaction contentLimits sessionId id definition
-                    | SessionControl.Rewind _
-                    | SessionControl.Cancel
-                    | SessionControl.Close ->
-                        GoalRecords.cancel transaction contentLimits sessionId "Goal was cancelled."
-                    | SessionControl.Resume ->
-                        GoalRecords.read transaction sessionId
-                        |> Option.filter Goal.isOpen
-                        |> Option.iter (fun goal ->
-                            GoalRecords.save
-                                transaction
-                                sessionId
-                                { Goal.resume goal.reason goal with
-                                    continuations = 0 })
-                    | _ -> ()
+                    updateControlGoalIn transaction contentLimits sessionId id control
 
                     ConversationPath.finishIfIdle transaction sessionId
 

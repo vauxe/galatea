@@ -12,6 +12,111 @@ module CompactionStore =
         |> Result.mapError _.Message
         |> Result.defaultWith Dispatch.reject
 
+    let private completedSummary (limits: ContentLimits) (cut: CompactionCut) (outcome: CallOutcome<TurnResponse>) =
+        match outcome with
+        | CallOutcome.Returned response when response.stopReason = StopReason.Natural ->
+            let texts =
+                response.items
+                |> List.choose (function
+                    | ModelItem.Text body -> Some body
+                    | _ -> None)
+
+            let parts = texts |> List.collect AgentContent.parts
+
+            if texts.Length <> response.items.Length || parts.IsEmpty then
+                None
+            else
+                let text =
+                    parts
+                    |> List.choose (function
+                        | ContentPart.Text text -> Some(ExactText.value text)
+                        | _ -> None)
+                    |> String.concat "\n"
+
+                if
+                    parts
+                    |> List.exists (function
+                        | ContentPart.Text _ -> false
+                        | _ -> true)
+                then
+                    None
+                elif
+                    String.IsNullOrWhiteSpace text
+                    || int64 (Utf8.byteCount (Context.summaryHeader cut.position + text)) > limits.maxInlineUtf8Bytes
+                then
+                    None
+                else
+                    Some text
+        | _ -> None
+
+    let private retainSummaryUsers (compact: TurnRequest) targetTokens requiredWithSummaryTokens indices =
+        let history = List.toArray compact.conversation
+
+        let rec retainUsers used selected =
+            function
+            | [] -> selected, used
+            | index :: rest ->
+                let cost = Context.estimateItem compact.imageDetailPolicy history[index]
+
+                if used + cost > targetTokens then
+                    selected, used
+                else
+                    retainUsers (used + cost) (index :: selected) rest
+
+        indices |> List.rev |> retainUsers requiredWithSummaryTokens []
+
+    let private installSummaryIn transaction (call: Call) observationId (cut: CompactionCut) retainedUsers body =
+        call.parent
+        |> Option.iter (fun parent ->
+            execute
+                transaction
+                "UPDATE calls SET context_wait = 0 WHERE id = @id;"
+                [ "@id", box (CallId.toText parent) ]
+            |> ignore)
+
+        let input =
+            derivedInput transaction call.session call.id "summary" (InputKind.Summary cut.position) body
+
+        execute
+            transaction
+            "UPDATE entries SET consumed_by = @call WHERE id = @id;"
+            [ "@call", box (CallId.toText call.id); "@id", box (EntryId.toText input.id) ]
+        |> ignore
+
+        execute
+            transaction
+            "UPDATE observations SET context_committed = 1 WHERE id = @id;"
+            [ "@id", box (CallId.toText observationId) ]
+        |> ignore
+
+        // Keep the selected-history boundary independently of compacted context ordinals.
+        let historyCount =
+            scalar
+                transaction
+                (selectedHistorySql
+                 + """
+                SELECT COALESCE(MAX(covered), 0) FROM (
+                    SELECT h.ordinal + 1 AS covered FROM session_context x JOIN session_history h
+                      ON h.session_id = x.session_id AND (h.input_id = x.input_id OR
+                         (h.observation_id = x.observation_id AND h.item_index = x.item_index))
+                    WHERE x.session_id = @session AND x.ordinal < @cut
+                    UNION ALL
+                    SELECT json_extract(i.metadata, '$.history_count') FROM session_context x JOIN entries i ON i.id = x.input_id
+                    WHERE x.session_id = @session AND x.ordinal < @cut AND i.kind = 'summary'
+                );
+                """)
+                [ "@session", box (SessionId.toText call.session); "@cut", box cut.itemCount ]
+            |> unbox<int64>
+
+        execute
+            transaction
+            "UPDATE entries SET metadata = CAST(json_set(metadata, '$.history_count', json(@count)) AS BLOB) WHERE id = @input;"
+            [ "@count", Database.json historyCount
+              "@input", box (EntryId.toText input.id) ]
+        |> ignore
+
+        SessionContext.compact transaction call.session cut retainedUsers input
+
     type Store with
         member this.CompactionRequest(request: TurnRequest, cutoffLimit: int, window: int64, threshold: int64, limits) =
             this.Transact(fun transaction ->
@@ -187,42 +292,7 @@ module CompactionStore =
 
                 let outcome = boundedModelOutcomeIn transaction limits observationId outcome
 
-                let summary =
-                    match outcome with
-                    | CallOutcome.Returned response when response.stopReason = StopReason.Natural ->
-                        let texts =
-                            response.items
-                            |> List.choose (function
-                                | ModelItem.Text body -> Some body
-                                | _ -> None)
-
-                        let parts = texts |> List.collect AgentContent.parts
-
-                        if texts.Length <> response.items.Length || parts.IsEmpty then
-                            None
-                        else
-                            let text =
-                                parts
-                                |> List.choose (function
-                                    | ContentPart.Text text -> Some(ExactText.value text)
-                                    | _ -> None)
-                                |> String.concat "\n"
-
-                            if
-                                parts
-                                |> List.exists (function
-                                    | ContentPart.Text _ -> false
-                                    | _ -> true)
-                            then
-                                None
-                            elif
-                                String.IsNullOrWhiteSpace text
-                                || int64 (Utf8.byteCount (Context.summaryHeader cut.position + text)) > limits.maxInlineUtf8Bytes
-                            then
-                                None
-                            else
-                                Some text
-                    | _ -> None
+                let summary = completedSummary limits cut outcome
 
                 let recorded =
                     match outcome with
@@ -280,80 +350,11 @@ module CompactionStore =
                         else
                             // Use actual summary size. Preserve a contiguous suffix of complete
                             // user messages, so an older constraint never skips a newer correction.
-                            let history = List.toArray compact.conversation
-
-                            let rec retainUsers used selected =
-                                function
-                                | [] -> selected, used
-                                | index :: rest ->
-                                    let cost = Context.estimateItem compact.imageDetailPolicy history[index]
-
-                                    if used + cost > cut.targetTokens then
-                                        selected, used
-                                    else
-                                        retainUsers (used + cost) (index :: selected) rest
-
                             let retainedUsers, rebuiltTokens =
                                 SessionContext.userMessageIndices transaction call.session cut.itemCount
-                                |> List.rev
-                                |> retainUsers requiredWithSummaryTokens []
+                                |> retainSummaryUsers compact cut.targetTokens requiredWithSummaryTokens
 
-                            call.parent
-                            |> Option.iter (fun parent ->
-                                execute
-                                    transaction
-                                    "UPDATE calls SET context_wait = 0 WHERE id = @id;"
-                                    [ "@id", box (CallId.toText parent) ]
-                                |> ignore)
-
-                            let input =
-                                derivedInput
-                                    transaction
-                                    call.session
-                                    call.id
-                                    "summary"
-                                    (InputKind.Summary cut.position)
-                                    body
-
-                            execute
-                                transaction
-                                "UPDATE entries SET consumed_by = @call WHERE id = @id;"
-                                [ "@call", box (CallId.toText call.id); "@id", box (EntryId.toText input.id) ]
-                            |> ignore
-
-                            execute
-                                transaction
-                                "UPDATE observations SET context_committed = 1 WHERE id = @id;"
-                                [ "@id", box (CallId.toText observationId) ]
-                            |> ignore
-
-                            // Keep the selected-history boundary independently of compacted context ordinals.
-                            let historyCount =
-                                scalar
-                                    transaction
-                                    (selectedHistorySql
-                                     + """
-                                    SELECT COALESCE(MAX(covered), 0) FROM (
-                                        SELECT h.ordinal + 1 AS covered FROM session_context x JOIN session_history h
-                                          ON h.session_id = x.session_id AND (h.input_id = x.input_id OR
-                                             (h.observation_id = x.observation_id AND h.item_index = x.item_index))
-                                        WHERE x.session_id = @session AND x.ordinal < @cut
-                                        UNION ALL
-                                        SELECT json_extract(i.metadata, '$.history_count') FROM session_context x JOIN entries i ON i.id = x.input_id
-                                        WHERE x.session_id = @session AND x.ordinal < @cut AND i.kind = 'summary'
-                                    );
-                                    """)
-                                    [ "@session", box (SessionId.toText call.session); "@cut", box cut.itemCount ]
-                                |> unbox<int64>
-
-                            execute
-                                transaction
-                                "UPDATE entries SET metadata = CAST(json_set(metadata, '$.history_count', json(@count)) AS BLOB) WHERE id = @input;"
-                                [ "@count", Database.json historyCount
-                                  "@input", box (EntryId.toText input.id) ]
-                            |> ignore
-
-                            SessionContext.compact transaction call.session cut retainedUsers input
+                            installSummaryIn transaction call observationId cut retainedUsers body
                             Some(rebuiltTokens, retainedUsers), None
 
                     | _ -> None, None

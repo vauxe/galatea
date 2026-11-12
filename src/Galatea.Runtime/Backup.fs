@@ -136,6 +136,26 @@ module Backup =
             if Directory.Exists staging then
                 Directory.Delete(staging, true)
 
+    let rec private copyNotes staging add source relative depth =
+        if depth > 128 then
+            invalidOp "Notes directory is too deep for a portable backup."
+
+        if not ((direct source).HasFlag FileAttributes.Directory) then
+            invalidOp "Notes root must be a directory."
+
+        for path in Directory.EnumerateFileSystemEntries source do
+            let name =
+                Path.GetFileName path
+                |> Option.ofObj
+                |> Option.defaultWith (fun () -> invalidOp "Invalid notes path.")
+
+            let relative = relative + "/" + name
+
+            if (direct path).HasFlag FileAttributes.Directory then
+                copyNotes staging add path relative (depth + 1)
+            else
+                add (copyFile path (Path.Combine(staging, relative.Replace('/', Path.DirectorySeparatorChar))) relative)
+
     let create (store: Store) notesRoot destination =
         try
             let notesRoot = fullPath notesRoot
@@ -208,41 +228,13 @@ module Backup =
 
                             add file
 
-                        let rec copyNotes source relative depth =
-                            if depth > 128 then
-                                invalidOp "Notes directory is too deep for a portable backup."
-
-                            if not ((direct source).HasFlag FileAttributes.Directory) then
-                                invalidOp "Notes root must be a directory."
-
-                            for path in Directory.EnumerateFileSystemEntries source do
-                                let name =
-                                    Path.GetFileName path
-                                    |> Option.ofObj
-                                    |> Option.defaultWith (fun () -> invalidOp "Invalid notes path.")
-
-                                let relative = relative + "/" + name
-
-                                if (direct path).HasFlag FileAttributes.Directory then
-                                    copyNotes path relative (depth + 1)
-                                else
-                                    add (
-                                        copyFile
-                                            path
-                                            (Path.Combine(
-                                                staging,
-                                                relative.Replace('/', Path.DirectorySeparatorChar)
-                                            ))
-                                            relative
-                                    )
-
                         if Directory.Exists notesRoot then
-                            copyNotes notesRoot "notes" 0
+                            copyNotes staging add notesRoot "notes" 0
 
                         let archived = Path.Combine(store.Directory, "evidence")
 
                         if Directory.Exists archived then
-                            copyNotes archived "store/evidence" 0
+                            copyNotes staging add archived "store/evidence" 0
 
                         let manifest =
                             { notesRoot = notesRoot
@@ -332,6 +324,35 @@ module Backup =
 
         path
 
+    let private verifyRestoredContentIn transaction (filesByPath: Map<string, BackupFile>) =
+        let integrity =
+            match scalar transaction "PRAGMA quick_check;" [] with
+            | :? string as value -> value
+            | _ -> invalidOp "Backup integrity result is missing."
+
+        if integrity <> "ok" then
+            invalidOp "Backup database failed integrity verification."
+
+        if
+            query transaction "PRAGMA foreign_key_check;" [] (fun _ -> true)
+            |> List.isEmpty
+            |> not
+        then
+            invalidOp "Backup database has broken record references."
+
+        for digest, length in
+            query transaction "SELECT digest, byte_length FROM content_objects WHERE available = 1;" [] (fun reader ->
+                reader.GetString 0, reader.GetInt64 1) do
+            let relative = "store/content/" + digest
+
+            if
+                filesByPath
+                |> Map.tryFind relative
+                |> Option.exists (fun entry -> entry.digest = digest && entry.byteLength = length)
+                |> not
+            then
+                invalidOp "Backup is missing retained content."
+
     let restore limits source destination =
         try
             let source = fullPath source
@@ -393,36 +414,7 @@ module Backup =
                         path
 
                 restored.Transact(fun transaction ->
-                    let integrity =
-                        match scalar transaction "PRAGMA quick_check;" [] with
-                        | :? string as value -> value
-                        | _ -> invalidOp "Backup integrity result is missing."
-
-                    if integrity <> "ok" then
-                        invalidOp "Backup database failed integrity verification."
-
-                    if
-                        query transaction "PRAGMA foreign_key_check;" [] (fun _ -> true)
-                        |> List.isEmpty
-                        |> not
-                    then
-                        invalidOp "Backup database has broken record references."
-
-                    for digest, length in
-                        query
-                            transaction
-                            "SELECT digest, byte_length FROM content_objects WHERE available = 1;"
-                            []
-                            (fun reader -> reader.GetString 0, reader.GetInt64 1) do
-                        let relative = "store/content/" + digest
-
-                        if
-                            filesByPath
-                            |> Map.tryFind relative
-                            |> Option.exists (fun entry -> entry.digest = digest && entry.byteLength = length)
-                            |> not
-                        then
-                            invalidOp "Backup is missing retained content."
+                    verifyRestoredContentIn transaction filesByPath
 
                     let sessions =
                         query transaction "SELECT payload FROM sessions;" [] (fun reader ->

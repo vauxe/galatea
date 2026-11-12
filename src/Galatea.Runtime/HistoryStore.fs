@@ -177,6 +177,122 @@ module HistoryStore =
                 else
                     record)
 
+    let private conversationRecordsSql =
+        selectedHistorySql
+        + """
+        , records AS (
+            SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, NULL AS owner FROM entries i
+            WHERE (i.session_id = @session AND (@audit = 1 OR i.kind = 'control' OR (i.position > @path AND (@path = 0 OR i.retired = 0 OR json_extract(i.metadata, '$.source') = 'user'))))
+               OR EXISTS(SELECT 1 FROM session_history h WHERE h.session_id = @session AND h.input_id = i.id)
+            UNION ALL
+            SELECT 'call', c.id, c.position, c.parent_id FROM calls c
+            WHERE (c.session_id = @session AND (@audit = 1 OR c.position > @path))
+               OR EXISTS(SELECT 1 FROM session_history h LEFT JOIN entries i ON i.id = h.input_id
+                         WHERE h.session_id = @session AND (h.observation_id = c.id OR json_extract(i.metadata, '$.parent') = c.id))
+            UNION ALL
+            SELECT 'observation', a.id, a.position, a.id FROM observations a JOIN calls c ON c.id = a.id
+            WHERE a.completed = 1 AND ((c.session_id = @session AND (@audit = 1 OR c.position > @path))
+               OR EXISTS(SELECT 1 FROM session_history h LEFT JOIN entries i ON i.id = h.input_id
+                         WHERE h.session_id = @session AND (h.observation_id = c.id OR json_extract(i.metadata, '$.parent') = c.id)))
+        )
+        """
+
+    let private conversationAnchorIn
+        transaction
+        records
+        parameters
+        (parsed: ConversationCursor option)
+        anchor
+        snapshot
+        pageSize
+        =
+        match parsed, anchor with
+        | Some value, _ -> value.before, None
+        | None, None -> snapshot + 1L, None
+        | None, Some identity ->
+            let found =
+                query
+                    transaction
+                    (records
+                     + "SELECT position FROM records WHERE id = @id ORDER BY position DESC LIMIT 1;")
+                    (parameters @ [ "@id", box identity ])
+                    (fun reader -> reader.GetInt64 0)
+                |> List.tryHead
+                |> Option.defaultWith (fun () -> Dispatch.reject "Conversation anchor is unavailable.")
+
+            let newer =
+                query
+                    transaction
+                    (records
+                     + "SELECT position FROM records WHERE position > @anchor AND position <= @snapshot ORDER BY position LIMIT @limit;")
+                    (parameters
+                     @ [ "@anchor", box found
+                         "@snapshot", box snapshot
+                         "@limit", box (pageSize / 2) ])
+                    (fun reader -> reader.GetInt64 0)
+
+            newer
+            |> List.tryLast
+            |> Option.defaultValue found
+            |> fun position -> position + 1L, Some found
+
+    let private scanConversationIn
+        transaction
+        records
+        parameters
+        before
+        snapshot
+        after
+        identity
+        (queryText: string option)
+        pageSize
+        =
+        let sql =
+            records
+            + """
+            , page AS MATERIALIZED (
+                SELECT kind, id, position FROM records
+                WHERE position < @before AND position <= @snapshot AND position > @after
+                  AND (@id IS NULL OR id = @id OR owner = @id)
+                ORDER BY position DESC LIMIT @limit
+            )
+            SELECT p.kind, p.id, p.position, COALESCE(i.recorded_at, a.recorded_at, c.recorded_at),
+                   CASE WHEN p.kind IN ('input', 'control') THEN i.payload WHEN p.kind = 'call' THEN c.payload ELSE a.payload END,
+                   CASE WHEN p.kind = 'call' THEN c.state WHEN p.kind = 'observation' THEN '' WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END,
+                   c.payload, json_extract(c.metadata, '$.purpose'), json_extract(c.metadata, '$.approval'),
+                   EXISTS(SELECT 1 FROM session_history h WHERE h.input_id = p.id AND h.turn_start IS NOT NULL)
+            FROM page p
+            LEFT JOIN entries i ON p.kind IN ('input', 'control') AND i.id = p.id
+            LEFT JOIN observations a ON p.kind = 'observation' AND a.id = p.id
+            LEFT JOIN calls c ON p.kind IN ('call', 'observation') AND c.id = p.id
+            ORDER BY p.position DESC;
+            """
+
+        // Bound examined records, including searches with no matches.
+        let scanLimit = if queryText.IsSome then 128 else pageSize + 1
+
+        let scanned =
+            query
+                transaction
+                sql
+                (parameters
+                 @ [ "@before", box before
+                     "@snapshot", box snapshot
+                     "@after", box (defaultArg after 0L)
+                     "@id", Database.optionalText identity
+                     "@limit", box scanLimit ])
+                (fun reader ->
+                    let matches =
+                        match queryText with
+                        | None -> true
+                        | Some text ->
+                            not (reader.IsDBNull 4)
+                            && (Utf8.decode (reader.GetFieldValue<byte[]> 4)).Contains(text, StringComparison.Ordinal)
+
+                    reader.GetInt64 2, if matches then Some(readRecord reader) else None)
+
+        scanned, scanLimit
+
     type Store with
         member internal this.RequestContext(session: Session) =
             this.TransactDispatch(fun transaction ->
@@ -349,101 +465,13 @@ module HistoryStore =
                       "@path", box pathPosition
                       "@audit", box (if queryText.IsSome || identity.IsSome then 1 else 0) ]
 
-                let records =
-                    selectedHistorySql
-                    + """
-                    , records AS (
-                        SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, NULL AS owner FROM entries i
-                        WHERE (i.session_id = @session AND (@audit = 1 OR i.kind = 'control' OR (i.position > @path AND (@path = 0 OR i.retired = 0 OR json_extract(i.metadata, '$.source') = 'user'))))
-                           OR EXISTS(SELECT 1 FROM session_history h WHERE h.session_id = @session AND h.input_id = i.id)
-                        UNION ALL
-                        SELECT 'call', c.id, c.position, c.parent_id FROM calls c
-                        WHERE (c.session_id = @session AND (@audit = 1 OR c.position > @path))
-                           OR EXISTS(SELECT 1 FROM session_history h LEFT JOIN entries i ON i.id = h.input_id
-                                     WHERE h.session_id = @session AND (h.observation_id = c.id OR json_extract(i.metadata, '$.parent') = c.id))
-                        UNION ALL
-                        SELECT 'observation', a.id, a.position, a.id FROM observations a JOIN calls c ON c.id = a.id
-                        WHERE a.completed = 1 AND ((c.session_id = @session AND (@audit = 1 OR c.position > @path))
-                           OR EXISTS(SELECT 1 FROM session_history h LEFT JOIN entries i ON i.id = h.input_id
-                                     WHERE h.session_id = @session AND (h.observation_id = c.id OR json_extract(i.metadata, '$.parent') = c.id)))
-                    )
-                    """
+                let records = conversationRecordsSql
 
                 let before, anchorPosition =
-                    match parsed, anchor with
-                    | Some value, _ -> value.before, None
-                    | None, None -> snapshot + 1L, None
-                    | None, Some identity ->
-                        let found =
-                            query
-                                transaction
-                                (records
-                                 + "SELECT position FROM records WHERE id = @id ORDER BY position DESC LIMIT 1;")
-                                (parameters @ [ "@id", box identity ])
-                                (fun reader -> reader.GetInt64 0)
-                            |> List.tryHead
-                            |> Option.defaultWith (fun () -> Dispatch.reject "Conversation anchor is unavailable.")
+                    conversationAnchorIn transaction records parameters parsed anchor snapshot pageSize
 
-                        let newer =
-                            query
-                                transaction
-                                (records
-                                 + "SELECT position FROM records WHERE position > @anchor AND position <= @snapshot ORDER BY position LIMIT @limit;")
-                                (parameters
-                                 @ [ "@anchor", box found
-                                     "@snapshot", box snapshot
-                                     "@limit", box (pageSize / 2) ])
-                                (fun reader -> reader.GetInt64 0)
-
-                        newer
-                        |> List.tryLast
-                        |> Option.defaultValue found
-                        |> fun position -> position + 1L, Some found
-
-                let sql =
-                    records
-                    + """
-                    , page AS MATERIALIZED (
-                        SELECT kind, id, position FROM records
-                        WHERE position < @before AND position <= @snapshot AND position > @after
-                          AND (@id IS NULL OR id = @id OR owner = @id)
-                        ORDER BY position DESC LIMIT @limit
-                    )
-                    SELECT p.kind, p.id, p.position, COALESCE(i.recorded_at, a.recorded_at, c.recorded_at),
-                           CASE WHEN p.kind IN ('input', 'control') THEN i.payload WHEN p.kind = 'call' THEN c.payload ELSE a.payload END,
-                           CASE WHEN p.kind = 'call' THEN c.state WHEN p.kind = 'observation' THEN '' WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END,
-                           c.payload, json_extract(c.metadata, '$.purpose'), json_extract(c.metadata, '$.approval'),
-                           EXISTS(SELECT 1 FROM session_history h WHERE h.input_id = p.id AND h.turn_start IS NOT NULL)
-                    FROM page p
-                    LEFT JOIN entries i ON p.kind IN ('input', 'control') AND i.id = p.id
-                    LEFT JOIN observations a ON p.kind = 'observation' AND a.id = p.id
-                    LEFT JOIN calls c ON p.kind IN ('call', 'observation') AND c.id = p.id
-                    ORDER BY p.position DESC;
-                    """
-
-                // Bound examined records, including searches with no matches.
-                let scanLimit = if queryText.IsSome then 128 else pageSize + 1
-
-                let scanned =
-                    query
-                        transaction
-                        sql
-                        (parameters
-                         @ [ "@before", box before
-                             "@snapshot", box snapshot
-                             "@after", box (defaultArg after 0L)
-                             "@id", Database.optionalText identity
-                             "@limit", box scanLimit ])
-                        (fun reader ->
-                            let matches =
-                                match queryText with
-                                | None -> true
-                                | Some text ->
-                                    not (reader.IsDBNull 4)
-                                    && (Utf8.decode (reader.GetFieldValue<byte[]> 4))
-                                        .Contains(text, StringComparison.Ordinal)
-
-                            reader.GetInt64 2, if matches then Some(readRecord reader) else None)
+                let scanned, scanLimit =
+                    scanConversationIn transaction records parameters before snapshot after identity queryText pageSize
 
                 let entries = scanned |> List.choose snd
                 let page = entries |> List.truncate pageSize |> withInputs transaction
