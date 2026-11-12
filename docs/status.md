@@ -16,7 +16,9 @@ Retain the matching build for old history, or select a fresh data directory.
 
 ## Refactor acceptance
 
-The M1–M9 refactor is complete within the accepted scope. All 47 criteria below were reviewed against code revision `7573007`.
+The M1–M9 implementation checklist and automated gates are complete for code revision `7573007`.
+Overall refactor acceptance remains open: the reduction in unnecessary complexity has not been established.
+The 47 implementation reviews below do not prove that broader goal.
 The final changes after that revision are documentation only. This inventory preserves the original requirements from
 Claude session `1853acd7-fd22-4873-b691-a59e1946bc77`, including the subsequent decisions to remove durable shell
 and custom key bindings, retain Avatar, reduce configuration, and use plain English.
@@ -44,6 +46,20 @@ Final verification on 2026-11-13 used SDK 10.0.403 and fresh fixture stores:
 The history-edit fixture's layout race was fixed without removing assertions and passed five repeated journeys at both viewport sizes before the full gates.
 On 2026-11-13 the user explicitly waived real-terminal manual acceptance for this refactor.
 This supplies no physical-terminal evidence; platform, live-provider, native/GPU, and real-Docker qualification limits below remain unchanged.
+
+### Open complexity acceptance
+
+The original goal is lower maintenance cost through fewer unnecessary mechanisms, repeated definitions, and exposed options.
+Passing tests and smaller functions establish behavior and structural properties; they do not establish that overall cost decreased.
+A review of added indirection, repeated panel setup, and asynchronous test scaffolding remains required.
+Do not close that review by reducing physical lines alone.
+
+The takeover comparison, `051d41e` to `7ba176a`, adds 2,534 production-code lines, 11,790 test lines, and 193 build-tool lines.
+Of the production increase, 602 lines are blank and 307 are namespace, import, or module declarations.
+The asynchronous-test commit `fe6afec` accounts for 11,358 of the test-line increase; excluding whitespace and comments,
+its F# token count increases from 608,538 to 619,026 (about 1.7%). These counts identify expansion, not its maintenance value.
+Across the full refactor, `385e5e6` to `7ba176a`, production code increases by 1,741 lines.
+The earlier overall-completion statement was too broad; implementation and regression completion remain valid.
 
 ### M1 Surface and deployment facts
 
