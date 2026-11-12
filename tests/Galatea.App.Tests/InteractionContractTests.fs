@@ -375,17 +375,7 @@ let tests =
                         (Response.matches
                             (Request.Diagnostics("d", "session", Some "call"))
                             (Notification.Diagnostics("d", json """{"session_id":"session","call_id":"other"}""")))
-                        "diagnostic replies must identify the selected call"
-                testCase "question presentation directs users to answer controls"
-                <| fun () ->
-                    let text =
-                        Galatea.Tui.ToolPresentation.output
-                            "ask_user"
-                            """{"status":"awaiting_answer","question":"Which?","options":["A","B"]}"""
-
-                    Expect.stringContains text "Which?" "question is visible"
-                    Expect.stringContains text "own answer" "free text remains possible"
-                    Expect.stringContains text "Open Answer question" "answer controls are discoverable" ]
+                        "diagnostic replies must identify the selected call" ]
           testList
               "integration"
               [ testCase "shell and delegate arguments name the JSON path of structural and semantic failures"

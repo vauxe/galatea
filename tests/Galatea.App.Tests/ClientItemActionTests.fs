@@ -24,6 +24,7 @@ let private item id kind text availability =
 
       record = Some(RecordId.create ("record:" + id))
       arguments = None
+      summary = None
       parts = []
       availability = availability
       partCount = None

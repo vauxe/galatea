@@ -20,7 +20,6 @@ let private entry id kind label text complete =
             Galatea.Protocol.ItemState.Complete
         else
             Galatea.Protocol.ItemState.Streaming
-      target = None
       complete = complete
       expanded = true }
 
@@ -174,19 +173,19 @@ let tests =
 
                     let palette = TerminalTheme.createForPreferences preferences Palette16 None
 
-                    let arguments =
-                        Some
-                            """{"operation":"run","target":"host","command":"pwd","cwd":"/tmp","reason":"Inspect host directory."}"""
+                    let summary: Galatea.Protocol.ToolSummary =
+                        { action = "Run on host"
+                          subject = Some "pwd"
+                          outcome = None
+                          detail = None }
 
                     let reviewing =
                         { entry "review" Tool "" "Checking the host command." false with
                             state = Galatea.Protocol.ItemState.Running
                             summary =
-                                TranscriptPresentation.toolLabel
+                                TranscriptPresentation.toolSummary
                                     "shell"
-                                    arguments
-                                    None
-                                    None
+                                    (Some summary)
                                     Galatea.Protocol.ItemState.Running
                                 |> TranscriptPresentation.withApproval (
                                     Some
@@ -200,11 +199,9 @@ let tests =
                             complete = true
                             state = Galatea.Protocol.ItemState.Returned
                             summary =
-                                TranscriptPresentation.toolLabel
+                                TranscriptPresentation.toolSummary
                                     "shell"
-                                    arguments
-                                    None
-                                    None
+                                    (Some summary)
                                     Galatea.Protocol.ItemState.Returned
                                 |> TranscriptPresentation.withApproval (
                                     Some
@@ -237,11 +234,11 @@ let tests =
                                         complete = true
                                         state = Galatea.Protocol.ItemState.Failed
                                         summary =
-                                            TranscriptPresentation.toolLabel
+                                            TranscriptPresentation.toolSummary
                                                 "shell"
-                                                arguments
-                                                None
-                                                (Some "Host review denied: outside scope")
+                                                (Some
+                                                    { summary with
+                                                        outcome = Some "Host review denied: outside scope" })
                                                 Galatea.Protocol.ItemState.Failed
                                             |> TranscriptPresentation.withApproval (
                                                 Some

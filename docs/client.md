@@ -439,8 +439,8 @@ Legacy `stream:` and `reply:` request identities normalize at JSON decoding; int
 Malformed legacy identities fail decoding without querying storage.
 
 Tool history includes an optional `tool` name, separate from `label`.
-Without this field or a matching Call snapshot, clients show a generic tool result.
-Labels never select tool-specific parsing.
+Without a `summary`, clients show the tool name as the action and a generic tool result.
+Clients never use `tool` or a label to select tool-specific parsing.
 
 Capability kinds and activation states decode into explicit client values.
 Their wire values remain strings. Unknown response values remain available for display.

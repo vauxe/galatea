@@ -217,7 +217,6 @@ let tests =
                                 summary = TranscriptSummary.plain ("")
                                 text = "A completed file preview."
                                 state = ItemState.Complete
-                                target = None
                                 complete = true
                                 expanded = true } ]
 

@@ -162,6 +162,7 @@ type ClientItem =
 
       record: RecordId option
       arguments: string option
+      summary: ToolSummary option
       parts: HistoryPart list
       availability: ContentAvailability option
       partCount: int64 option

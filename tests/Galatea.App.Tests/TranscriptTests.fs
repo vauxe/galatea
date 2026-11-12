@@ -9,7 +9,6 @@ let private entry id text =
       summary = TranscriptSummary.plain ""
       text = text
       state = Galatea.Protocol.ItemState.Complete
-      target = None
       complete = true
       expanded = true }
 
@@ -21,6 +20,13 @@ let private position entryId offset = { entryId = entryId; offset = offset }
 let private select (view: TranscriptState) first last =
     view.BeginSelection(first).ExtendSelection(last)
 
+let private hostSummary action subject outcome : Galatea.Protocol.ToolSummary option =
+    Some
+        { action = action
+          subject = subject
+          outcome = outcome
+          detail = None }
+
 let tests =
     testList
         "transcript"
@@ -29,11 +35,9 @@ let tests =
               [ testCase "summary punctuation stays inside its semantic part"
                 <| fun () ->
                     let summary =
-                        TranscriptPresentation.toolLabel
+                        TranscriptPresentation.toolSummary
                             "shell"
-                            (Some """{"command":"printf 'a · b'"}""")
-                            None
-                            (Some "failed · retry later")
+                            (hostSummary "Run" (Some "printf 'a · b'") (Some "failed · retry later"))
                             Galatea.Protocol.ItemState.Failed
 
                     Expect.equal
@@ -148,8 +152,7 @@ let tests =
                     let tool =
                         { entry "tool" "**a**b" with
                             kind = Tool
-                            summary = { parts = [ ActionPart, "Run" ] }
-                            target = Some "shell" }
+                            summary = { parts = [ ActionPart, "Run" ] } }
 
                     let header = (state 20 3 [ tool ]).MoveToStart()
 
@@ -611,45 +614,51 @@ let tests =
                     Expect.isNone
                         (TranscriptPresentation.summaryBadge Galatea.Protocol.ItemState.Streaming)
                         "tool summaries also omit the internal streaming status"
-                testCase "tool headers use recorded arguments and structured results"
+                testCase "tool headers render the host summary or fall back to the tool name"
                 <| fun _ ->
                     Expect.equal
-                        (TranscriptPresentation.toolLabel
+                        (TranscriptPresentation.toolSummary
                             "open"
-                            (Some """{"path":"src/Auth.fs","offset":0}""")
-                            (Some """{"offset":0,"byte_length":128,"file_byte_length":256}""")
-                            None
+                            (hostSummary "Read" (Some "src/Auth.fs") None)
                             Galatea.Protocol.ItemState.Returned)
                             .text
                         "Read · src/Auth.fs"
-                        "read header names the file without technical range metadata"
+                        "action and subject only"
 
                     Expect.equal
-                        (TranscriptPresentation.toolLabel
-                            "search"
-                            (Some """{"path":"src","query":"restoreSession"}""")
-                            (Some """{"hits":[{},{}],"complete":false}""")
-                            None
-                            Galatea.Protocol.ItemState.Returned)
-                            .text
-                        "Search · restoreSession in src · 2 matches, more available"
-                        "search header reports the observed page and continuation"
+                        (TranscriptPresentation.toolSummary
+                            "shell"
+                            (hostSummary "Run" (Some "make test") (Some "exit 1"))
+                            Galatea.Protocol.ItemState.Failed)
+                            .parts
+                        [ StatusPart, "failed"
+                          ActionPart, "Run"
+                          SubjectPart, "make test"
+                          OutcomePart, "exit 1" ]
+                        "parts keep their semantic roles"
 
                     Expect.equal
-                        (TranscriptPresentation.toolLabel
-                            "apply_patch"
-                            (Some """{"changes":[{"path":"src/Auth.fs"}]}""")
-                            (Some """{"confirmed":["src/Auth.fs"],"unresolved":[]}""")
-                            None
+                        (TranscriptPresentation.toolSummary "mcp__lookup" None Galatea.Protocol.ItemState.Returned).text
+                        "mcp__lookup"
+                        "without a summary the tool name is the action"
+
+                    let long = String.replicate 200 "abcdefghij"
+
+                    let parts =
+                        (TranscriptPresentation.toolSummary
+                            "shell"
+                            (hostSummary "Run" (Some long) (Some long))
                             Galatea.Protocol.ItemState.Returned)
-                            .text
-                        "Edit · src/Auth.fs · 1 changed"
-                        "edit header reports confirmed changes"
+                            .parts
+
+                    let length role =
+                        parts |> List.find (fun (part, _) -> part = role) |> snd |> String.length
+
+                    Expect.equal (length SubjectPart) 72 "the subject is excerpted to 72 characters"
+                    Expect.equal (length OutcomePart) 100 "the outcome is excerpted to 100 characters"
                 testCase "host command headers use structured approval states at narrow widths"
                 <| fun _ ->
-                    let arguments =
-                        Some
-                            """{"operation":"run","target":"host","command":"pwd","cwd":"/tmp","reason":"Inspect host."}"""
+                    let summary = hostSummary "Run on host" (Some "pwd") None
 
                     for status, badge in
                         [ "reviewing", "Reviewing"
@@ -659,12 +668,7 @@ let tests =
                           "failed", "Review failed"
                           "cancelled", "Review cancelled" ] do
                         let summary =
-                            TranscriptPresentation.toolLabel
-                                "shell"
-                                arguments
-                                None
-                                None
-                                Galatea.Protocol.ItemState.Running
+                            TranscriptPresentation.toolSummary "shell" summary Galatea.Protocol.ItemState.Running
                             |> TranscriptPresentation.withApproval (
                                 Some
                                     { reviewer = "model"
@@ -687,27 +691,21 @@ let tests =
                 testCase "tool headers keep failure and uncertainty visible with inline output"
                 <| fun _ ->
                     let failed =
-                        TranscriptPresentation.toolLabel
+                        TranscriptPresentation.toolSummary
                             "open"
-                            (Some """{"path":"secret.txt"}""")
-                            None
-                            (Some "outside permitted scope")
+                            (hostSummary "Read" (Some "secret.txt") (Some "outside permitted scope"))
                             Galatea.Protocol.ItemState.Refused
 
                     let waiting =
-                        TranscriptPresentation.toolLabel
+                        TranscriptPresentation.toolSummary
                             "shell"
-                            (Some """{"command":"dotnet test"}""")
-                            None
-                            (Some "approval required")
+                            (hostSummary "Run" (Some "dotnet test") (Some "approval required"))
                             Galatea.Protocol.ItemState.Waiting
 
                     let unknown =
-                        TranscriptPresentation.toolLabel
+                        TranscriptPresentation.toolSummary
                             "shell"
-                            None
-                            (Some "first line\nsecond line")
-                            None
+                            (hostSummary "Run" None (Some "first line\nsecond line"))
                             Galatea.Protocol.ItemState.Unknown
 
                     Expect.equal
@@ -736,7 +734,6 @@ let tests =
                 testCase "tool summaries keep state and useful fields visible at narrow widths"
                 <| fun _ ->
                     let path = "src/sandboxed/workspaces/security/private/A.fs"
-                    let arguments = Some(sprintf "{\"path\":\"%s\"}" path)
 
                     let cases =
                         [ "refused", Some "outside permitted scope", None, "outside", "outside permitted scope"
@@ -746,11 +743,9 @@ let tests =
                     for width in [ 40; 80 ] do
                         for toolState, problem, result, narrowOutcome, wideOutcome in cases do
                             let label =
-                                TranscriptPresentation.toolLabel
+                                TranscriptPresentation.toolSummary
                                     "open"
-                                    arguments
-                                    result
-                                    problem
+                                    (hostSummary "Read" (Some path) (problem |> Option.orElse result))
                                     (Galatea.Protocol.ItemState.ofKey toolState)
 
                             let item =
@@ -758,7 +753,6 @@ let tests =
                                     kind = Tool
                                     summary = label
                                     state = Galatea.Protocol.ItemState.ofKey toolState
-                                    target = Some "open"
                                     expanded = false }
 
                             let view = state width 1 [ item ]
@@ -1988,11 +1982,12 @@ let tests =
                 testCase "fitted summary copies only visible glyphs and keeps its range on resize"
                 <| fun _ ->
                     let label =
-                        TranscriptPresentation.toolLabel
+                        TranscriptPresentation.toolSummary
                             "open"
-                            (Some "{\"path\":\"src/sandboxed/workspaces/security/private/A.fs\"}")
-                            None
-                            (Some "outside permitted scope")
+                            (hostSummary
+                                "Read"
+                                (Some "src/sandboxed/workspaces/security/private/A.fs")
+                                (Some "outside permitted scope"))
                             Galatea.Protocol.ItemState.Refused
 
                     let item =

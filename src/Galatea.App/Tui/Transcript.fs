@@ -48,7 +48,6 @@ type TranscriptEntry =
       summary: TranscriptSummary
       text: string
       state: ItemState
-      target: string option
       complete: bool
       expanded: bool }
 
@@ -158,49 +157,6 @@ module TranscriptPresentation =
 
             singleLine.Substring(0, cut).TrimEnd() + "…"
 
-    let private field (name: string) (value: JsonElement) =
-        let mutable found = Unchecked.defaultof<JsonElement>
-
-        if value.ValueKind = JsonValueKind.Object && value.TryGetProperty(name, &found) then
-            Some found
-        else
-            None
-
-    let private stringField name value =
-        field name value
-        |> Option.bind (fun item ->
-            if item.ValueKind = JsonValueKind.String then
-                item.GetString() |> Option.ofObj
-            else
-                None)
-
-    let private numberField name value =
-        field name value
-        |> Option.bind (fun item ->
-            let mutable number = 0L
-
-            if item.ValueKind = JsonValueKind.Number && item.TryGetInt64(&number) then
-                Some number
-            else
-                None)
-
-    let private arrayCount name value =
-        field name value
-        |> Option.bind (fun item ->
-            if item.ValueKind = JsonValueKind.Array then
-                Some(item.GetArrayLength())
-            else
-                None)
-
-    let private objectPreview (value: string option) (describe: JsonElement -> string option) =
-        value
-        |> Option.bind (fun text ->
-            try
-                use document = JsonDocument.Parse text
-                describe document.RootElement
-            with :? JsonException ->
-                None)
-
     let approvalLabel (approval: ApprovalSnapshot) =
         match ApprovalStatus.tryOfKey approval.status with
         | Some ApprovalStatus.Reviewing -> "Reviewing"
@@ -223,117 +179,30 @@ module TranscriptPresentation =
 
             { parts = (StatusPart, approvalLabel approval) :: parts }
 
-    /// Use only the call's recorded arguments and result preview for its header.
-    /// The full result remains in the entry's source text for expansion and copy.
-    let toolLabel target arguments result problem state =
-        let operation =
-            if target = "shell" then
-                objectPreview arguments (stringField "operation")
-            else
-                None
+    /// The header of a tool Call: the host's summary, or the tool name when the host sent none.
+    let toolSummary (tool: string) (summary: ToolSummary option) state =
+        let action = summary |> Option.map _.action |> Option.defaultValue tool
 
-        let action =
-            match target with
-            | "open" -> "Read"
-            | "search" -> "Search"
-            | "apply_patch" -> "Edit"
-            | "shell" when
-                operation = Some "run"
-                && objectPreview arguments (stringField "target") = Some "host"
-                ->
-                "Run on host"
-            | "shell" when operation = Some "interact" -> "Interact"
-            | "shell" when operation = Some "terminate" -> "Terminate"
-            | "shell" -> "Run"
-            | "check" -> "Check"
-            | "delegate" -> "Delegate"
-            | _ -> target
-
-        let subject =
-            objectPreview arguments (fun args ->
-                match target with
-                | "search" ->
-                    stringField "query" args
-                    |> Option.map (fun query ->
-                        let path = stringField "path" args |> Option.defaultValue ""
-                        if path = "" then query else query + " in " + path)
-                | "open" ->
-                    stringField "path" args
-                    |> Option.orElseWith (fun () -> stringField "digest" args)
-                | "apply_patch" ->
-                    field "changes" args
-                    |> Option.bind (fun changes ->
-                        if changes.ValueKind <> JsonValueKind.Array then
-                            None
-                        elif changes.GetArrayLength() = 1 then
-                            changes.EnumerateArray() |> Seq.tryHead |> Option.bind (stringField "path")
-                        else
-                            Some(sprintf "%d files" (changes.GetArrayLength())))
-                | "shell" ->
-                    stringField "command" args
-                    |> Option.orElseWith (fun () -> stringField "code" args)
-                | _ -> stringField "path" args |> Option.orElseWith (fun () -> stringField "name" args))
-            |> Option.map (excerpt 72)
-
-        let outcome =
-            problem
-            |> Option.filter (String.IsNullOrWhiteSpace >> not)
-            |> Option.map (excerpt 100)
-            |> Option.orElseWith (fun () ->
-                objectPreview result (fun value ->
-                    match target with
-                    | "open" ->
-                        // A successful read needs no technical outcome beside its path.
-                        // Keep an empty projection so the raw JSON excerpt is not used.
-                        stringField "problem" value
-                        |> Option.map (excerpt 100)
-                        |> Option.defaultValue ""
-                        |> Some
-                    | "search" ->
-                        arrayCount "hits" value
-                        |> Option.map (fun count ->
-                            let noun = if count = 1 then "match" else "matches"
-
-                            let more =
-                                match field "complete" value with
-                                | Some flag when flag.ValueKind = JsonValueKind.False -> ", more available"
-                                | _ -> ""
-
-                            sprintf "%d %s%s" count noun more)
-                    | "apply_patch" ->
-                        match arrayCount "confirmed" value, arrayCount "unresolved" value with
-                        | Some changed, Some unresolved ->
-                            let changed = sprintf "%d changed" changed
-
-                            if unresolved > 0 then
-                                Some(sprintf "%s, %d unresolved" changed unresolved)
-                            else
-                                Some changed
-                        | _ -> None
-                    | "shell" ->
-                        numberField "exit_code" value
-                        |> Option.map (sprintf "exit %d")
-                        |> Option.orElseWith (fun () -> stringField "command_state" value)
-                    | _ -> None)
-                |> Option.orElseWith (fun () ->
-                    result
-                    |> Option.filter (String.IsNullOrWhiteSpace >> not)
-                    |> Option.map (excerpt 100)))
+        let present (value: string option) limit =
+            value
+            |> Option.map (excerpt limit)
             |> Option.filter (String.IsNullOrWhiteSpace >> not)
 
-        let badge = summaryBadge state
+        let subject = summary |> Option.bind (fun value -> present value.subject 72)
+        let outcome = summary |> Option.bind (fun value -> present value.outcome 100)
 
         { parts =
-            [ match badge with
+            [ match summaryBadge state with
               | Some badge -> yield StatusPart, badge
               | None -> ()
               yield ActionPart, action
               match subject with
-              | Some text when text <> "" -> yield SubjectPart, text
-              | _ -> ()
+              | Some text -> yield SubjectPart, text
+              | None -> ()
               match outcome with
               | Some text -> yield OutcomePart, text
               | None -> () ] }
+
 
 
 type TextPosition = { entryId: string; offset: int }
@@ -2528,7 +2397,6 @@ module internal TranscriptLayout =
             && before.kind = entry.kind
             && before.summary = entry.summary
             && before.expanded = entry.expanded
-            && before.target = entry.target
 
         let appendedText =
             match sourceChange with

@@ -48,23 +48,22 @@ module ClientPresentation =
                   "Output capture limit reached" ])
         |> Option.defaultValue []
 
-    let private toolOutput target text (item: ClientItem) =
+    let private toolOutput text (item: ClientItem) =
         let exactText = item.fullText.TryFind RecordField.Text
 
         let body =
             if not item.parts.IsEmpty then
-                ToolPresentation.readableToolParts
-                    target
+                ToolPresentation.readableParts
                     (fun index value ->
                         if index = 0 then
-                            ToolPresentation.readableOutput target value
+                            ToolPresentation.readable value
                         else
                             ToolPresentation.literal value)
                     item
             else
                 match exactText with
-                | Some value -> ToolPresentation.readableOutput target value
-                | None when text <> "" && item.arguments <> Some text -> ToolPresentation.readableOutput target text
+                | Some value -> ToolPresentation.readable value
+                | None when text <> "" && item.arguments <> Some text -> ToolPresentation.readable text
                 | None -> ""
 
         let availability =
@@ -99,10 +98,12 @@ module ClientPresentation =
         )
         |> Option.defaultValue []
 
-    let private callArguments (calls: Map<string, CallSnapshot>) (item: ClientItem) =
-        item.fullText.TryFind RecordField.Arguments
-        |> Option.orElse item.arguments
-        |> Option.orElseWith (fun () -> item.call |> Option.bind calls.TryFind |> Option.bind _.arguments)
+    /// The host's summary of a Call: the live Call snapshot when there is one, otherwise the retained item.
+    let private callSummary (calls: Map<string, CallSnapshot>) (item: ClientItem) =
+        item.call
+        |> Option.bind calls.TryFind
+        |> Option.bind _.summary
+        |> Option.orElse item.summary
 
     let private toolApproval (calls: Map<string, CallSnapshot>) (item: ClientItem) =
         item.call
@@ -119,12 +120,9 @@ module ClientPresentation =
                         None
                 | _ -> None))
 
-    let private hostRequestText calls item =
-        callArguments calls item |> Option.bind ToolPresentation.hostRequest
-
-    let private toolText calls conversation item itemText target problem =
+    let private toolText calls conversation item itemText problem =
         let projection =
-            ToolPresentation.detailProjection target item (toolRecords calls conversation item)
+            ToolPresentation.detailProjection item (toolRecords calls conversation item)
 
         let latestObservation =
             projection.records
@@ -171,7 +169,7 @@ module ClientPresentation =
             match resultItem with
             | Some source ->
                 let sourceText = if source.id = item.id then itemText else source.text
-                let body = toolOutput target sourceText source
+                let body = toolOutput sourceText source
                 [ if body = "" then noOutput else body ]
             | None when resultState.IsSome -> [ noOutput ]
             | None -> []
@@ -191,11 +189,7 @@ module ClientPresentation =
             |> Option.map (fun text -> "**Failure**\n\n" + ToolPresentation.literal text)
             |> Option.toList
 
-        let request =
-            if target = "shell" then
-                hostRequestText calls item |> Option.toList
-            else
-                []
+        let request = callSummary calls item |> Option.bind _.detail |> Option.toList
 
         let approval =
             toolApproval calls item
@@ -216,44 +210,19 @@ module ClientPresentation =
 
     let private projectLabel
         (calls: Map<string, Galatea.Protocol.CallSnapshot>)
-        (conversation: Conversation)
         (item: ClientItem)
         (kind: TranscriptKind)
         =
         if kind = TranscriptKind.Tool then
-            let firstText (entry: ClientItem) =
-                entry.parts
-                |> List.tryPick (fun part ->
-                    if part.kind = ContentPartKind.Text then
-                        Some(part.text |> Option.defaultValue "")
-                    else
-                        None)
-
-            let retainedResult =
-                toolRecords calls conversation item
-                |> List.filter (fun record -> record.kind = ItemKind.Observation)
-                |> List.sortByDescending (fun record -> record.recordPosition |> Option.defaultValue 0L)
-                |> List.tryHead
-                |> Option.bind firstText
-                |> Option.orElseWith (fun () -> firstText item)
-
-            let label, target =
+            let label =
                 match item.call |> Option.bind calls.TryFind with
-                | Some call ->
-                    TranscriptPresentation.toolLabel
-                        call.target.name
-                        call.arguments
-                        (retainedResult |> Option.orElse call.result)
-                        call.problem
-                        item.state,
-                    Some call.target.name
+                | Some call -> TranscriptPresentation.toolSummary call.target.name (callSummary calls item) item.state
                 | None ->
                     match item.tool with
-                    | Some tool ->
-                        TranscriptPresentation.toolLabel tool item.arguments retainedResult None item.state, Some tool
-                    | None -> TranscriptPresentation.label item.label item.state, None
+                    | Some tool -> TranscriptPresentation.toolSummary tool (callSummary calls item) item.state
+                    | None -> TranscriptPresentation.label item.label item.state
 
-            TranscriptPresentation.withApproval (toolApproval calls item) label, target
+            TranscriptPresentation.withApproval (toolApproval calls item) label
         elif kind = TranscriptKind.Shell then
             let command = item.metadata |> Option.bind (ClientJson.optionalText "command")
 
@@ -294,16 +263,15 @@ module ClientPresentation =
                   let outcomes = Option.toList outcome @ Option.toList delivery @ shellWarnings item
 
                   if not outcomes.IsEmpty then
-                      yield OutcomePart, String.concat " · " outcomes ] },
-            None
+                      yield OutcomePart, String.concat " · " outcomes ] }
         elif
             item.kind = ItemKind.User
             || item.kind = ItemKind.Assistant
             || item.kind = ItemKind.Reply
         then
-            TranscriptSummary.plain "", None
+            TranscriptSummary.plain ""
         else
-            TranscriptPresentation.label item.label item.state, None
+            TranscriptPresentation.label item.label item.state
 
     let private projectKind (item: ClientItem) =
         match item.kind with
@@ -330,7 +298,7 @@ module ClientPresentation =
 
         let problem = item.call |> Option.bind calls.TryFind |> Option.bind _.problem
 
-        let label, target = projectLabel calls conversation item kind
+        let label = projectLabel calls item kind
 
         { id = item.id
           kind = kind
@@ -338,7 +306,7 @@ module ClientPresentation =
           text =
             let body =
                 if kind = TranscriptKind.Tool then
-                    toolText calls conversation item itemText (target |> Option.defaultValue "") problem
+                    toolText calls conversation item itemText problem
                 elif kind = TranscriptKind.Shell then
                     shellOutput item
                 elif not item.parts.IsEmpty then
@@ -356,7 +324,6 @@ module ClientPresentation =
                 | Some ContentAvailability.Unavailable -> body + "\n\nRetained content is unavailable."
                 | _ -> body
           state = item.state
-          target = target
           complete =
             if kind = TranscriptKind.Shell then
                 item.state <> ItemState.Running
@@ -381,14 +348,13 @@ module ClientPresentation =
         orderedItems conversation
         |> List.map (fun item ->
             let kind = projectKind item
-            let label, target = projectLabel calls conversation item kind
+            let label = projectLabel calls item kind
 
             { id = item.id
               kind = kind
               summary = label.mapText safe
               text = ""
               state = item.state
-              target = target
               complete = not (TranscriptPresentation.statePolicy item.state).active
               expanded = conversation.expanded.Contains item.id })
 

@@ -19,6 +19,7 @@ let private toolItem id kind sequence state text =
 
       record = Some(RecordId.create ("record:" + id))
       arguments = None
+      summary = None
       parts = []
       availability = None
       partCount = None
@@ -89,7 +90,7 @@ let tests =
                         if identity.IsNone then
                             Expect.isEmpty copyEffects "missing provenance cannot trigger deferred copy"
                             Expect.isNone copying.pendingCopy "no unresolved copy is left behind"
-                testCase "tool projection uses its target even after its label changes"
+                testCase "tool projection uses the host summary even after its label changes"
                 <| fun () ->
                     let raw =
                         """{"text":"body","byte_length":4,"file_byte_length":4,"offset":0,"end_offset":4,"available":true,"text_truncated":false}"""
@@ -99,6 +100,12 @@ let tests =
                             call = None
                             tool = Some "open"
                             arguments = Some """{"path":"src/A.fs"}"""
+                            summary =
+                                Some
+                                    { action = "Read"
+                                      subject = Some "src/A.fs"
+                                      outcome = None
+                                      detail = None }
                             availability = Some ContentAvailability.Exact }
 
                     let project item =
@@ -116,18 +123,19 @@ let tests =
                             { source with
                                 label = "translated · shell · failed" }
 
-                    Expect.equal renamed.summary expected.summary "display labels do not select a formatter"
-                    Expect.equal renamed.text expected.text "body parsing uses the same tool target"
-                    Expect.equal renamed.label "Read · src/A.fs" "tool target selects the read summary"
+                    Expect.equal renamed.summary expected.summary "display labels do not change the summary"
+                    Expect.equal renamed.text expected.text "body formatting does not depend on the label"
+                    Expect.equal renamed.label "Read · src/A.fs" "the host summary supplies the header"
 
                     let legacy =
                         project
                             { source with
                                 tool = None
+                                summary = None
                                 label = "open" }
 
                     Expect.equal legacy.label "open" "a legacy label stays plain text"
-                    Expect.stringContains legacy.text "byte_length" "missing target keeps the generic JSON projection"
+                    Expect.stringContains legacy.text "Byte length: 4" "the generic formatter does not need the tool"
                 testCase "history navigation preserves record and display coordinates separately"
                 <| fun () ->
                     let source =
@@ -742,7 +750,6 @@ let tests =
                           summary = TranscriptSummary.plain ("Agent")
                           text = "0123456789abcdefghijklmnop\nsecond line\nthird line\nfourth line"
                           state = ItemState.Complete
-                          target = None
                           complete = true
                           expanded = true }
 
@@ -805,7 +812,6 @@ let tests =
                           summary = TranscriptSummary.plain ("Agent")
                           text = "repeat repeat"
                           state = ItemState.Complete
-                          target = None
                           complete = true
                           expanded = true }
 
@@ -940,8 +946,7 @@ let tests =
                         (text.Contains("stale successful output", StringComparison.Ordinal))
                         "an earlier observation is not presented as the current result"
 
-                    let details =
-                        ToolPresentation.detailProjection "shell" call [ latest; call; previous ]
+                    let details = ToolPresentation.detailProjection call [ latest; call; previous ]
 
                     Expect.stringContains
                         details.arguments.Value
@@ -1044,7 +1049,6 @@ let tests =
                           summary = TranscriptSummary.plain ("Agent")
                           text = chunk
                           state = ItemState.Streaming
-                          target = None
                           complete = false
                           expanded = true }
 

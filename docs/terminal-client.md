@@ -229,7 +229,7 @@ needed. Known-color code/menus may use subtle fills.
 
 • I will check the authentication path.
 
-  Read · src/Auth.fs · 128 lines
+  Read · src/Auth.fs
   └ File content...
 
   running · Run · login tests
@@ -270,7 +270,14 @@ and align continuation lines with the reply text. Neither needs a separate
 speaker title or a `streaming` suffix.
 
 Reasoning uses a label in regular weight indented two columns and a muted body
-indented four. Tool headers indent two columns and accent the action. Color the
+indented four. A tool header shows the host's `summary` of the Call: its state,
+then its `action`, `subject`, and `outcome`, with the subject cut at 72 and the
+outcome at 100 characters. Without a summary the header shows the tool name as
+the action. The body starts with the summary's `detail` when the host sent one.
+The client never branches on a tool name, and it renders tool arguments and
+results with one generic formatter: objects as labelled lines, multi-line text
+as literal blocks, nested values as pretty JSON, and non-JSON text as literal
+text. Tool headers indent two columns and accent the action. Color the
 state while keeping targets and outcomes in ordinary text. Results start with
 `  └ `, or `  | ` with Simple symbols, and indent continuation lines four columns.
 Auxiliary headers have no speaker bullet.

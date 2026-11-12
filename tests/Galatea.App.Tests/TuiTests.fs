@@ -1354,9 +1354,14 @@ let tests =
                             call = "host-command"
                             target = CallTargetView.Tool "shell"
                             approval = review "reviewing"
-                            arguments =
+                            summary =
                                 Some
-                                    """{"operation":"run","target":"host","command":"printf 'approved task'","cwd":"/tmp/中文","reason":"Complete the requested task."}""" }
+                                    { action = "Run on host"
+                                      subject = Some "printf 'approved task'"
+                                      outcome = None
+                                      detail =
+                                        Some
+                                            "Backend host · unrestricted account access · outside Docker.\nDirectory: `/tmp/中文`\nRequest reason: `Complete the requested task.`\nCommand:\n```text\nprintf 'approved task'\n```" } }
 
                     let initial =
                         ClientState.create "/tmp" "main" |> update (Notification.Session session)
@@ -1376,8 +1381,8 @@ let tests =
                     let pending = entry 120 40 reviewing
                     Expect.stringContains pending.summary.text "Reviewing" "explicit review state"
                     Expect.stringContains pending.text "printf 'approved task'" "command shown before decision"
-                    Expect.stringContains pending.text "native resource sandbox" "scope shown before decision"
-                    Expect.stringContains pending.text "Network: disabled" "offline default visible"
+                    Expect.stringContains pending.text "unrestricted account access" "scope shown before decision"
+                    Expect.stringContains pending.text "/tmp/中文" "directory shown before decision"
 
                     let approved =
                         { request with
@@ -1395,7 +1400,10 @@ let tests =
                                     sequence = 3L
                                     result =
                                         Some
-                                            """{"status":"ok","execution_target":"host","command_state":"exited","exit_code":0}""" }
+                                            """{"status":"ok","execution_target":"host","command_state":"exited","exit_code":0}"""
+                                    summary =
+                                        approved.summary
+                                        |> Option.map (fun summary -> { summary with outcome = Some "exit 0" }) }
                         )
 
                     for width, height in [ 120, 40; 80, 24; 60, 40; 160, 16; 40, 12 ] do
@@ -1405,8 +1413,8 @@ let tests =
                         Expect.stringContains executed.summary.text "exit 0" "execution outcome separate"
                         Expect.stringContains executed.text "Within scope." "rationale shown"
                         Expect.stringContains executed.text "printf 'approved task'" "same command retained"
-                        Expect.stringContains executed.text "Execution target: backend host." "scope shown"
-                        Expect.stringContains executed.text "native resource sandbox" "restricted scope retained"
+                        Expect.stringContains executed.text "Execution target: `host`" "result is readable"
+                        Expect.stringContains executed.text "unrestricted account access" "scope retained"
 
                     let retained = entry 80 24 { finished with calls = Map.empty }
                     Expect.stringContains retained.summary.text "Approved" "no dependency on live call map"
@@ -1506,7 +1514,7 @@ let tests =
                     Expect.isTrue (text.Contains "second") "latest outcome is readable immediately"
 
                     let diagnostics =
-                        ToolPresentation.detailProjection "shell" view.items["call:turn"] view.toolDetails["turn"]
+                        ToolPresentation.detailProjection view.items["call:turn"] view.toolDetails["turn"]
 
                     Expect.isTrue
                         (diagnostics.arguments |> Option.exists (fun value -> value.Contains "pwd"))
@@ -1552,7 +1560,7 @@ let tests =
                              | _ -> false))
                         "copy uses exact loaded diagnostic text"
 
-                testCase "tool detail renders open output text while retaining its raw JSON and reference"
+                testCase "tool detail renders result text through the generic formatter beside its reference"
                 <| fun _ ->
                     let bound, _ =
                         (ClientTransition.update 120 40)
@@ -1562,6 +1570,12 @@ let tests =
                     let tool =
                         { call CallRunState.Running "a" 1L with
                             target = (CallTargetView.Tool "open")
+                            summary =
+                                Some
+                                    { action = "Read"
+                                      subject = Some "example.txt"
+                                      outcome = None
+                                      detail = None }
                             arguments = Some "{\"path\":\"example.txt\"}" }
 
                     let listed, _ =
@@ -1633,14 +1647,15 @@ let tests =
                         |> List.find (fun entry -> entry.id = "call:turn")
                         |> _.text
 
-                    Expect.isTrue (text.Contains "first\nsecond") "open text is readable with its real newline"
-                    Expect.isFalse (text.Contains "first\\nsecond") "open text is not escaped JSON"
-                    Expect.isFalse (text.Contains "Read bytes") "read ranges stay in diagnostics"
-                    Expect.isFalse (text.Contains "Text:") "the content needs no generated heading"
+                    Expect.isTrue
+                        (text.Contains "Text:\n```text\nfirst\nsecond\n```")
+                        "multi-line text is a literal block with its real newline"
 
-                    Expect.isFalse
+                    Expect.isFalse (text.Contains "first\\nsecond") "text is not escaped JSON"
+
+                    Expect.isTrue
                         (text.Contains("Text attachment · View full content", StringComparison.Ordinal))
-                        "complete read content does not repeat its retained reference"
+                        "the retained reference stays visible as its own part"
 
                     let entry =
                         projected.interaction.readers[(ReaderKey.Conversation "main")].Entries

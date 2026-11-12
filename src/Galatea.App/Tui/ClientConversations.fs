@@ -85,6 +85,7 @@ module internal ClientConversations =
 
           record = None
           arguments = None
+          summary = None
           parts = []
           availability = None
           partCount = None
@@ -203,6 +204,7 @@ module internal ClientConversations =
 
           record = entry.record
           arguments = entry.arguments |> Option.bind nonempty
+          summary = entry.summary
           parts = entry.parts
           availability =
             if entry.availability = ContentAvailability.Other "" then

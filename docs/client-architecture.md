@@ -133,8 +133,9 @@ Each item derives one `RetainedEntry` containing its record identity and display
 Read requests, chunk progress, and deferred copies use this value to identify their source.
 The retained-read module constructs record-text and content-byte requests.
 Automatic reply completion uses the same item lookup as explicit reads.
-Tool history carries its tool name independently of its label.
-Changing a label cannot select a different tool formatter.
+Tool history carries its tool name independently of its label, and its host `summary` supplies the header and request detail.
+Changing a label cannot change how a tool Call is presented, and no client code branches on a tool name.
+The client formats tool arguments and results with one generic formatter.
 
 List selections use page and slot identities, independent of terminal widget keys.
 Composer controls have explicit identities for focus-dependent behavior.

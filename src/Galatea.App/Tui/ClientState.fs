@@ -3944,6 +3944,7 @@ module ClientState =
                             record = Some(RecordId.create call.call)
 
                             arguments = call.arguments
+                            summary = call.summary
                             metadata =
                                 call.approval
                                 |> Option.map (fun approval ->

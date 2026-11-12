@@ -273,7 +273,6 @@ module TerminalPanelState =
               text = text
               complete = true
               state = ItemState.Complete
-              target = None
               expanded = true })
 
     let commitPrepared (prepared: Map<ReaderKey, TranscriptState>) (state: ClientSnapshot) =
@@ -313,8 +312,7 @@ module TerminalPanelState =
                     readers = readers } }
 
 type private ToolDetailsRenderCache =
-    { detailsTarget: string
-      detailsItem: ClientItem
+    { detailsItem: ClientItem
       detailsCall: CallSnapshot option
       detailsRecords: ClientItem list
       detailsRecordsLoaded: bool
@@ -398,22 +396,20 @@ type TerminalPanels(actions: TerminalPanelActions) =
         | None, None -> true
         | _ -> false
 
-    let readableToolDetails target item call records recordsLoaded =
+    let readableToolDetails item call records recordsLoaded =
         match toolDetailsCache with
         | Some cached when
-            cached.detailsTarget = target
-            && obj.ReferenceEquals(cached.detailsItem, item)
+            obj.ReferenceEquals(cached.detailsItem, item)
             && sameCall cached.detailsCall call
             && obj.ReferenceEquals(cached.detailsRecords, records)
             && cached.detailsRecordsLoaded = recordsLoaded
             ->
             cached.detailsProjection, cached.renderedBody
         | _ ->
-            let projection = ToolPresentation.detailProjection target item records
+            let projection = ToolPresentation.detailProjection item records
 
             let text =
                 ToolPresentation.detailText
-                    target
                     item
                     projection
                     recordsLoaded
@@ -422,8 +418,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
             toolDetailsCache <-
                 Some
-                    { detailsTarget = target
-                      detailsItem = item
+                    { detailsItem = item
                       detailsCall = call
                       detailsRecords = records
                       detailsRecordsLoaded = recordsLoaded
@@ -923,7 +918,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
                       text = content
                       complete = true
                       state = ItemState.Complete
-                      target = None
                       expanded = true }
 
             let reader () =
@@ -1336,30 +1330,23 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 retained
                 |> Option.filter (fun item -> item.kind = ItemKind.Tool)
                 |> Option.map (fun item ->
-                    let target =
-                        item.call
-                        |> Option.bind state.calls.TryFind
-                        |> Option.map _.target.name
-                        |> Option.orElse item.tool
-                        |> Option.defaultValue ""
-
                     let records =
                         item.call |> Option.bind view.toolDetails.TryFind |> Option.defaultValue []
 
                     let recordsLoaded = item.call |> Option.exists view.toolDetails.ContainsKey
 
-                    target, item, records, recordsLoaded)
+                    item, records, recordsLoaded)
 
             if diagnostics && toolDetails.IsNone then
                 toolDetailsCache <- None
 
             toolDetails
             |> Option.filter (fun _ -> diagnostics)
-            |> Option.iter (fun (target, callItem, sourceRecords, recordsLoaded) ->
+            |> Option.iter (fun (callItem, sourceRecords, recordsLoaded) ->
                 let call = callItem.call |> Option.bind state.calls.TryFind
 
                 let projection, formatted =
-                    readableToolDetails target callItem call sourceRecords recordsLoaded
+                    readableToolDetails callItem call sourceRecords recordsLoaded
 
                 let records =
                     projection.records |> List.filter (fun record -> record.id <> callItem.id)
@@ -1813,21 +1800,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         .FixedHeight(min 3 links.Length)
                 )
 
-            let argumentPath =
-                retained
-                |> Option.bind _.arguments
-                |> Option.bind (fun arguments ->
-                    try
-                        use parsed = JsonDocument.Parse arguments
-                        ClientJson.text "path" parsed.RootElement |> Some |> Option.filter ((<>) "")
-                    with :? JsonException ->
-                        None)
-
             let fileLinks =
                 Regex.Matches(selectedText, @"\[[^\]]+\]\(([^)]+)\)", RegexOptions.None, TimeSpan.FromMilliseconds 50.)
                 |> Seq.cast<Match>
                 |> Seq.map (fun matched -> matched.Groups[1].Value.Trim('<', '>'))
-                |> Seq.append (Option.toList argumentPath)
                 |> Seq.filter (fun target ->
                     not (target.Contains("://", StringComparison.Ordinal))
                     && not (target.StartsWith('#'))
