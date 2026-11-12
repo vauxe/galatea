@@ -235,8 +235,8 @@ Linux PTY checks exercise the real client with fixtures; they do not establish h
 
 | boundary | current qualification |
 |---|---|
-| Process and full-suite checks | Linux fixtures. Windows and macOS require execution on their own platforms. |
-| Test process ownership | Linux covers timeout, parent exit, detached descendants, and adopted exit reaping. Windows Job and macOS group cleanup require platform execution. |
+| Process and full-suite checks | Linux arm64 container and macOS arm64 fixtures. Windows requires execution on its own platform. |
+| Test process ownership | Linux covers timeout, parent exit, detached descendants, and adopted exit reaping. macOS fixtures cover cleanup of process groups on command exit and timeout. Windows Job cleanup requires platform execution. |
 | SIWC credential permissions | Unix exercised. Windows ACL creation and rejection tests require Windows execution. |
 | Discovery permissions | Linux tested; Windows and macOS paths need platform acceptance. |
 | Terminal output cancellation | Unix exercised; Windows synchronous I/O cancellation remains unqualified. |
