@@ -48,4 +48,4 @@ let snapshot (overrides: JsonElement) =
 
 let json (overrides: string) =
     use document = JsonDocument.Parse overrides
-    JsonSerializer.Serialize(snapshot document.RootElement)
+    HostJson.serialize (snapshot document.RootElement)

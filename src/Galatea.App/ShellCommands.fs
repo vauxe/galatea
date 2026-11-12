@@ -155,7 +155,6 @@ type internal ShellCommand
     let mutable head = 0
     let mutable length = 0
     let mutable consumed = 0L
-    let mutable reserved = 0L
     let mutable state = ShellCommandState.Running
     let mutable capture = ShellCaptureState.Complete
     let mutable inputClosed = false
@@ -211,90 +210,82 @@ type internal ShellCommand
 
             notify ()
 
-    // A pipe reader holds its reservation while its read waits. On Linux the process owner keeps the
-    // stderr pipe open while the command writes nothing to it, so a reader may hold at most half the
-    // buffer and the other pipe always keeps room to make progress.
-    let share = max 1L (limits.bufferedOutputBytes / 2L)
+    /// Copy as much of `buffer[offset .. offset + count)` as the unread buffer has room for.
+    /// Returns the number of bytes copied.
+    let appendUpTo (buffer: byte[]) (offset: int) (count: int) =
+        let copied =
+            lock gate (fun () ->
+                let room =
+                    int (min (int64 count) (max 0L (limits.bufferedOutputBytes - int64 length)))
 
-    let reserve (maximum: int) =
-        lock gate (fun () ->
-            let available = limits.bufferedOutputBytes - int64 length - reserved
-            let granted = int (min (min (int64 maximum) share) (max 0L available))
-            reserved <- reserved + int64 granted
-            granted)
+                if room > 0 then
+                    if head + length + room > data.Length then
+                        if length + room <= data.Length then
+                            Buffer.BlockCopy(data, head, data, 0, length)
+                        else
+                            let cap = int (min limits.bufferedOutputBytes (int64 Array.MaxLength))
 
-    let release (held: int) =
-        lock gate (fun () -> reserved <- reserved - int64 held)
+                            let next =
+                                Array.zeroCreate<byte> (max (length + room) (min (max 8192 (data.Length * 2)) cap))
 
-    let append (buffer: byte[]) (count: int) =
-        lock gate (fun () ->
-            if count > 0 then
-                if head + length + count > data.Length then
-                    if length + count <= data.Length then
-                        Buffer.BlockCopy(data, head, data, 0, length)
-                    else
-                        let cap = int (min limits.bufferedOutputBytes (int64 Array.MaxLength))
+                            Buffer.BlockCopy(data, head, next, 0, length)
+                            data <- next
 
-                        let next =
-                            Array.zeroCreate<byte> (max (length + count) (min (max 8192 (data.Length * 2)) cap))
+                        head <- 0
 
-                        Buffer.BlockCopy(data, head, next, 0, length)
-                        data <- next
+                    Buffer.BlockCopy(buffer, offset, data, head + length, room)
+                    length <- length + room
 
-                    head <- 0
+                room)
 
-                Buffer.BlockCopy(buffer, 0, data, head + length, count)
-                length <- length + count)
+        if copied > 0 then
+            notify ()
 
-        notify ()
+        copied
 
     /// Reads one pipe into the shared buffer. Returns true when termination stopped it at the buffer limit.
+    /// A read holds no buffer space, so a quiet pipe cannot keep the other pipe from making progress;
+    /// on Linux the process owner keeps the stderr pipe open while the command writes nothing to it.
+    /// Bytes read while the buffer is full wait here until results free space, as they would in the pipe.
     let pump (stream: Stream) =
         task {
             let buffer = Array.zeroCreate<byte> 8192
             let mutable reading = true
             let mutable stoppedForTermination = false
-            let mutable reservation = 0
 
             try
-                try
-                    while reading do
-                        while reading && reservation = 0 do
-                            let wake = lock gate (fun () -> signal.Task)
-                            reservation <- reserve buffer.Length
+                while reading do
+                    let! count = stream.ReadAsync(buffer.AsMemory(), pumpCancellation.Token)
 
-                            if reservation = 0 then
-                                if lock gate (fun () -> termination.IsSome) then
-                                    stoppedForTermination <- true
-                                    reading <- false
-                                else
-                                    lock gate (fun () -> blockedPumps <- blockedPumps + 1)
+                    if count = 0 then
+                        reading <- false
 
-                                    try
-                                        let! _ = wake.WaitAsync pumpCancellation.Token
-                                        ()
-                                    finally
-                                        lock gate (fun () -> blockedPumps <- blockedPumps - 1)
+                    let mutable offset = 0
 
-                        if reading then
-                            let held = reservation
-                            let! count = stream.ReadAsync(buffer.AsMemory(0, held), pumpCancellation.Token)
-                            release held
-                            reservation <- 0
-                            append buffer count
+                    while reading && offset < count do
+                        let wake = lock gate (fun () -> signal.Task)
+                        let copied = appendUpTo buffer offset (count - offset)
 
-                            if count = 0 then
-                                reading <- false
-                // Capture boundary: an unexpected pump failure is recorded as capture loss for the observation.
-                with failure when
-                    not (
-                        pumpCancellation.IsCancellationRequested
-                        || lock gate (fun () -> termination.IsSome)
-                    ) ->
-                    markCaptureLoss ("output capture failed: " + failure.Message)
-            finally
-                if reservation > 0 then
-                    release reservation
+                        if copied > 0 then
+                            offset <- offset + copied
+                        elif lock gate (fun () -> termination.IsSome) then
+                            stoppedForTermination <- true
+                            reading <- false
+                        else
+                            lock gate (fun () -> blockedPumps <- blockedPumps + 1)
+
+                            try
+                                let! _ = wake.WaitAsync pumpCancellation.Token
+                                ()
+                            finally
+                                lock gate (fun () -> blockedPumps <- blockedPumps - 1)
+            // Capture boundary: an unexpected pump failure is recorded as capture loss for the observation.
+            with failure when
+                not (
+                    pumpCancellation.IsCancellationRequested
+                    || lock gate (fun () -> termination.IsSome)
+                ) ->
+                markCaptureLoss ("output capture failed: " + failure.Message)
 
             return stoppedForTermination
         }

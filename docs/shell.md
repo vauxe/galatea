@@ -240,7 +240,8 @@ Current host values are:
 | active sessions | 64 |
 
 When the unread buffer is full, the backend stops draining the pipe.
-Normal pipe backpressure then pauses further command output until results release space.
+It keeps at most one 8 KiB read per pipe outside the buffer until results release space.
+Normal pipe backpressure then pauses further command output.
 Termination does not wait for consumption.
 If the full buffer prevents observation of the pipe's end, the backend marks capture incomplete.
 Stopping blocked capture after a confirmed natural exit preserves the command's exit state.

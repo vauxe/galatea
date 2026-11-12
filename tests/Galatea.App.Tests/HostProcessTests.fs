@@ -974,8 +974,9 @@ let tests =
                             let observed =
                                 first.Until(fun item ->
                                     text "kind" item = "session"
-                                    && item.GetProperty("title").ValueKind = JsonValueKind.String
-                                    && text "title" item = "共同会话")
+                                    && (match item.TryGetProperty "title" with
+                                        | true, title -> title.GetString() = "共同会话"
+                                        | false, _ -> false))
 
                             Expect.equal (text "session" observed) session "other client sees the update"
                             first.Close()
