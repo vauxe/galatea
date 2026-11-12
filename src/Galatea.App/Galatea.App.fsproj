@@ -77,6 +77,7 @@
     <Compile Include="Tui/ConversationLinks.fs" />
     <Compile Include="Tui/Transcript.fs" />
     <Compile Include="Tui/ClientFeedback.fs" />
+    <Compile Include="BoundedIO.fs" />
     <Compile Include="Tui/ClientGit.fs" />
     <Compile Include="Tui/ClientModel.fs" />
     <Compile Include="Tui/ClientConversations.fs" />
@@ -101,7 +102,6 @@
     <Compile Include="ResourceCleanup.fs" />
     <Compile Include="UnicodeText.fs" />
     <Compile Include="Json.fs" />
-    <Compile Include="BoundedIO.fs" />
     <Compile Include="HostFileContracts.fs" />
     <Compile Include="HostFilePath.fs" />
     <Compile Include="ContentMedia.fs" />

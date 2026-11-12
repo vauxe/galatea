@@ -5,12 +5,65 @@ open System.ComponentModel
 open System.IO
 open System.Runtime.InteropServices
 open System.Text
+open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
 open Microsoft.Win32.SafeHandles
 
 // Complete-value reads fail as a whole on overflow or malformed UTF-8.
 module internal BoundedIO =
+
+    let private readChunks maximum (buffer: 'T[]) (read: Memory<'T> -> ValueTask<int>) append =
+        task {
+            let mutable total = 0L
+            let mutable reading = true
+            let mutable exceeded = false
+
+            while reading && not exceeded do
+                let! count = read (buffer.AsMemory())
+
+                if count = 0 then
+                    reading <- false
+                elif int64 count > maximum - total then
+                    exceeded <- true
+                else
+                    append buffer count
+                    total <- total + int64 count
+
+            return exceeded
+        }
+
+    let readStream maximum overflow (cancellation: CancellationToken) (stream: Stream) =
+        task {
+            use output = new MemoryStream()
+
+            let! exceeded =
+                readChunks
+                    maximum
+                    (Array.zeroCreate<byte> 8192)
+                    (fun buffer -> stream.ReadAsync(buffer, cancellation))
+                    (fun buffer count -> output.Write(buffer, 0, count))
+
+            if exceeded then
+                raise (overflow ())
+
+            return output.ToArray()
+        }
+
+    // TextReader limits count UTF-16 characters, preserving the activation-output contract.
+    let readText maximum (cancellation: CancellationToken) (reader: TextReader) =
+        task {
+            let output = StringBuilder()
+
+            let! exceeded =
+                readChunks
+                    (int64 maximum)
+                    (Array.zeroCreate<char> 4096)
+                    (fun buffer -> reader.ReadAsync(buffer, cancellation))
+                    (fun buffer count -> output.Append(buffer, 0, count) |> ignore)
+
+            return if exceeded then Error() else Ok(output.ToString())
+        }
 
     module private NativeFile =
         [<DllImport("libc", EntryPoint = "open", SetLastError = true)>]

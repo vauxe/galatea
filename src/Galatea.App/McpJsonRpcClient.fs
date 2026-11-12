@@ -96,9 +96,10 @@ module internal McpJsonRpcClient =
             | true, _ -> raise (InvalidDataException "mcp response id must be a string or integer")
             | false, _ -> raise (InvalidDataException "mcp response must contain an id")
 
-    let connect (callTimeout: TimeSpan) (t: McpTransport) : McpClient =
-        if callTimeout <= TimeSpan.Zero then
-            invalidArg (nameof callTimeout) "MCP call timeout must be positive"
+    type private Connection(callTimeout: TimeSpan, t: McpTransport) =
+        do
+            if callTimeout <= TimeSpan.Zero then
+                invalidArg (nameof callTimeout) "MCP call timeout must be positive"
 
         let pending = ConcurrentDictionary<int, TaskCompletionSource<JsonElement>>()
         let mutable nextId = 0
@@ -200,7 +201,7 @@ module internal McpJsonRpcClient =
                 close reason |> ignore
             }
 
-        reader |> ignore // Hot loop ends after transport disposal makes `receive` return None.
+        do reader |> ignore // Hot loop ends after transport disposal makes `receive` return None.
 
         let notify (method: string) (params': obj) : Task<unit> =
             match Volatile.Read(&closeReason) with
@@ -298,10 +299,14 @@ module internal McpJsonRpcClient =
                     return! tcs.Task
             }
 
-        { call = call
-          notify = notify
-          isClosed = fun () -> Volatile.Read(&closeReason).IsSome
-          dispose =
-            fun () ->
-                close (ObjectDisposedException "MCP client") |> ignore
-                cleanupFailure |> Option.iter (fun failure -> raise failure) }
+        member _.Client =
+            { call = call
+              notify = notify
+              isClosed = fun () -> Volatile.Read(&closeReason).IsSome
+              dispose =
+                fun () ->
+                    close (ObjectDisposedException "MCP client") |> ignore
+                    cleanupFailure |> Option.iter (fun failure -> raise failure) }
+
+    let connect callTimeout transport =
+        Connection(callTimeout, transport).Client

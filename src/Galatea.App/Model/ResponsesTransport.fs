@@ -50,6 +50,75 @@ module internal ResponsesTransport =
         else
             None
 
+    let private readFrames maximumBytes canRecover subscription onData (current: ClientWebSocket) cancellation =
+        task {
+            let buffer = Array.zeroCreate<byte> 8192
+            use message = new MemoryStream()
+            let mutable total = 0
+            let mutable reading = true
+            let mutable outputObserved = false
+            let mutable retry = false
+            let utf8 = UTF8Encoding(false, true)
+
+            while reading do
+                let! frame = current.ReceiveAsync(buffer.AsMemory(), cancellation)
+
+                if frame.MessageType = WebSocketMessageType.Close then
+                    raise (IOException "Responses socket closed before the response finished.")
+
+                if frame.MessageType <> WebSocketMessageType.Text then
+                    raise (JsonValue.InvalidJson "Unexpected binary provider frame.")
+
+                if frame.Count > maximumBytes - total then
+                    raise (InvalidDataException "Responses payload exceeds its byte limit.")
+
+                total <- total + frame.Count
+                message.Write(buffer, 0, frame.Count)
+
+                if frame.EndOfMessage then
+                    let payload =
+                        try
+                            utf8.GetString(message.GetBuffer(), 0, int message.Length)
+                        with :? DecoderFallbackException ->
+                            raise (InvalidDataException "Responses returned invalid UTF-8.")
+
+                    message.SetLength 0L
+                    let value = ProviderJson.parse payload
+                    let kind = JsonValue.optionalString value "type" |> Option.defaultValue ""
+
+                    let code =
+                        JsonValue.field value "error"
+                        |> Option.bind (fun error -> JsonValue.optionalString error "code")
+
+                    if
+                        canRecover
+                        && not outputObserved
+                        && kind = "error"
+                        && (code = Some "previous_response_not_found"
+                            || code = Some "websocket_connection_limit_reached")
+                    then
+                        retry <- true
+                        reading <- false
+                    elif
+                        not outputObserved
+                        && kind = "error"
+                        && ProviderErrors.responseStatus value = Some 401
+                    then
+                        try
+                            ProviderErrors.checkResponseError value
+                        with ProviderErrors.Failure _ as failure ->
+                            if subscription then
+                                raise failure
+                            else
+                                raise (ProviderErrors.notStarted failure)
+                    else
+                        outputObserved <- outputObserved || ProviderErrors.generated value
+
+                        reading <- onData payload
+
+            return retry
+        }
+
     type private SessionState =
         { headers: (string * string) list
           mutable httpOnly: bool }
@@ -181,69 +250,15 @@ module internal ResponsesTransport =
                             let bytes = Utf8.encode (request.ToJsonString())
                             submitted <- true
                             do! current.SendAsync(bytes.AsMemory(), WebSocketMessageType.Text, true, cancellation)
-                            let buffer = Array.zeroCreate<byte> 8192
-                            use message = new MemoryStream()
-                            let mutable total = 0
-                            let mutable reading = true
-                            let mutable outputObserved = false
-                            let mutable retry = false
-                            let utf8 = UTF8Encoding(false, true)
 
-                            while reading do
-                                let! frame = current.ReceiveAsync(buffer.AsMemory(), cancellation)
-
-                                if frame.MessageType = WebSocketMessageType.Close then
-                                    raise (IOException "Responses socket closed before the response finished.")
-
-                                if frame.MessageType <> WebSocketMessageType.Text then
-                                    raise (JsonValue.InvalidJson "Unexpected binary provider frame.")
-
-                                if frame.Count > configuration.maxResponseBytes - total then
-                                    raise (InvalidDataException "Responses payload exceeds its byte limit.")
-
-                                total <- total + frame.Count
-                                message.Write(buffer, 0, frame.Count)
-
-                                if frame.EndOfMessage then
-                                    let payload =
-                                        try
-                                            utf8.GetString(message.GetBuffer(), 0, int message.Length)
-                                        with :? DecoderFallbackException ->
-                                            raise (InvalidDataException "Responses returned invalid UTF-8.")
-
-                                    message.SetLength 0L
-                                    let value = ProviderJson.parse payload
-                                    let kind = JsonValue.optionalString value "type" |> Option.defaultValue ""
-
-                                    let code =
-                                        JsonValue.field value "error"
-                                        |> Option.bind (fun error -> JsonValue.optionalString error "code")
-
-                                    if
-                                        canRecover
-                                        && not outputObserved
-                                        && kind = "error"
-                                        && (code = Some "previous_response_not_found"
-                                            || code = Some "websocket_connection_limit_reached")
-                                    then
-                                        retry <- true
-                                        reading <- false
-                                    elif
-                                        not outputObserved
-                                        && kind = "error"
-                                        && ProviderErrors.responseStatus value = Some 401
-                                    then
-                                        try
-                                            ProviderErrors.checkResponseError value
-                                        with ProviderErrors.Failure _ as failure ->
-                                            if ProviderKind.isSubscription configuration.kind then
-                                                raise failure
-                                            else
-                                                raise (ProviderErrors.notStarted failure)
-                                    else
-                                        outputObserved <- outputObserved || ProviderErrors.generated value
-
-                                        reading <- onData payload
+                            let! retry =
+                                readFrames
+                                    configuration.maxResponseBytes
+                                    canRecover
+                                    (ProviderKind.isSubscription configuration.kind)
+                                    onData
+                                    current
+                                    cancellation
 
                             if retry then
                                 lock gate reset

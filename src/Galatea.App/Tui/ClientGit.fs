@@ -10,23 +10,16 @@ open System.Threading.Tasks
 /// Reads only local Git metadata for the terminal chrome. A failed or unavailable
 /// lookup has no user-facing error because Git is optional in a work directory.
 module ClientGit =
-    let private readBounded (stream: Stream) (cancellation: CancellationToken) =
+    let private readBounded stream cancellation =
         task {
-            use output = new MemoryStream()
-            let buffer = Array.zeroCreate<byte> 1024
-            let mutable reading = true
+            let! bytes =
+                Galatea.App.BoundedIO.readStream
+                    4096L
+                    (fun () -> InvalidDataException "Git metadata output is too large.")
+                    cancellation
+                    stream
 
-            while reading do
-                let! count = stream.ReadAsync(buffer.AsMemory(), cancellation)
-
-                if count = 0 then
-                    reading <- false
-                elif output.Length + int64 count > 4096L then
-                    raise (InvalidDataException "Git metadata output is too large.")
-                else
-                    output.Write(buffer, 0, count)
-
-            return Encoding.UTF8.GetString(output.ToArray())
+            return Encoding.UTF8.GetString bytes
         }
 
     let readBranch (workdir: string) (cancellation: CancellationToken) : Task<string option> =

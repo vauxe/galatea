@@ -8,6 +8,120 @@ open System.Threading.Tasks
 open Galatea.Protocol
 
 module internal ScriptClient =
+    let private parseInput workdir selector plainSessionCreated line =
+        line
+        |> Result.mapError (fun text ->
+            { id = None
+              session = None
+              text = text })
+        |> Result.bind (fun (line: string) ->
+            if line.TrimStart().StartsWith("{", StringComparison.Ordinal) then
+                Protocol.decode ClientLimits.maxObjectUtf8Bytes line
+                |> Result.map (fun request -> false, request)
+            else
+                let directory = if plainSessionCreated then None else Some workdir
+
+                Ok(
+                    true,
+                    Request.Message
+                        { id = Guid.NewGuid().ToString("N")
+                          target = MessageTarget.Selector(selector, directory, None, None)
+                          text = line
+                          attachments = []
+                          captures = []
+                          context_only = false
+                          capture = None }
+                ))
+
+    let private receiveNotifications
+        (connection: IClientConnection)
+        (stop: CancellationTokenSource)
+        emit
+        hasPending
+        acknowledge
+        confirmQuit
+        =
+        task {
+            let mutable reading = true
+
+            while reading do
+                let! packet = connection.Read stop.Token
+
+                match packet with
+                | None ->
+                    reading <- false
+
+                    if hasPending () then
+                        invalidOp "Backend disconnected before acknowledging input."
+                | Some(Error detail) -> invalidOp detail
+                | Some(Ok notification) ->
+                    do! emit notification
+
+                    match notification with
+                    | Notification.Quitting _ -> confirmQuit ()
+                    | _ -> ()
+
+                    match Response.key notification with
+                    | Some(id, kind) -> acknowledge id kind
+                    | None -> ()
+        }
+
+    let private finishRelay finishInput quitRequested hasPending (stop: CancellationTokenSource) (receive: Task<unit>) =
+        task {
+            // Both launch modes finish receipts before applying their EOF policy.
+            let acknowledged =
+                task {
+                    while hasPending () do
+                        if receive.IsCompleted then
+                            do! receive
+
+                        do! Task.Delay(10, stop.Token)
+                }
+
+            do! acknowledged.WaitAsync(TimeSpan.FromSeconds 15., stop.Token)
+
+            match (if quitRequested then None else finishInput) with
+            | Some finish ->
+                let finishing = finish stop.Token
+                let! _ = Task.WhenAny(finishing :> Task, receive :> Task)
+
+                if receive.IsFaulted || receive.IsCanceled then
+                    stop.Cancel()
+
+                    try
+                        let! _ = finishing
+                        ()
+                    with :? OperationCanceledException ->
+                        ()
+
+                    do! receive
+
+                let! outcome = finishing
+                do! receive
+
+                match outcome with
+                | Ok() -> ()
+                | Error detail -> invalidOp detail
+            | None -> ()
+
+            if receive.IsCompleted then
+                do! receive
+        }
+
+    let private addPending pendingGate (pending: Dictionary<string, ResizeArray<string>>) request =
+        lock pendingGate (fun () ->
+            let id = Request.id request
+
+            let kinds =
+                match pending.TryGetValue id with
+                | true, kinds -> kinds
+                | _ ->
+                    let kinds = ResizeArray()
+                    pending[id] <- kinds
+                    kinds
+
+            kinds.Add(Request.responseKind request))
+
     let private relayCore
         (finishInput: (CancellationToken -> Task<Result<unit, string>>) option)
         workdir
@@ -27,19 +141,7 @@ module internal ScriptClient =
             let mutable quitConfirmed = false
             let mutable plainReceipt: (string * TaskCompletionSource<bool>) option = None
 
-            let addPending request =
-                lock pendingGate (fun () ->
-                    let id = Request.id request
-
-                    let kinds =
-                        match pending.TryGetValue id with
-                        | true, kinds -> kinds
-                        | _ ->
-                            let kinds = ResizeArray()
-                            pending[id] <- kinds
-                            kinds
-
-                    kinds.Add(Request.responseKind request))
+            let addPending = addPending pendingGate pending
 
             let acknowledge id (kind: string option) =
                 lock pendingGate (fun () ->
@@ -77,30 +179,8 @@ module internal ScriptClient =
                 }
 
             let receive =
-                task {
-                    let mutable reading = true
-
-                    while reading do
-                        let! packet = connection.Read stop.Token
-
-                        match packet with
-                        | None ->
-                            reading <- false
-
-                            if hasPending () then
-                                invalidOp "Backend disconnected before acknowledging input."
-                        | Some(Error detail) -> invalidOp detail
-                        | Some(Ok notification) ->
-                            do! emit notification
-
-                            match notification with
-                            | Notification.Quitting _ -> lock pendingGate (fun () -> quitConfirmed <- true)
-                            | _ -> ()
-
-                            match Response.key notification with
-                            | Some(id, kind) -> acknowledge id kind
-                            | None -> ()
-                }
+                receiveNotifications connection stop emit hasPending acknowledge (fun () ->
+                    lock pendingGate (fun () -> quitConfirmed <- true))
 
             try
                 let reader = LineReader(input, ClientLimits.maxObjectUtf8Bytes)
@@ -119,35 +199,11 @@ module internal ScriptClient =
                     match packet with
                     | None -> reading <- false
                     | Some line ->
-                        let mutable plain = false
-
-                        let request =
-                            line
-                            |> Result.mapError (fun text ->
-                                { id = None
-                                  session = None
-                                  text = text })
-                            |> Result.bind (fun line ->
-                                if line.TrimStart().StartsWith("{", StringComparison.Ordinal) then
-                                    Protocol.decode ClientLimits.maxObjectUtf8Bytes line
-                                else
-                                    plain <- true
-                                    let directory = if plainSessionCreated then None else Some workdir
-
-                                    Ok(
-                                        Request.Message
-                                            { id = Guid.NewGuid().ToString("N")
-                                              target = MessageTarget.Selector(selector, directory, None, None)
-                                              text = line
-                                              attachments = []
-                                              captures = []
-                                              context_only = false
-                                              capture = None }
-                                    ))
+                        let request = parseInput workdir selector plainSessionCreated line
 
                         match request with
                         | Error problem -> do! emit (Notification.Problem problem)
-                        | Ok request ->
+                        | Ok(plain, request) ->
                             let id = Request.id request
 
                             let receipt =
@@ -209,44 +265,8 @@ module internal ScriptClient =
 
                             if plain then
                                 lock pendingGate (fun () -> plainReceipt <- None)
-                // Both launch modes finish receipts before applying their EOF policy.
-                let acknowledged =
-                    task {
-                        while hasPending () do
-                            if receive.IsCompleted then
-                                do! receive
 
-                            do! Task.Delay(10, stop.Token)
-                    }
-
-                do! acknowledged.WaitAsync(TimeSpan.FromSeconds 15., stop.Token)
-
-                match (if quitRequested then None else finishInput) with
-                | Some finish ->
-                    let finishing = finish stop.Token
-                    let! _ = Task.WhenAny(finishing :> Task, receive :> Task)
-
-                    if receive.IsFaulted || receive.IsCanceled then
-                        stop.Cancel()
-
-                        try
-                            let! _ = finishing
-                            ()
-                        with :? OperationCanceledException ->
-                            ()
-
-                        do! receive
-
-                    let! outcome = finishing
-                    do! receive
-
-                    match outcome with
-                    | Ok() -> ()
-                    | Error detail -> invalidOp detail
-                | None -> ()
-
-                if receive.IsCompleted then
-                    do! receive
+                do! finishRelay finishInput quitRequested hasPending stop receive
             finally
                 stop.Cancel()
 

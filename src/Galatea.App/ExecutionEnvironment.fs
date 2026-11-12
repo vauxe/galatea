@@ -72,25 +72,6 @@ module ExecutionEnvironment =
         | ExecutionEnvironment.Host _ -> "configured host process"
         | ExecutionEnvironment.DockerSandbox _ -> "Docker Sandbox"
 
-    let private readBounded maximum overflow (cancellation: CancellationToken) (stream: Stream) =
-        task {
-            use output = new MemoryStream()
-            let buffer = Array.zeroCreate<byte> 8192
-            let mutable reading = true
-
-            while reading do
-                let! count = stream.ReadAsync(buffer.AsMemory(), cancellation)
-
-                if count = 0 then
-                    reading <- false
-                elif output.Length + int64 count > int64 maximum then
-                    raise (overflow ())
-                else
-                    output.Write(buffer, 0, count)
-
-            return output.ToArray()
-        }
-
     /// Run a bounded command with EOF input and separate output channels.
     /// A failed command after launch may have effects even when local cleanup succeeds.
     let internal runPlan (launch: CommandPlan) maximumOutput (cancellation: CancellationToken) =
@@ -122,7 +103,7 @@ module ExecutionEnvironment =
                         InvalidDataException "Command output exceeds the tool limit." :> exn
 
                     let read maximum stream =
-                        readBounded maximum overflow deadline.Token stream
+                        BoundedIO.readStream (int64 maximum) overflow deadline.Token stream
 
                     let output = read maximumOutput owner.child.StandardOutput.BaseStream
                     let error = read 65_536 owner.child.StandardError.BaseStream
@@ -185,8 +166,8 @@ module ExecutionEnvironment =
                             return Error(CommandFailure.Indeterminate "Image exceeds the content size limit.")
                         else
                             let! bytes =
-                                readBounded
-                                    maximumBytes
+                                BoundedIO.readStream
+                                    (int64 maximumBytes)
                                     (fun () -> InvalidOperationException "Image exceeds the content size limit." :> exn)
                                     cancellation
                                     stream

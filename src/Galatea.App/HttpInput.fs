@@ -15,7 +15,7 @@ open Galatea.Protocol
 module internal HttpInput =
     let private maximumInput = ClientLimits.maxObjectUtf8Bytes
 
-    let create directory maximumClients ready =
+    type private HttpTransport(directory: string, maximumClients: int, ready: unit -> unit) =
         let instance = Guid.NewGuid().ToString("N")
         let accessKey = Convert.ToHexString(RandomNumberGenerator.GetBytes 32)
         let credential = SHA256.HashData(Utf8.encode accessKey)
@@ -222,7 +222,7 @@ module internal HttpInput =
                     published <- false
             }
 
-        { new ClientTransport with
+        interface ClientTransport with
             member _.Instance = instance
             member _.Mode = HostMode.Shared
             member _.PublicationGate = publicationGate
@@ -331,6 +331,7 @@ module internal HttpInput =
 
             member _.Complete() = complete ()
 
+        interface IDisposable with
             member _.Dispose() =
                 shutdown.Cancel()
                 listener.Close()
@@ -338,4 +339,7 @@ module internal HttpInput =
                 if published then
                     BackendDiscovery.remove directory instance
 
-                shutdown.Dispose() }
+                shutdown.Dispose()
+
+    let create directory maximumClients ready =
+        new HttpTransport(directory, maximumClients, ready) :> ClientTransport

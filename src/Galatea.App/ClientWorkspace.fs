@@ -60,25 +60,15 @@ module internal ClientWorkspace =
             use deadline = CancellationTokenSource.CreateLinkedTokenSource cancellation
             deadline.CancelAfter(TimeSpan.FromSeconds 5.)
 
-            let readBounded (stream: Stream) =
+            let readBounded stream =
                 task {
-                    use output = new MemoryStream()
-                    let buffer = Array.zeroCreate<byte> 8192
-                    let mutable reading = true
+                    let overflow () =
+                        // Git would otherwise block on the unread pipe and surface as a timeout.
+                        gitProcess.Kill(true)
+                        InvalidDataException "Git output exceeds 1 MiB." :> exn
 
-                    while reading do
-                        let! count = stream.ReadAsync(buffer.AsMemory(), deadline.Token)
-
-                        if count = 0 then
-                            reading <- false
-                        elif output.Length + int64 count > 1_048_576L then
-                            // Git would otherwise block on the unread pipe and surface as a timeout.
-                            gitProcess.Kill(true)
-                            raise (InvalidDataException "Git output exceeds 1 MiB.")
-                        else
-                            output.Write(buffer, 0, count)
-
-                    return Utf8.decode (output.ToArray())
+                    let! bytes = BoundedIO.readStream 1_048_576L overflow deadline.Token stream
+                    return Utf8.decode bytes
                 }
 
             let output = readBounded gitProcess.StandardOutput.BaseStream
@@ -642,6 +632,385 @@ module internal ClientWorkspace =
                 | None -> return! Error "Requested line is beyond the end of the file."
         }
 
+    let private listDirectory authority workdir (cancellation: CancellationToken) path cursor pageSize showIgnored =
+        result {
+            do! check (pageSize >= 1 && pageSize <= 128) "Directory page size must be 1 to 128."
+
+            let! directory = resolve authority workdir path
+
+            do! check (Directory.Exists directory) "Directory does not exist."
+
+            let discovered =
+                Directory.EnumerateFileSystemEntries directory
+                |> Seq.truncate 10_001
+                |> Seq.toArray
+
+            do! check (discovered.Length <= 10_000) "Directory exceeds 10,000 entries."
+
+            let scoped =
+                discovered
+                |> Array.filter (fun entry -> not (HostFilePath.excluded authority entry))
+                |> Array.sortWith (fun left right -> StringComparer.Ordinal.Compare(left, right))
+
+            let! repository = tryGitRoot cancellation authority directory
+
+            let! changed =
+                repository
+                |> traverseOption (fun root -> statusEntries cancellation authority root directory)
+                |> Result.map (Option.defaultValue [||])
+
+            let! ignored =
+                match repository with
+                | Some root when not showIgnored -> ignoredEntries cancellation root scoped
+                | _ -> Ok Set.empty
+
+            let visible =
+                scoped
+                |> Array.filter (fun entry ->
+                    showIgnored
+                    || (Path.GetFileName entry <> ".git" && not (ignored.Contains entry)))
+
+            use hash = IncrementalHash.CreateHash HashAlgorithmName.SHA256
+
+            for entry in visible do
+                let attributes = File.GetAttributes entry
+                let changedAt = File.GetLastWriteTimeUtc entry
+
+                hash.AppendData(
+                    Utf8.encode (
+                        entry
+                        + "\000"
+                        + (int attributes).ToString()
+                        + "\000"
+                        + changedAt.Ticks.ToString()
+                        + "\000"
+                    )
+                )
+
+            for entry in changed do
+                hash.AppendData(Utf8.encode (entry.path + "\000" + entry.index + entry.worktree + "\000"))
+
+            let fingerprint =
+                hash.GetHashAndReset() |> Convert.ToHexString |> _.ToLowerInvariant()
+
+            let! after =
+                cursor
+                |> traverseOption (decodeCursor directory fingerprint showIgnored)
+                |> Result.map (Option.defaultValue 0)
+
+            do! check (after <= visible.Length) "Invalid directory cursor."
+
+            let page = visible |> Array.skip after |> Array.truncate pageSize
+            let next = after + page.Length
+
+            let cursor =
+                if next < visible.Length then
+                    Some(encodeCursor directory fingerprint next showIgnored)
+                else
+                    None
+
+            let items =
+                page
+                |> Array.map (fun entry ->
+                    let attributes = File.GetAttributes entry
+                    let isDirectory = attributes.HasFlag FileAttributes.Directory
+
+                    let related =
+                        changed
+                        |> Array.filter (fun change ->
+                            HostFilePath.samePath entry change.path
+                            || (isDirectory && HostFilePath.within entry change.path))
+
+                    let status =
+                        if related.Length = 0 then
+                            None
+                        else
+                            Some
+                                { staged =
+                                    related
+                                    |> Array.exists (fun change -> change.index <> " " && not change.untracked)
+                                  unstaged =
+                                    related
+                                    |> Array.exists (fun change -> change.worktree <> " " && not change.untracked)
+                                  untracked = related |> Array.exists _.untracked
+                                  conflicted = related |> Array.exists _.conflicted }
+
+                    { name = Path.GetFileName entry |> nonNull
+                      path = entry
+                      directory = isDirectory
+                      link = attributes.HasFlag FileAttributes.ReparsePoint
+                      git = status })
+
+            return
+                WorkspaceReply.List
+                    { path = directory
+                      items = Array.toList items
+                      cursor = cursor
+                      repository = repository }
+        }
+
+    let private searchWorkspace
+        authority
+        workdir
+        (cancellation: CancellationToken)
+        path
+        query
+        mode
+        continuation
+        pageSize
+        =
+        result {
+            let! directory = resolve authority workdir path
+
+            let mode =
+                match mode with
+                | WorkspaceSearchMode.Text -> HostFileSearchMode.Text
+                | WorkspaceSearchMode.Paths -> HostFileSearchMode.Paths
+
+            let! page =
+                HostFileSearch.search
+                    HostFileLimits.defaults
+                    authority
+                    workdir
+                    { path = directory
+                      mode = mode
+                      query = query
+                      continuation = continuation
+                      pageSize = pageSize }
+                    cancellation
+                |> Result.mapError _.Message
+
+            let hits =
+                HostFileSearchPage.hits page
+                |> List.map (fun hit ->
+                    { path = HostFileSearchHit.path hit
+                      kind =
+                        match HostFileSearchHit.kind hit with
+                        | HostFileSearchHitKind.File -> SearchHitKind.File
+                        | HostFileSearchHitKind.Directory -> SearchHitKind.Directory
+                        | HostFileSearchHitKind.Text -> SearchHitKind.Text
+                      line = HostFileSearchHit.line hit |> Option.map int64
+                      column = HostFileSearchHit.byteColumn hit
+                      preview = HostFileSearchHit.preview hit
+                      preview_truncated = HostFileSearchHit.previewTruncated hit })
+
+            return
+                WorkspaceReply.Search
+                    { hits = hits
+                      continuation = HostFileSearchPage.continuation page
+                      skipped_excluded = int64 (HostFileSearchPage.skippedExcluded page)
+                      skipped_links = int64 (HostFileSearchPage.skippedLinks page)
+                      skipped_binary = int64 (HostFileSearchPage.skippedBinary page)
+                      skipped_oversized = int64 (HostFileSearchPage.skippedOversized page) }
+        }
+
+    let private previewFile authority workdir path position maximum =
+        result {
+            let! full = resolve authority workdir path
+
+            let requestedLine =
+                match position with
+                | PreviewPosition.Line line -> Some line
+                | PreviewPosition.Offset _ -> None
+
+            let before = requestedLine |> Option.map (fun _ -> File.GetLastWriteTimeUtc full)
+
+            let! offset, scannedLength =
+                match position with
+                | PreviewPosition.Line line -> previewLineOffset full line
+                | PreviewPosition.Offset offset -> Ok(offset, None)
+
+            let! opened =
+                HostFileRead.previewPath
+                    HostFileLimits.defaults
+                    authority
+                    workdir
+                    { path = full
+                      offset = offset
+                      maximumBytes = Some maximum }
+                |> Result.mapError _.Message
+
+            do!
+                check
+                    ((scannedLength |> Option.forall ((=) (HostFileReadResult.fileByteLength opened)))
+                     && (before |> Option.forall ((=) (File.GetLastWriteTimeUtc full))))
+                    "File changed while locating the requested line; refresh preview."
+
+            return
+                WorkspaceReply.Preview
+                    { path = full
+                      version = ContentDigest.toText (HostFileReadResult.digest opened)
+                      totalBytes = HostFileReadResult.fileByteLength opened
+                      rangeStart = HostFileReadResult.rangeStart opened
+                      rangeEnd = HostFileReadResult.rangeEnd opened
+                      lineStart = requestedLine |> Option.map int64
+                      text = HostFileReadResult.text opened
+                      mediaType = Some(HostFileReadResult.mediaType opened)
+                      comparison = None }
+        }
+
+    let private gitStatus authority workdir (cancellation: CancellationToken) path cursor pageSize =
+        result {
+            do! check (pageSize >= 1 && pageSize <= 128) "Git status page size must be 1 to 128."
+
+            let! directory = resolve authority workdir path
+
+            do! check (Directory.Exists directory) "Directory does not exist."
+
+            let! root = gitRoot cancellation authority directory
+
+            let! changes = statusEntries cancellation authority root directory
+
+            let entries: GitStatusEntry array =
+                changes
+                |> Array.sortBy (fun change -> change.path, change.index, change.worktree)
+                |> Array.map (fun change ->
+                    { path = change.path
+                      index = change.index
+                      worktree = change.worktree
+                      untracked = change.untracked
+                      conflicted = change.conflicted
+                      renamed_from = change.renamed_from })
+
+            let version =
+                entries
+                |> JsonSerializer.SerializeToUtf8Bytes
+                |> ContentDigest.compute
+                |> ContentDigest.toText
+
+            let! after =
+                cursor
+                |> traverseOption (decodeStatusCursor directory root version)
+                |> Result.map (Option.defaultValue 0)
+
+            do! check (after <= entries.Length) "Invalid Git status cursor."
+
+            let mutable count = 0
+            let mutable bytes = 0
+            let mutable adding = true
+
+            while adding && after + count < entries.Length && count < pageSize do
+                let itemBytes = (HostJson.serializeToUtf8Bytes entries[after + count]).Length
+
+                if bytes + itemBytes > 262_144 then
+                    do! check (count > 0) "A Git status entry exceeds the page byte limit."
+
+                    adding <- false
+                else
+                    bytes <- bytes + itemBytes
+                    count <- count + 1
+
+            let page = entries[after .. after + count - 1]
+            let next = after + count
+
+            let cursor =
+                if next < entries.Length then
+                    Some(encodeStatusCursor directory root version next)
+                else
+                    None
+
+            return
+                WorkspaceReply.GitStatus
+                    { repository = root
+                      entries = Array.toList page
+                      cursor = cursor
+                      total_entries = int64 entries.Length
+                      source_version = version }
+        }
+
+    let private gitDiff authority workdir (cancellation: CancellationToken) path staged offset maximum expected =
+        result {
+            do!
+                check
+                    (offset <= 0L || (expected |> Option.exists (String.IsNullOrEmpty >> not)))
+                    "Diff continuation requires expected_version."
+
+            let! full = resolve authority workdir path
+
+            do! check (not (Directory.Exists full)) "Select a file to read its diff."
+
+            let! root = gitRoot cancellation authority workdir
+            let relative = Path.GetRelativePath(root, full)
+
+            let! tracked =
+                git cancellation root [ "ls-files"; "--cached"; "--"; literalPathspec relative ]
+                |> Result.map (String.IsNullOrWhiteSpace >> not)
+
+            let pendingDiff, comparison =
+                if not tracked && not staged && File.Exists full then
+                    let empty = if OperatingSystem.IsWindows() then "NUL" else "/dev/null"
+
+                    gitWithCodes
+                        cancellation
+                        [ 0; 1 ]
+                        root
+                        [ "diff"; "--no-index"; "--no-ext-diff"; "--no-textconv"; "--"; empty; full ],
+                    DiffComparison.EmptyToWorkingTree
+                else
+                    let args =
+                        if staged then
+                            [ "diff"
+                              "--cached"
+                              "--ignore-submodules=all"
+                              "--no-ext-diff"
+                              "--no-textconv"
+                              "--"
+                              literalPathspec relative ]
+                        else
+                            [ "diff"
+                              "--ignore-submodules=all"
+                              "--no-ext-diff"
+                              "--no-textconv"
+                              "--"
+                              literalPathspec relative ]
+
+                    git cancellation root args,
+                    (if staged then
+                         DiffComparison.HeadToIndex
+                     else
+                         DiffComparison.IndexToWorkingTree)
+
+            let! diff = pendingDiff
+            let bytes = Utf8.encode diff
+            let version = ContentDigest.compute bytes |> ContentDigest.toText
+
+            do! check (expected |> Option.forall ((=) version)) "Diff changed; refresh its first page."
+
+            let! page, ending = diffPage bytes offset maximum
+
+            return
+                WorkspaceReply.GitDiff(
+                    root,
+                    { path = full
+                      comparison = Some comparison
+                      text = Some page
+                      rangeStart = offset
+                      rangeEnd = ending
+                      totalBytes = bytes.LongLength
+                      version = version
+                      mediaType = None
+                      lineStart = None }
+                )
+        }
+
+    let private makeDirectory authority workdir path =
+        result {
+            let! full = resolve authority workdir path
+
+            let mutable parent = Path.GetDirectoryName full |> Option.ofObj
+
+            while parent |> Option.exists (Directory.Exists >> not) do
+                let missing = parent.Value
+                do! resolve authority workdir missing |> Result.map ignore
+                parent <- Path.GetDirectoryName missing |> Option.ofObj
+
+            do! check (not (File.Exists full)) "A file already exists at that path."
+
+            let existed = Directory.Exists full
+            Directory.CreateDirectory full |> ignore
+            return WorkspaceReply.Mkdir(full, not existed)
+        }
+
     let handle
         limits
         (store: Store)
@@ -655,358 +1024,16 @@ module internal ClientWorkspace =
             result {
                 match request with
                 | WorkspaceAction.List(path, cursor, pageSize, showIgnored) ->
-                    do! check (pageSize >= 1 && pageSize <= 128) "Directory page size must be 1 to 128."
-
-                    let! directory = resolve authority workdir path
-
-                    do! check (Directory.Exists directory) "Directory does not exist."
-
-                    let discovered =
-                        Directory.EnumerateFileSystemEntries directory
-                        |> Seq.truncate 10_001
-                        |> Seq.toArray
-
-                    do! check (discovered.Length <= 10_000) "Directory exceeds 10,000 entries."
-
-                    let scoped =
-                        discovered
-                        |> Array.filter (fun entry -> not (HostFilePath.excluded authority entry))
-                        |> Array.sortWith (fun left right -> StringComparer.Ordinal.Compare(left, right))
-
-                    let! repository = tryGitRoot cancellation authority directory
-
-                    let! changed =
-                        repository
-                        |> traverseOption (fun root -> statusEntries cancellation authority root directory)
-                        |> Result.map (Option.defaultValue [||])
-
-                    let! ignored =
-                        match repository with
-                        | Some root when not showIgnored -> ignoredEntries cancellation root scoped
-                        | _ -> Ok Set.empty
-
-                    let visible =
-                        scoped
-                        |> Array.filter (fun entry ->
-                            showIgnored
-                            || (Path.GetFileName entry <> ".git" && not (ignored.Contains entry)))
-
-                    use hash = IncrementalHash.CreateHash HashAlgorithmName.SHA256
-
-                    for entry in visible do
-                        let attributes = File.GetAttributes entry
-                        let changedAt = File.GetLastWriteTimeUtc entry
-
-                        hash.AppendData(
-                            Utf8.encode (
-                                entry
-                                + "\000"
-                                + (int attributes).ToString()
-                                + "\000"
-                                + changedAt.Ticks.ToString()
-                                + "\000"
-                            )
-                        )
-
-                    for entry in changed do
-                        hash.AppendData(Utf8.encode (entry.path + "\000" + entry.index + entry.worktree + "\000"))
-
-                    let fingerprint =
-                        hash.GetHashAndReset() |> Convert.ToHexString |> _.ToLowerInvariant()
-
-                    let! after =
-                        cursor
-                        |> traverseOption (decodeCursor directory fingerprint showIgnored)
-                        |> Result.map (Option.defaultValue 0)
-
-                    do! check (after <= visible.Length) "Invalid directory cursor."
-
-                    let page = visible |> Array.skip after |> Array.truncate pageSize
-                    let next = after + page.Length
-
-                    let cursor =
-                        if next < visible.Length then
-                            Some(encodeCursor directory fingerprint next showIgnored)
-                        else
-                            None
-
-                    let items =
-                        page
-                        |> Array.map (fun entry ->
-                            let attributes = File.GetAttributes entry
-                            let isDirectory = attributes.HasFlag FileAttributes.Directory
-
-                            let related =
-                                changed
-                                |> Array.filter (fun change ->
-                                    HostFilePath.samePath entry change.path
-                                    || (isDirectory && HostFilePath.within entry change.path))
-
-                            let status =
-                                if related.Length = 0 then
-                                    None
-                                else
-                                    Some
-                                        { staged =
-                                            related
-                                            |> Array.exists (fun change -> change.index <> " " && not change.untracked)
-                                          unstaged =
-                                            related
-                                            |> Array.exists (fun change ->
-                                                change.worktree <> " " && not change.untracked)
-                                          untracked = related |> Array.exists _.untracked
-                                          conflicted = related |> Array.exists _.conflicted }
-
-                            { name = Path.GetFileName entry |> nonNull
-                              path = entry
-                              directory = isDirectory
-                              link = attributes.HasFlag FileAttributes.ReparsePoint
-                              git = status })
-
-                    return
-                        WorkspaceReply.List
-                            { path = directory
-                              items = Array.toList items
-                              cursor = cursor
-                              repository = repository }
+                    return! listDirectory authority workdir cancellation path cursor pageSize showIgnored
                 | WorkspaceAction.Search(path, query, mode, continuation, pageSize) ->
-                    let! directory = resolve authority workdir path
-
-                    let mode =
-                        match mode with
-                        | WorkspaceSearchMode.Text -> HostFileSearchMode.Text
-                        | WorkspaceSearchMode.Paths -> HostFileSearchMode.Paths
-
-                    let! page =
-                        HostFileSearch.search
-                            HostFileLimits.defaults
-                            authority
-                            workdir
-                            { path = directory
-                              mode = mode
-                              query = query
-                              continuation = continuation
-                              pageSize = pageSize }
-                            cancellation
-                        |> Result.mapError _.Message
-
-                    let hits =
-                        HostFileSearchPage.hits page
-                        |> List.map (fun hit ->
-                            { path = HostFileSearchHit.path hit
-                              kind =
-                                match HostFileSearchHit.kind hit with
-                                | HostFileSearchHitKind.File -> SearchHitKind.File
-                                | HostFileSearchHitKind.Directory -> SearchHitKind.Directory
-                                | HostFileSearchHitKind.Text -> SearchHitKind.Text
-                              line = HostFileSearchHit.line hit |> Option.map int64
-                              column = HostFileSearchHit.byteColumn hit
-                              preview = HostFileSearchHit.preview hit
-                              preview_truncated = HostFileSearchHit.previewTruncated hit })
-
-                    return
-                        WorkspaceReply.Search
-                            { hits = hits
-                              continuation = HostFileSearchPage.continuation page
-                              skipped_excluded = int64 (HostFileSearchPage.skippedExcluded page)
-                              skipped_links = int64 (HostFileSearchPage.skippedLinks page)
-                              skipped_binary = int64 (HostFileSearchPage.skippedBinary page)
-                              skipped_oversized = int64 (HostFileSearchPage.skippedOversized page) }
+                    return! searchWorkspace authority workdir cancellation path query mode continuation pageSize
                 | WorkspaceAction.Preview(path, position, maximum) ->
-                    let! full = resolve authority workdir path
-
-                    let requestedLine =
-                        match position with
-                        | PreviewPosition.Line line -> Some line
-                        | PreviewPosition.Offset _ -> None
-
-                    let before = requestedLine |> Option.map (fun _ -> File.GetLastWriteTimeUtc full)
-
-                    let! offset, scannedLength =
-                        match position with
-                        | PreviewPosition.Line line -> previewLineOffset full line
-                        | PreviewPosition.Offset offset -> Ok(offset, None)
-
-                    let! opened =
-                        HostFileRead.previewPath
-                            HostFileLimits.defaults
-                            authority
-                            workdir
-                            { path = full
-                              offset = offset
-                              maximumBytes = Some maximum }
-                        |> Result.mapError _.Message
-
-                    do!
-                        check
-                            ((scannedLength |> Option.forall ((=) (HostFileReadResult.fileByteLength opened)))
-                             && (before |> Option.forall ((=) (File.GetLastWriteTimeUtc full))))
-                            "File changed while locating the requested line; refresh preview."
-
-                    return
-                        WorkspaceReply.Preview
-                            { path = full
-                              version = ContentDigest.toText (HostFileReadResult.digest opened)
-                              totalBytes = HostFileReadResult.fileByteLength opened
-                              rangeStart = HostFileReadResult.rangeStart opened
-                              rangeEnd = HostFileReadResult.rangeEnd opened
-                              lineStart = requestedLine |> Option.map int64
-                              text = HostFileReadResult.text opened
-                              mediaType = Some(HostFileReadResult.mediaType opened)
-                              comparison = None }
+                    return! previewFile authority workdir path position maximum
                 | WorkspaceAction.GitStatus(path, cursor, pageSize) ->
-                    do! check (pageSize >= 1 && pageSize <= 128) "Git status page size must be 1 to 128."
-
-                    let! directory = resolve authority workdir path
-
-                    do! check (Directory.Exists directory) "Directory does not exist."
-
-                    let! root = gitRoot cancellation authority directory
-
-                    let! changes = statusEntries cancellation authority root directory
-
-                    let entries: GitStatusEntry array =
-                        changes
-                        |> Array.sortBy (fun change -> change.path, change.index, change.worktree)
-                        |> Array.map (fun change ->
-                            { path = change.path
-                              index = change.index
-                              worktree = change.worktree
-                              untracked = change.untracked
-                              conflicted = change.conflicted
-                              renamed_from = change.renamed_from })
-
-                    let version =
-                        entries
-                        |> JsonSerializer.SerializeToUtf8Bytes
-                        |> ContentDigest.compute
-                        |> ContentDigest.toText
-
-                    let! after =
-                        cursor
-                        |> traverseOption (decodeStatusCursor directory root version)
-                        |> Result.map (Option.defaultValue 0)
-
-                    do! check (after <= entries.Length) "Invalid Git status cursor."
-
-                    let mutable count = 0
-                    let mutable bytes = 0
-                    let mutable adding = true
-
-                    while adding && after + count < entries.Length && count < pageSize do
-                        let itemBytes = (HostJson.serializeToUtf8Bytes entries[after + count]).Length
-
-                        if bytes + itemBytes > 262_144 then
-                            do! check (count > 0) "A Git status entry exceeds the page byte limit."
-
-                            adding <- false
-                        else
-                            bytes <- bytes + itemBytes
-                            count <- count + 1
-
-                    let page = entries[after .. after + count - 1]
-                    let next = after + count
-
-                    let cursor =
-                        if next < entries.Length then
-                            Some(encodeStatusCursor directory root version next)
-                        else
-                            None
-
-                    return
-                        WorkspaceReply.GitStatus
-                            { repository = root
-                              entries = Array.toList page
-                              cursor = cursor
-                              total_entries = int64 entries.Length
-                              source_version = version }
+                    return! gitStatus authority workdir cancellation path cursor pageSize
                 | WorkspaceAction.GitDiff(path, staged, offset, maximum, expected) ->
-                    do!
-                        check
-                            (offset <= 0L || (expected |> Option.exists (String.IsNullOrEmpty >> not)))
-                            "Diff continuation requires expected_version."
-
-                    let! full = resolve authority workdir path
-
-                    do! check (not (Directory.Exists full)) "Select a file to read its diff."
-
-                    let! root = gitRoot cancellation authority workdir
-                    let relative = Path.GetRelativePath(root, full)
-
-                    let! tracked =
-                        git cancellation root [ "ls-files"; "--cached"; "--"; literalPathspec relative ]
-                        |> Result.map (String.IsNullOrWhiteSpace >> not)
-
-                    let pendingDiff, comparison =
-                        if not tracked && not staged && File.Exists full then
-                            let empty = if OperatingSystem.IsWindows() then "NUL" else "/dev/null"
-
-                            gitWithCodes
-                                cancellation
-                                [ 0; 1 ]
-                                root
-                                [ "diff"; "--no-index"; "--no-ext-diff"; "--no-textconv"; "--"; empty; full ],
-                            DiffComparison.EmptyToWorkingTree
-                        else
-                            let args =
-                                if staged then
-                                    [ "diff"
-                                      "--cached"
-                                      "--ignore-submodules=all"
-                                      "--no-ext-diff"
-                                      "--no-textconv"
-                                      "--"
-                                      literalPathspec relative ]
-                                else
-                                    [ "diff"
-                                      "--ignore-submodules=all"
-                                      "--no-ext-diff"
-                                      "--no-textconv"
-                                      "--"
-                                      literalPathspec relative ]
-
-                            git cancellation root args,
-                            (if staged then
-                                 DiffComparison.HeadToIndex
-                             else
-                                 DiffComparison.IndexToWorkingTree)
-
-                    let! diff = pendingDiff
-                    let bytes = Utf8.encode diff
-                    let version = ContentDigest.compute bytes |> ContentDigest.toText
-
-                    do! check (expected |> Option.forall ((=) version)) "Diff changed; refresh its first page."
-
-                    let! page, ending = diffPage bytes offset maximum
-
-                    return
-                        WorkspaceReply.GitDiff(
-                            root,
-                            { path = full
-                              comparison = Some comparison
-                              text = Some page
-                              rangeStart = offset
-                              rangeEnd = ending
-                              totalBytes = bytes.LongLength
-                              version = version
-                              mediaType = None
-                              lineStart = None }
-                        )
-                | WorkspaceAction.Mkdir path ->
-                    let! full = resolve authority workdir path
-
-                    let mutable parent = Path.GetDirectoryName full |> Option.ofObj
-
-                    while parent |> Option.exists (Directory.Exists >> not) do
-                        let missing = parent.Value
-                        do! resolve authority workdir missing |> Result.map ignore
-                        parent <- Path.GetDirectoryName missing |> Option.ofObj
-
-                    do! check (not (File.Exists full)) "A file already exists at that path."
-
-                    let existed = Directory.Exists full
-                    Directory.CreateDirectory full |> ignore
-                    return WorkspaceReply.Mkdir(full, not existed)
+                    return! gitDiff authority workdir cancellation path staged offset maximum expected
+                | WorkspaceAction.Mkdir path -> return! makeDirectory authority workdir path
                 | WorkspaceAction.CaptureFile _
                 | WorkspaceAction.CaptureText _ -> return! captured limits store authority workdir issueCapture request
 

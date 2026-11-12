@@ -128,26 +128,6 @@ module DockerSandbox =
                 else
                     None))
 
-    let private readBounded (reader: TextReader) cancellation =
-        task {
-            let buffer = Array.zeroCreate<char> 4096
-            let output = StringBuilder()
-            let mutable reading = true
-            let mutable exceeded = false
-
-            while reading && not exceeded do
-                let! count = reader.ReadAsync(buffer.AsMemory(), cancellation)
-
-                if count = 0 then
-                    reading <- false
-                elif output.Length > maximumOutputCharacters - count then
-                    exceeded <- true
-                else
-                    output.Append(buffer, 0, count) |> ignore
-
-            return if exceeded then Error() else Ok(output.ToString())
-        }
-
     let internal runProcess (cancellation: CancellationToken) : DockerSandboxRunner =
         fun cli arguments ->
             try
@@ -167,8 +147,12 @@ module DockerSandbox =
                     Error "process did not start"
                 else
                     try
-                        let stdout = readBounded childProcess.StandardOutput cancellation
-                        let stderr = readBounded childProcess.StandardError cancellation
+                        let stdout =
+                            BoundedIO.readText maximumOutputCharacters cancellation childProcess.StandardOutput
+
+                        let stderr =
+                            BoundedIO.readText maximumOutputCharacters cancellation childProcess.StandardError
+
                         let exited = childProcess.WaitForExitAsync(cancellation)
 
                         Task

@@ -11,10 +11,9 @@ open Galatea.Protocol
 
 /// Direct operations and bounded observations for the client that owns this host.
 module internal InProcessTransport =
-    let create
+    type private StandaloneTransport
         (runClient:
-            IClientConnection -> (CancellationToken -> Task<Result<unit, string>>) -> CancellationToken -> Task<unit>)
-        =
+            IClientConnection -> (CancellationToken -> Task<Result<unit, string>>) -> CancellationToken -> Task<unit>) =
         let gate = obj ()
         let instance = Guid.NewGuid().ToString("N")
         let notifications = Channel.CreateUnbounded<Notification * int64>()
@@ -131,7 +130,7 @@ module internal InProcessTransport =
                     complete ()
                     Task.CompletedTask }
 
-        { new ClientTransport with
+        interface ClientTransport with
             member _.Instance = instance
             member _.Mode = HostMode.Standalone
             member _.PublicationGate = gate
@@ -164,8 +163,12 @@ module internal InProcessTransport =
                 complete ()
                 Task.FromResult()
 
+        interface IDisposable with
             member _.Dispose() =
                 complete ()
                 stop.Cancel()
                 stop.Dispose()
-                sends.Dispose() }
+                sends.Dispose()
+
+    let create runClient =
+        new StandaloneTransport(runClient) :> ClientTransport

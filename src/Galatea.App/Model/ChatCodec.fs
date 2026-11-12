@@ -16,7 +16,7 @@ module internal ChatCodec =
         |> Option.map items
         |> Option.defaultValue []
 
-    let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
+    let private renderMessages (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let messages = JsonArray()
         let deepSeek = configuration.kind = ProviderKind.DeepSeekChat
 
@@ -140,6 +140,12 @@ module internal ChatCodec =
 
         flushImages ()
         continuity request.conversation.Length
+
+        messages
+
+    let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
+        let deepSeek = configuration.kind = ProviderKind.DeepSeekChat
+        let messages = renderMessages configuration resolve request
 
         let tools =
             request.tools

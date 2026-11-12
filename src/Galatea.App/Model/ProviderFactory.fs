@@ -60,6 +60,52 @@ module internal ProviderFactory =
           decode: System.Text.Json.JsonElement -> TurnResponse
           continuation: unit -> (string * System.Text.Json.Nodes.JsonNode list) option }
 
+    let private createCodec
+        limits
+        (configuration: ProviderConfiguration)
+        media
+        (request: TurnRequest)
+        (context: OperationContext)
+        =
+        match ProviderKind.dialect configuration.kind with
+        | ProviderDialect.Messages ->
+            let stream = MessagesCodec.Stream(limits, configuration, request, context)
+
+            { dialect = ProviderDialect.Messages
+              body = MessagesCodec.render configuration media request
+              endpoint = "/messages"
+              receive = stream.Receive
+              finish = stream.Finish
+              isComplete = MessagesCodec.isComplete
+              usage = MessagesCodec.usage
+              decode = MessagesCodec.decode limits configuration request
+              continuation = fun () -> None }
+        | ProviderDialect.Chat ->
+            let stream = ChatCodec.Stream(limits, configuration, request, context)
+
+            { dialect = ProviderDialect.Chat
+              body = ChatCodec.render configuration media request
+              endpoint = "/chat/completions"
+              receive = stream.Receive
+              finish = stream.Finish
+              isComplete = ChatCodec.isComplete
+              usage = ChatCodec.usage
+              decode = ChatCodec.decode limits configuration request
+              continuation = fun () -> None }
+        | ProviderDialect.Responses ->
+            let stream = ResponsesCodec.Stream(limits, configuration, request, context)
+
+            { dialect = ProviderDialect.Responses
+              body = ResponsesCodec.render configuration media request
+              endpoint = "/responses"
+              receive = stream.Receive
+              finish = stream.Finish
+              isComplete = ResponsesCodec.isComplete
+              usage = ResponsesCodec.usage
+              decode = ResponsesCodec.decode limits configuration request
+              continuation = fun () -> stream.Continuation }
+        | ProviderDialect.Stub -> invalidOp "The stub provider does not use a native codec."
+
     let private createAdapter
         (connections: ResponsesTransport.Pool)
         limits
@@ -106,45 +152,7 @@ module internal ProviderFactory =
                         task {
                             let media = ProviderMedia.bounded limits.maxReferencedBytes resolve
 
-                            let codec =
-                                match ProviderKind.dialect configuration.kind with
-                                | ProviderDialect.Messages ->
-                                    let stream = MessagesCodec.Stream(limits, configuration, request, context)
-
-                                    { dialect = ProviderDialect.Messages
-                                      body = MessagesCodec.render configuration media request
-                                      endpoint = "/messages"
-                                      receive = stream.Receive
-                                      finish = stream.Finish
-                                      isComplete = MessagesCodec.isComplete
-                                      usage = MessagesCodec.usage
-                                      decode = MessagesCodec.decode limits configuration request
-                                      continuation = fun () -> None }
-                                | ProviderDialect.Chat ->
-                                    let stream = ChatCodec.Stream(limits, configuration, request, context)
-
-                                    { dialect = ProviderDialect.Chat
-                                      body = ChatCodec.render configuration media request
-                                      endpoint = "/chat/completions"
-                                      receive = stream.Receive
-                                      finish = stream.Finish
-                                      isComplete = ChatCodec.isComplete
-                                      usage = ChatCodec.usage
-                                      decode = ChatCodec.decode limits configuration request
-                                      continuation = fun () -> None }
-                                | ProviderDialect.Responses ->
-                                    let stream = ResponsesCodec.Stream(limits, configuration, request, context)
-
-                                    { dialect = ProviderDialect.Responses
-                                      body = ResponsesCodec.render configuration media request
-                                      endpoint = "/responses"
-                                      receive = stream.Receive
-                                      finish = stream.Finish
-                                      isComplete = ResponsesCodec.isComplete
-                                      usage = ResponsesCodec.usage
-                                      decode = ResponsesCodec.decode limits configuration request
-                                      continuation = fun () -> stream.Continuation }
-                                | ProviderDialect.Stub -> invalidOp "The stub provider does not use a native codec."
+                            let codec = createCodec limits configuration media request context
 
                             let mutable complete = None
                             let mutable completeContinuation = None

@@ -351,6 +351,81 @@ module Shell =
                     AgentContent.tryCreate limits [ ContentPart.Text header; ContentPart.Reference reference ]
                     |> Result.mapError _.Message)
 
+    let private shellDeclaration (environment: ExecutionEnvironment option) hostEnabled =
+        let availableOperations =
+            operations
+            |> List.map (fun operation ->
+                if hostEnabled then
+                    operation
+                else
+                    { operation with
+                        optional =
+                            operation.optional
+                            |> List.filter (fun field ->
+                                field <> "target" && field <> "reason" && field <> "permissions") })
+
+        let schema =
+            JsonNode.Parse
+                """{"type":"object","properties":{"operation":{"type":"string"},"command":{"type":"string"},"cwd":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000},"session":{"type":"string"},"input":{"type":"string"},"eof":{"type":"boolean"}},"required":["operation"],"additionalProperties":false}"""
+            |> nonNull
+
+        let properties = schema["properties"] |> nonNull
+        let operationSchema = properties["operation"] |> nonNull
+        operationSchema["enum"] <- JsonSerializer.SerializeToNode(availableOperations |> List.map _.name)
+
+        if hostEnabled then
+            properties["target"] <-
+                JsonNode.Parse
+                    """{"type":"string","enum":["sandbox","host"],"description":"run defaults to sandbox. host reviews and executes the exact command in one call."}"""
+
+            properties["reason"] <-
+                JsonNode.Parse """{"type":"string","description":"Why this host command or stdin action is needed."}"""
+
+            properties["permissions"] <-
+                JsonNode.Parse
+                    """{"type":"object","properties":{"unrestricted":{"type":"boolean","enum":[true]}},"required":["unrestricted"],"additionalProperties":false,"description":"Required for target host: explicitly request backend account permissions and inherited environment. Resource-limited commands use the configured Docker Sandbox."}"""
+
+        let declaration =
+            ToolContracts.operationDeclaration
+                "shell"
+                ("Run, interact with, or terminate command sessions. run uses "
+                 + (environment
+                    |> Option.map ExecutionEnvironment.description
+                    |> Option.defaultValue "an unavailable Docker Sandbox")
+                 + ". Commands use pipes. Commands end when the backend exits; a later backend cannot resume them. Empty interact polls output. Never replay an unknown outcome."
+                 + (if hostEnabled then
+                        " For backend host access, run with target host requires command, absolute cwd, reason, and permissions:{unrestricted:true}. The backend reviews and executes that exact command in this call with its account permissions and inherited environment, outside Docker. Model review is the default; user review waits for an explicit answer. Refusal or review failure never runs the command. Cancel, Close, or backend restart invalidates pending authorization. Model review rechecks guidance before execution. Docker grants are fixed by backend configuration, not command arguments. Host stdin and EOF require reason and a separate review. Polling and termination need no additional approval."
+                    else
+                        ""))
+                (schema.ToJsonString())
+                availableOperations
+
+        declaration
+
+    let private refuse contentLimits reason =
+        CallOutcome.Refused(diagnostic contentLimits "refused" reason)
+
+    let private complete contentLimits (store: Store) target action result =
+        match result with
+        | Error(CommandFailure.Refused failure) -> refuse contentLimits failure
+        | Error(CommandFailure.Indeterminate failure) ->
+            CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" failure)
+        | Ok snapshot ->
+            let approval = store.ToolApproval action |> Result.defaultWith invalidOp
+
+            match
+                resultContent
+                    target
+                    approval
+                    (approval
+                     |> Option.map (fun _ -> store.HostAction action |> Result.defaultWith invalidOp))
+                    contentLimits
+                    store
+                    snapshot
+            with
+            | Ok content -> CallOutcome.Returned(Some content)
+            | Error failure -> CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" failure)
+
     let private handler
         (contentLimits: ContentLimits)
         (environment: ExecutionEnvironment option)
@@ -362,29 +437,9 @@ module Shell =
         =
         let authorization = ToolAuthorizationCoordinator(store, reviewer, approvalChanged)
 
-        let refuse reason =
-            CallOutcome.Refused(diagnostic contentLimits "refused" reason)
+        let refuse = refuse contentLimits
 
-        let complete target action result =
-            match result with
-            | Error(CommandFailure.Refused failure) -> refuse failure
-            | Error(CommandFailure.Indeterminate failure) ->
-                CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" failure)
-            | Ok snapshot ->
-                let approval = store.ToolApproval action |> Result.defaultWith invalidOp
-
-                match
-                    resultContent
-                        target
-                        approval
-                        (approval
-                         |> Option.map (fun _ -> store.HostAction action |> Result.defaultWith invalidOp))
-                        contentLimits
-                        store
-                        snapshot
-                with
-                | Ok content -> CallOutcome.Returned(Some content)
-                | Error failure -> CallOutcome.Indeterminate(diagnostic contentLimits "indeterminate" failure)
+        let complete = complete contentLimits store
 
         let findBackend session =
             [ backend |> Option.map (fun value -> "sandbox", value)
@@ -487,53 +542,7 @@ module Shell =
                         | _ -> return refuse "The shell session belongs to another Session."
             }
 
-        let availableOperations =
-            operations
-            |> List.map (fun operation ->
-                if hostBackend.IsSome then
-                    operation
-                else
-                    { operation with
-                        optional =
-                            operation.optional
-                            |> List.filter (fun field ->
-                                field <> "target" && field <> "reason" && field <> "permissions") })
-
-        let schema =
-            JsonNode.Parse
-                """{"type":"object","properties":{"operation":{"type":"string"},"command":{"type":"string"},"cwd":{"type":"string"},"wait_ms":{"type":"integer","minimum":0,"maximum":60000},"session":{"type":"string"},"input":{"type":"string"},"eof":{"type":"boolean"}},"required":["operation"],"additionalProperties":false}"""
-            |> nonNull
-
-        let properties = schema["properties"] |> nonNull
-        let operationSchema = properties["operation"] |> nonNull
-        operationSchema["enum"] <- JsonSerializer.SerializeToNode(availableOperations |> List.map _.name)
-
-        if hostBackend.IsSome then
-            properties["target"] <-
-                JsonNode.Parse
-                    """{"type":"string","enum":["sandbox","host"],"description":"run defaults to sandbox. host reviews and executes the exact command in one call."}"""
-
-            properties["reason"] <-
-                JsonNode.Parse """{"type":"string","description":"Why this host command or stdin action is needed."}"""
-
-            properties["permissions"] <-
-                JsonNode.Parse
-                    """{"type":"object","properties":{"unrestricted":{"type":"boolean","enum":[true]}},"required":["unrestricted"],"additionalProperties":false,"description":"Required for target host: explicitly request backend account permissions and inherited environment. Resource-limited commands use the configured Docker Sandbox."}"""
-
-        let declaration =
-            ToolContracts.operationDeclaration
-                "shell"
-                ("Run, interact with, or terminate command sessions. run uses "
-                 + (environment
-                    |> Option.map ExecutionEnvironment.description
-                    |> Option.defaultValue "an unavailable Docker Sandbox")
-                 + ". Commands use pipes. Commands end when the backend exits; a later backend cannot resume them. Empty interact polls output. Never replay an unknown outcome."
-                 + (if hostBackend.IsSome then
-                        " For backend host access, run with target host requires command, absolute cwd, reason, and permissions:{unrestricted:true}. The backend reviews and executes that exact command in this call with its account permissions and inherited environment, outside Docker. Model review is the default; user review waits for an explicit answer. Refusal or review failure never runs the command. Cancel, Close, or backend restart invalidates pending authorization. Model review rechecks guidance before execution. Docker grants are fixed by backend configuration, not command arguments. Host stdin and EOF require reason and a separate review. Polling and termination need no additional approval."
-                    else
-                        ""))
-                (schema.ToJsonString())
-                availableOperations
+        let declaration = shellDeclaration environment hostBackend.IsSome
 
         { declaration = declaration
           summarize = summarize

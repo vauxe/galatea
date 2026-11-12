@@ -124,39 +124,41 @@ module ClientProjection =
             { summary with
                 outcome = problem |> Option.orElse summary.outcome }
 
+    let private baseConversationItem (session: SessionId) (record: ConversationRecord) kind label body =
+        let contentParts = body |> Option.map parts |> Option.defaultValue []
+
+        { id = record.id
+          record = Some(RecordId.create record.id)
+          session = SessionId.toText session
+          sequence = record.position
+          recorded_at_ms = record.recordedAt
+          kind = kind
+          label = label
+          tool =
+            record.call
+            |> Option.bind (fun call ->
+                match call.target with
+                | CallTarget.Tool(tool, _) -> Some tool.name
+                | _ -> None)
+          text = body |> Option.map Content.preview
+          state = None
+          call = None
+          turn = None
+
+          source = None
+          parts = contentParts
+          part_count = contentParts.Length
+          arguments = None
+          summary = None
+          metadata = None
+          availability =
+            if body.IsSome then
+                ContentAvailability.Exact
+            else
+                ContentAvailability.Unavailable }
+
     let conversation (session: SessionId) (record: ConversationRecord) =
-        let baseItem kind label body =
-            let contentParts = body |> Option.map parts |> Option.defaultValue []
-
-            { id = record.id
-              record = Some(RecordId.create record.id)
-              session = SessionId.toText session
-              sequence = record.position
-              recorded_at_ms = record.recordedAt
-              kind = kind
-              label = label
-              tool =
-                record.call
-                |> Option.bind (fun call ->
-                    match call.target with
-                    | CallTarget.Tool(tool, _) -> Some tool.name
-                    | _ -> None)
-              text = body |> Option.map Content.preview
-              state = None
-              call = None
-              turn = None
-
-              source = None
-              parts = contentParts
-              part_count = contentParts.Length
-              arguments = None
-              summary = None
-              metadata = None
-              availability =
-                if body.IsSome then
-                    ContentAvailability.Exact
-                else
-                    ContentAvailability.Unavailable }
+        let baseItem = baseConversationItem session record
 
         match record.payload with
         | ConversationPayload.Unavailable ->

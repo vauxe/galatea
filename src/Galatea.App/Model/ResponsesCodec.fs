@@ -34,8 +34,7 @@ module internal ResponsesCodec =
         else
             None
 
-    let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
-        let deepSeek = configuration.kind = ProviderKind.DeepSeekResponses
+    let private renderTranscript (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let transcript = JsonArray()
         let replayReasoning = reasoningReplay configuration request
         let replayOptional = reusable configuration request
@@ -120,6 +119,12 @@ module internal ResponsesCodec =
                     transcript.Add rendered)
 
         continuity request.conversation.Length |> ignore
+
+        transcript
+
+    let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
+        let deepSeek = configuration.kind = ProviderKind.DeepSeekResponses
+        let transcript = renderTranscript configuration resolve request
 
         let tools =
             request.tools
