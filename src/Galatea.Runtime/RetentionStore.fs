@@ -93,35 +93,35 @@ module RetentionStore =
             """ [ "@limit", box maximumRecords; "@questionTool", box UserQuestions.toolName ] (fun reader ->
             reader.GetString 0, reader.GetString 1, reader.GetInt64 2)
 
-    let private removePayloadsIn transaction maximumBytes retained candidates =
-        let mutable retained = retained
+    /// Select an ordered prefix from the transaction snapshot without performing writes.
+    let private payloadPlan maximumBytes retained candidates =
+        let rec select retained selected =
+            function
+            | _ when retained <= maximumBytes -> retained, List.rev selected
+            | [] -> retained, List.rev selected
+            | ((_, _, size) as candidate) :: rest -> select (retained - size) (candidate :: selected) rest
 
-        let mutable removed = 0
+        select retained [] candidates
 
-        for kind, id, size in candidates do
-            if retained > maximumBytes then
-                let sql =
-                    match kind with
-                    | "input" -> "UPDATE entries SET payload = NULL WHERE id = @id;"
-                    | "call" ->
-                        "UPDATE calls SET payload = NULL, metadata = CAST(CASE WHEN json_type(metadata, '$.approval') = 'object' THEN json_set(metadata, '$.tool_authority', NULL, '$.authorization_source', NULL, '$.approval.rationale', '') ELSE json_set(metadata, '$.tool_authority', NULL, '$.authorization_source', NULL) END AS BLOB) WHERE id = @id;"
-                    | "observation" ->
-                        "UPDATE observations SET payload = NULL, purpose = NULL, context_committed = 0 WHERE id = @id;"
-                    | _ -> invalidOp "Unknown retained record kind."
+    let private removePayloadsIn transaction candidates =
+        for kind, id, _ in candidates do
+            let sql =
+                match kind with
+                | "input" -> "UPDATE entries SET payload = NULL WHERE id = @id;"
+                | "call" ->
+                    "UPDATE calls SET payload = NULL, metadata = CAST(CASE WHEN json_type(metadata, '$.approval') = 'object' THEN json_set(metadata, '$.tool_authority', NULL, '$.authorization_source', NULL, '$.approval.rationale', '') ELSE json_set(metadata, '$.tool_authority', NULL, '$.authorization_source', NULL) END AS BLOB) WHERE id = @id;"
+                | "observation" ->
+                    "UPDATE observations SET payload = NULL, purpose = NULL, context_committed = 0 WHERE id = @id;"
+                | _ -> invalidOp "Unknown retained record kind."
 
-                execute transaction sql [ "@id", box id ] |> ignore
+            execute transaction sql [ "@id", box id ] |> ignore
 
-                execute
-                    transaction
-                    "DELETE FROM record_content WHERE record_kind = @kind AND record_id = @id;"
-                    [ "@kind", box kind; "@id", box id ]
-                |> ignore
+            execute
+                transaction
+                "DELETE FROM record_content WHERE record_kind = @kind AND record_id = @id;"
+                [ "@kind", box kind; "@id", box id ]
+            |> ignore
 
-                retained <- retained - size
-                removed <- removed + 1
-
-
-        retained, removed
 
     let private contentDeletionsIn (store: Store) transaction maximumRecords =
         // Calls protect pending results. Capture scopes protect preparation;
@@ -228,8 +228,9 @@ module RetentionStore =
                                 else
                                     retentionCandidatesIn transaction maximumRecords
 
-                            let retained, removed =
-                                removePayloadsIn transaction maximumBytes retained candidates
+                            let retained, selected = payloadPlan maximumBytes retained candidates
+                            removePayloadsIn transaction selected
+                            let removed = List.length selected
 
                             let deletions = contentDeletionsIn this transaction maximumRecords
 

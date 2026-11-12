@@ -457,57 +457,54 @@ module SessionStore =
                     budget = Some amount
                     budgetPaused = false }
 
-    let private controlStateIn
-        transaction
-        (session: Session)
-        (controls: ControlState)
-        control
-        position
-        preparedBinding
-        =
-        let sessionId = session.id
-
+    /// Decide control flags from the transaction's snapshot, without performing writes.
+    let private decideControlState (session: Session) (controls: ControlState) control position =
         match control with
-        | SessionControl.Fork _ -> controls
         | SessionControl.Rewind _ ->
-            { controls with
-                cancelPosition = position
-                stopped = true
-                compactRequested = false
-                outputRepairs = 0 }
+            Ok
+                { controls with
+                    cancelPosition = position
+                    stopped = true
+                    compactRequested = false
+                    outputRepairs = 0 }
         | SessionControl.Compact ->
-            { controls with
-                compactRequested = true }
-        | SessionControl.WithdrawInput inputId ->
-            withdrawInputIn transaction sessionId inputId
-            controls
-        | SessionControl.Pause -> { controls with paused = true }
+            Ok
+                { controls with
+                    compactRequested = true }
+        | SessionControl.Pause -> Ok { controls with paused = true }
         | SessionControl.Resume ->
-            resumeInputsIn transaction sessionId position
-
-            { controls with
-                paused = false
-                stopped = false
-                outputRepairs = 0 }
+            Ok
+                { controls with
+                    paused = false
+                    stopped = false
+                    outputRepairs = 0 }
         | SessionControl.Cancel ->
-            { controls with
-                cancelPosition = position
-                stopped = true
-                compactRequested = false }
+            Ok
+                { controls with
+                    cancelPosition = position
+                    stopped = true
+                    compactRequested = false }
         | SessionControl.Close ->
-            { controls with
-                cancelPosition = position
-                stopped = true
-                ended = true
-                compactRequested = false }
-        | SessionControl.Budget amount -> budgetChange session amount controls |> Dispatch.rejectOnError
-        | SessionControl.Goal(_, Some _) ->
-            ChildMessages.activate transaction sessionId position
-            { controls with stopped = false }
-        | SessionControl.Goal(_, None) -> controls
-        | SessionControl.Bind _ ->
-            bindSessionIn transaction session preparedBinding
-            controls
+            Ok
+                { controls with
+                    cancelPosition = position
+                    stopped = true
+                    ended = true
+                    compactRequested = false }
+        | SessionControl.Budget amount -> budgetChange session amount controls
+        | SessionControl.Goal(_, Some _) -> Ok { controls with stopped = false }
+        | SessionControl.Fork _
+        | SessionControl.WithdrawInput _
+        | SessionControl.Goal(_, None)
+        | SessionControl.Bind _ -> Ok controls
+
+    let private applyControlEffectsIn transaction (session: Session) control position preparedBinding =
+        match control with
+        | SessionControl.WithdrawInput input -> withdrawInputIn transaction session.id input
+        | SessionControl.Resume -> resumeInputsIn transaction session.id position
+        | SessionControl.Goal(_, Some _) -> ChildMessages.activate transaction session.id position
+        | SessionControl.Bind _ -> bindSessionIn transaction session preparedBinding
+        | _ -> ()
 
     let private updateControlGoalIn transaction contentLimits sessionId id control =
         match control with
@@ -1198,8 +1195,9 @@ module SessionStore =
                     let position = nextPosition transaction
 
                     let updated =
-                        controlStateIn transaction session controls control position preparedBinding
+                        decideControlState session controls control position |> Dispatch.rejectOnError
 
+                    applyControlEffectsIn transaction session control position preparedBinding
                     saveControls transaction sessionId updated
 
                     if updated.cancelPosition = position then
