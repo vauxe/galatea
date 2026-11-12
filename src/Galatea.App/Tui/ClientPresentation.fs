@@ -479,7 +479,7 @@ module ClientPresentation =
             | None -> next
         | _ -> next
 
-    let private reconcileConversation
+    let private presentConversation
         previous
         (preferences: ClientPreferences)
         (state: ClientSnapshot)
@@ -544,8 +544,9 @@ module ClientPresentation =
 
         readers, unread
 
-    /// Reconcile source changes when events are applied; rendering only projects this value.
-    let private reconcile previous (preferences: ClientPreferences) columns lines (state: ClientSnapshot) =
+    /// Consume the targets reported by conversation owners in this transition.
+    let present targets previous columns lines (state: ClientSnapshot) =
+        let preferences = state.interaction.preferences
         let conversation = ClientState.conversation state
         let layout = ClientComposer.layout columns lines state
 
@@ -559,34 +560,19 @@ module ClientPresentation =
                 && state.interaction.lastReadingRegion.TryFind state.selected
                    <> Some FocusRegion.Conversation)
 
-        let sameContent =
-            previous
-            |> Option.exists (fun (old: ClientSnapshot) ->
-                obj.ReferenceEquals(old.conversations, state.conversations)
-                && obj.ReferenceEquals(old.calls, state.calls)
-                && old.interaction.preferences.simpleSymbols = preferences.simpleSymbols)
-
-        let changedCalls =
-            lazy
-                (let changed = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
-
-                 match previous with
-                 | Some old when not (obj.ReferenceEquals(old.calls, state.calls)) ->
-                     for KeyValue(id, call) in state.calls do
-                         if old.calls.TryFind id <> Some call then
-                             changed.Add id |> ignore
-
-                     for KeyValue(id, _) in old.calls do
-                         if not (state.calls.ContainsKey id) then
-                             changed.Add id |> ignore
-                 | _ -> ()
-
-                 changed)
+        let targets =
+            if
+                previous
+                |> Option.exists (fun (old: ClientSnapshot) ->
+                    old.interaction.preferences.simpleSymbols <> preferences.simpleSymbols)
+            then
+                state.conversations |> Map.keys |> Set.ofSeq
+            else
+                targets
 
         let affectedByCalls items =
-            if changedCalls.Value.Count = 0 then
-                false
-            else
+            match previous with
+            | Some old when not (obj.ReferenceEquals(old.calls, state.calls)) ->
                 let referenced =
                     callReferences.GetValue(
                         items,
@@ -599,103 +585,103 @@ module ClientPresentation =
                             ids
                     )
 
-                changedCalls.Value |> Seq.exists referenced.Contains
+                referenced
+                |> Seq.exists (fun id -> old.calls.TryFind id <> state.calls.TryFind id)
+            | _ -> false
 
         let sourceChanged target (conversation: Conversation) =
             let hasSource =
                 not conversation.items.IsEmpty || not conversation.toolDetails.IsEmpty
 
-            match previous with
+            match previous |> Option.bind (fun old -> old.conversations.TryFind target) with
             | None -> hasSource
-            | Some old ->
-                match old.conversations.TryFind target with
-                | None -> hasSource
-                | Some prior ->
-                    not (obj.ReferenceEquals(prior.items, conversation.items))
-                    || not (obj.ReferenceEquals(prior.displayOrder, conversation.displayOrder))
-                    || not (obj.ReferenceEquals(prior.toolDetails, conversation.toolDetails))
-                    || affectedByCalls conversation.items
+            | Some prior ->
+                not (obj.ReferenceEquals(prior.items, conversation.items))
+                || not (obj.ReferenceEquals(prior.displayOrder, conversation.displayOrder))
+                || not (obj.ReferenceEquals(prior.toolDetails, conversation.toolDetails))
+                || affectedByCalls conversation.items
 
-        let readers, unread =
-            if sameContent then
-                state.interaction.readers,
-                (if hidden then
-                     state.interaction.unreadConversations
-                 else
-                     state.interaction.unreadConversations.Remove state.selected)
+        let unread =
+            if hidden then
+                state.interaction.unreadConversations
             else
-                ((state.interaction.readers, state.interaction.unreadConversations), state.conversations |> Map.toList)
-                ||> List.fold (reconcileConversation previous preferences state hidden affectedByCalls sourceChanged)
+                state.interaction.unreadConversations.Remove state.selected
 
-        let conversations =
-            if sameContent then
-                state.conversations
-            else
-                (state.conversations, state.conversations)
-                ||> Map.fold (fun current target conversation ->
-                    match revealEntry conversation, readers.TryFind(ReaderKey.Conversation target) with
-                    | Some id, Some reader when
-                        conversation.historyRequest.IsNone
-                        && reader.Entries |> List.exists (fun entry -> entry.id = id)
-                        ->
-                        current.Add(target, { conversation with reveal = None })
-                    | _ -> current)
+        let readers, unread, conversations =
+            ((state.interaction.readers, unread, state.conversations), targets)
+            ||> Set.fold (fun (readers, unread, conversations) target ->
+                match state.conversations.TryFind target with
+                | None -> readers, unread, conversations
+                | Some conversation ->
+                    let readers, unread =
+                        presentConversation
+                            previous
+                            preferences
+                            state
+                            hidden
+                            affectedByCalls
+                            sourceChanged
+                            (readers, unread)
+                            (target, conversation)
+
+                    let conversations =
+                        match revealEntry conversation, readers.TryFind(ReaderKey.Conversation target) with
+                        | Some id, Some reader when
+                            conversation.historyRequest.IsNone
+                            && reader.Entries |> List.exists (fun entry -> entry.id = id)
+                            ->
+                            conversations.Add(target, { conversation with reveal = None })
+                        | _ -> conversations
+
+                    readers, unread, conversations)
 
         let next =
             { state with
                 conversations = conversations
+                presentationUpdates = Set.empty
                 interaction =
                     { state.interaction with
                         readers = readers
                         unreadConversations = unread } }
 
-        if
-            sameContent
-            && (previous
-                |> Option.exists (fun old -> obj.ReferenceEquals(old.panelModels, state.panelModels)))
-        then
-            next
-        else
-            TerminalPanelState.reconcileReaders next
-
-    let reconcileInteraction (preferences: ClientPreferences) columns lines (state: ClientSnapshot) =
-        reconcile None preferences columns lines state
-
-    let reconcileChanged previous columns lines state =
-        reconcile (Some previous) state.interaction.preferences columns lines state
+        (next, targets)
+        ||> Set.fold (fun current target -> TerminalPanelState.presentReader target current)
 
     /// Actual arranged canvas bounds are a preparation input, never reading state.
-    let internal prepareReaderLayouts (bounds: string -> Rect option) (state: ClientSnapshot) =
+    let internal prepareReaderLayouts targets (bounds: string -> Rect option) (state: ClientSnapshot) =
         let conversationKey = ReaderKey.Conversation state.selected
 
         let simpleSymbols = state.interaction.preferences.simpleSymbols
 
         let readers =
-            (state.interaction.readers, state.interaction.readers |> Map.toList)
-            ||> List.fold (fun readers (key, reader) ->
-                let canvas =
-                    if key = conversationKey then
-                        Some "conversation"
-                    else
-                        match key with
-                        | ReaderKey.Panel(owner, panel, slot) when owner = state.selected ->
-                            Some(
-                                panel.key
-                                + (slot |> Option.map (fun slot -> ":" + slot.key) |> Option.defaultValue "")
-                                + ":display"
-                            )
-                        | _ -> None
+            (state.interaction.readers, targets)
+            ||> Seq.fold (fun readers key ->
+                match readers.TryFind key with
+                | None -> readers
+                | Some reader ->
+                    let canvas =
+                        if key = conversationKey then
+                            Some "conversation"
+                        else
+                            match key with
+                            | ReaderKey.Panel(owner, panel, slot) when owner = state.selected ->
+                                Some(
+                                    panel.key
+                                    + (slot |> Option.map (fun slot -> ":" + slot.key) |> Option.defaultValue "")
+                                    + ":display"
+                                )
+                            | _ -> None
 
-                match canvas |> Option.bind bounds with
-                | Some viewport ->
-                    let prepared =
-                        reader.SetSimpleSymbols(simpleSymbols).Layout(viewport.Width, viewport.Height)
+                    match canvas |> Option.bind bounds with
+                    | Some viewport ->
+                        let prepared =
+                            reader.SetSimpleSymbols(simpleSymbols).Layout(viewport.Width, viewport.Height)
 
-                    if obj.ReferenceEquals(reader, prepared) then
-                        readers
-                    else
-                        readers.Add(key, prepared)
-                | None -> readers)
+                        if obj.ReferenceEquals(reader, prepared) then
+                            readers
+                        else
+                            readers.Add(key, prepared)
+                    | None -> readers)
 
         if obj.ReferenceEquals(readers, state.interaction.readers) then
             state

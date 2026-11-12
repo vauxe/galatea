@@ -15,6 +15,7 @@
     <Compile Include="SettingsFixtures.fs" />
     <Compile Include="QueryResponseFixtures.fs" />
     <Compile Include="HistoryResponseFixtures.fs" />
+    <Compile Include="ClientPresentationFixture.fs" />
     <Compile Include="BackendFixture.fs" />
     <Compile Include="ProviderFixture.fs" />
     <Compile Include="WorkspaceResponseFixtures.fs" />

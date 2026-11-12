@@ -32,7 +32,7 @@ Field editors own text and editing history. Configuration drafts identify edited
 | [ClientState.fs](ClientState.fs), [ClientFeedback.fs](ClientFeedback.fs) | Coordinate client events and delivery recovery. Track unresolved conditions and derive displayed notices. Return effects for I/O. |
 | [ClientNavigation.fs](ClientNavigation.fs) | Manage focus, nested return paths, and restoration of browser scroll positions. |
 | [ClientComposer.fs](ClientComposer.fs), [ClientBottomPane.fs](ClientBottomPane.fs) | Share composer eligibility and geometry across input and presentation. Select contextual hints and compose the bottom pane without host resources. |
-| [ClientPresentation.fs](ClientPresentation.fs), [ClientChrome.fs](ClientChrome.fs) | Update transcript projections and prepare reader layouts. Derive shared context and status. |
+| [ClientPresentation.fs](ClientPresentation.fs), [ClientChrome.fs](ClientChrome.fs) | Consume explicitly changed conversation targets and prepare the current frame's reader layouts. Derive shared context and status. |
 | [ClientEffects.fs](ClientEffects.fs) | Use App's injected communication interface. Serialize connection sends and report completion. |
 | [ClientGit.fs](ClientGit.fs), [UserShell.fs](UserShell.fs) | Read local branch metadata and run client-owned noninteractive commands with bounded capture and cancellation. |
 | [TranscriptTypes.fs](TranscriptTypes.fs), [TranscriptSummaryLayout.fs](TranscriptSummaryLayout.fs) | Define transcript entries, source positions, row geometry, and semantic summary layout. |

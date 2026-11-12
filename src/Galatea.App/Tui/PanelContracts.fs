@@ -281,35 +281,41 @@ module TerminalPanelState =
                 { state.interaction with
                     readers =
                         (state.interaction.readers, prepared)
-                        ||> Map.fold (fun readers key value -> readers.Add(key, value)) } }
+                        ||> Map.fold (fun readers key value ->
+                            match readers.TryFind key with
+                            | Some current when obj.ReferenceEquals(current, value) -> readers
+                            | _ -> readers.Add(key, value)) } }
 
-    let reconcileReaders (state: ClientSnapshot) =
-        let readers =
-            (state.interaction.readers, state.conversations |> Map.toList)
-            ||> List.fold (fun readers (target, conversation) ->
-                match
-                    conversation.reader
-                    |> Option.bind (fun reader -> reader.data |> Option.map (fun data -> reader, data))
-                with
-                | None -> readers
-                | Some(reader, _) ->
-                    let entry = sourceEntry reader |> Option.get
-                    let key = ReaderKey.Panel(target, PanelKind.Reader, None)
-                    let saved = readers.TryFind key |> Option.defaultWith (fun () -> TranscriptState())
+    let presentReader target (state: ClientSnapshot) =
+        match
+            state.conversations.TryFind target
+            |> Option.bind _.reader
+            |> Option.bind sourceEntry
+        with
+        | None -> state
+        | Some entry ->
+            let key = ReaderKey.Panel(target, PanelKind.Reader, None)
 
-                    let changedSource =
-                        saved.Entries
-                        |> List.tryHead
-                        |> Option.forall (fun previous -> previous.id <> entry.id)
+            let saved =
+                state.interaction.readers.TryFind key
+                |> Option.defaultWith (fun () -> TranscriptState())
 
-                    let next = saved.SetEntries [ entry ]
-                    let next = if changedSource then next.Reveal entry.id else next
-                    readers.Add(key, next))
+            let changedSource =
+                saved.Entries
+                |> List.tryHead
+                |> Option.forall (fun previous -> previous.id <> entry.id)
 
-        { state with
-            interaction =
-                { state.interaction with
-                    readers = readers } }
+            let next = saved.SetEntries [ entry ]
+            let next = if changedSource then next.Reveal entry.id else next
+
+            if obj.ReferenceEquals(saved, next) && state.interaction.readers.ContainsKey key then
+                state
+            else
+                { state with
+                    interaction =
+                        { state.interaction with
+                            readers = state.interaction.readers.Add(key, next) } }
+
 
 type private ToolDetailsRenderCache =
     { detailsItem: ClientItem

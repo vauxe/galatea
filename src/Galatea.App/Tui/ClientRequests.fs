@@ -118,10 +118,12 @@ module internal ClientRequests =
     /// A workspace request belongs to the binding that issued it, even after changing back.
     let invalidateWorkspace (before: ClientSnapshot) (state: ClientSnapshot) =
         let changed =
-            state.conversations
-            |> Map.filter (fun target view ->
-                before.conversations.TryFind target
-                |> Option.exists (fun previous -> previous.workdir <> view.workdir))
+            state.presentationUpdates
+            |> Seq.choose (fun target ->
+                match before.conversations.TryFind target, state.conversations.TryFind target with
+                | Some previous, Some view when previous.workdir <> view.workdir -> Some(target, view)
+                | _ -> None)
+            |> Map.ofSeq
 
         if changed.IsEmpty then
             state
@@ -148,19 +150,22 @@ module internal ClientRequests =
                                 target
                                 (Option.map (TerminalPanelModel.ensureWorkspace (target, view.workdir))))
                     conversations =
-                        state.conversations
-                        |> Map.map (fun target view ->
+                        (state.conversations, changed)
+                        ||> Map.fold (fun conversations target view ->
                             if
-                                changed.ContainsKey target
-                                && view.reader
-                                   |> Option.exists (fun reader ->
-                                       reader.kind = PanelKind.Files || reader.kind = PanelKind.Changes)
+                                view.reader
+                                |> Option.exists (fun reader ->
+                                    reader.kind = PanelKind.Files || reader.kind = PanelKind.Changes)
                             then
-                                { view with
-                                    reader = None
-                                    readerVisible = false }
+                                conversations.Add(
+                                    target,
+                                    { view with
+                                        reader = None
+                                        readerVisible = false }
+                                )
                             else
-                                view) }
+                                conversations) }
+
 
             let state =
                 { state with

@@ -1168,38 +1168,42 @@ module TerminalInteractionState =
           referenceOrigin = None }
 
 type ClientSnapshot =
-    { selected: string
-      requestPrefix: string
-      requestSequence: int64
-      workdir: string
-      machineName: string
-      conversations: Map<string, Conversation>
-      sessionInstance: string option
-      host: HostSnapshot option
-      sessions: Map<string, SessionSnapshot>
-      calls: Map<string, CallSnapshot>
-      pending: Map<string, PendingRequest>
-      queued: Map<string, QueuedMessage list>
-      messageOrder: string list
-      submittedDrafts: Map<string, SubmittedDraft>
-      recoveredDrafts: Map<string, RecoveredDraft>
-      retainedNewerDrafts: Map<string, RetainedNewerDraft>
-      metadataRefresh: string list
-      shellInputs: Map<string, string>
-      recordProgress: Map<string * RetainedEntry * RecordField, int64 * ClientText>
-      pendingCopy: PendingCopy option
-      conversationDefaults: SettingsSnapshot option
-      capabilities: Map<string, CapabilityView>
-      workView: ClientWorkView
-      viewSequence: int64
-      panels: Map<int64, ClientPanel>
-      settingsView: int64
-      activePanel: int64 option
-      panelModels: Map<string, TerminalPanelModel>
-      interaction: TerminalInteractionState
-      connected: bool
-      feedback: ClientFeedback
-      attention: Set<string> }
+    {
+        selected: string
+        requestPrefix: string
+        requestSequence: int64
+        workdir: string
+        machineName: string
+        conversations: Map<string, Conversation>
+        /// Conversation owners enqueue presentation work; the complete transition drains it.
+        presentationUpdates: Set<string>
+        sessionInstance: string option
+        host: HostSnapshot option
+        sessions: Map<string, SessionSnapshot>
+        calls: Map<string, CallSnapshot>
+        pending: Map<string, PendingRequest>
+        queued: Map<string, QueuedMessage list>
+        messageOrder: string list
+        submittedDrafts: Map<string, SubmittedDraft>
+        recoveredDrafts: Map<string, RecoveredDraft>
+        retainedNewerDrafts: Map<string, RetainedNewerDraft>
+        metadataRefresh: string list
+        shellInputs: Map<string, string>
+        recordProgress: Map<string * RetainedEntry * RecordField, int64 * ClientText>
+        pendingCopy: PendingCopy option
+        conversationDefaults: SettingsSnapshot option
+        capabilities: Map<string, CapabilityView>
+        workView: ClientWorkView
+        viewSequence: int64
+        panels: Map<int64, ClientPanel>
+        settingsView: int64
+        activePanel: int64 option
+        panelModels: Map<string, TerminalPanelModel>
+        interaction: TerminalInteractionState
+        connected: bool
+        feedback: ClientFeedback
+        attention: Set<string>
+    }
 
     member this.notice = this.feedback.notice
     member this.panel = this.activePanel |> Option.bind this.panels.TryFind
@@ -1301,6 +1305,8 @@ type ClientAction =
 type ClientEvent =
     | Act of ClientAction
     | Received of Notification
+    | ViewChanged of UiInteractionState
+    | ReadersPrepared of Map<ReaderKey, TranscriptState>
     | Disconnected of string
     | Reconnected
     | ReferenceSearchDue of target: string * editorKey: EditorKey * version: int64 * query: string

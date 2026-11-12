@@ -220,7 +220,7 @@ let tests =
                 <| fun () ->
                     let initial =
                         ClientState.create (absolutePath "/project") "draft"
-                        |> ClientPresentation.reconcileInteraction ClientPreferences.defaults 100 24
+                        |> ClientPresentationFixture.initialize ClientPreferences.defaults 100 24
 
                     let source =
                         TranscriptState().SetEntries
@@ -257,13 +257,19 @@ let tests =
                                   Height = 15 }
                         | _ -> None
 
-                    let prepared = ClientPresentation.prepareReaderLayouts bounds initial
+                    let prepared =
+                        ClientPresentation.prepareReaderLayouts (initial.interaction.readers |> Map.keys) bounds initial
+
                     let conversation = prepared.interaction.readers[ReaderKey.Conversation "draft"]
 
                     let file =
                         prepared.interaction.readers[(ReaderKey.Panel("draft", PanelKind.Reader, None))]
 
-                    let repeated = ClientPresentation.prepareReaderLayouts bounds prepared
+                    let repeated =
+                        ClientPresentation.prepareReaderLayouts
+                            (prepared.interaction.readers |> Map.keys)
+                            bounds
+                            prepared
 
                     Expect.isTrue
                         (obj.ReferenceEquals(prepared, repeated))
@@ -278,7 +284,7 @@ let tests =
                         "file drawing reuses completed rows at the arranged width"
 
                     let updated =
-                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 100 24 prepared
+                        ClientPresentationFixture.initialize ClientPreferences.defaults 100 24 prepared
 
                     Expect.isTrue
                         (obj.ReferenceEquals(

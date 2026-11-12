@@ -46,8 +46,12 @@ module internal ClientConversations =
             else
                 changed
 
-        { state with
-            conversations = state.conversations.Add(target, changed) }
+        if obj.ReferenceEquals(current, changed) && state.conversations.ContainsKey target then
+            state
+        else
+            { state with
+                conversations = state.conversations.Add(target, changed)
+                presentationUpdates = state.presentationUpdates.Add target }
 
     let tryItem id (view: Conversation) =
         view.items.TryFind id

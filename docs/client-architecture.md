@@ -81,11 +81,18 @@ user action / backend notification -> update(state, event)
 
 `ClientTransition.update` is the complete entry point for the terminal host and
 interaction scenarios. It combines event handling, navigation, Git refresh
-decisions, and presentation reconciliation. The caller supplies terminal
+decisions, and presentation updates for affected conversations. The caller supplies terminal
 dimensions explicitly. When the client accepts a shell command, the same
 transition records its history and returns the process effect.
 
 Hosts and interaction tests call this entry. Internal reducers accept validated events and do not repeat transport validation or navigation.
+
+Conversation owners report the targets they change. The transition consumes those targets before committing
+its snapshot; presentation does not discover changes by traversing all conversations or Calls.
+A global symbol preference change explicitly updates all conversation readers.
+Frame preparation supplies only the reader keys actually presented in that frame.
+Focus, scroll, and prepared-reader feedback enter the same pure transition on the owning UI loop,
+without requesting another frame during preparation.
 
 Composer edits, input-history navigation, and submission use the same transition.
 Submission allocates identities from state and clears a draft only after local acceptance.

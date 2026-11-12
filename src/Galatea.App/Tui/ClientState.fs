@@ -164,6 +164,7 @@ module ClientState =
           workdir = workdir
           machineName = Environment.MachineName
           conversations = Map.ofList [ selector, fresh workdir ]
+          presentationUpdates = Set.singleton selector
           sessionInstance = None
           host = None
           sessions = Map.empty
@@ -1141,6 +1142,18 @@ module ClientState =
         match event with
         | ClientEvent.Act action -> updateAction action state
         | ClientEvent.Received notification -> updateNotification notification state
+        | ClientEvent.ViewChanged value ->
+            { state with
+                interaction =
+                    { state.interaction with
+                        terminal = value } },
+            []
+        | ClientEvent.ReadersPrepared readers ->
+            { state with
+                interaction =
+                    { state.interaction with
+                        readers = readers } },
+            []
         | ClientEvent.ReferenceSearchDue(target, key, version, queryText) ->
             onReferenceSearchDue target key version queryText state
         | ClientEvent.ClipboardStarted(operation, target, selection) ->
@@ -1303,6 +1316,7 @@ module ClientState =
                 selected = id
                 pendingCopy = None
                 conversations = state.conversations.Add(id, draft state state.workdir)
+                presentationUpdates = state.presentationUpdates.Add id
                 workView = ClientWorkView.Conversation
                 activePanel = None
                 feedback = { state.feedback with transient = None } }
@@ -1323,7 +1337,8 @@ module ClientState =
                         session = Some id }
 
                 { state with
-                    conversations = state.conversations.Add(key, view) }
+                    conversations = state.conversations.Add(key, view)
+                    presentationUpdates = state.presentationUpdates.Add key }
 
         let next =
             { next with
@@ -4171,7 +4186,10 @@ module ClientState =
                                 else
                                     item) })
 
-            let next = { next with conversations = views }
+            let next =
+                { next with
+                    conversations = views
+                    presentationUpdates = Set.union next.presentationUpdates (views |> Map.keys |> Set.ofSeq) }
 
             let next =
                 (next, pendingMessages)

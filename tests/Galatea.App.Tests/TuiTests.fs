@@ -1370,7 +1370,7 @@ let tests =
 
                     let entry width height snapshot =
                         let projected =
-                            ClientPresentation.reconcileInteraction ClientPreferences.defaults width height snapshot
+                            ClientPresentationFixture.initialize ClientPreferences.defaults width height snapshot
 
                         let entries =
                             projected.interaction.readers[ReaderKey.Conversation "main"].Entries
@@ -1502,7 +1502,7 @@ let tests =
                         "CallObservation text remains raw"
 
                     let projected =
-                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 100 40 detailed
+                        ClientPresentationFixture.initialize ClientPreferences.defaults 100 40 detailed
 
                     let text =
                         projected.interaction.readers[(ReaderKey.Conversation "main")].Entries
@@ -1640,7 +1640,7 @@ let tests =
                     Expect.equal observation.parts.Length 2 "inline text and content reference remain distinct"
 
                     let projected =
-                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 100 40 detailed
+                        ClientPresentationFixture.initialize ClientPreferences.defaults 100 40 detailed
 
                     let text =
                         projected.interaction.readers[(ReaderKey.Conversation "main")].Entries
@@ -1765,7 +1765,7 @@ let tests =
                     Expect.equal sharing.conversations["main"].items.Count 1 "single sharing row"
 
                     let projected =
-                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 80 24 sharing
+                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 sharing
 
                     let shell =
                         projected.interaction.readers[(ReaderKey.Conversation "main")].Entries

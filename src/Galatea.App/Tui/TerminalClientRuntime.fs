@@ -733,15 +733,9 @@ module internal TerminalClientRuntime =
                          | None -> TimeSpan.FromMilliseconds 16.),
                     interaction = (fun () -> state.interaction.terminal),
                     // Frame preparation and input resolve focus and scroll positions.
-                    // That view state is committed directly: it runs no transition,
-                    // executes no effect, and requests no further frame.
-                    onInteractionChange =
-                        (fun value ->
-                            state <-
-                                { state with
-                                    interaction =
-                                        { state.interaction with
-                                            terminal = value } })
+                    // These owner-loop messages use the same pure transition without
+                    // requesting another frame during preparation.
+                    onInteractionChange = (fun value -> apply (ClientEvent.ViewChanged value) |> ignore)
                 )
 
             let mutable pendingFocus: FocusRegion option = None
@@ -773,12 +767,18 @@ module internal TerminalClientRuntime =
             // Reader geometry derives from the arranged canvas bounds of this frame.
             ui.LayoutPrepared <-
                 fun bounds ->
-                    state <-
+                    let targets =
+                        Set.add (ReaderKey.Conversation state.selected) (preparedReaders |> Map.keys |> Set.ofSeq)
+
+                    let prepared =
                         state
                         |> TerminalPanelState.commitPrepared preparedReaders
-                        |> ClientPresentation.prepareReaderLayouts bounds
+                        |> ClientPresentation.prepareReaderLayouts targets bounds
 
                     preparedReaders <- Map.empty
+
+                    if not (obj.ReferenceEquals(state.interaction.readers, prepared.interaction.readers)) then
+                        apply (ClientEvent.ReadersPrepared prepared.interaction.readers) |> ignore
 
             // A focus move is a client event; it runs after the frame, not during preparation.
             ui.FocusChanged <-

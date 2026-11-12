@@ -53,7 +53,7 @@ let tests =
                             conversations = populated.conversations.Add("other", populated.conversations["main"]) }
 
                     let before =
-                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 80 24 populated
+                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 populated
 
                     let other = before.conversations["other"]
 
@@ -66,7 +66,7 @@ let tests =
                                         gitBranchCache = Some(other.workdir, other.session, Some "topic") }
                                 ) }
 
-                    let after = ClientPresentation.reconcileChanged before 80 24 changed
+                    let after = ClientPresentationFixture.refresh before 80 24 changed
 
                     Expect.isTrue
                         (obj.ReferenceEquals(before.interaction.readers, after.interaction.readers))
@@ -143,7 +143,7 @@ let tests =
                     let project item =
                         let state =
                             withItem item
-                            |> ClientPresentation.reconcileInteraction ClientPreferences.defaults 120 40
+                            |> ClientPresentationFixture.initialize ClientPreferences.defaults 120 40
 
                         state.interaction.readers[ReaderKey.Conversation "main"].Entries
                         |> List.find (fun entry -> entry.id = item.id)
@@ -231,7 +231,7 @@ let tests =
                             conversations = initial.conversations.Add("welcome", owner) }
 
                     let state =
-                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 120 40 initial
+                        ClientPresentationFixture.initialize ClientPreferences.defaults 120 40 initial
 
                     let conversation = state.interaction.readers[ReaderKey.Conversation "welcome"]
                     Expect.isSome (conversation.Entry "message") "real conversation retains its message"
@@ -560,7 +560,7 @@ let tests =
                                     { state.conversations["draft"] with
                                         reader = Some reader }
                                 ) }
-                        |> TerminalPanelState.reconcileReaders
+                        |> ClientPresentationFixture.prepareSources
 
                     let loaded = replace "before" initial
 
@@ -940,7 +940,7 @@ let tests =
                             conversations = initial.conversations.Add("main", conversation) }
 
                     let projected =
-                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 80 24 state
+                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 state
 
                     let text =
                         projected.interaction.readers[(ReaderKey.Conversation "main")].Entries
@@ -1011,7 +1011,7 @@ let tests =
                                 ) }
 
                     let projected =
-                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 80 24 state
+                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 state
 
                     let reader = projected.interaction.readers[(ReaderKey.Conversation "main")]
 
@@ -1093,7 +1093,7 @@ let tests =
                                     readers = first.interaction.readers.Add((ReaderKey.Conversation "main"), reader) } }
 
                     let changed = addChunk first
-                    let reconciled = ClientPresentation.reconcileChanged first 80 24 changed
+                    let reconciled = ClientPresentationFixture.refresh first 80 24 changed
 
                     let textContent = reconciled.conversations["main"].items[id].textContent
 
@@ -1120,7 +1120,7 @@ let tests =
                                         ) } }
 
                     let headerChanged =
-                        addChunk header |> ClientPresentation.reconcileChanged header 80 24
+                        addChunk header |> ClientPresentationFixture.refresh header 80 24
 
                     match headerChanged.conversations["main"].items[id].textContent with
                     | ClientText.Segmented(_, _, materialized) ->
@@ -1142,7 +1142,7 @@ let tests =
                         ClientState.create "/project" "main" |> delta (String.replicate 4096 "x")
 
                     let first =
-                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 80 24 first
+                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 first
 
                     let selected =
                         first.interaction.readers[(ReaderKey.Conversation "main")]
@@ -1185,7 +1185,7 @@ let tests =
                     let first = ClientState.create "/project" "main" |> delta "A👩"
 
                     let first =
-                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 80 24 first
+                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 first
 
                     let selected =
                         first.interaction.readers[(ReaderKey.Conversation "main")]
@@ -1225,7 +1225,7 @@ let tests =
                                     { view with
                                         items = view.items.Add(id, changed) }
                                 ) }
-                        |> ClientPresentation.reconcileChanged previous 80 24
+                        |> ClientPresentationFixture.refresh previous 80 24
 
                     let reverted = pending |> replace "A👩‍🔬" |> replace "A👩‍💻"
 
@@ -1268,7 +1268,7 @@ let tests =
                             conversations = initial.conversations.Add("main", { conversation with items = items }) }
 
                     let visible =
-                        ClientPresentation.reconcileInteraction ClientPreferences.defaults 80 24 populated
+                        ClientPresentationFixture.initialize ClientPreferences.defaults 80 24 populated
 
                     let isMaterialized state =
                         match state.conversations["main"].items["message:1"].textContent with
@@ -1280,7 +1280,7 @@ let tests =
                     let hidden =
                         { visible with
                             workView = ClientWorkView.Settings }
-                        |> ClientPresentation.reconcileChanged visible 80 24
+                        |> ClientPresentationFixture.refresh visible 80 24
 
                     Expect.isFalse
                         (hidden.interaction.unreadConversations.Contains "main")
@@ -1291,7 +1291,7 @@ let tests =
                             (ClientEvent.Received(Notification.Delta("main", "turn", false, "new streamed output")))
                             hidden
 
-                    let reconciled = ClientPresentation.reconcileChanged hidden 80 24 changed
+                    let reconciled = ClientPresentationFixture.refresh hidden 80 24 changed
 
                     Expect.isTrue
                         (reconciled.interaction.unreadConversations.Contains "main")

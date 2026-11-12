@@ -32,4 +32,4 @@ module ClientTransition =
 
                     refreshed, effects @ gitEffects
 
-            ClientPresentation.reconcileChanged state (max 1 columns) (max 1 lines) next, effects
+            ClientPresentation.present next.presentationUpdates (Some state) (max 1 columns) (max 1 lines) next, effects

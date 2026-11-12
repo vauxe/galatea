@@ -55,7 +55,7 @@ let private receive notification state =
 
 let private projectedIds state =
     let presented =
-        ClientPresentation.reconcileInteraction ClientPreferences.defaults 100 40 state
+        ClientPresentationFixture.initialize ClientPreferences.defaults 100 40 state
 
     presented.interaction.readers[(ReaderKey.Conversation "main")].Entries
     |> List.map _.id
