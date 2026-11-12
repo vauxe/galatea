@@ -414,6 +414,7 @@ type private PtyBackend(directory: string) =
                            id = requireText request "id"
                            items =
                             {| entries = Array.empty<obj>
+                               snapshot = (None: string option)
                                cursor = (None: string option) |} |}
                 )
             | _ -> draining <- false
@@ -554,7 +555,7 @@ let private run () =
                 emit (
                     "{\"kind\":\"history\",\"view\":\"conversation\",\"id\":"
                     + JsonSerializer.Serialize(requireText request "id")
-                    + ",\"items\":{\"entries\":[],\"cursor\":null}}"
+                    + ",\"items\":{\"entries\":[],\"snapshot\":null,\"cursor\":null}}"
                 )
 
                 nextWorkRequest ()
@@ -646,13 +647,13 @@ let private run () =
         )
 
         emit
-            "{\"kind\":\"call\",\"session\":\"s\",\"call\":\"turn\",\"target\":\"model\",\"state\":\"running\",\"sequence\":2,\"observation\":\"a\",\"arguments\":null,\"result\":null,\"problem\":null}"
+            "{\"kind\":\"call\",\"session\":\"s\",\"call\":\"turn\",\"target\":\"model\",\"state\":\"running\",\"sequence\":2,\"arguments\":null,\"result\":null,\"problem\":null}"
 
         let draft = "中文草稿\nsecond line"
         write ("\u001b[200~" + draft + "\u001b[201~")
 
         emit (
-            "{\"kind\":\"delta\",\"session\":\"s\",\"turn\":\"turn\",\"observation\":\"a\",\"content_kind\":\"text\",\"text\":"
+            "{\"kind\":\"delta\",\"session\":\"s\",\"turn\":\"turn\",\"content_kind\":\"text\",\"text\":"
             + JsonSerializer.Serialize(String.concat "\n" [ for n in 1..50 -> $"line-{n}" ] + "\nstream-visible")
             + "}"
         )
@@ -713,7 +714,7 @@ let private run () =
             "pasted newline did not submit a message"
 
         emit
-            "{\"kind\":\"reply\",\"session\":\"s\",\"call\":\"reply\",\"sequence\":3,\"text\":\"committed-answer\",\"turn\":\"turn\",\"observation\":\"a\"}"
+            "{\"kind\":\"reply\",\"session\":\"s\",\"call\":\"reply\",\"sequence\":3,\"text\":\"committed-answer\",\"turn\":\"turn\"}"
 
         // A short completion notification is only a preview. Answer the retained
         // source read before expecting the replacement text in the transcript.
@@ -731,7 +732,7 @@ let private run () =
                 emit (
                     "{\"kind\":\"history\",\"view\":\"conversation\",\"id\":"
                     + JsonSerializer.Serialize(requireText request "id")
-                    + ",\"items\":{\"entries\":[],\"cursor\":null}}"
+                    + ",\"items\":{\"entries\":[],\"snapshot\":null,\"cursor\":null}}"
                 )
 
                 completionRead ()
@@ -808,7 +809,7 @@ let private run () =
             write (string character)
 
             emit (
-                $"{{\"kind\":\"delta\",\"session\":\"s\",\"turn\":\"turn2\",\"observation\":\"b\",\"content_kind\":\"text\",\"text\":\"background-{index}\"}}"
+                $"{{\"kind\":\"delta\",\"session\":\"s\",\"turn\":\"turn2\",\"content_kind\":\"text\",\"text\":\"background-{index}\"}}"
             )
 
             pump false
