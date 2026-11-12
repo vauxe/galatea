@@ -254,4 +254,79 @@ let tests =
 
                         Expect.isTrue
                             (omitted |> List.forall (fun text -> Utf8.encode text |> Array.length <= 4096))
-                            "bounded") ] ]
+                            "bounded")
+
+                testCase "a Call that can no longer be prepared is refused without running"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+                        let first = store.AdmitMessage(limits, admission directory "first" "go") |> ok
+                        let requests = ResizeArray<TurnRequest>()
+                        let mutable preparations = 0
+
+                        let model =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
+                                fun _ request _ ->
+                                    requests.Add request
+
+                                    if requests.Count = 1 then
+                                        Task.FromResult(
+                                            CallOutcome.Returned(
+                                                response
+                                                    [ ModelItem.ToolCall
+                                                          { providerCallId = "native-call"
+                                                            name = "sum"
+                                                            arguments = exact "{}" } ]
+                                            )
+                                        )
+                                    else
+                                        Task.FromResult(CallOutcome.Returned(response [ ModelItem.Text(body "done") ])) }
+
+                        // Admission succeeds; by execution the backend no longer permits the tool.
+                        let tool =
+                            { declaration = declaration
+                              prepare =
+                                fun _ _ ->
+                                    preparations <- preparations + 1
+
+                                    if preparations = 1 then
+                                        Ok
+                                            { resources = CallResources.execution None
+                                              run = fun _ _ -> failtest "A refused Call must not run." }
+                                    else
+                                        Error "Tool access is denied by backend policy." }
+
+                        let execution =
+                            Execution(
+                                store,
+                                { context = ContextPolicy.defaults
+                                  contentLimits = limits
+                                  model = fun _ -> model
+                                  tools = [ tool ]
+                                  prefix = fun _ -> body "instruction"
+                                  notify = ignore
+                                  clock = (fun () -> Instant 10L)
+                                  operationTimeout = TimeSpan.FromSeconds 10.0
+                                  inlineResultBytes = 2048L
+                                  limits = ExecutionLimits.defaults }
+                            )
+
+                        execution.RunUntilIdle(first.session, CancellationToken.None).GetAwaiter().GetResult()
+                        Expect.equal preparations 2 "admission and execution each prepare the Call"
+                        Expect.equal requests.Count 2 "the refusal reaches the next turn"
+
+                        let results =
+                            requests[1].conversation
+                            |> List.choose (function
+                                | TranscriptItem.ToolResult(_, result) -> Some(textOf result)
+                                | _ -> None)
+
+                        Expect.exists
+                            results
+                            (fun text -> text.Contains "Tool access is denied by backend policy.")
+                            "the execution-time reason is the tool result"
+
+                        Expect.isTrue
+                            (store.Calls() |> ok |> List.forall (fun (_, state) -> state = CallState.Settled))
+                            "all work settles") ] ]
