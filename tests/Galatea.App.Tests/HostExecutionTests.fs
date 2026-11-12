@@ -1120,8 +1120,12 @@ let tests =
                                                     finally
                                                         release.TrySetResult() |> ignore
 
-                                                    let! awaited34 = Task.WhenAll [| first; second |] |> wait
-                                                    awaited34 |> Array.iter (completed fixture >> ignore)
+                                                    let! results = Task.WhenAll [| first; second |] |> wait
+
+                                                    for result in results do
+                                                        let! _ = completed fixture result
+                                                        ()
+
                                                     Expect.equal reviews 2 "each command independently reviewed"
 
                                                     Expect.isTrue
