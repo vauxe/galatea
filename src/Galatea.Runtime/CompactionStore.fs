@@ -167,18 +167,6 @@ module CompactionStore =
             this.BeginCompactionForDispatch(request, now, ?expectedBinding = expectedBinding)
             |> Result.mapError DispatchError.message
 
-        member this.WaitingForContext(session) =
-            this.Transact(fun transaction ->
-                query
-                    transaction
-                    "SELECT id FROM calls WHERE session_id = @session AND context_wait = 1 AND state = 'settled';"
-                    [ "@session", box (SessionId.toText session) ]
-                    (fun reader ->
-                        CallId.tryParse (reader.GetString 0)
-                        |> Result.mapError _.Message
-                        |> Database.require)
-                |> List.tryHead)
-
         member this.CompleteCompaction(limits, observationId, outcome: CallOutcome<TurnResponse>, now) =
             this.Transact(fun transaction ->
                 let observation = observationIn transaction observationId

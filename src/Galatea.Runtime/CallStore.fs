@@ -286,9 +286,6 @@ module CallStore =
         member this.StartTool(id, now) =
             this.StartToolForDispatch(id, now) |> Result.mapError DispatchError.message
 
-        member internal this.HasUnobservedToolResults(session) =
-            this.Transact(fun transaction -> hasUnobservedToolResults transaction session)
-
         member internal this.CompleteTool
             (contentLimits, observationId, outcome: CallOutcome<AgentContent option>, now)
             =
