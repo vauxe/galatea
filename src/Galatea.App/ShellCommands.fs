@@ -148,7 +148,9 @@ type internal ShellCommand
     let mutable signal =
         TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
 
+    // Unread output occupies data[head .. head + length).
     let mutable data: byte[] = Array.empty
+    let mutable head = 0
     let mutable length = 0
     let mutable consumed = 0L
     let mutable reserved = 0L
@@ -219,16 +221,21 @@ type internal ShellCommand
     let append (buffer: byte[]) (count: int) =
         lock gate (fun () ->
             if count > 0 then
-                if length + count > data.Length then
-                    let cap = int (min limits.bufferedOutputBytes (int64 Array.MaxLength))
+                if head + length + count > data.Length then
+                    if length + count <= data.Length then
+                        Buffer.BlockCopy(data, head, data, 0, length)
+                    else
+                        let cap = int (min limits.bufferedOutputBytes (int64 Array.MaxLength))
 
-                    let next =
-                        Array.zeroCreate<byte> (max (length + count) (min (max 8192 (data.Length * 2)) cap))
+                        let next =
+                            Array.zeroCreate<byte> (max (length + count) (min (max 8192 (data.Length * 2)) cap))
 
-                    Buffer.BlockCopy(data, 0, next, 0, length)
-                    data <- next
+                        Buffer.BlockCopy(data, head, next, 0, length)
+                        data <- next
 
-                Buffer.BlockCopy(buffer, 0, data, length, count)
+                    head <- 0
+
+                Buffer.BlockCopy(buffer, 0, data, head + length, count)
                 length <- length + count)
 
         notify ()
@@ -299,7 +306,11 @@ type internal ShellCommand
 
         lock gate (fun () ->
             state <- next
-            ownershipComplete <- complete)
+            ownershipComplete <- complete
+
+            if length = 0 then
+                data <- Array.empty
+                head <- 0)
 
         notify ()
         finished.TrySetResult true |> ignore
@@ -509,10 +520,17 @@ type internal ShellCommand
             lock gate (fun () ->
                 let start = consumed
                 let count = int (min (int64 length) (int64 limits.observationBytes))
-                let output = Array.sub data 0 count
-                Buffer.BlockCopy(data, count, data, 0, length - count)
+                let output = Array.sub data head count
+                head <- head + count
                 length <- length - count
                 consumed <- start + int64 count
+
+                if length = 0 then
+                    head <- 0
+
+                    // A finished command reads no more output; free its buffer.
+                    if state <> ShellCommandState.Running then
+                        data <- Array.empty
 
                 { session = handle
                   commandState = state
