@@ -12,6 +12,10 @@ open Galatea.Runtime
 open Galatea.Protocol
 
 module internal AgentHost =
+    type private HostEvent =
+        | ExecutionEvent of RuntimeEvent
+        | ApprovalChanged of CallId
+
     /// Adopt a successful mount before cancellation can abandon startup.
     let registerMount
         (resources: ResizeArray<string * (unit -> unit)>)
@@ -620,14 +624,10 @@ module internal AgentHost =
             use providers = new ProviderFactory.Scope(config.limits.maxProviderTurns)
             let model = providers.Family limits resolveMedia config.model
 
-            let mutable publishSession: SessionId -> unit = ignore
-
-            let mutable summarize: ToolRequest -> string option -> CallSummary =
-                CallSummary.generic
-
-            let notify =
-                notificationSink store publish (fun id -> publishSession id) (fun request result ->
-                    summarize request result)
+            // Construct producers before their dependencies, then subscribe before any work starts.
+            let notifications = Event<HostEvent>()
+            let notify = ExecutionEvent >> notifications.Trigger
+            let approvalChanged = ApprovalChanged >> notifications.Trigger
 
             let fileAccess = fileBoundary directory config
 
@@ -666,19 +666,6 @@ module internal AgentHost =
                 else
                     None
 
-            let approvalChanged id =
-                let call, observation, state, approval =
-                    store.ToolExecutionStatus id |> Result.defaultWith invalidOp
-
-                publish (
-                    Notification.Call(
-                        ClientProjection.call limits summarize call (Some observation) state
-                        |> ClientProjection.withApproval approval
-                    )
-                )
-
-                publishSession call.session
-
             let authorization = ToolAuthorizationCoordinator(store, reviewer, approvalChanged)
 
             let shellMount = mountShell config sandbox reviewer store resources approvalChanged
@@ -702,16 +689,32 @@ module internal AgentHost =
                 ClientCapabilities.catalog skills plugins (Seq.toList activatedMounts) (Seq.toList unavailableMounts)
 
             let validateBinding = BindingValidation.validate config.model tools
-            summarize <- ToolAdapter.summarizer tools
+            let summarize = ToolAdapter.summarizer tools
 
             store.ConfigureContent config.contentBytes
 
             let execution = createExecution config store model tools prefix notify shellMount
 
-            let snapshot, publisher =
+            let snapshot, publishSession =
                 sessionSnapshots config store execution transport providers summarize publish
 
-            publishSession <- publisher
+            let publishRuntime = notificationSink store publish publishSession summarize
+
+            use _notifications =
+                notifications.Publish.Subscribe (function
+                    | ExecutionEvent event -> publishRuntime event
+                    | ApprovalChanged id ->
+                        let call, observation, state, approval =
+                            store.ToolExecutionStatus id |> Result.defaultWith invalidOp
+
+                        publish (
+                            Notification.Call(
+                                ClientProjection.call limits summarize call (Some observation) state
+                                |> ClientProjection.withApproval approval
+                            )
+                        )
+
+                        publishSession call.session)
 
             let cleanHistory () =
                 match store.CleanHistory(defaultArg config.historyBytes Int64.MaxValue, 128) with
