@@ -111,23 +111,31 @@ let tests =
 
                         let tool =
                             { declaration = declaration
-                              resources = (fun _ _ -> Ok(CallResources.execution None))
+                              prepare =
+                                fun _ _ ->
+                                    Ok
+                                        { resources = CallResources.execution None
+                                          run =
+                                            fun context _ ->
+                                                let recorded =
+                                                    store.Calls()
+                                                    |> ok
+                                                    |> List.find (fun (call, _) -> call.id = context.callId)
 
-                              execute =
-                                fun context _ _ ->
-                                    let recorded =
-                                        store.Calls() |> ok |> List.find (fun (call, _) -> call.id = context.callId)
+                                                Expect.equal
+                                                    (snd recorded)
+                                                    CallState.Running
+                                                    "intent is committed before IO"
 
-                                    Expect.equal (snd recorded) CallState.Running "intent is committed before IO"
+                                                Expect.isTrue
+                                                    ((store.Observations() |> ok)
+                                                     |> List.exists (fun observation ->
+                                                         observation.id = context.callId
+                                                         && observation.completedAt.IsNone))
+                                                    "running observation is durable"
 
-                                    Expect.isTrue
-                                        ((store.Observations() |> ok)
-                                         |> List.exists (fun observation ->
-                                             observation.id = context.callId && observation.completedAt.IsNone))
-                                        "running observation is durable"
-
-                                    executions <- executions + 1
-                                    Task.FromResult(CallOutcome.Returned(Some(body "42"))) }
+                                                executions <- executions + 1
+                                                Task.FromResult(CallOutcome.Returned(Some(body "42"))) } }
 
                         let execution =
                             Execution(
@@ -214,8 +222,7 @@ let tests =
 
                         let tool =
                             { declaration = declaration
-                              resources = (fun _ _ -> Error huge)
-                              execute = fun _ _ _ -> Task.FromResult(CallOutcome.Returned(Some(body "unused"))) }
+                              prepare = fun _ _ -> Error huge }
 
                         let execution =
                             Execution(

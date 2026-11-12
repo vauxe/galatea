@@ -475,12 +475,11 @@ module Skills =
             | :? IOException as failure -> Error failure.Message
             | :? UnauthorizedAccessException as failure -> Error failure.Message)
 
-    let private invoke maximumBytes limits store skills input =
-        parse input
-        |> Result.bind (function
-            | Catalog(offset, pageSize) -> catalog limits skills offset pageSize
-            | Load name -> load maximumBytes limits skills name
-            | Resource(name, path) -> resource limits store skills name path)
+    let private invoke maximumBytes limits store skills operation =
+        match operation with
+        | Catalog(offset, pageSize) -> catalog limits skills offset pageSize
+        | Load name -> load maximumBytes limits skills name
+        | Resource(name, path) -> resource limits store skills name path
 
     let activate directories limits store =
         if
@@ -530,26 +529,30 @@ module Skills =
 
                         Some
                             { declaration = declaration
-                              resources =
-                                (fun _ call ->
+                              prepare =
+                                fun _ call ->
                                     parse call.arguments
-                                    |> Result.map (fun _ -> CallResources.execution None)
-                                    |> Result.mapError (ToolContracts.diagnosticText "skill" "invalid_arguments"))
+                                    |> Result.mapError (ToolContracts.diagnosticText "skill" "invalid_arguments")
+                                    |> Result.map (fun operation ->
+                                        { resources = CallResources.execution None
+                                          run =
+                                            fun _ cancellation ->
+                                                cancellation.ThrowIfCancellationRequested()
 
-                              execute =
-                                fun _ call cancellation ->
-                                    cancellation.ThrowIfCancellationRequested()
-
-                                    ToolContracts.guardExecution limits cancellation (fun () ->
-                                        task {
-                                            match invoke maximumBytes limits store skills call.arguments with
-                                            | Ok content -> return CallOutcome.Returned(Some content)
-                                            | Error reason ->
-                                                return
-                                                    CallOutcome.Refused(
-                                                        ToolContracts.refusal limits "skill" "refused" reason
-                                                    )
-                                        }) }
+                                                ToolContracts.guardExecution limits cancellation (fun () ->
+                                                    task {
+                                                        match invoke maximumBytes limits store skills operation with
+                                                        | Ok content -> return CallOutcome.Returned(Some content)
+                                                        | Error reason ->
+                                                            return
+                                                                CallOutcome.Refused(
+                                                                    ToolContracts.refusal
+                                                                        limits
+                                                                        "skill"
+                                                                        "refused"
+                                                                        reason
+                                                                )
+                                                    }) }) }
                   catalog =
                     skills
                     |> List.map (fun skill ->

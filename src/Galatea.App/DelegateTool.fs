@@ -329,28 +329,29 @@ module internal DelegateTool =
             }
 
         { declaration = declaration
-          resources =
+          prepare =
             fun _ call ->
                 decode limits call.arguments
-                |> Result.map (function
-                    | Wait _ -> CallResources.subscription
-                    | _ -> CallResources.execution None)
                 |> Result.mapError (ToolContracts.diagnosticText "delegate" "invalid_arguments")
-          execute =
-            fun context call cancellation ->
-                ToolContracts.guardExecution limits cancellation (fun () ->
-                    task {
-                        do! System.Threading.Tasks.Task.Yield()
-                        cancellation.ThrowIfCancellationRequested()
+                |> Result.map (fun operation ->
+                    { resources =
+                        match operation with
+                        | Wait _ -> CallResources.subscription
+                        | _ -> CallResources.execution None
+                      run =
+                        fun context cancellation ->
+                            ToolContracts.guardExecution limits cancellation (fun () ->
+                                task {
+                                    do! System.Threading.Tasks.Task.Yield()
+                                    cancellation.ThrowIfCancellationRequested()
 
-                        let! result =
-                            match decode limits call.arguments with
-                            | Ok operation -> execute context operation cancellation
-                            | Error reason -> System.Threading.Tasks.Task.FromResult(Error reason)
+                                    let! result = execute context operation cancellation
 
-                        return
-                            match result with
-                            | Ok result -> CallOutcome.Returned(Some(Content.resultText result))
-                            | Error reason ->
-                                CallOutcome.Refused(ToolContracts.refusal limits "delegate" "refused" reason)
-                    }) }
+                                    return
+                                        match result with
+                                        | Ok result -> CallOutcome.Returned(Some(Content.resultText result))
+                                        | Error reason ->
+                                            CallOutcome.Refused(
+                                                ToolContracts.refusal limits "delegate" "refused" reason
+                                            )
+                                }) }) }

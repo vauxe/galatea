@@ -20,6 +20,11 @@ let private limits =
       maxReferencedBytes = 1_048_576L
       maxPreviewUtf8Bytes = 4096L }
 
+let private executePrepared (adapter: ToolAdapter) (context: OperationContext) request cancellation =
+    match adapter.prepare context.callId request with
+    | Ok prepared -> prepared.run context cancellation
+    | Error reason -> Task.FromResult(CallOutcome.Refused(Problem.create (Content.text limits reason |> ok)))
+
 let private temporary action =
     let root =
         Path.Combine(Path.GetTempPath(), "galatea-files-" + Guid.NewGuid().ToString("N"))
@@ -65,7 +70,8 @@ let private temporary action =
         let invoke name value =
             let tool = tools |> List.find (fun tool -> tool.declaration.name = name)
 
-            tool.execute
+            executePrepared
+                tool
                 context
                 { name = name
                   arguments = ExactText.tryCreate 65_536L (JsonSerializer.Serialize value) |> ok }

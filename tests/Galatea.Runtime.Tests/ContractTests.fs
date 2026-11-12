@@ -67,9 +67,11 @@ let private tool name execute =
           description = name
           inputSchema = exact "{}"
           contractKey = name }
-      resources = (fun _ _ -> Ok(CallResources.execution None))
-
-      execute = execute }
+      prepare =
+        fun _ request ->
+            Ok
+                { resources = CallResources.execution None
+                  run = fun context cancellation -> execute context request cancellation } }
 
 let private admit (store: Store) root id names =
     store.AdmitMessage(

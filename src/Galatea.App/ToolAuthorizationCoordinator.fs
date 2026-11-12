@@ -132,46 +132,48 @@ module internal ToolAuthorizationPolicy =
             CallOutcome.Refused(ToolContracts.refusal limits authority.declaration.name "unauthorized" reason)
 
         { adapter with
-            resources =
+            prepare =
                 fun id request ->
-                    if access = ToolAccess.Deny then
-                        Error "Tool access is denied by backend policy."
-                    else
-                        adapter.resources id request
-            execute =
-                fun context request cancellation ->
-                    task {
-                        cancellation.ThrowIfCancellationRequested()
+                    match access with
+                    | ToolAccess.Deny ->
+                        Error(
+                            ToolContracts.diagnosticText
+                                authority.declaration.name
+                                "unauthorized"
+                                "Tool access is denied by backend policy."
+                        )
+                    | ToolAccess.Allow -> adapter.prepare id request
+                    | ToolAccess.ReviewCall
+                    | ToolAccess.ReviewTask ->
+                        adapter.prepare id request
+                        |> Result.map (fun prepared ->
+                            { prepared with
+                                run =
+                                    fun context cancellation ->
+                                        task {
+                                            cancellation.ThrowIfCancellationRequested()
 
-                        match access with
-                        | ToolAccess.Deny -> return refusal "Tool access is denied by backend policy."
-                        | ToolAccess.Allow -> return! adapter.execute context request cancellation
-                        | ToolAccess.ReviewCall
-                        | ToolAccess.ReviewTask ->
-                            match adapter.resources context.callId request with
-                            | Error reason -> return refusal reason
-                            | Ok _ ->
-                                let! authorized =
-                                    coordinator.Authorize(
-                                        context,
-                                        (fun instance mode ->
-                                            store.RegisterToolAuthorization(
-                                                context.session,
-                                                context.callId,
-                                                instance,
-                                                mode,
-                                                authority,
-                                                (access = ToolAccess.ReviewTask)
-                                            )),
-                                        cancellation
-                                    )
+                                            let! authorized =
+                                                coordinator.Authorize(
+                                                    context,
+                                                    (fun instance mode ->
+                                                        store.RegisterToolAuthorization(
+                                                            context.session,
+                                                            context.callId,
+                                                            instance,
+                                                            mode,
+                                                            authority,
+                                                            (access = ToolAccess.ReviewTask)
+                                                        )),
+                                                    cancellation
+                                                )
 
-                                match authorized with
-                                | Error reason -> return refusal reason
-                                | Ok(AuthorizationAction.Tool(scope, approvedRequest)) when
-                                    scope.authority = authority && approvedRequest = request
-                                    ->
-                                    cancellation.ThrowIfCancellationRequested()
-                                    return! adapter.execute context request cancellation
-                                | Ok _ -> return refusal "Approved authority does not match this adapter."
-                    } }
+                                            match authorized with
+                                            | Error reason -> return refusal reason
+                                            | Ok(AuthorizationAction.Tool(scope, approvedRequest)) when
+                                                scope.authority = authority && approvedRequest = request
+                                                ->
+                                                cancellation.ThrowIfCancellationRequested()
+                                                return! prepared.run context cancellation
+                                            | Ok _ -> return refusal "Approved authority does not match this adapter."
+                                        } }) }

@@ -218,15 +218,17 @@ module internal ContentTool =
             | _ -> Error "Specify exactly one of digest or entry_id."
 
         { declaration = declaration
-          resources = ((fun _ _ -> Ok(CallResources.execution None)))
+          prepare =
+            fun _ call ->
+                Ok
+                    { resources = CallResources.execution None
+                      run =
+                        fun _ cancellation ->
+                            cancellation.ThrowIfCancellationRequested()
 
-          execute =
-            fun _ call cancellation ->
-                cancellation.ThrowIfCancellationRequested()
-
-                ToolContracts.guardExecution contentLimits cancellation (fun () ->
-                    task {
-                        match parse call.arguments |> Result.bind read with
-                        | Ok outcome -> return outcome
-                        | Error message -> return CallOutcome.Refused(problem message)
-                    }) }
+                            ToolContracts.guardExecution contentLimits cancellation (fun () ->
+                                task {
+                                    match parse call.arguments |> Result.bind read with
+                                    | Ok outcome -> return outcome
+                                    | Error message -> return CallOutcome.Refused(problem message)
+                                }) } }

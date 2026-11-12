@@ -22,6 +22,12 @@ let private limits =
 let private exact value =
     ExactText.tryCreate limits.maxInlineUtf8Bytes value |> ok
 
+let private executePrepared (adapter: ToolAdapter) (context: OperationContext) request cancellation =
+    match adapter.prepare context.callId request with
+    | Ok prepared -> prepared.run context cancellation
+    | Error reason ->
+        System.Threading.Tasks.Task.FromResult(CallOutcome.Refused(Problem.create (Content.text limits reason |> ok)))
+
 let private invoke root (tool: ToolAdapter) raw =
     let context =
         { session = SessionId.derive [ "skill" ] |> ok
@@ -38,7 +44,8 @@ let private invoke root (tool: ToolAdapter) raw =
           stream = ignore
           observeUsage = ignore }
 
-    tool.execute
+    executePrepared
+        tool
         context
         { name = "skill"
           arguments = exact raw }

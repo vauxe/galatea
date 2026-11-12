@@ -234,11 +234,17 @@ let tests =
 
                         let adapter =
                             { declaration = declaration
-                              resources = (fun _ _ -> Ok(CallResources.execution None))
-                              execute =
-                                fun _ _ _ ->
-                                    executed <- true
-                                    Task.FromResult(CallOutcome.Indeterminate(Problem.create (body "unknown"))) }
+                              prepare =
+                                fun _ _ ->
+                                    Ok
+                                        { resources = CallResources.execution None
+                                          run =
+                                            fun _ _ ->
+                                                executed <- true
+
+                                                Task.FromResult(
+                                                    CallOutcome.Indeterminate(Problem.create (body "unknown"))
+                                                ) } }
 
                         let execution =
                             Execution(

@@ -14,10 +14,14 @@ type ModelAdapter =
     { imageDetailPolicy: ImageDetailPolicy
       turn: OperationContext -> TurnRequest -> CancellationToken -> Task<CallOutcome<TurnResponse>> }
 
+/// A tool Call whose arguments have been checked: the resources it holds while it runs, and how to run it.
+type PreparedCall =
+    { resources: CallResources
+      run: OperationContext -> CancellationToken -> Task<CallOutcome<AgentContent option>> }
+
 type ToolAdapter =
     { declaration: ToolDeclaration
-      resources: CallId -> ToolRequest -> Result<CallResources, string>
-      execute: OperationContext -> ToolRequest -> CancellationToken -> Task<CallOutcome<AgentContent option>> }
+      prepare: CallId -> ToolRequest -> Result<PreparedCall, string> }
 
 module ToolAdapter =
     let available (session: Session) (adapter: ToolAdapter) =
@@ -35,12 +39,12 @@ module ToolAdapter =
         else
             declarations
 
-    let resources id call adapter =
+    let prepare id call adapter =
         try
-            adapter.resources id call
+            adapter.prepare id call
         with
         | :? StoreFailure -> reraise ()
-        | failure -> Error("Tool resource could not be determined: " + failure.Message)
+        | failure -> Error("Tool could not be prepared: " + failure.Message)
 
 [<RequireQualifiedAccess>]
 type RuntimeEvent =
@@ -395,15 +399,19 @@ type Execution
 
     let goalTool =
         { declaration = GoalTool.declaration
-          resources = fun _ _ -> Ok(CallResources.execution None)
-
-          execute =
-            fun _ _ _ ->
-                Task.FromResult(
-                    CallOutcome.Returned(
-                        Some(Content.text settings.contentLimits "Goal decision received." |> Invariant.hold)
-                    )
-                ) }
+          prepare =
+            fun _ _ ->
+                Ok
+                    { resources = CallResources.execution None
+                      run =
+                        fun _ _ ->
+                            Task.FromResult(
+                                CallOutcome.Returned(
+                                    Some(
+                                        Content.text settings.contentLimits "Goal decision received." |> Invariant.hold
+                                    )
+                                )
+                            ) } }
 
     let adapters = goalTool :: settings.tools
 
@@ -525,7 +533,7 @@ type Execution
     let toolResources id (call: ToolRequest) =
         match Map.tryFind call.name tools with
         | None -> Error "Tool adapter is unavailable."
-        | Some adapter -> ToolAdapter.resources id call adapter
+        | Some adapter -> ToolAdapter.prepare id call adapter |> Result.map _.resources
 
     let context (call: Call) (observation: CallObservation) emit =
         let (Instant now) = settings.clock ()
@@ -601,7 +609,9 @@ type Execution
                     then
                         Task.FromResult(CallOutcome.Refused(problem "Session no longer grants this tool."))
                     else
-                        adapter.execute context tool token
+                        match ToolAdapter.prepare call.id tool adapter with
+                        | Ok prepared -> prepared.run context token
+                        | Error reason -> Task.FromResult(CallOutcome.Refused(problem reason))
                 | _ -> Task.FromResult(CallOutcome.Refused(problem "The requested tool is no longer available."))
             | _ -> invalidOp "Only tool Calls use external tool execution.")
 

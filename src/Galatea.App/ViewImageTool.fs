@@ -55,39 +55,45 @@ module internal ViewImageTool =
             | Error outcome -> outcome
 
         { declaration = declaration
-          resources = fun _ _ -> Ok(CallResources.execution None)
-          execute =
-            fun (context: OperationContext) call cancellation ->
-                ToolContracts.guardExecution limits cancellation (fun () ->
-                    task {
-                        let imageInput, _ = ModelCapabilities.image configuration context.binding.model
+          prepare =
+            fun _ call ->
+                Ok
+                    { resources = CallResources.execution None
+                      run =
+                        fun (context: OperationContext) cancellation ->
+                            ToolContracts.guardExecution limits cancellation (fun () ->
+                                task {
+                                    let imageInput, _ = ModelCapabilities.image configuration context.binding.model
 
-                        if not imageInput then
-                            return
-                                CallOutcome.Refused(
-                                    problem
-                                        "view_image is not allowed because the selected model does not support image inputs."
-                                )
-                        else
-                            match parse call with
-                            | Error message -> return CallOutcome.Refused(problem message)
-                            | Ok(requested, requestedDetail) ->
-                                let detail =
-                                    ImageDetailPolicy.resolve
-                                        (ModelCapabilities.imageDetailPolicy configuration context.binding.model)
-                                        requestedDetail
+                                    if not imageInput then
+                                        return
+                                            CallOutcome.Refused(
+                                                problem
+                                                    "view_image is not allowed because the selected model does not support image inputs."
+                                            )
+                                    else
+                                        match parse call with
+                                        | Error message -> return CallOutcome.Refused(problem message)
+                                        | Ok(requested, requestedDetail) ->
+                                            let detail =
+                                                ImageDetailPolicy.resolve
+                                                    (ModelCapabilities.imageDetailPolicy
+                                                        configuration
+                                                        context.binding.model)
+                                                    requestedDetail
 
-                                let! result =
-                                    ExecutionEnvironment.readFile
-                                        environment
-                                        context.binding.workingDirectory
-                                        requested
-                                        maximumImageBytes
-                                        cancellation
+                                            let! result =
+                                                ExecutionEnvironment.readFile
+                                                    environment
+                                                    context.binding.workingDirectory
+                                                    requested
+                                                    maximumImageBytes
+                                                    cancellation
 
-                                match result with
-                                | Error(CommandFailure.Refused message) -> return CallOutcome.Refused(problem message)
-                                | Error(CommandFailure.Indeterminate message) ->
-                                    return CallOutcome.Failed(problem message)
-                                | Ok bytes -> return retain detail bytes
-                    }) }
+                                            match result with
+                                            | Error(CommandFailure.Refused message) ->
+                                                return CallOutcome.Refused(problem message)
+                                            | Error(CommandFailure.Indeterminate message) ->
+                                                return CallOutcome.Failed(problem message)
+                                            | Ok bytes -> return retain detail bytes
+                                }) } }

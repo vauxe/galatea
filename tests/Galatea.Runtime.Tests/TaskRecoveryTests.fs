@@ -211,29 +211,31 @@ let tests =
 
                             let writer =
                                 { declaration = declaration "write"
-                                  resources = (fun _ _ -> Ok(CallResources.execution None))
+                                  prepare =
+                                    fun _ _ ->
+                                        Ok
+                                            { resources = CallResources.execution None
+                                              run =
+                                                fun context cancellation ->
+                                                    task {
+                                                        lock gate (fun () ->
+                                                            started <- started + 1
 
-                                  execute =
-                                    fun context _ cancellation ->
-                                        task {
-                                            lock gate (fun () ->
-                                                started <- started + 1
+                                                            if started = 2 then
+                                                                barrier.TrySetResult() |> ignore)
 
-                                                if started = 2 then
-                                                    barrier.TrySetResult() |> ignore)
+                                                        do! barrier.Task.WaitAsync(cancellation)
+                                                        let child = store.Session context.session |> ok |> Option.get
 
-                                            do! barrier.Task.WaitAsync(cancellation)
-                                            let child = store.Session context.session |> ok |> Option.get
+                                                        let value = child.assignment.Value.definition |> ExactText.value
 
-                                            let value = child.assignment.Value.definition |> ExactText.value
+                                                        File.WriteAllText(
+                                                            Path.Combine(root, SessionId.toText child.id + ".txt"),
+                                                            value
+                                                        )
 
-                                            File.WriteAllText(
-                                                Path.Combine(root, SessionId.toText child.id + ".txt"),
-                                                value
-                                            )
-
-                                            return CallOutcome.Returned(Some(body "Artifact written."))
-                                        } }
+                                                        return CallOutcome.Returned(Some(body "Artifact written."))
+                                                    } } }
 
                             let childModel =
                                 { imageDetailPolicy = ImageDetailPolicy.PerImage
@@ -308,38 +310,51 @@ let tests =
 
                         let merge =
                             { declaration = declaration "merge"
-                              resources = (fun _ _ -> Ok(CallResources.execution None))
+                              prepare =
+                                fun _ _ ->
+                                    Ok
+                                        { resources = CallResources.execution None
+                                          run =
+                                            fun context _ ->
+                                                Expect.equal context.session parent "only the parent integrates"
 
-                              execute =
-                                fun context _ _ ->
-                                    Expect.equal context.session parent "only the parent integrates"
+                                                let source =
+                                                    store.ReadContent(reference, 0L, 50000, 65536) |> ok |> Utf8.decode
 
-                                    let source = store.ReadContent(reference, 0L, 50000, 65536) |> ok |> Utf8.decode
+                                                let original =
+                                                    source.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                                                    |> Array.sumBy int
 
-                                    let original =
-                                        source.Split('\n', StringSplitOptions.RemoveEmptyEntries) |> Array.sumBy int
+                                                let parts =
+                                                    children
+                                                    |> List.sumBy (fun child ->
+                                                        File.ReadAllText(
+                                                            Path.Combine(root, SessionId.toText child + ".txt")
+                                                        )
+                                                        |> int)
 
-                                    let parts =
-                                        children
-                                        |> List.sumBy (fun child ->
-                                            File.ReadAllText(Path.Combine(root, SessionId.toText child + ".txt"))
-                                            |> int)
+                                                File.WriteAllText(totalPath, string (original + parts))
 
-                                    File.WriteAllText(totalPath, string (original + parts))
-
-                                    Task.FromResult(CallOutcome.Returned(Some(body "Combined artifact written."))) }
+                                                Task.FromResult(
+                                                    CallOutcome.Returned(Some(body "Combined artifact written."))
+                                                ) } }
 
                         let check =
                             { declaration = declaration "check"
-                              resources = (fun _ _ -> Ok(CallResources.execution None))
+                              prepare =
+                                fun _ _ ->
+                                    Ok
+                                        { resources = CallResources.execution None
+                                          run =
+                                            fun _ _ ->
+                                                let verdict =
+                                                    if File.ReadAllText totalPath = "42" then "pass" else "fail"
 
-                              execute =
-                                fun _ _ _ ->
-                                    let verdict = if File.ReadAllText totalPath = "42" then "pass" else "fail"
-
-                                    Task.FromResult(
-                                        CallOutcome.Returned(Some(body ("{\"verdict\":\"" + verdict + "\"}")))
-                                    ) }
+                                                Task.FromResult(
+                                                    CallOutcome.Returned(
+                                                        Some(body ("{\"verdict\":\"" + verdict + "\"}"))
+                                                    )
+                                                ) } }
 
                         let mutable summaries = 0
 

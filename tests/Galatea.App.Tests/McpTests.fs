@@ -307,6 +307,12 @@ let ``cancellation waits for the request write without delaying the caller`` () 
             release.TrySetResult() |> ignore
             client.dispose ()
 
+let private executePrepared (adapter: ToolAdapter) (context: OperationContext) request cancellation =
+    match adapter.prepare context.callId request with
+    | Ok prepared -> prepared.run context cancellation
+    | Error reason ->
+        Task.FromResult(CallOutcome.Refused(Problem.create (Content.text limits reason |> requireOk "reason")))
+
 let ``a closed MCP mount reconnects with a fresh handshake`` () =
     let path = directory ()
     use store = Store.openDirectory path |> requireOk "store"
@@ -372,7 +378,8 @@ let ``a closed MCP mount reconnects with a fresh handshake`` () =
           observeUsage = ignore }
 
     let result =
-        handler.execute
+        executePrepared
+            handler
             context
             { name = handler.declaration.name
               arguments = ExactText.tryCreate 1024L "{}" |> requireOk "arguments" }
@@ -506,7 +513,8 @@ let ``mounted MCP tools use the common capability adapter`` () =
               observeUsage = ignore }
 
         let result =
-            handler.execute
+            executePrepared
+                handler
                 context
                 { name = handler.declaration.name
                   arguments = ExactText.tryCreate 1024L "{}" |> requireOk "arguments" }
@@ -711,7 +719,7 @@ let ``closing a mount owns a replacement handshake and rejects later calls`` () 
           arguments = ExactText.tryCreate 1024L "{}" |> requireOk "arguments" }
 
     firstDead <- true
-    let executing = handler.execute context call CancellationToken.None
+    let executing = executePrepared handler context call CancellationToken.None
 
     try
         Expect.isTrue (entered.Wait(TimeSpan.FromSeconds 2.)) "replacement initialize entered"
@@ -724,7 +732,7 @@ let ``closing a mount owns a replacement handshake and rejects later calls`` () 
 
         Expect.throwsT<ObjectDisposedException>
             (fun () ->
-                handler.execute context call CancellationToken.None
+                executePrepared handler context call CancellationToken.None
                 |> _.GetAwaiter().GetResult()
                 |> ignore)
             "closed mount refuses new work even when the client reports open"
@@ -772,7 +780,7 @@ let ``failed old cleanup prevents another MCP process from being started`` () =
 
     Expect.throws
         (fun () ->
-            handler.execute (invocation path call.name) call CancellationToken.None
+            executePrepared handler (invocation path call.name) call CancellationToken.None
             |> _.GetAwaiter().GetResult()
             |> ignore)
         "reconnect does not hide an unresolved owner"

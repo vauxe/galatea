@@ -56,9 +56,7 @@ let private fixture action =
 
 let private tool name =
     { declaration = ToolContracts.declaration name ("Description of " + name) "{\"type\":\"object\"}"
-      resources = fun _ _ -> failtest "Inspection must not bind a Call."
-
-      execute = fun _ _ _ -> failtest "Inspection must not execute a tool." }
+      prepare = fun _ _ -> failtest "Inspection must not bind a Call." }
 
 let private catalog: ClientCapabilities.Catalog =
     { sources = []

@@ -125,9 +125,12 @@ let private emptyModel =
 
 let private tool key execute =
     { declaration = declaration
-      resources = (key)
-
-      execute = execute }
+      prepare =
+        fun id request ->
+            key id request
+            |> Result.map (fun resources ->
+                { resources = resources
+                  run = fun context cancellation -> execute context request cancellation }) }
 
 let private prepareSessionWithResources (store: Store) directory selector items resources =
     let receipt =
@@ -1832,7 +1835,8 @@ let tests =
 
                             let adapter =
                                 tool
-                                    (fun _ _ -> failtest "Previously admitted resources must not be reclassified")
+                                    // Dispatch prepares the Call again; its resources must not replace the stored classification.
+                                    (fun _ _ -> Ok(CallResources.execution None))
                                     (fun _ _ token ->
                                         task {
                                             Interlocked.Increment(&entered) |> ignore

@@ -28,6 +28,11 @@ let private png =
 let private quote (text: string) =
     "'" + text.Replace("'", "'\"'\"'") + "'"
 
+let private executePrepared (adapter: ToolAdapter) (context: OperationContext) request cancellation =
+    match adapter.prepare context.callId request with
+    | Ok prepared -> prepared.run context cancellation
+    | Error reason -> Task.FromResult(CallOutcome.Refused(Problem.create (Content.text limits reason |> ok)))
+
 let private fixtureWithModel model capabilities environment cancellation action =
     if not (OperatingSystem.IsLinux()) then
         skiptest "Sandbox command fixtures require Linux."
@@ -112,7 +117,8 @@ let private fixtureWithModel model capabilities environment cancellation action 
               observeUsage = ignore }
 
         let invoke name (arguments: objnull) =
-            tool.execute
+            executePrepared
+                tool
                 context
                 { name = name
                   arguments = ExactText.tryCreate 131_072L (JsonSerializer.Serialize arguments) |> ok }

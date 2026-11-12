@@ -243,6 +243,12 @@ let private expectPath (reason: string) (expected: string) =
     Expect.stringContains reason expected "refusal names the JSON path"
 
 
+let private executePrepared (adapter: ToolAdapter) (context: OperationContext) request cancellation =
+    match adapter.prepare context.callId request with
+    | Ok prepared -> prepared.run context cancellation
+    | Error reason ->
+        System.Threading.Tasks.Task.FromResult(CallOutcome.Refused(Problem.create (Content.text limits reason |> ok)))
+
 let tests =
     testList
         "interaction contracts"
@@ -394,7 +400,7 @@ let tests =
                         let callId = CallId.derive [ "arguments" ] |> ok
 
                         let reason (adapter: ToolAdapter) (tool: string) (raw: string) =
-                            match adapter.resources callId { name = tool; arguments = exact raw } with
+                            match adapter.prepare callId { name = tool; arguments = exact raw } with
                             | Error diagnostic -> JsonValue.stringField (json diagnostic) "reason"
                             | Ok _ -> failtestf "Expected argument rejection: %s" raw
 
@@ -462,12 +468,12 @@ let tests =
                                 )
 
                             let reason =
-                                match tool.resources context.callId call with
+                                match tool.prepare context.callId call with
                                 | Error diagnostic -> JsonValue.stringField (json diagnostic) "reason"
                                 | Ok _ -> failtestf "Expected argument rejection: %s" raw
 
                             match
-                                tool.execute context call CancellationToken.None
+                                executePrepared tool context call CancellationToken.None
                                 |> fun task -> task.GetAwaiter().GetResult()
                             with
                             | CallOutcome.Refused problem ->
@@ -480,7 +486,7 @@ let tests =
                         let wait = request """{"operation":"wait","timeout_ms":1}"""
 
                         Expect.equal
-                            (tool.resources context.callId wait |> ok)
+                            (tool.prepare context.callId wait |> ok).resources
                             CallResources.subscription
                             "wait uses subscription capacity"
 
@@ -489,7 +495,7 @@ let tests =
 
                         Expect.throwsT<OperationCanceledException>
                             (fun () ->
-                                tool.execute context wait cancellation.Token
+                                executePrepared tool context wait cancellation.Token
                                 |> fun task -> task.GetAwaiter().GetResult() |> ignore)
                             "cancellation must not become a tool refusal") ]
           testList
@@ -549,11 +555,11 @@ let tests =
                                 { name = "ask_user"
                                   arguments = exact raw }
 
-                            let resource = tool.resources context.callId request
+                            let resource = tool.prepare context.callId request
                             Expect.isError resource "invalid input does not dispatch"
 
                             match
-                                tool.execute context request CancellationToken.None
+                                executePrepared tool context request CancellationToken.None
                                 |> fun task -> task.GetAwaiter().GetResult()
                             with
                             | CallOutcome.Refused problem ->

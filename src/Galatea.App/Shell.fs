@@ -446,26 +446,23 @@ module Shell =
                 availableOperations
 
         { declaration = declaration
-          resources =
+          prepare =
             fun callId call ->
                 parse call.arguments
                 |> Result.mapError (ToolContracts.diagnosticText "shell" "invalid_arguments")
-                |> Result.map (function
-                    | Run _
-                    | RunHost _ -> CallResources.execution (Some("shell:" + ShellHandle.derive callId))
-                    | Interact(session, _, _, _)
-                    | Terminate(session, _) -> CallResources.execution (Some("shell:" + session)))
-          execute =
-            fun context call cancellation ->
-                task {
-                    cancellation.ThrowIfCancellationRequested()
-
-                    match parse call.arguments with
-                    | Error reason ->
-                        return
-                            CallOutcome.Refused(ToolContracts.refusal contentLimits "shell" "invalid_arguments" reason)
-                    | Ok input -> return! invoke context context.callId input cancellation
-                } }
+                |> Result.map (fun input ->
+                    { resources =
+                        match input with
+                        | Run _
+                        | RunHost _ -> CallResources.execution (Some("shell:" + ShellHandle.derive callId))
+                        | Interact(session, _, _, _)
+                        | Terminate(session, _) -> CallResources.execution (Some("shell:" + session))
+                      run =
+                        fun context cancellation ->
+                            task {
+                                cancellation.ThrowIfCancellationRequested()
+                                return! invoke context context.callId input cancellation
+                            } }) }
 
     type Mount =
         { adapter: ToolAdapter

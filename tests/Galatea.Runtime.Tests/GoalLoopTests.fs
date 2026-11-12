@@ -553,9 +553,12 @@ let tests =
                                   description = "Observe the next result."
                                   inputSchema = text "{}"
                                   contractKey = "job" }
-                              resources = (fun _ _ -> Ok(CallResources.execution None))
-
-                              execute = fun _ _ _ -> Task.FromResult(CallOutcome.Returned(Some(body "Observed."))) }
+                              prepare =
+                                fun _ _ ->
+                                    Ok
+                                        { resources = CallResources.execution None
+                                          run =
+                                            fun _ _ -> Task.FromResult(CallOutcome.Returned(Some(body "Observed."))) } }
 
                         let config =
                             settings

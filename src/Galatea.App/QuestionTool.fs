@@ -9,50 +9,47 @@ open Galatea.Runtime
 module internal QuestionTool =
     let create limits (store: Store) =
         { declaration = UserQuestions.declaration
-          resources =
+          prepare =
             fun id call ->
                 UserQuestions.decode id call.arguments
-                |> Result.map (fun _ -> CallResources.execution (Some "user-questions"))
                 |> Result.mapError (ToolContracts.diagnosticText "ask_user" "invalid_arguments")
-          execute =
-            fun context call cancellation ->
-                ToolContracts.guardExecution limits cancellation (fun () ->
-                    task {
-                        cancellation.ThrowIfCancellationRequested()
+                |> Result.map (fun question ->
+                    { resources = CallResources.execution (Some "user-questions")
+                      run =
+                        fun context cancellation ->
+                            ToolContracts.guardExecution limits cancellation (fun () ->
+                                task {
+                                    cancellation.ThrowIfCancellationRequested()
 
-                        match UserQuestions.decode context.callId call.arguments with
-                        | Error reason ->
-                            return
-                                CallOutcome.Refused(ToolContracts.refusal limits "ask_user" "invalid_arguments" reason)
-                        | Ok question ->
-                            if
-                                (store.PendingQuestions context.session |> Result.defaultWith invalidOp).Length
-                                >= UserQuestions.maximumPending
-                            then
-                                return
-                                    CallOutcome.Refused(
-                                        ToolContracts.refusal
-                                            limits
-                                            "ask_user"
-                                            "capacity"
-                                            "There are already 32 unanswered questions. Resolve existing questions before asking another."
-                                    )
-                            else
-                                let identity = CallId.toText context.callId
+                                    if
+                                        (store.PendingQuestions context.session |> Result.defaultWith invalidOp)
+                                            .Length
+                                        >= UserQuestions.maximumPending
+                                    then
+                                        return
+                                            CallOutcome.Refused(
+                                                ToolContracts.refusal
+                                                    limits
+                                                    "ask_user"
+                                                    "capacity"
+                                                    "There are already 32 unanswered questions. Resolve existing questions before asking another."
+                                            )
+                                    else
+                                        let identity = CallId.toText context.callId
 
-                                let result =
-                                    JsonSerializer.Serialize
-                                        {| status = "awaiting_answer"
-                                           question_id = identity
-                                           question = question.text
-                                           options = question.options
-                                           free_text = true |}
+                                        let result =
+                                            JsonSerializer.Serialize
+                                                {| status = "awaiting_answer"
+                                                   question_id = identity
+                                                   question = question.text
+                                                   options = question.options
+                                                   free_text = true |}
 
-                                return
-                                    CallOutcome.Returned(
-                                        Some(Content.text limits result |> Result.defaultWith invalidOp)
-                                    )
-                    }) }
+                                        return
+                                            CallOutcome.Returned(
+                                                Some(Content.text limits result |> Result.defaultWith invalidOp)
+                                            )
+                                }) }) }
 
     let answer limits (store: Store) session question (text: string) =
         if String.IsNullOrWhiteSpace text then

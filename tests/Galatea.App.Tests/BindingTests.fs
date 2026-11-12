@@ -169,8 +169,11 @@ let tests =
 
                         let writer =
                             { declaration = ToolContracts.declaration "mcp_write" "External writer" "{}"
-                              resources = fun _ _ -> Ok(CallResources.execution None)
-                              execute = fun _ _ _ -> failtest "No dispatch in selection fixture" }
+                              prepare =
+                                fun _ _ ->
+                                    Ok
+                                        { resources = CallResources.execution None
+                                          run = fun _ _ -> failtest "No dispatch in selection fixture" } }
 
                         let tools = [ writer; ContentTool.create limits store ]
                         let validate = BindingValidation.validate configuration.model tools

@@ -132,7 +132,7 @@ let private prepareManyWithGuidance wake fixture (mount: Shell.Mount) session ar
               visibleReasoning = None
               stopReason = StopReason.ToolUse
               usage = ModelUsage.unknown },
-            mount.adapter.resources,
+            (fun id call -> mount.adapter.prepare id call |> Result.map _.resources),
             now ()
         )
         |> ok
@@ -144,6 +144,11 @@ let private prepareMany fixture mount session arguments =
 
 let private prepare fixture mount session arguments =
     prepareMany fixture mount session [ arguments ] |> List.exactlyOne
+
+let private executePrepared (adapter: ToolAdapter) (context: OperationContext) request cancellation =
+    match adapter.prepare context.callId request with
+    | Ok prepared -> prepared.run context cancellation
+    | Error reason -> Task.FromResult(CallOutcome.Refused(Problem.create (Content.text limits reason |> ok)))
 
 let private executeBefore deadline fixture (mount: Shell.Mount) (call: Call) cancellation =
     let _, observation = fixture.store.StartTool(call.id, now ()) |> ok
@@ -162,7 +167,7 @@ let private executeBefore deadline fixture (mount: Shell.Mount) (call: Call) can
           observeUsage = ignore }
 
     task {
-        let! result = mount.adapter.execute context tool cancellation
+        let! result = executePrepared mount.adapter context tool cancellation
 
         fixture.store.CompleteTool(limits, observation.id, result, now ())
         |> ok
@@ -366,7 +371,13 @@ let private compact fixture =
     // Commit the pending launch result to create a complete context boundary.
     let _, turn = fixture.store.BeginModelStep(request (), now ()) |> ok
 
-    fixture.store.CommitTurn(limits, turn.id, response, fixture.mount.adapter.resources, now ())
+    fixture.store.CommitTurn(
+        limits,
+        turn.id,
+        response,
+        (fun id call -> fixture.mount.adapter.prepare id call |> Result.map _.resources),
+        now ()
+    )
     |> ok
     |> ignore
 
@@ -414,11 +425,14 @@ let private withAuthorizedService fixture access respond test =
                 "service_write"
                 "Write fixture data."
                 """{"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}"""
-          resources = fun _ _ -> Ok(CallResources.execution None)
-          execute =
-            fun _ request _ ->
-                executions <- executions + 1
-                Task.FromResult(CallOutcome.Returned(Some(body (ExactText.value request.arguments)))) }
+          prepare =
+            fun _ request ->
+                Ok
+                    { resources = CallResources.execution None
+                      run =
+                        fun _ _ ->
+                            executions <- executions + 1
+                            Task.FromResult(CallOutcome.Returned(Some(body (ExactText.value request.arguments)))) } }
 
     let authority =
         { declaration = adapter.declaration
@@ -1200,7 +1214,13 @@ let tests =
                                         { fixture.mount with
                                             adapter =
                                                 { fixture.mount.adapter with
-                                                    resources = fun _ _ -> Ok(CallResources.execution None) } }
+                                                    prepare =
+                                                        fun _ _ ->
+                                                            Ok
+                                                                { resources = CallResources.execution None
+                                                                  run =
+                                                                    fun _ _ ->
+                                                                        failtest "Bypassed requests are not run." } } }
 
                                     let call = prepare fixture legacyMount fixture.session arguments
                                     let _, observation = fixture.store.StartTool(call.id, now ()) |> ok
@@ -2251,8 +2271,7 @@ let tests =
                                             ToolContracts.declaration
                                                 "delegate"
                                                 "Delegate fixture task."
-                                                """{"type":"object"}"""
-                                        resources = fun _ _ -> Ok(CallResources.execution None) }
+                                                """{"type":"object"}""" }
 
                                 let delegation = { fixture.mount with adapter = adapter }
                                 let source = prepare fixture delegation fixture.session "{}"
@@ -2311,7 +2330,8 @@ let tests =
                                           observeUsage = ignore }
 
                                     let result =
-                                        fixture.mount.adapter.execute context request CancellationToken.None |> wait
+                                        executePrepared fixture.mount.adapter context request CancellationToken.None
+                                        |> wait
 
                                     if access = ToolAccess.Allow then
                                         returned result |> ignore
