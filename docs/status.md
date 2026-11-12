@@ -87,7 +87,8 @@ Use `openai-chatgpt` for subscription access. `openai-chat` endpoints must accep
   Host bodies and approval reasons use payload retention; issued launch arguments remain protected until Session closure.
   Docker manages destination-based network policy; Galatea does not mutate those rules. PTY interaction remains unimplemented.
   Local fixtures exercise restricted-request refusal, stdin approval, reviewer inspection, denial, cancellation, Session boundaries, and host command control.
-  Host execution fixtures run on Linux x64; other platforms, arm64, and live-model review behavior remain unqualified.
+  Host execution fixtures pass on Linux arm64 in a container; macOS, Windows, Linux x64 outside CI, and live-model review behavior remain unqualified.
+  Reviewer file inspection needs `openat2` (Linux 5.6 or later); without it, inspection fails and the review refuses execution.
 
 
 See [provider contracts](providers.md) and the [tool interface](tool-interface.md) for supported behavior.
