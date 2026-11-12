@@ -373,7 +373,7 @@ module ClientPresentation =
         match position with
         | TranscriptPosition.Summary source ->
             lookupSummary source.entryId
-            |> Option.map (fun entry -> (TranscriptLayout.summarySource entry).Length)
+            |> Option.map (fun entry -> (TranscriptSummaryLayout.summarySource entry).Length)
             |> Option.exists (fun length -> source.offset >= 0 && source.offset <= length)
         | TranscriptPosition.Text source ->
             let length =
@@ -393,6 +393,151 @@ module ClientPresentation =
 
             length
             |> Option.exists (fun value -> source.offset >= 0 && source.offset <= value)
+
+    let private sourceChange (priorItems: Map<string, ClientItem> option) (conversation: Conversation) id =
+        let previousItem = priorItems |> Option.bind (Map.tryFind id)
+
+        match previousItem, conversation.items.TryFind id with
+        | Some before, Some after when
+            before.kind = after.kind
+            && (after.kind = ItemKind.User || after.kind = ItemKind.Assistant)
+            && before.parts.IsEmpty
+            && after.parts.IsEmpty
+            && before.availability = after.availability
+            ->
+            match ClientText.tryAppended before.textContent after.textContent with
+            | Some "" -> TranscriptSourceChange.Unchanged
+            | Some suffix -> TranscriptSourceChange.Append(ClientText.length before.textContent, suffix)
+            | None -> TranscriptSourceChange.Unknown
+        | _ -> TranscriptSourceChange.Unknown
+
+    let private projectReader calls priorItems (conversation: Conversation) (before: TranscriptState) =
+        // Capture only projection inputs, not the client snapshot
+        // containing the previous reader and its pending projection.
+        let entries = lazy (projectEntries calls conversation)
+
+        let projectedSummaries =
+            lazy
+                (projectLabelEntries calls conversation
+                 |> List.map (fun entry -> entry.id, entry)
+                 |> Map.ofList)
+
+        let lookupSummary id = projectedSummaries.Value.TryFind id
+
+        let lookedUp =
+            System.Collections.Generic.Dictionary<string, TranscriptEntry option>()
+
+        let lookup id =
+            match lookedUp.TryGetValue id with
+            | true, entry -> entry
+            | _ ->
+                let entry = projectEntryById calls conversation id
+                lookedUp.Add(id, entry)
+                entry
+
+        let validCursor position =
+            cursorIsValid lookup lookupSummary conversation position
+
+        before.SetEntriesDeferred(
+            entries,
+            lookup = lookup,
+            summaryLookup = lookupSummary,
+            validCursor = validCursor,
+            sourceChange = sourceChange priorItems conversation
+        )
+
+    let private revealSearchMatch (state: ClientSnapshot) target conversation (next: TranscriptState) =
+        match revealEntry conversation, state.interaction.searchReturn with
+        | Some id, Some(owner, panel, _, _) when
+            owner = target
+            && owner = state.selected
+            && (state.panels.TryFind panel
+                |> Option.exists (fun panel -> panel.name = PanelKind.Search))
+            ->
+            let query =
+                state.panels.TryFind panel
+                |> Option.map (fun page -> page.view.queryText)
+                |> Option.filter (String.IsNullOrEmpty >> not)
+
+            match
+                query
+                |> Option.bind (fun value ->
+                    next.Entries
+                    |> List.tryFind (fun entry -> entry.id = id)
+                    |> Option.bind (fun entry ->
+                        let start = entry.text.IndexOf(value, StringComparison.Ordinal)
+
+                        if start < 0 then
+                            None
+                        else
+                            Some(entry.id, start, start + value.Length)))
+            with
+            | Some(entryId, start, finish) ->
+                next
+                    .BeginSelection({ entryId = entryId; offset = start })
+                    .ExtendSelection({ entryId = entryId; offset = finish })
+            | None -> next
+        | _ -> next
+
+    let private reconcileConversation
+        previous
+        (preferences: ClientPreferences)
+        (state: ClientSnapshot)
+        hidden
+        affectedByCalls
+        sourceChanged
+        (readers: Map<ReaderKey, TranscriptState>, unread: Set<string>)
+        (target, conversation: Conversation)
+        =
+        let before =
+            readers.TryFind(ReaderKey.Conversation target)
+            |> Option.defaultWith (fun () -> TranscriptState())
+            |> fun reader -> reader.SetSimpleSymbols(preferences.simpleSymbols)
+
+        let unchanged =
+            previous
+            |> Option.exists (fun (old: ClientSnapshot) ->
+                old.interaction.preferences.simpleSymbols = preferences.simpleSymbols
+                && not (affectedByCalls conversation.items)
+                && (old.conversations.TryFind target
+                    |> Option.exists (fun prior ->
+                        obj.ReferenceEquals(prior.items, conversation.items)
+                        && obj.ReferenceEquals(prior.displayOrder, conversation.displayOrder)
+                        && obj.ReferenceEquals(prior.toolDetails, conversation.toolDetails)
+                        && prior.expanded = conversation.expanded
+                        && prior.reveal = conversation.reveal)))
+
+        let unread =
+            if target = state.selected && not hidden then
+                unread.Remove target
+            elif sourceChanged target conversation then
+                unread.Add target
+            else
+                unread
+
+        let next =
+            if unchanged then
+                before
+            else
+                let priorItems =
+                    previous
+                    |> Option.bind (fun old -> old.conversations.TryFind target)
+                    |> Option.map _.items
+
+                projectReader state.calls priorItems conversation before
+
+        let next =
+            match revealEntry conversation with
+            | Some id when
+                conversation.historyRequest.IsNone
+                && next.Entries |> List.exists (fun entry -> entry.id = id)
+                ->
+                next.Reveal id
+            | _ -> next
+
+        let next = revealSearchMatch state target conversation next
+
+        readers.Add(ReaderKey.Conversation target, next), unread
 
     /// Reconcile source changes when events are applied; rendering only projects this value.
     let private reconcile previous (preferences: ClientPreferences) columns lines (state: ClientSnapshot) =
@@ -475,138 +620,7 @@ module ClientPresentation =
                      state.interaction.unreadConversations.Remove state.selected)
             else
                 ((state.interaction.readers, state.interaction.unreadConversations), state.conversations |> Map.toList)
-                ||> List.fold (fun (readers, unread) (target, conversation) ->
-                    let before =
-                        readers.TryFind(ReaderKey.Conversation target)
-                        |> Option.defaultWith (fun () -> TranscriptState())
-                        |> fun reader -> reader.SetSimpleSymbols(preferences.simpleSymbols)
-
-                    let unchanged =
-                        previous
-                        |> Option.exists (fun (old: ClientSnapshot) ->
-                            old.interaction.preferences.simpleSymbols = preferences.simpleSymbols
-                            && not (affectedByCalls conversation.items)
-                            && (old.conversations.TryFind target
-                                |> Option.exists (fun prior ->
-                                    obj.ReferenceEquals(prior.items, conversation.items)
-                                    && obj.ReferenceEquals(prior.displayOrder, conversation.displayOrder)
-                                    && obj.ReferenceEquals(prior.toolDetails, conversation.toolDetails)
-                                    && prior.expanded = conversation.expanded
-                                    && prior.reveal = conversation.reveal)))
-
-                    // Capture only projection inputs, not the client snapshot
-                    // containing the previous reader and its pending projection.
-                    let calls = state.calls
-                    let entries = lazy (projectEntries calls conversation)
-
-                    let projectedSummaries =
-                        lazy
-                            (projectLabelEntries calls conversation
-                             |> List.map (fun entry -> entry.id, entry)
-                             |> Map.ofList)
-
-                    let lookupSummary id = projectedSummaries.Value.TryFind id
-
-                    let lookedUp =
-                        System.Collections.Generic.Dictionary<string, TranscriptEntry option>()
-
-                    let lookup id =
-                        match lookedUp.TryGetValue id with
-                        | true, entry -> entry
-                        | _ ->
-                            let entry = projectEntryById calls conversation id
-                            lookedUp.Add(id, entry)
-                            entry
-
-                    let validCursor position =
-                        cursorIsValid lookup lookupSummary conversation position
-
-                    let priorItems =
-                        previous
-                        |> Option.bind (fun old -> old.conversations.TryFind target)
-                        |> Option.map _.items
-
-                    let sourceChange id =
-                        let previousItem = priorItems |> Option.bind (Map.tryFind id)
-
-                        match previousItem, conversation.items.TryFind id with
-                        | Some before, Some after when
-                            before.kind = after.kind
-                            && (after.kind = ItemKind.User || after.kind = ItemKind.Assistant)
-                            && before.parts.IsEmpty
-                            && after.parts.IsEmpty
-                            && before.availability = after.availability
-                            ->
-                            match ClientText.tryAppended before.textContent after.textContent with
-                            | Some "" -> TranscriptSourceChange.Unchanged
-                            | Some suffix ->
-                                TranscriptSourceChange.Append(ClientText.length before.textContent, suffix)
-                            | None -> TranscriptSourceChange.Unknown
-                        | _ -> TranscriptSourceChange.Unknown
-
-                    let unread =
-                        if target = state.selected && not hidden then
-                            unread.Remove target
-                        elif sourceChanged target conversation then
-                            unread.Add target
-                        else
-                            unread
-
-                    let next =
-                        if unchanged then
-                            before
-                        else
-                            before.SetEntriesDeferred(
-                                entries,
-                                lookup = lookup,
-                                summaryLookup = lookupSummary,
-                                validCursor = validCursor,
-                                sourceChange = sourceChange
-                            )
-
-                    let next =
-                        match revealEntry conversation with
-                        | Some id when
-                            conversation.historyRequest.IsNone
-                            && next.Entries |> List.exists (fun entry -> entry.id = id)
-                            ->
-                            next.Reveal id
-                        | _ -> next
-
-                    let next =
-                        match revealEntry conversation, state.interaction.searchReturn with
-                        | Some id, Some(owner, panel, _, _) when
-                            owner = target
-                            && owner = state.selected
-                            && (state.panels.TryFind panel
-                                |> Option.exists (fun panel -> panel.name = PanelKind.Search))
-                            ->
-                            let query =
-                                state.panels.TryFind panel
-                                |> Option.map (fun page -> page.view.queryText)
-                                |> Option.filter (String.IsNullOrEmpty >> not)
-
-                            match
-                                query
-                                |> Option.bind (fun value ->
-                                    next.Entries
-                                    |> List.tryFind (fun entry -> entry.id = id)
-                                    |> Option.bind (fun entry ->
-                                        let start = entry.text.IndexOf(value, StringComparison.Ordinal)
-
-                                        if start < 0 then
-                                            None
-                                        else
-                                            Some(entry.id, start, start + value.Length)))
-                            with
-                            | Some(entryId, start, finish) ->
-                                next
-                                    .BeginSelection({ entryId = entryId; offset = start })
-                                    .ExtendSelection({ entryId = entryId; offset = finish })
-                            | None -> next
-                        | _ -> next
-
-                    readers.Add(ReaderKey.Conversation target, next), unread)
+                ||> List.fold (reconcileConversation previous preferences state hidden affectedByCalls sourceChanged)
 
         let conversations =
             if sameContent then

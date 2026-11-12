@@ -34,13 +34,17 @@ Field editors own text and editing history. Configuration drafts identify edited
 | [ClientPresentation.fs](ClientPresentation.fs), [ClientChrome.fs](ClientChrome.fs) | Update transcript projections and prepare reader layouts. Derive shared context and status. |
 | [ClientEffects.fs](ClientEffects.fs) | Use App's injected communication interface. Serialize sends and preference saves. Execute clipboard operations. |
 | [ClientGit.fs](ClientGit.fs), [UserShell.fs](UserShell.fs) | Read local branch metadata and run client-owned noninteractive commands with bounded capture and cancellation. |
-| [Transcript.fs](Transcript.fs), [CodeHighlight.fs](CodeHighlight.fs), [ToolPresentation.fs](ToolPresentation.fs) | Lay out Markdown and highlight code. Track source-based selection and reading positions. Present tool results. |
+| [TranscriptTypes.fs](TranscriptTypes.fs), [TranscriptSummaryLayout.fs](TranscriptSummaryLayout.fs) | Define transcript entries, source positions, row geometry, and semantic summary layout. |
+| [TranscriptMarkdown.fs](TranscriptMarkdown.fs), [TranscriptLayout.fs](TranscriptLayout.fs), [CodeHighlight.fs](CodeHighlight.fs) | Classify Markdown, highlight code, and lay out complete or appended content. |
+| [Transcript.fs](Transcript.fs), [ToolPresentation.fs](ToolPresentation.fs) | Track source-based selection and reading positions. Present tool results. |
 | [ConversationView.fs](ConversationView.fs), [TerminalPanels.fs](TerminalPanels.fs) | Compose conversation, browser, reader, Settings, and preference elements and their actions. |
 | [CommandAvailability.fs](CommandAvailability.fs), [CommandCompletion.fs](CommandCompletion.fs), [ConversationLinks.fs](ConversationLinks.fs) | Define command prerequisites and suggestions. Interpret external and workspace links. |
 | [TerminalLayout.fs](TerminalLayout.fs), [TerminalTheme.fs](TerminalTheme.fs), [ElementExtensions.fs](ElementExtensions.fs) | Define screen geometry, styles, and fluent element configuration. |
 | [ClientPreferences.fs](ClientPreferences.fs), [TerminalKeys.fs](TerminalKeys.fs), [TerminalInput.fs](TerminalInput.fs) | Manage display preferences and clipboard helpers. Define the fixed key bindings and normalize terminal key aliases. |
 | [AvatarView.fs](AvatarView.fs) | Own optional character presentation, map assistant streaming to animation, and retain conversation operation after renderer failure. |
-| [TerminalClient.fs](TerminalClient.fs) | Own the current snapshot and host resources. Compose and prepare frames. Commit transitions and execute effects. |
+| [TerminalClientRuntime.fs](TerminalClientRuntime.fs) | Own the current snapshot, connection, and running effects. Commit events and coordinate resource shutdown. |
+| [TerminalClientView.fs](TerminalClientView.fs) | Prepare each frame's composer, commands, panels, and layers from its snapshot and live action callbacks. |
+| [TerminalClient.fs](TerminalClient.fs) | Assemble the terminal client's resource lifetimes and run it. |
 
 ```text
 User action / backend notification

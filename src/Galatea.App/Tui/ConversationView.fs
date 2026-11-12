@@ -121,7 +121,7 @@ module ConversationView =
 
             let statusRange =
                 if secondary && row.style = DetailHeader then
-                    entry |> Option.bind TranscriptLayout.summaryStatusRange
+                    entry |> Option.bind TranscriptSummaryLayout.summaryStatusRange
                 else
                     None
 
@@ -269,6 +269,247 @@ module ConversationView =
                 )
                 |> ignore
 
+    let private configureReadingKeys
+        (state: unit -> TranscriptState)
+        onChange
+        expand
+        onLoadEarlier
+        (bindings: Bindings)
+        =
+        let change action = onChange (action (state ()))
+
+        let scroll amount =
+            let next = (state ()).Scroll amount
+            onChange next
+
+            if amount < 0 && next.AtStart then
+                onLoadEarlier ()
+
+        let key k action = bindings.Bind(KeyPress.Of k, action)
+
+        let shifted k action =
+            bindings.Bind(KeyPress.Of(k, Modifiers.Shift), action)
+
+        bindings.Wheel <- Some(fun delta _ -> scroll delta)
+        key Key.Up (fun () -> change (fun value -> value.MoveCursor(-1, false)))
+        key Key.Down (fun () -> change (fun value -> value.MoveCursor(1, false)))
+        shifted Key.Up (fun () -> change (fun value -> value.MoveCursor(-1, true)))
+        shifted Key.Down (fun () -> change (fun value -> value.MoveCursor(1, true)))
+        key Key.PageUp (fun () -> scroll -(max 1 (state ()).VisibleRows.Length))
+        key Key.PageDown (fun () -> scroll (max 1 (state ()).VisibleRows.Length))
+        key Key.Left (fun () -> change (fun value -> value.MoveHorizontal(-1, false)))
+        key Key.Right (fun () -> change (fun value -> value.MoveHorizontal(1, false)))
+        shifted Key.Left (fun () -> change (fun value -> value.MoveHorizontal(-1, true)))
+        shifted Key.Right (fun () -> change (fun value -> value.MoveHorizontal(1, true)))
+        key Key.Space (fun () -> change _.ToggleKeyboardSelection())
+        key Key.Enter (fun () -> (state ()).FocusedEntryId |> Option.iter expand)
+
+        bindings.Bind(
+            KeyPress.Of(Key.Home, Modifiers.Ctrl),
+            fun () ->
+                change _.MoveToStart()
+                onLoadEarlier ()
+        )
+
+        bindings.Bind(KeyPress.Of(Key.End, Modifiers.Ctrl), fun () -> change _.MoveToEnd())
+        key Key.Escape (fun () -> change _.ClearSelection())
+
+
+    let private configurePointer
+        (snapshot: TranscriptState)
+        (current: unit -> TranscriptState)
+        onChange
+        onCopy
+        onCopySelection
+        expand
+        onLoadEarlier
+        onLink
+        onBlankClick
+        (bindings: Bindings)
+        =
+        let mutable pressedLink: (int * int * string * TranscriptPosition) option = None
+        let mutable completedLink: (int * int * string * TranscriptPosition) option = None
+
+        // Pointer coordinates belong to the frame that was drawn, even if a
+        // newer transcript has been committed but has not been painted yet.
+        let displayed () =
+            snapshot.Layout(bindings.Bounds.Width, bindings.Bounds.Height)
+
+        let state () =
+            (current ()).Layout(bindings.Bounds.Width, bindings.Bounds.Height)
+
+        let sourceStillAt (column: int) (row: int) (position: TranscriptPosition) =
+            let before =
+                snapshot.Entries |> List.tryFind (fun entry -> entry.id = position.EntryId)
+
+            let after =
+                (current ()).Entries |> List.tryFind (fun entry -> entry.id = position.EntryId)
+
+            match before, after with
+            | Some original, Some latest when
+                original.kind = latest.kind
+                && (match position with
+                    | TranscriptPosition.Text _ -> original.text = latest.text
+                    | TranscriptPosition.Summary _ -> original.label = latest.label && original.state = latest.state)
+                ->
+                (state ()).HitTest(column, row) = Some position
+            | _ -> false
+
+        let change action = onChange (action (state ()))
+
+        let finishSelection () =
+            let next = state ()
+
+            let selected = next.SelectedText
+
+            if selected <> "" then
+                onCopy selected
+            elif selected = "" then
+                onChange (next.ClearSelection())
+
+        bindings.RightClick <-
+            Some(fun _ ->
+                if (state ()).SelectedText <> "" then
+                    onCopySelection ())
+
+        bindings.DoubleClick <-
+            Some(fun args ->
+                completedLink <- None
+
+                match (displayed ()).HitTest(args.LocalColumn, args.LocalRow) with
+                | None when
+                    (state ()).HitTest(args.LocalColumn, args.LocalRow).IsNone
+                    && (displayed ()).HitDisclosure(args.LocalColumn, args.LocalRow).IsNone
+                    ->
+                    onBlankClick ()
+                | Some position when sourceStillAt args.LocalColumn args.LocalRow position ->
+                    change (fun value -> value.SelectWordAt position)
+                    finishSelection ()
+                | _ -> ())
+
+        bindings.Click <-
+            Some(fun args ->
+                let link =
+                    completedLink
+                    |> Option.filter (fun (column, row, _, position) ->
+                        column = args.LocalColumn
+                        && row = args.LocalRow
+                        && sourceStillAt column row position)
+                    |> Option.map (fun (_, _, target, _) -> target)
+
+                completedLink <- None
+
+                match link with
+                | Some target -> onLink target
+                | None when args.LocalColumn >= 0 && args.LocalRow >= 0 ->
+                    match (displayed ()).HitTest(args.LocalColumn, args.LocalRow) with
+                    | None when (displayed ()).HitDisclosure(args.LocalColumn, args.LocalRow).IsSome ->
+                        (displayed ()).HitDisclosure(args.LocalColumn, args.LocalRow)
+                        |> Option.iter expand
+                    | None when (state ()).HitTest(args.LocalColumn, args.LocalRow).IsNone -> onBlankClick ()
+                    | Some position when sourceStillAt args.LocalColumn args.LocalRow position ->
+                        change (fun value -> value.SetCursor position)
+                    | _ ->
+                        (displayed ()).HitDisclosure(args.LocalColumn, args.LocalRow)
+                        |> Option.iter expand
+                | None -> ())
+
+        bindings.Drag <-
+            Some(fun start ->
+                completedLink <- None
+
+                let pressed =
+                    (displayed ()).HitTest(start.LocalColumn, start.LocalRow)
+                    |> Option.filter (sourceStillAt start.LocalColumn start.LocalRow)
+
+                pressedLink <-
+                    pressed
+                    |> Option.bind (fun position ->
+                        (displayed ()).LinkAt(start.LocalColumn, start.LocalRow)
+                        |> Option.map (fun target -> start.LocalColumn, start.LocalRow, target, position))
+
+                match pressed with
+                | None -> None
+                | Some position ->
+                    change (fun value -> value.BeginSelectionAt position)
+
+                    Some
+                        { Move =
+                            fun moved ->
+                                pressedLink <- None
+                                let initial = (current ()).Layout(moved.Bounds.Width, moved.Bounds.Height)
+
+                                let vertical =
+                                    if moved.LocalRow < 0 then -1
+                                    elif moved.LocalRow >= initial.VisibleRows.Length then 1
+                                    else 0
+
+                                let next = if vertical = 0 then initial else initial.Scroll vertical
+
+                                let horizontal =
+                                    if moved.LocalColumn < 0 then -1
+                                    elif moved.LocalColumn >= moved.Bounds.Width then 1
+                                    else 0
+
+                                let next =
+                                    if horizontal = 0 then
+                                        next
+                                    else
+                                        next.ScrollHorizontal horizontal
+
+                                let line = max 0 (min (next.VisibleRows.Length - 1) moved.LocalRow)
+
+                                let hit =
+                                    next.HitTest(moved.LocalColumn, line)
+                                    |> Option.bind (fun endpoint ->
+                                        let origin = position
+                                        let target = endpoint
+
+                                        let forward =
+                                            if target.EntryId = origin.EntryId then
+                                                let key value =
+                                                    match value with
+                                                    | TranscriptPosition.Summary pos -> 0, pos.offset
+                                                    | TranscriptPosition.Text pos -> 1, pos.offset
+
+                                                key target > key origin
+                                                || (key target = key origin && moved.LocalColumn > start.LocalColumn)
+                                            else
+                                                let index id =
+                                                    next.Entries |> List.tryFindIndex (fun entry -> entry.id = id)
+
+                                                match index origin.EntryId, index target.EntryId with
+                                                | Some first, Some last -> last > first
+                                                | _ -> false
+
+                                        if forward then
+                                            next.HitTestAfter(moved.LocalColumn, line)
+                                        else
+                                            Some endpoint)
+
+                                let next =
+                                    hit
+                                    |> Option.map (fun position -> next.ExtendSelectionAt position)
+                                    |> Option.defaultValue next
+
+                                onChange next
+
+                                if vertical < 0 && next.AtStart then
+                                    onLoadEarlier ()
+                          Finish =
+                            fun released ->
+                                completedLink <-
+                                    pressedLink
+                                    |> Option.filter (fun (column, row, target, position) ->
+                                        column = released.LocalColumn
+                                        && row = released.LocalRow
+                                        && sourceStillAt column row position
+                                        && (state ()).LinkAt(column, row) = Some target)
+
+                                pressedLink <- None
+                                finishSelection () })
+
+
     /// A focusable reading surface for a transcript. The caller supplies
     /// clipboard behavior; completing a pointer selection copies it.
     let element
@@ -294,224 +535,22 @@ module ConversationView =
         let snapshot = current ()
 
         let configure (bindings: Bindings) =
-            let mutable pressedLink: (int * int * string * TranscriptPosition) option = None
-            let mutable completedLink: (int * int * string * TranscriptPosition) option = None
-
-            // Pointer coordinates belong to the frame that was drawn, even if a
-            // newer transcript has been committed but has not been painted yet.
-            let displayed () =
-                snapshot.Layout(bindings.Bounds.Width, bindings.Bounds.Height)
-
             let state () =
                 (current ()).Layout(bindings.Bounds.Width, bindings.Bounds.Height)
 
-            let sourceStillAt (column: int) (row: int) (position: TranscriptPosition) =
-                let before =
-                    snapshot.Entries |> List.tryFind (fun entry -> entry.id = position.EntryId)
+            configureReadingKeys state onChange expand onLoadEarlier bindings
 
-                let after =
-                    (current ()).Entries |> List.tryFind (fun entry -> entry.id = position.EntryId)
-
-                match before, after with
-                | Some original, Some latest when
-                    original.kind = latest.kind
-                    && (match position with
-                        | TranscriptPosition.Text _ -> original.text = latest.text
-                        | TranscriptPosition.Summary _ -> original.label = latest.label && original.state = latest.state)
-                    ->
-                    (state ()).HitTest(column, row) = Some position
-                | _ -> false
-
-            let change action = onChange (action (state ()))
-
-            let scroll amount =
-                let next = (state ()).Scroll amount
-                onChange next
-
-                if amount < 0 && next.AtStart then
-                    onLoadEarlier ()
-
-            let finishSelection () =
-                let next = state ()
-
-                let selected = next.SelectedText
-
-                if selected <> "" then
-                    onCopy selected
-                elif selected = "" then
-                    onChange (next.ClearSelection())
-
-            let key k action = bindings.Bind(KeyPress.Of k, action)
-
-            let shifted k action =
-                bindings.Bind(KeyPress.Of(k, Modifiers.Shift), action)
-
-            bindings.Wheel <- Some(fun delta _ -> scroll delta)
-            key Key.Up (fun () -> change (fun value -> value.MoveCursor(-1, false)))
-            key Key.Down (fun () -> change (fun value -> value.MoveCursor(1, false)))
-            shifted Key.Up (fun () -> change (fun value -> value.MoveCursor(-1, true)))
-            shifted Key.Down (fun () -> change (fun value -> value.MoveCursor(1, true)))
-            key Key.PageUp (fun () -> scroll -(max 1 (state ()).VisibleRows.Length))
-            key Key.PageDown (fun () -> scroll (max 1 (state ()).VisibleRows.Length))
-            key Key.Left (fun () -> change (fun value -> value.MoveHorizontal(-1, false)))
-            key Key.Right (fun () -> change (fun value -> value.MoveHorizontal(1, false)))
-            shifted Key.Left (fun () -> change (fun value -> value.MoveHorizontal(-1, true)))
-            shifted Key.Right (fun () -> change (fun value -> value.MoveHorizontal(1, true)))
-            key Key.Space (fun () -> change _.ToggleKeyboardSelection())
-            key Key.Enter (fun () -> (state ()).FocusedEntryId |> Option.iter expand)
-
-            bindings.Bind(
-                KeyPress.Of(Key.Home, Modifiers.Ctrl),
-                fun () ->
-                    change _.MoveToStart()
-                    onLoadEarlier ()
-            )
-
-            bindings.Bind(KeyPress.Of(Key.End, Modifiers.Ctrl), fun () -> change _.MoveToEnd())
-            key Key.Escape (fun () -> change _.ClearSelection())
-
-            bindings.RightClick <-
-                Some(fun _ ->
-                    if (state ()).SelectedText <> "" then
-                        onCopySelection ())
-
-            bindings.DoubleClick <-
-                Some(fun args ->
-                    completedLink <- None
-
-                    match (displayed ()).HitTest(args.LocalColumn, args.LocalRow) with
-                    | None when
-                        (state ()).HitTest(args.LocalColumn, args.LocalRow).IsNone
-                        && (displayed ()).HitDisclosure(args.LocalColumn, args.LocalRow).IsNone
-                        ->
-                        onBlankClick ()
-                    | Some position when sourceStillAt args.LocalColumn args.LocalRow position ->
-                        change (fun value -> value.SelectWordAt position)
-                        finishSelection ()
-                    | _ -> ())
-
-            bindings.Click <-
-                Some(fun args ->
-                    let link =
-                        completedLink
-                        |> Option.filter (fun (column, row, _, position) ->
-                            column = args.LocalColumn
-                            && row = args.LocalRow
-                            && sourceStillAt column row position)
-                        |> Option.map (fun (_, _, target, _) -> target)
-
-                    completedLink <- None
-
-                    match link with
-                    | Some target -> onLink target
-                    | None when args.LocalColumn >= 0 && args.LocalRow >= 0 ->
-                        match (displayed ()).HitTest(args.LocalColumn, args.LocalRow) with
-                        | None when (displayed ()).HitDisclosure(args.LocalColumn, args.LocalRow).IsSome ->
-                            (displayed ()).HitDisclosure(args.LocalColumn, args.LocalRow)
-                            |> Option.iter expand
-                        | None when (state ()).HitTest(args.LocalColumn, args.LocalRow).IsNone -> onBlankClick ()
-                        | Some position when sourceStillAt args.LocalColumn args.LocalRow position ->
-                            change (fun value -> value.SetCursor position)
-                        | _ ->
-                            (displayed ()).HitDisclosure(args.LocalColumn, args.LocalRow)
-                            |> Option.iter expand
-                    | None -> ())
-
-            bindings.Drag <-
-                Some(fun start ->
-                    completedLink <- None
-
-                    let pressed =
-                        (displayed ()).HitTest(start.LocalColumn, start.LocalRow)
-                        |> Option.filter (sourceStillAt start.LocalColumn start.LocalRow)
-
-                    pressedLink <-
-                        pressed
-                        |> Option.bind (fun position ->
-                            (displayed ()).LinkAt(start.LocalColumn, start.LocalRow)
-                            |> Option.map (fun target -> start.LocalColumn, start.LocalRow, target, position))
-
-                    match pressed with
-                    | None -> None
-                    | Some position ->
-                        change (fun value -> value.BeginSelectionAt position)
-
-                        Some
-                            { Move =
-                                fun moved ->
-                                    pressedLink <- None
-                                    let initial = (current ()).Layout(moved.Bounds.Width, moved.Bounds.Height)
-
-                                    let vertical =
-                                        if moved.LocalRow < 0 then -1
-                                        elif moved.LocalRow >= initial.VisibleRows.Length then 1
-                                        else 0
-
-                                    let next = if vertical = 0 then initial else initial.Scroll vertical
-
-                                    let horizontal =
-                                        if moved.LocalColumn < 0 then -1
-                                        elif moved.LocalColumn >= moved.Bounds.Width then 1
-                                        else 0
-
-                                    let next =
-                                        if horizontal = 0 then
-                                            next
-                                        else
-                                            next.ScrollHorizontal horizontal
-
-                                    let line = max 0 (min (next.VisibleRows.Length - 1) moved.LocalRow)
-
-                                    let hit =
-                                        next.HitTest(moved.LocalColumn, line)
-                                        |> Option.bind (fun endpoint ->
-                                            let origin = position
-                                            let target = endpoint
-
-                                            let forward =
-                                                if target.EntryId = origin.EntryId then
-                                                    let key value =
-                                                        match value with
-                                                        | TranscriptPosition.Summary pos -> 0, pos.offset
-                                                        | TranscriptPosition.Text pos -> 1, pos.offset
-
-                                                    key target > key origin
-                                                    || (key target = key origin
-                                                        && moved.LocalColumn > start.LocalColumn)
-                                                else
-                                                    let index id =
-                                                        next.Entries |> List.tryFindIndex (fun entry -> entry.id = id)
-
-                                                    match index origin.EntryId, index target.EntryId with
-                                                    | Some first, Some last -> last > first
-                                                    | _ -> false
-
-                                            if forward then
-                                                next.HitTestAfter(moved.LocalColumn, line)
-                                            else
-                                                Some endpoint)
-
-                                    let next =
-                                        hit
-                                        |> Option.map (fun position -> next.ExtendSelectionAt position)
-                                        |> Option.defaultValue next
-
-                                    onChange next
-
-                                    if vertical < 0 && next.AtStart then
-                                        onLoadEarlier ()
-                              Finish =
-                                fun released ->
-                                    completedLink <-
-                                        pressedLink
-                                        |> Option.filter (fun (column, row, target, position) ->
-                                            column = released.LocalColumn
-                                            && row = released.LocalRow
-                                            && sourceStillAt column row position
-                                            && (state ()).LinkAt(column, row) = Some target)
-
-                                    pressedLink <- None
-                                    finishSelection () })
+            configurePointer
+                snapshot
+                current
+                onChange
+                onCopy
+                onCopySelection
+                expand
+                onLoadEarlier
+                onLink
+                onBlankClick
+                bindings
 
             configureKeys bindings
 

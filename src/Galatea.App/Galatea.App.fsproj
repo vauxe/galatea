@@ -75,6 +75,10 @@
     <Compile Include="Tui/CommandCompletion.fs" />
     <Compile Include="Tui/CodeHighlight.fs" />
     <Compile Include="Tui/ConversationLinks.fs" />
+    <Compile Include="Tui/TranscriptTypes.fs" />
+    <Compile Include="Tui/TranscriptMarkdown.fs" />
+    <Compile Include="Tui/TranscriptSummaryLayout.fs" />
+    <Compile Include="Tui/TranscriptLayout.fs" />
     <Compile Include="Tui/Transcript.fs" />
     <Compile Include="Tui/ClientFeedback.fs" />
     <Compile Include="BoundedIO.fs" />
@@ -98,6 +102,8 @@
     <Compile Include="Tui/ClientPresentation.fs" />
     <Compile Include="Tui/ClientTransition.fs" />
     <Compile Include="Tui/AvatarView.fs" />
+    <Compile Include="Tui/TerminalClientRuntime.fs" />
+    <Compile Include="Tui/TerminalClientView.fs" />
     <Compile Include="Tui/TerminalClient.fs" />
     <Compile Include="ResourceCleanup.fs" />
     <Compile Include="UnicodeText.fs" />
