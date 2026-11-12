@@ -54,7 +54,8 @@ let tests =
               failsWith "$.settings.count has the wrong value type" """{"settings":{"kind":"a","count":"1"}}"""
               failsWith "$.settings.count has the wrong value type" """{"settings":{"kind":"a","count":1.5}}"""
               failsWith "$.settings.kind cannot be null" """{"settings":{"kind":null}}"""
-              failsWith "$.settings is not valid JSON" """{"settings":"""
+              failsWith "$.settings.count cannot be null" """{"settings":{"kind":"a","count":null}}"""
+              failsWith "$ is not valid JSON" """{"settings":"""
           testCase "missing required members are reported at any depth"
           <| fun () ->
               failsWith "$.settings is required" "{}"

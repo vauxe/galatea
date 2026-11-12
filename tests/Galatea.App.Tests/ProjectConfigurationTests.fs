@@ -108,6 +108,7 @@ let tests =
               temporary (fun root ->
                   for raw in
                       [ """{"model":""}"""
+                        """{"reasoning_effort":null}"""
                         """{"model":"first","model":"second"}"""
                         """{"base_url":"https://example.test"}"""
                         """{"tools":{}}"""

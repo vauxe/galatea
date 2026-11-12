@@ -9,10 +9,12 @@ open System.Text.Json.Serialization
 open Microsoft.FSharp.Reflection
 
 /// Decodes external JSON (configuration, wire messages, tool arguments) into F# records in one step.
-/// Decoding rejects unknown members, repeated members, explicit nulls for required members,
-/// missing required members, and values of the wrong type. Errors name the JSON path.
-/// Members that may be absent are `option` fields. Closed sets of names stay `string` in the
-/// decoded record; the caller's validation maps them to union cases and names the field on failure.
+/// Decoding rejects unknown members, repeated members, explicit nulls, missing required members,
+/// and values of the wrong type. Errors name the JSON path.
+/// Members that may be absent are `option` fields; an absent member is `None`, and `null` is an error.
+/// A `JsonElement` member is taken as written, so a protocol can tell an absent member from `null`.
+/// Closed sets of names stay `string` in the decoded record; the caller's validation maps them to
+/// union cases and names the field on failure.
 /// Decoded record types must not be private: the serializer needs their public constructor.
 module StrictJson =
     let private options =
@@ -80,6 +82,42 @@ module StrictJson =
                 |> Seq.tryPick (fun (index, item) -> missing (path + "[" + string index + "]") item element)
         | _ -> None
 
+    /// The path of the first explicit null on an option member. Required members reject null while decoding.
+    let rec private explicitNull (path: string) (element: JsonElement) (target: Type) : string option =
+        if target = typeof<JsonElement> then
+            None
+        elif element.ValueKind = JsonValueKind.Null then
+            if isOption target then Some path else None
+        elif isOption target then
+            explicitNull path element (target.GetGenericArguments()[0])
+        elif FSharpType.IsRecord(target, true) && element.ValueKind = JsonValueKind.Object then
+            let fields =
+                FSharpType.GetRecordFields(target, true)
+                |> Array.map (fun field -> memberName field, field.PropertyType)
+                |> dict
+
+            element.EnumerateObject()
+            |> Seq.tryPick (fun property ->
+                match fields.TryGetValue property.Name with
+                | true, fieldType -> explicitNull (path + "." + property.Name) property.Value fieldType
+                | false, _ -> None)
+        elif target <> typeof<string> && typeof<IEnumerable>.IsAssignableFrom target then
+            let item = elementType target
+
+            match element.ValueKind with
+            | JsonValueKind.Object when isEntry item ->
+                let valueType = item.GetGenericArguments()[1]
+
+                element.EnumerateObject()
+                |> Seq.tryPick (fun property -> explicitNull (path + "." + property.Name) property.Value valueType)
+            | JsonValueKind.Array ->
+                element.EnumerateArray()
+                |> Seq.indexed
+                |> Seq.tryPick (fun (index, value) -> explicitNull (path + "[" + string index + "]") value item)
+            | _ -> None
+        else
+            None
+
     let private describe (failure: JsonException) =
         let path = failure.Path |> Option.ofObj |> Option.defaultValue "$"
         let message = failure.Message
@@ -96,32 +134,33 @@ module StrictJson =
 
         path + " " + reason
 
-    let private complete<'T> (value: obj | null) : Result<'T, string> =
-        match missing "$" value typeof<'T> with
-        | Some path -> Error(path + " is required")
-        | None -> Ok(unbox<'T> value)
-
-    /// Decode a JSON text.
-    let decode<'T> (json: string) : Result<'T, string> =
-        try
-            JsonSerializer.Deserialize(json, typeof<'T>, options) |> complete<'T>
-        with :? JsonException as failure ->
-            Error(describe failure)
-
     /// Decode an element that an outer decoder has already parsed.
     let decodeElement<'T> (element: JsonElement) : Result<'T, string> =
         try
-            JsonSerializer.Deserialize(element, typeof<'T>, options) |> complete<'T>
+            match explicitNull "$" element typeof<'T> with
+            | Some path -> Error(path + " cannot be null")
+            | None ->
+                let value = JsonSerializer.Deserialize(element, typeof<'T>, options)
+
+                match missing "$" value typeof<'T> with
+                | Some path -> Error(path + " is required")
+                | None -> Ok(unbox<'T> value)
         with :? JsonException as failure ->
             Error(describe failure)
 
-    let private documentOptions = JsonDocumentOptions(AllowDuplicateProperties = false)
+    /// Decode a JSON text. Repeated members are reported, with their path, when the element is deserialized.
+    let decode<'T> (json: string) : Result<'T, string> =
+        try
+            use document = JsonDocument.Parse json
+            decodeElement<'T> document.RootElement
+        with :? JsonException as failure ->
+            Error(describe failure)
 
     /// Decode an object whose string member `tag` selects the case decoder.
     /// Each case decoder receives the whole object, so its record includes the tag member.
     let decodeTagged (tag: string) (cases: (string * (JsonElement -> Result<'T, string>)) list) (json: string) =
         try
-            use document = JsonDocument.Parse(json, documentOptions)
+            use document = JsonDocument.Parse json
             let root = document.RootElement
 
             if root.ValueKind <> JsonValueKind.Object then
