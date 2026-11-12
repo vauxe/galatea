@@ -1259,7 +1259,7 @@ unavailable, label it unavailable and offer inspection. Do not infer the limit
 or redirect an edit. Children share the root budget.
 
 Opening Budget from a child names that relationship and offers Open root budget.
-It never changes the mutation target implicitly. Null balance means no
+It never changes the mutation target implicitly. An absent balance means no
 configured budget, not zero remaining. Charges include reservations, children,
 retries, and compaction under [Budgets and
 limits](../ARCHITECTURE.md#budgets-and-limits). Do not reconstruct the limit by

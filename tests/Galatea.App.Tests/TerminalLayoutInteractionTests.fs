@@ -55,7 +55,7 @@ let private next
             respond writer "settings" id settings cancellation
             loop ()
         | HistoryRequest(id, _) ->
-            respond writer "history" id """{"entries":[],"cursor":null}""" cancellation
+            respond writer "history" id """{"entries":[]}""" cancellation
             loop ()
         | WorkspaceRequest(_, body) when ClientJson.text "operation" body = expected -> request
         | other -> failtestf "Expected workspace %s, got %A. Screen:\n%s" expected other presentation.Screen
@@ -423,7 +423,7 @@ let tests =
                                           git = (None: obj option) |} |]
 
                             let listBody =
-                                JsonSerializer.Serialize
+                                HostJson.serialize
                                     {| path = workdir
                                        complete = true
                                        repository = (None: string option)
@@ -544,7 +544,7 @@ let tests =
                             | _ -> failtest "Expected a workspace search."
 
                             let searchBody =
-                                JsonSerializer.Serialize
+                                HostJson.serialize
                                     {| complete = true
                                        skipped_excluded = 0
                                        skipped_links = 0
@@ -581,7 +581,7 @@ let tests =
                             let preview = next reader writer presentation cancellation.Token "preview"
 
                             let previewBody =
-                                JsonSerializer.Serialize
+                                HostJson.serialize
                                     {| path = file
                                        text = "module LayoutMarker"
                                        media_type = "text/plain"

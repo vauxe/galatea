@@ -60,7 +60,7 @@ let private invoke store authority root raw =
             Threading.CancellationToken.None)
 
     |> Result.map (fun reply ->
-        let response = WorkspaceReply.toJson reply |> JsonSerializer.SerializeToElement
+        let response = WorkspaceReply.toJson reply |> HostJson.serializeToElement
 
         Expect.isOk
             (WorkspaceResponse.decode (WorkspaceReply.operation reply) response)
@@ -345,18 +345,12 @@ let tests =
                   File.WriteAllBytes(Path.Combine(root, "unicode.txt"), [| byte 'a'; 0xFFuy |])
                   let invalid = preview 0L 8192 |> ok
 
-                  Expect.equal
-                      (invalid.GetProperty("text").ValueKind)
-                      JsonValueKind.Null
-                      "invalid bytes remain unavailable as text"
+                  Expect.isFalse (fst (invalid.TryGetProperty "text")) "invalid bytes remain unavailable as text"
 
                   File.WriteAllBytes(Path.Combine(root, "unicode.txt"), [| byte 'a'; 0xE7uy |])
                   let incomplete = preview 0L 8192 |> ok
 
-                  Expect.equal
-                      (incomplete.GetProperty("text").ValueKind)
-                      JsonValueKind.Null
-                      "incomplete UTF-8 at EOF is not hidden")
+                  Expect.isFalse (fst (incomplete.TryGetProperty "text")) "incomplete UTF-8 at EOF is not hidden")
           testCase "preview line uses UTF-8 byte offsets and a bounded direct scan"
           <| fun () ->
               temporary (fun root ->
@@ -404,9 +398,8 @@ let tests =
                       invoke store authority root """{"operation":"preview","path":"unicode.txt","offset":8}"""
                       |> ok
 
-                  Expect.equal
-                      (byOffset.GetProperty("line_start").ValueKind)
-                      JsonValueKind.Null
+                  Expect.isFalse
+                      (fst (byOffset.TryGetProperty "line_start"))
                       "byte offset does not invent a line number"
 
                   let oversized = Path.Combine(root, "large.txt")
@@ -473,7 +466,7 @@ let tests =
                           Expect.isOk
                               (WorkspaceResponse.decode
                                   WorkspaceOperation.Capture
-                                  (WorkspaceReply.toJson reply |> JsonSerializer.SerializeToElement))
+                                  (WorkspaceReply.toJson reply |> HostJson.serializeToElement))
                               "reply is complete without token replacement"
                       | _ -> failtest "Expected capture reply"
 
@@ -554,10 +547,7 @@ let tests =
                       invoke store authority root """{"operation":"capture","path":"binary.dat"}"""
                       |> ok
 
-                  Expect.equal
-                      (binary.GetProperty("preview").ValueKind)
-                      JsonValueKind.Null
-                      "binary capture has no fabricated text"
+                  Expect.isFalse (fst (binary.TryGetProperty "preview")) "binary capture has no fabricated text"
 
                   Expect.isTrue
                       (binary.GetProperty("preview_unavailable").GetBoolean())
@@ -613,10 +603,7 @@ let tests =
                           """{"operation":"capture","text":"log excerpt","source":{"kind":"log","id":"observation-1"}}"""
                       |> ok
 
-                  Expect.equal
-                      (log.GetProperty("source_version").ValueKind)
-                      JsonValueKind.Null
-                      "missing source version stays absent"
+                  Expect.isFalse (fst (log.TryGetProperty "source_version")) "missing source version stays absent"
 
                   Expect.isError
                       (invoke

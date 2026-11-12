@@ -165,7 +165,7 @@ let tests =
                       (ClientEvent.Received(
                           HistoryResponseFixtures.notification (
                               request,
-                              JsonFixture.objectValue [ "entries", JsonSerializer.SerializeToElement entries ]
+                              JsonFixture.objectValue [ "entries", HostJson.serializeToElement entries ]
                           )
                       ))
                       loading

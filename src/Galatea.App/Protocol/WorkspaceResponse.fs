@@ -118,13 +118,13 @@ module WorkspaceReply =
 
     let toJson reply : JsonNode =
         match reply with
-        | WorkspaceReply.List page -> JsonSerializer.SerializeToNode page |> nonNull
-        | WorkspaceReply.Search page -> JsonSerializer.SerializeToNode page |> nonNull
-        | WorkspaceReply.GitStatus page -> JsonSerializer.SerializeToNode page |> nonNull
+        | WorkspaceReply.List page -> HostJson.serializeToNode page |> nonNull
+        | WorkspaceReply.Search page -> HostJson.serializeToNode page |> nonNull
+        | WorkspaceReply.GitStatus page -> HostJson.serializeToNode page |> nonNull
         | WorkspaceReply.Mkdir(path, created) ->
-            JsonSerializer.SerializeToNode {| path = path; created = created |} |> nonNull
+            HostJson.serializeToNode {| path = path; created = created |} |> nonNull
         | WorkspaceReply.Preview page ->
-            JsonSerializer.SerializeToNode
+            HostJson.serializeToNode
                 {| path = page.path
                    source_version = page.version
                    file_byte_length = page.totalBytes
@@ -136,7 +136,7 @@ module WorkspaceReply =
                    media_type = page.mediaType |}
             |> nonNull
         | WorkspaceReply.GitDiff(repository, page) ->
-            JsonSerializer.SerializeToNode
+            HostJson.serializeToNode
                 {| repository = repository
                    path = page.path
                    comparison = page.comparison
@@ -153,10 +153,15 @@ module WorkspaceReply =
             root["digest"] <- JsonValue.Create capture.digest
             root["media_type"] <- JsonValue.Create capture.media_type
             root["byte_length"] <- JsonValue.Create capture.byte_length
-            root["preview"] <- JsonSerializer.SerializeToNode capture.preview
+
+            capture.preview
+            |> Option.iter (fun preview -> root["preview"] <- JsonValue.Create preview)
+
             root["preview_truncated"] <- JsonValue.Create capture.preview_truncated
             root["preview_unavailable"] <- JsonValue.Create capture.preview.IsNone
-            root["source_version"] <- JsonSerializer.SerializeToNode capture.sourceVersion
+
+            capture.sourceVersion
+            |> Option.iter (fun version -> root["source_version"] <- JsonValue.Create version)
 
             match capture.origin with
             | CaptureOrigin.File(path, first, ending) ->
@@ -171,7 +176,7 @@ module WorkspaceReply =
             root
 
 /// Shapes of the workspace replies. Field names are the JSON member names.
-/// A `JsonElement` member is written even when it has no value, so it must be present and may be null.
+/// The host omits a member that has no value, so those members are `option` fields.
 module WorkspaceReplyWire =
     type GitMarks =
         { staged: bool
@@ -184,13 +189,13 @@ module WorkspaceReplyWire =
           path: string
           directory: bool
           link: bool
-          git: JsonElement }
+          git: GitMarks option }
 
     type Directory =
         { path: string
           items: Entry list
-          cursor: JsonElement
-          repository: JsonElement
+          cursor: string option
+          repository: string option
           complete: bool }
 
     type StatusEntry =
@@ -199,12 +204,12 @@ module WorkspaceReplyWire =
           worktree: string
           untracked: bool
           conflicted: bool
-          renamed_from: JsonElement }
+          renamed_from: string option }
 
     type Status =
         { repository: string
           entries: StatusEntry list
-          cursor: JsonElement
+          cursor: string option
           total_entries: int64
           source_version: string
           complete: bool }
@@ -212,14 +217,14 @@ module WorkspaceReplyWire =
     type Hit =
         { path: string
           kind: string
-          line: JsonElement
-          column: JsonElement
-          preview: JsonElement
+          line: int64 option
+          column: int64 option
+          preview: string option
           preview_truncated: bool }
 
     type Search =
         { hits: Hit list
-          continuation: JsonElement
+          continuation: string option
           skipped_excluded: int64
           skipped_links: int64
           skipped_binary: int64
@@ -227,20 +232,21 @@ module WorkspaceReplyWire =
           complete: bool }
 
     /// File captures omit `source`; text captures omit `path` and the range.
+    /// `source` stays a `JsonElement` because `CaptureSource.decode` also validates its encoded size.
     type Capture =
         { token: string
           digest: string
           media_type: string
           byte_length: int64
-          preview: JsonElement
+          preview: string option
           preview_truncated: bool
           preview_unavailable: bool
-          source_version: JsonElement
+          source_version: string option
           source_verified: bool
           path: string option
           range_start: int64 option
           range_end: int64 option
-          source: JsonElement }
+          source: JsonElement option }
 
     type Mkdir = { path: string; created: bool }
 
@@ -260,7 +266,6 @@ module WorkspaceResponse =
 
     let private directoryEntry (path: string) (wire: WorkspaceReplyWire.Entry) : Result<DirectoryEntry, string> =
         result {
-            let! git = nullable<WorkspaceReplyWire.GitMarks> path "git" wire.git
             do! check (wire.name <> "") (at path "name" + " must not be empty.")
             let! entryPath = nonBlank path "path" wire.path
 
@@ -270,7 +275,7 @@ module WorkspaceResponse =
                   directory = wire.directory
                   link = wire.link
                   git =
-                    git
+                    wire.git
                     |> Option.map (fun marks ->
                         { staged = marks.staged
                           unstaged = marks.unstaged
@@ -282,15 +287,13 @@ module WorkspaceResponse =
         result {
             let! items = traverseAt "$" "items" directoryEntry wire.items
             let! root = nonBlank "$" "path" wire.path
-            let! repository = nullable<string> "$" "repository" wire.repository
-            let! cursor = nullable<string> "$" "cursor" wire.cursor
-            let! cursor = page wire.complete cursor (items |> List.map _.path)
+            let! cursor = page wire.complete wire.cursor (items |> List.map _.path)
 
             return
                 { path = root
                   items = items
                   cursor = cursor
-                  repository = repository }
+                  repository = wire.repository }
         }
 
     let private statusEntry (path: string) (wire: WorkspaceReplyWire.StatusEntry) : Result<GitStatusEntry, string> =
@@ -302,7 +305,6 @@ module WorkspaceResponse =
             let! entryPath = nonBlank path "path" wire.path
             let! index = code "index" wire.index
             let! worktree = code "worktree" wire.worktree
-            let! renamed = nullable<string> path "renamed_from" wire.renamed_from
 
             return
                 { path = entryPath
@@ -310,7 +312,7 @@ module WorkspaceResponse =
                   worktree = worktree
                   untracked = wire.untracked
                   conflicted = wire.conflicted
-                  renamed_from = renamed }
+                  renamed_from = wire.renamed_from }
         }
 
     let private gitStatus (wire: WorkspaceReplyWire.Status) : Result<GitStatusPage, string> =
@@ -320,8 +322,7 @@ module WorkspaceResponse =
             do! check (int64 entries.Length <= total) "$.entries exceeds $.total_entries."
             let! repository = nonBlank "$" "repository" wire.repository
             let! version = nonBlank "$" "source_version" wire.source_version
-            let! cursor = nullable<string> "$" "cursor" wire.cursor
-            let! cursor = page wire.complete cursor (entries |> List.map _.path)
+            let! cursor = page wire.complete wire.cursor (entries |> List.map _.path)
 
             return
                 { repository = repository
@@ -332,10 +333,8 @@ module WorkspaceResponse =
         }
 
     let private hit (path: string) (wire: WorkspaceReplyWire.Hit) : Result<FileSearchHit, string> =
-        let coordinate (name: string) (element: JsonElement) =
+        let coordinate (name: string) (value: int64 option) =
             result {
-                let! value = nullable<int64> path name element
-
                 do! check (value |> Option.forall (fun number -> number > 0L)) (at path name + " must start at one.")
 
                 return value
@@ -349,21 +348,19 @@ module WorkspaceResponse =
             let! hitPath = nonBlank path "path" wire.path
             let! line = coordinate "line" wire.line
             let! column = coordinate "column" wire.column
-            let! preview = nullable<string> path "preview" wire.preview
 
             return
                 { path = hitPath
                   kind = kind
                   line = line
                   column = column
-                  preview = preview
+                  preview = wire.preview
                   preview_truncated = wire.preview_truncated }
         }
 
     let private search (wire: WorkspaceReplyWire.Search) : Result<FileSearchPage, string> =
         result {
             let! hits = traverseAt "$" "hits" hit wire.hits
-            let! continuation = nullable<string> "$" "continuation" wire.continuation
             let! excluded = nonnegative "$" "skipped_excluded" wire.skipped_excluded
             let! links = nonnegative "$" "skipped_links" wire.skipped_links
             let! binary = nonnegative "$" "skipped_binary" wire.skipped_binary
@@ -371,7 +368,7 @@ module WorkspaceResponse =
 
             let page =
                 { hits = hits
-                  continuation = continuation
+                  continuation = wire.continuation
                   skipped_excluded = excluded
                   skipped_links = links
                   skipped_binary = binary
@@ -388,7 +385,7 @@ module WorkspaceResponse =
 
     let private fileOrigin (wire: WorkspaceReplyWire.Capture) (version: string option) =
         result {
-            do! check (wire.source.ValueKind = JsonValueKind.Undefined) "$.source is not a known field"
+            do! check wire.source.IsNone "$.source is not a known field"
             let! path = wire.path |> ofOption "$.path is required"
             let! start = wire.range_start |> ofOption "$.range_start is required"
             let! ending = wire.range_end |> ofOption "$.range_end is required"
@@ -407,7 +404,7 @@ module WorkspaceResponse =
             do! check wire.path.IsNone "$.path is not a known field"
             do! check wire.range_start.IsNone "$.range_start is not a known field"
             do! check wire.range_end.IsNone "$.range_end is not a known field"
-            let! element = present "$" "source" wire.source
+            let! element = wire.source |> ofOption "$.source is required"
 
             let! source =
                 CaptureSource.decode element
@@ -417,26 +414,24 @@ module WorkspaceResponse =
             return CaptureOrigin.Text source
         }
 
-    let private capture (wire: WorkspaceReplyWire.Capture) : Result<CapturedContent, string> =
+    /// Maps a decoded capture reference to its value. Error paths start at `$`.
+    let capture (wire: WorkspaceReplyWire.Capture) : Result<CapturedContent, string> =
         result {
             let! digest = nonBlank "$" "digest" wire.digest
             do! check (isDigest digest) "$.digest must be a 64-character lowercase hexadecimal digest."
             let! length = nonnegative "$" "byte_length" wire.byte_length
-            let! preview = nullable<string> "$" "preview" wire.preview
 
             do!
                 check
-                    (wire.preview_unavailable = preview.IsNone
+                    (wire.preview_unavailable = wire.preview.IsNone
                      && not (wire.preview_unavailable && wire.preview_truncated))
                     "$.preview_unavailable disagrees with $.preview."
 
-            let! version = nullable<string> "$" "source_version" wire.source_version
-
             let! origin =
                 if wire.source_verified then
-                    fileOrigin wire version
+                    fileOrigin wire wire.source_version
                 else
-                    textOrigin wire version
+                    textOrigin wire wire.source_version
 
             let! token = nonBlank "$" "token" wire.token
             let! mediaType = nonBlank "$" "media_type" wire.media_type
@@ -446,7 +441,7 @@ module WorkspaceResponse =
                   digest = digest
                   media_type = mediaType
                   byte_length = length
-                  preview = preview
+                  preview = wire.preview
                   preview_truncated = wire.preview_truncated
                   origin = origin }
         }

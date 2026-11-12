@@ -26,7 +26,7 @@ let private answer id state =
         (ClientEvent.Received(
             HistoryResponseFixtures.notification (
                 id,
-                JsonFixture.objectValue [ "entries", JsonSerializer.SerializeToElement([||]: obj array) ]
+                JsonFixture.objectValue [ "entries", HostJson.serializeToElement ([||]: obj array) ]
             )
         ))
         state
@@ -44,7 +44,7 @@ let private answerWithEntry id state =
         (ClientEvent.Received(
             HistoryResponseFixtures.notification (
                 id,
-                JsonFixture.objectValue [ "entries", JsonSerializer.SerializeToElement entries ]
+                JsonFixture.objectValue [ "entries", HostJson.serializeToElement entries ]
             )
         ))
         state
@@ -66,7 +66,7 @@ let private historyPage entries continuation state =
     let request, _ = sentHistory effects
 
     let fields =
-        [ "entries", JsonSerializer.SerializeToElement entries ]
+        [ "entries", HostJson.serializeToElement entries ]
         @ (continuation
            |> Option.map (fun value -> [ "cursor", JsonFixture.value value ])
            |> Option.defaultValue [])
@@ -131,7 +131,7 @@ let tests =
                         receive
                             (HistoryResponseFixtures.notification (
                                 "detail",
-                                JsonSerializer.SerializeToElement
+                                HostJson.serializeToElement
                                     {| entries =
                                         [| {| id = "observation"
                                               kind = "observation"
@@ -472,7 +472,7 @@ let tests =
                     let byteCount = int64 (System.Text.Encoding.UTF8.GetByteCount exactText)
 
                     let exactResponse =
-                        JsonSerializer.SerializeToElement
+                        HostJson.serializeToElement
                             {| entry = answerId
                                field = "text"
                                range_start = 0L
@@ -641,7 +641,7 @@ let tests =
                         receive
                             (HistoryResponseFixtures.notification (
                                 request,
-                                JsonSerializer.SerializeToElement
+                                HostJson.serializeToElement
                                     {| entry = "call:open"
                                        field = "arguments"
                                        range_start = 0L

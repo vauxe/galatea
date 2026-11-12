@@ -10,6 +10,12 @@ open Galatea.Core
 open Galatea.Runtime
 open Galatea.Protocol
 
+/// The next-page cursor of a host page; the host omits it on the last page.
+let private cursorOf (page: JsonElement) =
+    match page.TryGetProperty "cursor" with
+    | true, value -> value.GetString() |> Option.ofObj
+    | _ -> None
+
 let private ok =
     function
     | Ok value -> value
@@ -71,7 +77,7 @@ let private request session query cursor size =
 
 let private inspect store tools session query cursor size =
     ClientCapabilities.handle store tools catalog (request session query cursor size)
-    |> Result.map JsonSerializer.SerializeToElement
+    |> Result.map HostJson.serializeToElement
 
 let private entries (response: JsonElement) =
     response.GetProperty("entries").EnumerateArray() |> Seq.toList
@@ -94,7 +100,7 @@ let tests =
                             node.AsObject().Remove field |> ignore
 
                             Expect.isError
-                                (CapabilityPage.decode (JsonSerializer.SerializeToElement node))
+                                (CapabilityPage.decode (HostJson.serializeToElement node))
                                 ("missing " + field + " cannot become a default value")
 
                         for field, badValue in [ "id", "null"; "selected", "\"yes\""; "shortened", "0" ] do
@@ -103,7 +109,7 @@ let tests =
                             entry[field] <- System.Text.Json.Nodes.JsonNode.Parse badValue
 
                             Expect.isError
-                                (CapabilityPage.decode (JsonSerializer.SerializeToElement node))
+                                (CapabilityPage.decode (HostJson.serializeToElement node))
                                 ("malformed " + field + " cannot enter client state"))
                 testCase "AgentHost routes capability inspection without waking the model"
                 <| fun () ->
@@ -147,8 +153,7 @@ let tests =
                         let result =
                             notifications
                             |> Array.tryPick (function
-                                | Notification.Capabilities("inspect", items) ->
-                                    Some(JsonSerializer.SerializeToElement items)
+                                | Notification.Capabilities("inspect", items) -> Some(HostJson.serializeToElement items)
                                 | _ -> None)
                             |> Option.defaultWith (fun () ->
                                 failtestf "Missing capabilities response: %s" (output.ToString()))
@@ -176,7 +181,7 @@ let tests =
                             notifications
                             |> Array.pick (function
                                 | Notification.Sessions("attention", items) ->
-                                    Some(SessionPage.encode items |> JsonSerializer.SerializeToElement)
+                                    Some(SessionPage.encode items |> HostJson.serializeToElement)
                                 | _ -> None)
 
                         Expect.isEmpty (entries attentionResult) "idle context-only Session does not need attention"
@@ -217,10 +222,7 @@ let tests =
                             ((row "missing").GetProperty("available").GetBoolean())
                             "missing selected tool stays visible"
 
-                        Expect.equal
-                            ((row "missing").GetProperty("contract_key").ValueKind)
-                            JsonValueKind.Null
-                            "no invented contract"
+                        Expect.isFalse ((row "missing").TryGetProperty("contract_key") |> fst) "no invented contract"
 
                         Expect.isFalse
                             ((row "second").TryGetProperty("offered") |> fst)
@@ -263,7 +265,7 @@ let tests =
                         let tools = [ tool "first"; tool "second" ]
 
                         let first = inspect store tools session "" None 1 |> ok
-                        let cursor = (first.GetProperty("cursor").GetString() |> Option.ofObj)
+                        let cursor = (cursorOf first)
 
                         for raw in
                             [ "null"
@@ -295,7 +297,7 @@ let tests =
                             (first.GetProperty("version").GetString())
                             "catalog changes snapshot version"
 
-                        let cursor = (fresh.GetProperty("cursor").GetString() |> Option.ofObj)
+                        let cursor = (cursorOf fresh)
 
                         store.ApplyControl(
                             limits,
@@ -353,7 +355,7 @@ let tests =
                         let result =
                             ClientCapabilities.handle store [] catalog (request session "" None 100)
                             |> ok
-                            |> JsonSerializer.SerializeToElement
+                            |> HostJson.serializeToElement
 
                         let raw = result.GetRawText()
 

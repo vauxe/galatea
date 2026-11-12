@@ -356,7 +356,7 @@ let tests =
                         Expect.equal
                             (data.GetProperty("dispatch_estimate").ValueKind)
                             JsonValueKind.Null
-                            "unavailable stays null"
+                            "a free-form payload keeps its null"
                     | other -> failtestf "Unexpected reply: %A" other
 
                     Expect.isError

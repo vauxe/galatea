@@ -7,7 +7,7 @@ open Galatea.Protocol
 open Galatea.Terminal
 open Galatea.Tui
 
-let private json value = JsonSerializer.SerializeToElement value
+let private json value = HostJson.serializeToElement value
 
 let private transition event state =
     ClientTransition.update 100 40 event state
@@ -287,7 +287,8 @@ let tests =
                 testCase "search results without provenance remain visible without inventing a jump target"
                 <| fun () ->
                     use wire =
-                        JsonDocument.Parse """{"id":"stream:display","label":"Found text","text":"preview"}"""
+                        JsonDocument.Parse
+                            """{"id":"stream:display","session":"s","sequence":0,"recorded_at_ms":0,"kind":"assistant","label":"Found text","text":"preview","parts":[],"part_count":0,"availability":"exact"}"""
 
                     let result = (HistoryItem.decode wire.RootElement |> Result.defaultWith failwith)
                     let initial = ClientState.create (absolutePath "/project") "main"

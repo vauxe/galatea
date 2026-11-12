@@ -81,7 +81,7 @@ let private historyItem position : HistoryItem =
 
 let private historyPage id boundary cursor positions state =
     let data =
-        JsonSerializer.SerializeToElement
+        HostJson.serializeToElement
             {| snapshot = boundary
                entries = positions |> List.map historyItem
                cursor = cursor |}
@@ -692,7 +692,7 @@ let tests =
                             revision = 9L
                             state = SessionRunState.Ended }
 
-                    let answer = JsonSerializer.SerializeToElement {| entries = [| ended |] |}
+                    let answer = HostJson.serializeToElement {| entries = [| ended |] |}
 
                     let refreshed, _ =
                         (ClientTransition.update 120 40)
@@ -762,7 +762,7 @@ let tests =
                             revision = 3L
                             state = SessionRunState.Ended }
 
-                    let response = JsonSerializer.SerializeToElement {| entries = [| newest |] |}
+                    let response = HostJson.serializeToElement {| entries = [| newest |] |}
 
                     let updated, _ =
                         (ClientTransition.update 120 40)
@@ -1056,7 +1056,7 @@ let tests =
                             text = Some "saved result" }
 
                     let data =
-                        JsonSerializer.SerializeToElement
+                        HostJson.serializeToElement
                             {| snapshot = 9L
                                cursor = (None: string option)
                                entries = [ completed ] |}
@@ -1158,7 +1158,7 @@ let tests =
                           availability = ContentAvailability.Exact }
 
                     let decoded =
-                        use wire = JsonDocument.Parse(JsonSerializer.Serialize source)
+                        use wire = JsonDocument.Parse(JsonSerializer.Serialize(source, HostJson.options))
                         (HistoryItem.decode wire.RootElement |> Result.defaultWith failwith)
 
                     metadata.Dispose()
@@ -1173,25 +1173,19 @@ let tests =
                         "metadata outlives both source documents"
 
                     use compact =
-                        JsonDocument.Parse """{"id":"minimal","kind":"assistant","text":"preview","sequence":3}"""
+                        JsonDocument.Parse(HistoryResponseFixtures.itemText "minimal" ",\"text\":\"preview\"")
 
                     let minimal =
                         (HistoryItem.decode compact.RootElement |> Result.defaultWith failwith)
 
-                    Expect.equal minimal.parts [] "omitted parts remain an empty list"
+                    Expect.equal minimal.parts [] "an empty list is written explicitly"
                     Expect.isNone minimal.record "omitted provenance stays unavailable"
-                    Expect.equal minimal.part_count 0 "omitted counts use the decoded parts"
-
-                    use legacyParts =
-                        JsonDocument.Parse """{"id":"parts","parts":[{"kind":"text","text":"hello"}]}"""
-
-                    Expect.equal
-                        ((HistoryItem.decode legacyParts.RootElement |> Result.defaultWith failwith)).part_count
-                        1
-                        "an omitted count preserves the client fallback"
+                    Expect.isNone minimal.tool "omitted members are None"
+                    Expect.equal minimal.part_count 0 "the count is written explicitly"
 
                     use explicitCount =
-                        JsonDocument.Parse """{"id":"parts","parts":[{"kind":"text","text":"hello"}],"part_count":0}"""
+                        JsonDocument.Parse
+                            """{"id":"parts","session":"s","sequence":0,"recorded_at_ms":0,"kind":"assistant","label":"","parts":[{"kind":"text","text":"hello"}],"part_count":0,"availability":"exact"}"""
 
                     Expect.equal
                         ((HistoryItem.decode explicitCount.RootElement |> Result.defaultWith failwith)).part_count
@@ -1904,7 +1898,7 @@ let tests =
 
                     use newPage =
                         JsonDocument.Parse
-                            "{\"session_id\":\"s\",\"version\":\"v2\",\"entries\":[{\"id\":\"new\",\"kind\":\"tool\",\"name\":\"new\",\"description\":\"\",\"source\":null,\"contract_key\":null,\"selected\":null,\"available\":null,\"activation\":null,\"reason\":null,\"shortened\":false}],\"cursor\":\"next\",\"binding\":{\"model\":\"test\",\"reasoning_effort\":null,\"workdir\":\"/project\",\"tools\":[]}}"
+                            "{\"session_id\":\"s\",\"version\":\"v2\",\"entries\":[{\"id\":\"new\",\"kind\":\"tool\",\"name\":\"new\",\"description\":\"\",\"shortened\":false}],\"cursor\":\"next\",\"binding\":{\"model\":\"test\",\"workdir\":\"/project\",\"tools\":[]}}"
 
                     let loaded, _ =
                         (ClientTransition.update 120 40)
@@ -2168,7 +2162,7 @@ let tests =
                                 { session.binding with
                                     workdir = (absolutePath "/archived-work") } }
 
-                    let response = JsonSerializer.SerializeToElement {| entries = [| archived |] |}
+                    let response = HostJson.serializeToElement {| entries = [| archived |] |}
 
                     let hydrated, _ =
                         (ClientTransition.update 120 40)
@@ -2216,7 +2210,7 @@ let tests =
                         entry.AsObject().Remove missing |> ignore
 
                         let response =
-                            JsonFixture.objectValue [ "entries", JsonSerializer.SerializeToElement [| entry |] ]
+                            JsonFixture.objectValue [ "entries", HostJson.serializeToElement [| entry |] ]
 
                         let rejected, effects =
                             (ClientTransition.update 120 40)
@@ -2242,7 +2236,7 @@ let tests =
                             | ClientEffect.Send(Request.Sessions(id, _)) -> Some id
                             | _ -> None)
 
-                    let empty = JsonSerializer.SerializeToElement {| entries = Array.empty<obj> |}
+                    let empty = HostJson.serializeToElement {| entries = Array.empty<obj> |}
 
                     let unavailable, _ =
                         (ClientTransition.update 120 40)
@@ -2284,7 +2278,7 @@ let tests =
                                 { live.binding with
                                     workdir = (absolutePath "/old-work") } }
 
-                    let response = JsonSerializer.SerializeToElement {| entries = [| stale |] |}
+                    let response = HostJson.serializeToElement {| entries = [| stale |] |}
 
                     let afterLate, _ =
                         (ClientTransition.update 120 40)

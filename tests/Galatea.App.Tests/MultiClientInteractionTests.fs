@@ -45,7 +45,7 @@ let private readMessage reader writer cancellation =
             query writer "settings" id settings cancellation
             next ()
         | HistoryRequest(id, _) ->
-            query writer "history" id """{"entries":[],"cursor":null}""" cancellation
+            query writer "history" id """{"entries":[]}""" cancellation
             next ()
         | request -> failtestf "Expected a message, got %A" request
 
@@ -74,7 +74,7 @@ let private expectNoAutomaticMessage (connection: ClientConnectionFixture) reade
             match readRequest reader cancellation with
             | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
                 query writer "settings" id settings cancellation
-            | HistoryRequest(id, _) -> query writer "history" id """{"entries":[],"cursor":null}""" cancellation
+            | HistoryRequest(id, _) -> query writer "history" id """{"entries":[]}""" cancellation
             | Request.Message message -> failtestf "Message %s was replayed without user action." message.id
             | request -> failtestf "Unexpected reconnect request: %A" request
         else

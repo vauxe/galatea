@@ -267,7 +267,7 @@ let tests =
                     let state = initial PanelKind.Sessions
 
                     let entry =
-                        JsonSerializer.SerializeToElement
+                        HostJson.serializeToElement
                             {| session = "root"
                                parent = ""
                                selector = "root"
@@ -828,7 +828,7 @@ let tests =
                 testCaseOnDedicatedThread "Archived attention row opens a source view while Session details load"
                 <| fun _ ->
                     let row =
-                        JsonSerializer.SerializeToElement
+                        HostJson.serializeToElement
                             {| session = "root"
                                parent = ""
                                selector = "root"

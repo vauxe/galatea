@@ -92,14 +92,14 @@ let tests =
               "unit"
               [ testCase "snapshots round trip full questions and reject malformed choices"
                 <| fun () ->
-                    let node = JsonSerializer.SerializeToNode(snapshot (Some question)) |> nonNull
+                    let node = HostJson.serializeToNode (snapshot (Some question)) |> nonNull
 
                     let decode () =
                         use doc = JsonDocument.Parse(node.ToJsonString()) in SessionSnapshot.decode doc.RootElement
 
                     Expect.equal (decode () |> ok).question (Some question) "question survives transport"
                     let current = node["question"] |> nonNull
-                    current["options"] <- JsonSerializer.SerializeToNode [ "same"; "same" ]
+                    current["options"] <- HostJson.serializeToNode [ "same"; "same" ]
                     Expect.isError (decode ()) "duplicate choices rejected"
                     node.AsObject().Remove "question" |> ignore
                     Expect.isNone (decode () |> ok).question "legacy snapshot has no question"

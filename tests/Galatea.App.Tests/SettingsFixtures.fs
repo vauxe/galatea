@@ -32,12 +32,13 @@ let defaults: SettingsSnapshot =
 /// Construct complete display fixtures from explicit overrides.
 /// Boundary-validation tests must call the production decoder directly.
 let snapshot (overrides: JsonElement) =
-    let root = JsonSerializer.SerializeToNode defaults |> Option.ofObj |> Option.get
+    let root = HostJson.serializeToNode defaults |> Option.ofObj |> Option.get
 
     let rec merge (target: JsonObject) (value: JsonElement) =
         for field in value.EnumerateObject() do
             match target[field.Name], field.Value.ValueKind with
             | (:? JsonObject as nested), JsonValueKind.Object -> merge nested field.Value
+            | _, JsonValueKind.Null -> target.Remove field.Name |> ignore
             | _ -> target[field.Name] <- JsonNode.Parse(field.Value.GetRawText())
 
     merge (root.AsObject()) overrides

@@ -39,28 +39,26 @@ type ApprovalSnapshot =
       rationale: string }
 
 /// Shapes of the Session snapshot objects. Field names are the JSON member names.
-/// A `JsonElement` member is written even when it has no value, so it must be present and may be null.
-/// Members that older messages omit are `JsonElement` members that also accept absence:
-/// the Call `target_kind`, `arguments`, `result`, `problem`, and `approval`, and the snapshot `question`.
+/// The host omits a member that has no value, so those members are `option` fields.
 module SnapshotWire =
+    type Approval =
+        { reviewer: string
+          status: string
+          rationale: string }
+
     /// The `kind` member appears only on a Call notification.
     type Call =
         { kind: string option
           session: string
           call: string
           target: string
-          target_kind: JsonElement
+          target_kind: string option
           state: string
           sequence: int64
-          arguments: JsonElement
-          result: JsonElement
-          problem: JsonElement
-          approval: JsonElement }
-
-    type Approval =
-        { reviewer: string
-          status: string
-          rationale: string }
+          arguments: string option
+          result: string option
+          problem: string option
+          approval: Approval option }
 
     type Goal =
         { revision: int64
@@ -76,12 +74,12 @@ module SnapshotWire =
 
     type Binding =
         { model: string
-          reasoning_effort: JsonElement
+          reasoning_effort: string option
           workdir: string
           tools: string list }
 
     type Context =
-        { estimated_tokens: JsonElement
+        { estimated_tokens: int64 option
           window_tokens: int64 }
 
     /// `kind` appears only on a Session notification; the last three members appear only on a list entry.
@@ -91,16 +89,16 @@ module SnapshotWire =
           revision: int64
           session: string
           selector: string
-          title: JsonElement
+          title: string option
           preview: string
-          parent: JsonElement
+          parent: string option
           state: string
-          goal: JsonElement
-          question: JsonElement
+          goal: Goal option
+          question: Question option
           binding: Binding
           budget_owner: string
-          budget_limit: JsonElement
-          balance: JsonElement
+          budget_limit: int64 option
+          balance: int64 option
           history_position: int64
           path_position: int64
           active_calls: Call list
@@ -141,7 +139,7 @@ and CallSnapshotConverter() =
         | Ok snapshot -> snapshot
         | Error message -> raise (JsonException message)
 
-    override _.Write(writer, value, options) =
+    override _.Write(writer, value, _options) =
         let kind =
             match value.target with
             | CallTargetView.Model -> Some "model"
@@ -161,14 +159,14 @@ and CallSnapshotConverter() =
                result = value.result
                problem = value.problem
                approval = value.approval |},
-            options
+            HostJson.options
         )
 
 /// Maps a Call wire object to its snapshot. Error paths start at `path`.
 and CallSnapshotDecoder private () =
     static member private target (path: string) (wire: SnapshotWire.Call) =
         result {
-            match! ReplyChecks.tolerant<string> path "target_kind" wire.target_kind with
+            match wire.target_kind with
             | Some "model" when wire.target = "model" -> return CallTargetView.Model
             | Some "compaction" when wire.target = "compact" -> return CallTargetView.Compaction
             | Some "tool" -> return CallTargetView.Tool wire.target
@@ -178,7 +176,7 @@ and CallSnapshotDecoder private () =
 
     static member private approval (path: string) (wire: SnapshotWire.Call) =
         result {
-            match! ReplyChecks.tolerant<SnapshotWire.Approval> path "approval" wire.approval with
+            match wire.approval with
             | None -> return None
             | Some approval ->
                 let at = ReplyChecks.at (ReplyChecks.at path "approval")
@@ -203,9 +201,6 @@ and CallSnapshotDecoder private () =
     static member decode (path: string) (wire: SnapshotWire.Call) : Result<CallSnapshot, string> =
         result {
             let! target = CallSnapshotDecoder.target path wire
-            let! arguments = ReplyChecks.tolerant<string> path "arguments" wire.arguments
-            let! output = ReplyChecks.tolerant<string> path "result" wire.result
-            let! problem = ReplyChecks.tolerant<string> path "problem" wire.problem
             let! approval = CallSnapshotDecoder.approval path wire
 
             return
@@ -214,9 +209,9 @@ and CallSnapshotDecoder private () =
                   target = target
                   state = CallRunState.ofKey wire.state
                   sequence = wire.sequence
-                  arguments = arguments
-                  result = output
-                  problem = problem
+                  arguments = wire.arguments
+                  result = wire.result
+                  problem = wire.problem
                   approval = approval }
         }
 
@@ -283,23 +278,21 @@ module SessionSnapshot =
 
     let private binding (path: string) (wire: SnapshotWire.Binding) : Result<BindingSnapshot, string> =
         result {
-            let! effort = nullable<string> path "reasoning_effort" wire.reasoning_effort
             let! workdir = nonBlank path "workdir" wire.workdir
 
             return
                 { model = wire.model
-                  reasoning_effort = effort
+                  reasoning_effort = wire.reasoning_effort
                   workdir = workdir
                   tools = wire.tools }
         }
 
     let private context (path: string) (wire: SnapshotWire.Context) : Result<ContextSnapshot, string> =
         result {
-            let! estimated = nullable<int64> path "estimated_tokens" wire.estimated_tokens
             let! window = nonnegative path "window_tokens" wire.window_tokens
 
             return
-                { estimated_tokens = estimated
+                { estimated_tokens = wire.estimated_tokens
                   window_tokens = window }
         }
 
@@ -340,24 +333,10 @@ module SessionSnapshot =
             return ()
         }
 
-    let private optionalValues (path: string) (wire: SnapshotWire.Snapshot) =
-        result {
-            let! title = nullable<string> path "title" wire.title
-            let! parent = nullable<string> path "parent" wire.parent
-            let! limit = nullable<int64> path "budget_limit" wire.budget_limit
-            let! balance = nullable<int64> path "balance" wire.balance
-            return title, parent, limit, balance
-        }
-
     let private nested (path: string) (wire: SnapshotWire.Snapshot) =
         result {
-            let! goal =
-                nullable<SnapshotWire.Goal> path "goal" wire.goal
-                |> Result.bind (traverseOption (goal (at path "goal")))
-
-            let! question =
-                tolerant<SnapshotWire.Question> path "question" wire.question
-                |> Result.bind (traverseOption (question (at path "question")))
+            let! goal = wire.goal |> traverseOption (goal (at path "goal"))
+            let! question = wire.question |> traverseOption (question (at path "question"))
 
             let! binding = binding (at path "binding") wire.binding
             let! context = context (at path "context") wire.context
@@ -378,7 +357,6 @@ module SessionSnapshot =
         result {
             do! counters path wire
             do! identity path wire
-            let! title, parent, limit, balance = optionalValues path wire
             let! goal, question, binding, context, calls = nested path wire
 
             return
@@ -386,16 +364,16 @@ module SessionSnapshot =
                   revision = wire.revision
                   session = wire.session
                   selector = wire.selector
-                  title = title
+                  title = wire.title
                   preview = wire.preview
-                  parent = parent
+                  parent = wire.parent
                   state = SessionRunState.ofKey wire.state
                   goal = goal
                   question = question
                   binding = binding
                   budget_owner = wire.budget_owner
-                  budget_limit = limit
-                  balance = balance
+                  budget_limit = wire.budget_limit
+                  balance = wire.balance
                   history_position = wire.history_position
                   path_position = wire.path_position
                   active_calls = calls
@@ -448,7 +426,7 @@ type SessionPage =
 module SessionPageWire =
     type Page =
         { entries: SnapshotWire.Snapshot list
-          cursor: JsonElement }
+          cursor: string option }
 
 module SessionPage =
     open ReplyChecks
@@ -457,7 +435,7 @@ module SessionPage =
         let entries = JsonArray()
 
         for entry in page.entries do
-            let item = (JsonSerializer.SerializeToNode entry.snapshot |> nonNull).AsObject()
+            let item = (HostJson.serializeToNode entry.snapshot |> nonNull).AsObject()
             item["activity"] <- JsonValue.Create entry.activity
             item["priority"] <- JsonValue.Create entry.priority
             item["last_activity"] <- JsonValue.Create entry.last_activity
@@ -465,7 +443,10 @@ module SessionPage =
 
         let root = JsonObject()
         root["entries"] <- entries
-        root["cursor"] <- JsonSerializer.SerializeToNode page.cursor
+
+        page.cursor
+        |> Option.iter (fun cursor -> root["cursor"] <- JsonValue.Create cursor)
+
         root
 
     let private entry (path: string) (wire: SnapshotWire.Snapshot) : Result<SessionListEntry, string> =
@@ -513,6 +494,8 @@ module SessionPage =
             do! check (wire.entries.Length <= 100) "$.entries has more than 100 items."
             let! entries = traverseAt "$" "entries" entry wire.entries
             do! hierarchy entries
-            let! cursor = nullable<string> "$" "cursor" wire.cursor
-            return { entries = entries; cursor = cursor }
+
+            return
+                { entries = entries
+                  cursor = wire.cursor }
         }

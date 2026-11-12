@@ -266,34 +266,34 @@ type SettingsSnapshot =
       restart_required: bool }
 
 /// Shape of a settings reply. Field names are the JSON member names.
-/// A `JsonElement` member is written even when it has no value, so it must be present and may be null.
+/// The host omits a member that has no value, so those members are `option` fields.
 module SettingsReplyWire =
     type Provider =
         { kind: string
           model: string
           base_url: string
-          key_env: JsonElement
-          auth_file: JsonElement
+          key_env: string option
+          auth_file: string option
           context_window: int64
           max_tokens: int64
-          reasoning_effort: JsonElement }
+          reasoning_effort: string option }
 
     type Project =
         { workdir: string
           model: string
-          reasoning_effort: JsonElement }
+          reasoning_effort: string option }
 
     type Local =
         { saved_enabled: bool
-          saved_root: JsonElement
+          saved_root: string option
           effective_enabled: bool
-          effective_root: JsonElement }
+          effective_root: string option }
 
     type Snapshot =
         { version: string
           saved: Provider
           effective: Provider
-          project: JsonElement
+          project: Project option
           model_choices: string list
           reasoning_choices: string list
           reasoning_free_text: bool
@@ -314,50 +314,40 @@ module SettingsSnapshot =
                 |> Result.mapError (fun _ -> at path "kind" + " is not a known model dialect.")
 
             let! model = nonBlank path "model" wire.model
-            let! keyEnv = nullable<string> path "key_env" wire.key_env
-            let! authFile = nullable<string> path "auth_file" wire.auth_file
             let! contextWindow = positive path "context_window" wire.context_window
             let! maxTokens = positive path "max_tokens" wire.max_tokens
-            let! effort = nullable<string> path "reasoning_effort" wire.reasoning_effort
 
             return
                 { kind = kind
                   model = model
                   base_url = wire.base_url
-                  key_env = keyEnv
-                  auth_file = authFile
+                  key_env = wire.key_env
+                  auth_file = wire.auth_file
                   context_window = contextWindow
                   max_tokens = maxTokens
-                  reasoning_effort = effort }
+                  reasoning_effort = wire.reasoning_effort }
         }
 
     let private project (wire: SettingsReplyWire.Snapshot) : Result<ProjectSettings option, string> =
         result {
-            match! nullable<SettingsReplyWire.Project> "$" "project" wire.project with
+            match wire.project with
             | None -> return None
             | Some project ->
                 let! workdir = nonBlank "$.project" "workdir" project.workdir
                 let! model = nonBlank "$.project" "model" project.model
-                let! effort = nullable<string> "$.project" "reasoning_effort" project.reasoning_effort
 
                 return
                     Some
                         { workdir = workdir
                           model = model
-                          reasoning_effort = effort }
+                          reasoning_effort = project.reasoning_effort }
         }
 
-    let private local (wire: SettingsReplyWire.Local) : Result<LocalSettings, string> =
-        result {
-            let! savedRoot = nullable<string> "$.local" "saved_root" wire.saved_root
-            let! effectiveRoot = nullable<string> "$.local" "effective_root" wire.effective_root
-
-            return
-                { saved_enabled = wire.saved_enabled
-                  saved_root = savedRoot
-                  effective_enabled = wire.effective_enabled
-                  effective_root = effectiveRoot }
-        }
+    let private local (wire: SettingsReplyWire.Local) : LocalSettings =
+        { saved_enabled = wire.saved_enabled
+          saved_root = wire.saved_root
+          effective_enabled = wire.effective_enabled
+          effective_root = wire.effective_root }
 
     let private snapshot (wire: SettingsReplyWire.Snapshot) : Result<SettingsSnapshot, string> =
         result {
@@ -365,7 +355,6 @@ module SettingsSnapshot =
             let! saved = provider "$.saved" wire.saved
             let! effective = provider "$.effective" wire.effective
             let! project = project wire
-            let! local = local wire.local
 
             return
                 { version = version
@@ -375,7 +364,7 @@ module SettingsSnapshot =
                   model_choices = wire.model_choices
                   reasoning_choices = wire.reasoning_choices
                   reasoning_free_text = wire.reasoning_free_text
-                  local = local
+                  local = local wire.local
                   restart_required = wire.restart_required }
         }
 

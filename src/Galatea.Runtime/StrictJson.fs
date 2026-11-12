@@ -186,19 +186,3 @@ module StrictJson =
     /// Decode a nested member, reporting errors under the member's path (for example `$.inputs.text`).
     let decodeMember<'T> (path: string) (element: JsonElement) : Result<'T, string> =
         decodeElement<'T> element |> Result.mapError (under path)
-
-    /// Decode a `JsonElement` member that must be present and may be null:
-    /// absent is an error, null is `None`, and any other value is decoded strictly.
-    let nullable<'T> (path: string) (element: JsonElement) : Result<'T option, string> =
-        match element.ValueKind with
-        | JsonValueKind.Undefined -> Error(path + " is required")
-        | JsonValueKind.Null -> Ok None
-        | _ -> decodeMember<'T> path element |> Result.map Some
-
-    /// Decode a `JsonElement` member where absent and null both mean no value, for fields a
-    /// contract documents as tolerant of older messages. Any other value is decoded strictly.
-    let absentOrNull<'T> (path: string) (element: JsonElement) : Result<'T option, string> =
-        match element.ValueKind with
-        | JsonValueKind.Undefined
-        | JsonValueKind.Null -> Ok None
-        | _ -> decodeMember<'T> path element |> Result.map Some

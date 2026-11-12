@@ -322,13 +322,13 @@ let tests =
                                                session = "main"
                                                workdir = root
                                                text = text |}
-                                            |> JsonSerializer.SerializeToNode
+                                            |> HostJson.serializeToNode
                                         else
                                             {| kind = "message"
                                                id = id
                                                session = "main"
                                                text = text |}
-                                            |> JsonSerializer.SerializeToNode
+                                            |> HostJson.serializeToNode
                                     ))
 
                             Expect.equal
@@ -685,7 +685,7 @@ let tests =
                                     QueryResponseFixtures.notification (
                                         "sessions",
                                         "blocked",
-                                        JsonSerializer.SerializeToElement {| entries = [||] |}
+                                        HostJson.serializeToElement {| entries = [||] |}
                                     ) }
 
                         let running = transport.Run(handler, stop.Token)

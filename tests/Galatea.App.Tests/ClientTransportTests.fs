@@ -324,28 +324,26 @@ let tests =
 
                         Expect.isError (Protocol.decode 4096 packet) "invalid source cannot enter backend handling"
 
-                        let page =
-                            JsonSerializer.SerializeToElement
-                                {| entries = [| {| id = "display"; record = value |} |]
-                                   snapshot = (None: int64 option)
-                                   cursor = (None: string option) |}
-
-                        Expect.isError
-                            (HistoryReply.decode "conversation" page)
-                            "invalid source cannot enter client state"
-
-                    for fields in [ ""; ",\"record\":null" ] do
                         use page =
                             JsonDocument.Parse(
-                                "{\"entries\":[{\"id\":\"display\""
-                                + fields
-                                + "}],\"snapshot\":null,\"cursor\":null}"
+                                "{\"entries\":["
+                                + HistoryResponseFixtures.itemText
+                                    "display"
+                                    (",\"record\":" + JsonSerializer.Serialize value)
+                                + "]}"
                             )
 
-                        match HistoryReply.decode "conversation" page.RootElement |> ok with
-                        | HistoryReply.Conversation page ->
-                            Expect.isNone page.entries.Head.record "missing provenance stays unavailable"
-                        | _ -> failtest "expected conversation page"
+                        Expect.isError
+                            (HistoryReply.decode "conversation" page.RootElement)
+                            "invalid source cannot enter client state"
+
+                    use page =
+                        JsonDocument.Parse("{\"entries\":[" + HistoryResponseFixtures.itemText "display" "" + "]}")
+
+                    match HistoryReply.decode "conversation" page.RootElement |> ok with
+                    | HistoryReply.Conversation page ->
+                        Expect.isNone page.entries.Head.record "missing provenance stays unavailable"
+                    | _ -> failtest "expected conversation page"
 
                 testCase "capability kinds and activation states retain their wire values"
                 <| fun () ->
@@ -371,7 +369,7 @@ let tests =
                             { QueryResponseFixtures.capabilities "main" with
                                 entries = [ entry ] }
 
-                        let json = JsonSerializer.SerializeToElement page
+                        let json = HostJson.serializeToElement page
 
                         Expect.equal
                             ((json.GetProperty("entries")[0]).GetProperty("kind").GetString())
@@ -402,7 +400,7 @@ let tests =
                               approval = None
                               problem = None }
 
-                        let json = JsonSerializer.SerializeToElement call
+                        let json = HostJson.serializeToElement call
 
                         Expect.equal
                             (json.GetProperty("target").GetString())
@@ -421,7 +419,7 @@ let tests =
                                 active_calls = [ call ] }
 
                         Expect.equal
-                            (SessionSnapshot.decode (JsonSerializer.SerializeToElement snapshot) |> ok)
+                            (SessionSnapshot.decode (HostJson.serializeToElement snapshot) |> ok)
                             snapshot
                             "nested snapshot uses the same contract"
 
@@ -464,7 +462,7 @@ let tests =
                                         approval = None
                                         problem = None } ] }
 
-                        let json = JsonSerializer.SerializeToElement snapshot
+                        let json = HostJson.serializeToElement snapshot
                         Expect.equal (json.GetProperty("state").GetString()) runState.key "wire remains text"
 
                         Expect.equal
@@ -1011,7 +1009,7 @@ let tests =
                             text = Some "pause" }
 
                     let page =
-                        JsonSerializer.SerializeToElement
+                        HostJson.serializeToElement
                             {| entries = [ retained; command ]
                                cursor = (None: string option) |}
 
@@ -1564,12 +1562,12 @@ let tests =
                         use document = JsonDocument.Parse encoded
 
                         Expect.equal
-                            (document.RootElement.GetProperty("retained_bytes").ValueKind = JsonValueKind.Null)
-                            retained.IsNone
-                            "cleared state has an explicit null value"
+                            (fst (document.RootElement.TryGetProperty "retained_bytes"))
+                            retained.IsSome
+                            "cleared state omits the member"
 
                     for field in
-                        [ ""
+                        [ ",\"retained_bytes\":null"
                           ",\"retained_bytes\":-1"
                           ",\"retained_bytes\":\"12\""
                           ",\"retained_bytes\":1.5" ] do
@@ -1801,7 +1799,7 @@ let tests =
                             let result = lookup "archived-metadata" true
                             let entries = result.GetProperty("entries")
                             Expect.equal (entries.GetArrayLength()) 1 "exact lookup returns one archived snapshot"
-                            Expect.equal (result.GetProperty("cursor").ValueKind) JsonValueKind.Null "no extra page"
+                            Expect.isFalse (fst (result.TryGetProperty "cursor")) "no extra page"
                             let snapshot = entries[0]
                             Expect.equal (snapshot.GetProperty("session").GetString()) session "identity is exact"
                             Expect.equal (snapshot.GetProperty("state").GetString()) "ended" "ended state survives"
@@ -1868,11 +1866,12 @@ let tests =
                                 let receivedA =
                                     receive readerA (fun items -> saw "accepted" items && saw "reply" items)
 
-                                Expect.equal
-                                    ((receivedA |> List.find (fun item -> kind item = "history_limit"))
-                                        .GetProperty("retained_bytes")
-                                        .ValueKind)
-                                    JsonValueKind.Null
+                                Expect.isFalse
+                                    (fst (
+                                        (receivedA |> List.find (fun item -> kind item = "history_limit"))
+                                            .TryGetProperty
+                                            "retained_bytes"
+                                    ))
                                     "initial connection explicitly clears any history budget condition"
 
                                 let accepted = receivedA |> List.find (fun item -> kind item = "accepted")
@@ -1937,11 +1936,11 @@ let tests =
                             let initial =
                                 receive reader (fun items -> saw "session" items && saw "history_limit" items)
 
-                            Expect.equal
-                                ((initial |> List.find (fun item -> kind item = "history_limit"))
-                                    .GetProperty("retained_bytes")
-                                    .ValueKind)
-                                JsonValueKind.Null
+                            Expect.isFalse
+                                (fst (
+                                    (initial |> List.find (fun item -> kind item = "history_limit")).TryGetProperty
+                                        "retained_bytes"
+                                ))
                                 "reconnect explicitly synchronizes the cleared history budget condition"
 
                             Expect.equal
@@ -2311,7 +2310,7 @@ let tests =
                                   "session_id", JsonFixture.value owner
                                   "text", JsonFixture.value "context"
                                   "context_only", JsonFixture.boolean true
-                                  "captures", JsonSerializer.SerializeToElement [ token ] ]
+                                  "captures", HostJson.serializeToElement [ token ] ]
 
                             receive reader (fun items ->
                                 items
@@ -2373,7 +2372,7 @@ let tests =
                                   "session_id", JsonFixture.value owner
                                   "text", JsonFixture.value "context"
                                   "context_only", JsonFixture.boolean true
-                                  "captures", JsonSerializer.SerializeToElement [ utf8Token ] ]
+                                  "captures", HostJson.serializeToElement [ utf8Token ] ]
 
                             let attached =
                                 receive reader (fun items ->

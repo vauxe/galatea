@@ -7,7 +7,7 @@ open Galatea.App.TestPaths
 open Galatea.Protocol
 open Galatea.Tui
 
-let private json value = JsonSerializer.SerializeToElement value
+let private json value = HostJson.serializeToElement value
 
 let private diff start ending total text =
     json
@@ -39,7 +39,7 @@ let private change name value (data: JsonElement) =
     | None -> node.AsObject().Remove name |> ignore
     | Some(value: JsonElement) -> node[name] <- JsonNode.Parse(value.GetRawText())
 
-    JsonSerializer.SerializeToElement node
+    HostJson.serializeToElement node
 
 let private request operation fields state =
     let action = WorkspaceResponseFixtures.query operation fields state
@@ -295,13 +295,19 @@ let tests =
                 <| fun () ->
                     let binary = preview 0L 3L 3L (None: string option)
 
+                    Expect.isFalse (fst (binary.TryGetProperty "text")) "the host omits unavailable text"
+
                     Expect.isOk
                         (WorkspaceResponse.decode WorkspaceOperation.Preview binary)
-                        "binary range has explicit null text"
+                        "binary range has absent text"
+
+                    use nullText = JsonDocument.Parse "null"
 
                     Expect.isError
-                        (WorkspaceResponse.decode WorkspaceOperation.Preview (change "text" None binary))
-                        "missing text is not binary"
+                        (WorkspaceResponse.decode
+                            WorkspaceOperation.Preview
+                            (change "text" (Some nullText.RootElement) binary))
+                        "null text is not the absent form"
 
                     Expect.isError
                         (WorkspaceResponse.decode WorkspaceOperation.Preview (preview 0L 3L 3L (Some "a")))
@@ -541,7 +547,7 @@ let tests =
                     let source =
                         ItemCaptureSource.fromWorkspace page
                         |> CaptureSource.toJson
-                        |> JsonSerializer.SerializeToElement
+                        |> HostJson.serializeToElement
 
                     Expect.equal (ClientJson.text "kind" source) "diff" "diff source"
                     Expect.equal (ClientJson.text "version" source) "v1" "displayed version"
@@ -561,7 +567,7 @@ let tests =
                     let selected =
                         ItemCaptureSource.fromContext page.path (Some page) true None
                         |> CaptureSource.toJson
-                        |> JsonSerializer.SerializeToElement
+                        |> HostJson.serializeToElement
 
                     Expect.isNone
                         (ClientJson.field "range_start" selected)
@@ -572,7 +578,7 @@ let tests =
                     let context =
                         ItemCaptureSource.fromContext page.path (Some page) false None
                         |> CaptureSource.toJson
-                        |> JsonSerializer.SerializeToElement
+                        |> HostJson.serializeToElement
 
                     Expect.equal
                         (context.GetRawText())
@@ -1203,7 +1209,13 @@ let tests =
                                  created = true |} ] do
                         Expect.isOk (WorkspaceResponse.decode operation valid) "valid response"
 
-                        for field in valid.EnumerateObject() do
+                        // The host omits these members when they have no value.
+                        let optional =
+                            set [ "cursor"; "continuation"; "repository"; "preview"; "source_version" ]
+
+                        for field in
+                            valid.EnumerateObject()
+                            |> Seq.filter (fun field -> not (optional.Contains field.Name)) do
                             let missing = change field.Name None valid
                             Expect.isError (WorkspaceResponse.decode operation missing) ("required " + field.Name)
 

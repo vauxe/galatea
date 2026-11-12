@@ -620,7 +620,7 @@ let tests =
                             (WorkspaceResponseFixtures.forRequest
                                 (thirdId)
                                 None
-                                (System.Text.Json.JsonSerializer.SerializeToElement
+                                (HostJson.serializeToElement
                                     {| hits = [||]
                                        continuation = (None: string option)
                                        complete = true

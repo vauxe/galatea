@@ -47,31 +47,19 @@ let private entryJson (data: JsonElement) =
 
     if not (node.ContainsKey "instance") then
         let defaults =
-            (JsonSerializer.SerializeToNode(snapshot "fixture-session") |> nonNull).AsObject()
+            (HostJson.serializeToNode (snapshot "fixture-session") |> nonNull).AsObject()
 
         for field in node do
             if field.Key = "binding" && not (isNull field.Value) then
                 for binding in (nonNull field.Value).AsObject() do
-                    (nonNull defaults["binding"])[binding.Key] <-
-                        if isNull binding.Value then
-                            null
-                        else
-                            (nonNull binding.Value).DeepClone()
+                    (nonNull defaults["binding"])[binding.Key] <- (nonNull binding.Value).DeepClone()
             else
-                defaults[field.Key] <-
-                    if isNull field.Value then
-                        null
-                    else
-                        (nonNull field.Value).DeepClone()
+                defaults[field.Key] <- (nonNull field.Value).DeepClone()
 
         node.Clear()
 
         for field in defaults do
-            node[field.Key] <-
-                if isNull field.Value then
-                    null
-                else
-                    (nonNull field.Value).DeepClone()
+            node[field.Key] <- (nonNull field.Value).DeepClone()
 
     if not (node.ContainsKey "priority") then
         node["priority"] <- JsonValue.Create 2L
@@ -87,10 +75,7 @@ let private entryJson (data: JsonElement) =
 let entry data =
     let value = entryJson data
 
-    let page =
-        JsonSerializer.SerializeToElement
-            {| entries = [ value ]
-               cursor = (None: string option) |}
+    let page = HostJson.serializeToElement {| entries = [ value ] |}
 
     match SessionPage.decode page with
     | Ok page -> List.exactlyOne page.entries
@@ -109,9 +94,6 @@ let sessionPage (data: JsonElement) =
             |> Seq.toArray
 
         node["entries"] <- JsonArray entries
-
-    if not (node.ContainsKey "cursor") then
-        node["cursor"] <- null
 
     JsonSerializer.SerializeToElement node |> SessionPage.decode
 

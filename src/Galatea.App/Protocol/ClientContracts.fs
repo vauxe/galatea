@@ -78,19 +78,6 @@ module internal ReplyChecks =
         else
             Error(path + " must be an object")
 
-    /// A `JsonElement` member that must be present, whatever its value.
-    let present (path: string) (name: string) (element: JsonElement) =
-        check (element.ValueKind <> JsonValueKind.Undefined) (at path name + " is required")
-        |> Result.map (fun () -> element)
-
-    /// A member that must be present and may be null.
-    let nullable<'T> (path: string) (name: string) (element: JsonElement) =
-        Galatea.Runtime.StrictJson.nullable<'T> (at path name) element
-
-    /// A member that older messages may omit or write as null.
-    let tolerant<'T> (path: string) (name: string) (element: JsonElement) =
-        Galatea.Runtime.StrictJson.absentOrNull<'T> (at path name) element
-
     let nonBlank (path: string) (name: string) (value: string) =
         check (not (String.IsNullOrWhiteSpace value)) (at path name + " must not be empty.")
         |> Result.map (fun () -> value)
@@ -229,122 +216,83 @@ type HistoryItem =
       metadata: JsonElement option
       availability: ContentAvailability }
 
-/// Shape of a retained history item. Older messages omit most members, so only `id` is required
-/// and the others are `JsonElement` members that accept absent and null.
+/// Shape of a retained history item. The host omits the members that have no value.
 module HistoryItemWire =
     type Part =
         { kind: string
-          text: JsonElement
-          digest: JsonElement
-          media_type: JsonElement
-          byte_length: JsonElement
-          preview: JsonElement }
+          text: string option
+          digest: string option
+          media_type: string option
+          byte_length: int64 option
+          preview: string option }
 
     type Item =
         { id: string
-          record: JsonElement
-          session: JsonElement
-          sequence: JsonElement
-          recorded_at_ms: JsonElement
-          kind: JsonElement
-          label: JsonElement
-          tool: JsonElement
-          text: JsonElement
-          state: JsonElement
-          call: JsonElement
-          turn: JsonElement
-          source: JsonElement
-          parts: JsonElement
-          part_count: JsonElement
-          arguments: JsonElement
-          metadata: JsonElement
-          availability: JsonElement }
+          record: string option
+          session: string
+          sequence: int64
+          recorded_at_ms: int64
+          kind: string
+          label: string
+          tool: string option
+          text: string option
+          state: string option
+          call: string option
+          turn: string option
+          source: string option
+          parts: Part list
+          part_count: int
+          arguments: string option
+          metadata: JsonElement option
+          availability: string }
 
 module HistoryItem =
     open ReplyChecks
 
-    let private decodePart (path: string) (wire: HistoryItemWire.Part) =
-        result {
-            let! text = tolerant<string> path "text" wire.text
-            let! digest = tolerant<string> path "digest" wire.digest
-            let! mediaType = tolerant<string> path "media_type" wire.media_type
-            let! byteLength = tolerant<int64> path "byte_length" wire.byte_length
-            let! preview = tolerant<string> path "preview" wire.preview
-
-            return
-                { kind = ContentPartKind.ofKey wire.kind
-                  text = text
-                  digest = digest
-                  media_type = mediaType
-                  byte_length = byteLength
-                  preview = preview }
-        }
-
-    let private parts (path: string) (wire: HistoryItemWire.Item) =
-        result {
-            match! tolerant<HistoryItemWire.Part list> path "parts" wire.parts with
-            | None -> return []
-            | Some parts -> return! traverseAt path "parts" decodePart parts
-        }
+    let private decodePart (_path: string) (wire: HistoryItemWire.Part) : Result<HistoryPart, string> =
+        Ok
+            { kind = ContentPartKind.ofKey wire.kind
+              text = wire.text
+              digest = wire.digest
+              media_type = wire.media_type
+              byte_length = wire.byte_length
+              preview = wire.preview }
 
     let private record (path: string) (wire: HistoryItemWire.Item) =
-        result {
-            match! tolerant<string> path "record" wire.record with
-            | None -> return None
-            | Some value ->
-                let! id = recordId path "record" value
-                return Some id
-        }
+        match wire.record with
+        | None -> Ok None
+        | Some value -> recordId path "record" value |> Result.map Some
 
-    let private metadata (wire: HistoryItemWire.Item) =
-        match wire.metadata.ValueKind with
-        | JsonValueKind.Undefined
-        | JsonValueKind.Null -> None
-        | _ -> Some(wire.metadata.Clone())
-
-    let private decodeItem (path: string) (wire: HistoryItemWire.Item) =
+    /// Maps a decoded item to its value. Error paths start at `path`.
+    let fromWire (path: string) (wire: HistoryItemWire.Item) =
         result {
             let! record = record path wire
-            let! parts = parts path wire
-            let! session = tolerant<string> path "session" wire.session
-            let! sequence = tolerant<int64> path "sequence" wire.sequence
-            let! recordedAt = tolerant<int64> path "recorded_at_ms" wire.recorded_at_ms
-            let! kind = tolerant<string> path "kind" wire.kind
-            let! label = tolerant<string> path "label" wire.label
-            let! tool = tolerant<string> path "tool" wire.tool
-            let! text = tolerant<string> path "text" wire.text
-            let! state = tolerant<string> path "state" wire.state
-            let! call = tolerant<string> path "call" wire.call
-            let! turn = tolerant<string> path "turn" wire.turn
-            let! source = tolerant<string> path "source" wire.source
-            let! partCount = tolerant<int> path "part_count" wire.part_count
-            let! arguments = tolerant<string> path "arguments" wire.arguments
-            let! availability = tolerant<string> path "availability" wire.availability
+            let! parts = traverseAt path "parts" decodePart wire.parts
 
             return
                 { id = wire.id
                   record = record
-                  session = defaultArg session ""
-                  sequence = defaultArg sequence 0L
-                  recorded_at_ms = defaultArg recordedAt 0L
-                  kind = ItemKind.ofKey (defaultArg kind "")
-                  label = defaultArg label ""
-                  tool = tool
-                  text = text
-                  state = state |> Option.map ItemState.ofKey
-                  call = call
-                  turn = turn
-                  source = source
+                  session = wire.session
+                  sequence = wire.sequence
+                  recorded_at_ms = wire.recorded_at_ms
+                  kind = ItemKind.ofKey wire.kind
+                  label = wire.label
+                  tool = wire.tool
+                  text = wire.text
+                  state = wire.state |> Option.map ItemState.ofKey
+                  call = wire.call
+                  turn = wire.turn
+                  source = wire.source
                   parts = parts
-                  part_count = defaultArg partCount parts.Length
-                  arguments = arguments
-                  metadata = metadata wire
-                  availability = ContentAvailability.ofKey (defaultArg availability "") }
+                  part_count = wire.part_count
+                  arguments = wire.arguments
+                  metadata = wire.metadata
+                  availability = ContentAvailability.ofKey wire.availability }
         }
 
     /// Decodes one item. Error paths start at `path`.
     let decodeAt (path: string) (element: JsonElement) =
-        wire<HistoryItemWire.Item> path element |> Result.bind (decodeItem path)
+        wire<HistoryItemWire.Item> path element |> Result.bind (fromWire path)
 
     let decode (element: JsonElement) = decodeAt "$" element
 

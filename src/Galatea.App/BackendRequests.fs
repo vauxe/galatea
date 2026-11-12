@@ -239,7 +239,7 @@ module internal BackendRequests =
                 let! target = session selected
                 let! call = traverseOption (CallId.tryParse >> Result.mapError _.Message) call
                 let! details = backend.store.ModelDiagnostics(target, call)
-                return Notification.Diagnostics(id, JsonSerializer.SerializeToElement details)
+                return Notification.Diagnostics(id, HostJson.serializeToElement details)
             | Request.Answer(id, selected, question, answer) ->
                 let! target = session selected
                 let! question = CallId.tryParse question |> Result.mapError _.Message

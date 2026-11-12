@@ -24,17 +24,17 @@ type HistoryReply =
     | ContentBytes of ContentSlice
 
 /// Shapes of the `input_draft` and `conversation` replies. Field names are the JSON member names.
-/// The `snapshot` and `cursor` members are written even when they have no value.
+/// The host omits `snapshot` and `cursor` when they have no value.
 module HistoryReplyWire =
     type InputDraft =
         { input: string
           text: string
-          references: JsonElement list }
+          references: WorkspaceReplyWire.Capture list }
 
     type Conversation =
-        { snapshot: JsonElement
-          entries: JsonElement list
-          cursor: JsonElement }
+        { snapshot: int64 option
+          entries: HistoryItemWire.Item list
+          cursor: string option }
 
 module HistoryReply =
     open ReplyChecks
@@ -67,17 +67,14 @@ module HistoryReply =
 
             root["references"] <- references
             root :> System.Text.Json.Nodes.JsonNode
-        | HistoryReply.Conversation value -> JsonSerializer.SerializeToNode value |> nonNull
-        | HistoryReply.RecordText value -> JsonSerializer.SerializeToNode value |> nonNull
-        | HistoryReply.ContentBytes value -> JsonSerializer.SerializeToNode value |> nonNull
+        | HistoryReply.Conversation value -> HostJson.serializeToNode value |> nonNull
+        | HistoryReply.RecordText value -> HostJson.serializeToNode value |> nonNull
+        | HistoryReply.ContentBytes value -> HostJson.serializeToNode value |> nonNull
 
     let views = [ "input_draft"; "conversation"; "record_text"; "content_bytes" ]
 
-    let private capture (path: string) (element: JsonElement) =
-        match WorkspaceResponse.decode WorkspaceOperation.Capture element with
-        | Ok(WorkspaceReply.Capture reference) -> Ok reference
-        | Ok _ -> Error(path + " must be a captured reference.")
-        | Error error -> Error(StrictJson.under path error)
+    let private capture (path: string) (wire: WorkspaceReplyWire.Capture) =
+        WorkspaceResponse.capture wire |> Result.mapError (StrictJson.under path)
 
     let private inputDraft (wire: HistoryReplyWire.InputDraft) =
         result {
@@ -94,18 +91,18 @@ module HistoryReply =
 
     let private conversation (wire: HistoryReplyWire.Conversation) =
         result {
-            let! snapshot = nullable<int64> "$" "snapshot" wire.snapshot
+            do!
+                check
+                    (wire.snapshot |> Option.forall (fun value -> value >= 0L))
+                    "$.snapshot must be a nonnegative integer."
 
-            do! check (snapshot |> Option.forall (fun value -> value >= 0L)) "$.snapshot must be a nonnegative integer."
-
-            let! cursor = nullable<string> "$" "cursor" wire.cursor
-            let! entries = traverseAt "$" "entries" HistoryItem.decodeAt wire.entries
+            let! entries = traverseAt "$" "entries" HistoryItem.fromWire wire.entries
 
             return
                 HistoryReply.Conversation
-                    { snapshot = snapshot
+                    { snapshot = wire.snapshot
                       entries = entries
-                      cursor = cursor }
+                      cursor = wire.cursor }
         }
 
     /// Decodes the `items` of a history reply for its `view`. Error paths start at `$`.

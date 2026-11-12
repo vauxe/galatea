@@ -33,7 +33,7 @@ let private reply kind id data state =
     (ClientTransition.update 120 40) (ClientEvent.Received notification) state
     |> fst
 
-let private json value = JsonSerializer.SerializeToElement value
+let private json value = HostJson.serializeToElement value
 
 let private previewData path (text: string) =
     let length = int64 (System.Text.Encoding.UTF8.GetByteCount text)

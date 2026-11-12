@@ -30,7 +30,7 @@ let captureText token (text: string) (source: JsonElement) =
         | true, value -> value.GetString() |> Option.ofObj
         | _ -> None
 
-    JsonSerializer.SerializeToElement
+    Galatea.Protocol.HostJson.serializeToElement
         {| token = token
            digest = digest text
            media_type = "text/plain; charset=utf-8"
@@ -43,7 +43,7 @@ let captureText token (text: string) (source: JsonElement) =
            source_verified = false |}
 
 let emptyDirectory path =
-    JsonSerializer.SerializeToElement
+    Galatea.Protocol.HostJson.serializeToElement
         {| path = path
            items = [||]
            repository = (None: string option)

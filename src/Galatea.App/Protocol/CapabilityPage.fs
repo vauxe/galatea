@@ -25,19 +25,19 @@ type CapabilityPage =
       cursor: string option }
 
 /// Shape of a capability page. Field names are the JSON member names.
-/// A `JsonElement` member is written even when it has no value, so it must be present and may be null.
+/// The host omits a member that has no value, so those members are `option` fields.
 module CapabilityWire =
     type Entry =
         { id: string
           kind: string
           name: string
           description: string
-          source: JsonElement
-          contract_key: JsonElement
-          selected: JsonElement
-          available: JsonElement
-          activation: JsonElement
-          reason: JsonElement
+          source: string option
+          contract_key: string option
+          selected: bool option
+          available: bool option
+          activation: string option
+          reason: string option
           shortened: bool }
 
     type Page =
@@ -45,7 +45,7 @@ module CapabilityWire =
           version: string
           binding: SnapshotWire.Binding
           entries: Entry list
-          cursor: JsonElement }
+          cursor: string option }
 
 module CapabilityPage =
     open ReplyChecks
@@ -55,24 +55,18 @@ module CapabilityPage =
             let! id = nonBlank path "id" wire.id
             let! kind = nonBlank path "kind" wire.kind
             let! name = nonBlank path "name" wire.name
-            let! source = nullable<string> path "source" wire.source
-            let! contractKey = nullable<string> path "contract_key" wire.contract_key
-            let! selected = nullable<bool> path "selected" wire.selected
-            let! available = nullable<bool> path "available" wire.available
-            let! activation = nullable<string> path "activation" wire.activation
-            let! reason = nullable<string> path "reason" wire.reason
 
             return
                 { id = id
                   kind = CapabilityKind.ofKey kind
                   name = name
                   description = wire.description
-                  source = source
-                  contract_key = contractKey
-                  selected = selected
-                  available = available
-                  activation = activation |> Option.map ActivationState.ofKey
-                  reason = reason
+                  source = wire.source
+                  contract_key = wire.contract_key
+                  selected = wire.selected
+                  available = wire.available
+                  activation = wire.activation |> Option.map ActivationState.ofKey
+                  reason = wire.reason
                   shortened = wire.shortened }
         }
 
@@ -80,11 +74,10 @@ module CapabilityPage =
         result {
             let! model = nonBlank "$.binding" "model" wire.model
             let! workdir = nonBlank "$.binding" "workdir" wire.workdir
-            let! effort = nullable<string> "$.binding" "reasoning_effort" wire.reasoning_effort
 
             return
                 { model = model
-                  reasoning_effort = effort
+                  reasoning_effort = wire.reasoning_effort
                   workdir = workdir
                   tools = wire.tools }
         }
@@ -102,8 +95,7 @@ module CapabilityPage =
                     ((entries |> List.map _.id |> Set.ofList).Count = entries.Length)
                     "$.entries repeats a capability entry."
 
-            let! cursor = nullable<string> "$" "cursor" wire.cursor
-            let! cursor = nonBlankCursor "$" "cursor" cursor
+            let! cursor = nonBlankCursor "$" "cursor" wire.cursor
             do! check (cursor.IsNone || not entries.IsEmpty) "$.cursor makes no progress."
 
             return

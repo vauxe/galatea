@@ -399,8 +399,8 @@ module Protocol =
     let encode notification =
         let root =
             match notification with
-            | Notification.Session snapshot -> (JsonSerializer.SerializeToNode snapshot |> nonNull).AsObject()
-            | Notification.Call snapshot -> (JsonSerializer.SerializeToNode snapshot |> nonNull).AsObject()
+            | Notification.Session snapshot -> (HostJson.serializeToNode snapshot |> nonNull).AsObject()
+            | Notification.Call snapshot -> (HostJson.serializeToNode snapshot |> nonNull).AsObject()
             | _ -> JsonObject()
 
         let text name (value: string) = root.Add(name, JsonValue.Create value)
@@ -411,7 +411,7 @@ module Protocol =
         | Notification.Diagnostics(id, data) ->
             text "kind" "diagnostics"
             text "id" id
-            root.Add("data", JsonSerializer.SerializeToNode data)
+            root.Add("data", HostJson.serializeToNode data)
         | Notification.Quitting id ->
             text "kind" "quitting"
             text "id" id
@@ -460,7 +460,7 @@ module Protocol =
         | Notification.Settings(id, snapshot) ->
             text "kind" "settings"
             text "id" id
-            root["items"] <- JsonSerializer.SerializeToNode snapshot
+            root["items"] <- HostJson.serializeToNode snapshot
         | Notification.History(id, reply) ->
             text "kind" "history"
             text "id" id
@@ -473,11 +473,11 @@ module Protocol =
         | Notification.Capabilities(id, page) ->
             text "kind" "settings"
             text "id" id
-            root["items"] <- JsonSerializer.SerializeToNode page
+            root["items"] <- HostJson.serializeToNode page
         | Notification.Renamed(id, session) ->
             text "kind" "renamed"
             text "id" id
-            root["items"] <- JsonSerializer.SerializeToNode {| session = session |}
+            root["items"] <- HostJson.serializeToNode {| session = session |}
         | Notification.Problem problem ->
             text "kind" "problem"
             optional "id" problem.id
@@ -486,9 +486,7 @@ module Protocol =
         | Notification.HistoryLimit retainedBytes ->
             text "kind" "history_limit"
 
-            match retainedBytes with
-            | Some count -> number "retained_bytes" count
-            | None -> root.Add("retained_bytes", null)
+            retainedBytes |> Option.iter (number "retained_bytes")
 
         root.ToJsonString()
 

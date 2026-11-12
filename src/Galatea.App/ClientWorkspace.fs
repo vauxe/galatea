@@ -894,7 +894,7 @@ module internal ClientWorkspace =
                     let mutable adding = true
 
                     while adding && after + count < entries.Length && count < pageSize do
-                        let itemBytes = (JsonSerializer.SerializeToUtf8Bytes entries[after + count]).Length
+                        let itemBytes = (HostJson.serializeToUtf8Bytes entries[after + count]).Length
 
                         if bytes + itemBytes > 262_144 then
                             do! check (count > 0) "A Git status entry exceeds the page byte limit."

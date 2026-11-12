@@ -23,6 +23,27 @@ type WireValueConverter<'T>() =
     override this.Write(writer, value, _) =
         writer.WriteStringValue(this.Format value)
 
+/// Serialization of host-to-client messages.
+/// An absent value (`None`) is an omitted member, never `null`; a member the host always writes keeps its value.
+module HostJson =
+    let options =
+        let value = JsonSerializerOptions()
+        value.DefaultIgnoreCondition <- JsonIgnoreCondition.WhenWritingNull
+        value.MakeReadOnly true
+        value
+
+    let serialize (value: 'T) =
+        JsonSerializer.Serialize(value, options)
+
+    let serializeToNode (value: 'T) =
+        JsonSerializer.SerializeToNode(value, options)
+
+    let serializeToElement (value: 'T) =
+        JsonSerializer.SerializeToElement(value, options)
+
+    let serializeToUtf8Bytes (value: 'T) =
+        JsonSerializer.SerializeToUtf8Bytes(value, options)
+
 /// An opaque retained-record identity, distinct from a rendered entry key.
 [<Struct; JsonConverter(typeof<RecordIdConverter>)>]
 type RecordId =

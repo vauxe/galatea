@@ -108,8 +108,7 @@ module internal ClientHistory =
                 : HistoryPage
 
             let fits (payload: HistoryPage) =
-                Utf8.byteCount ((JsonSerializer.SerializeToElement payload).GetRawText())
-                <= 900_000
+                Utf8.byteCount ((HostJson.serializeToElement payload).GetRawText()) <= 900_000
 
             let payload = encode entries
 

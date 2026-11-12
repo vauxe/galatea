@@ -60,7 +60,7 @@ let private handle root effective (request: JsonElement) =
         |> SettingsRequest.decode
         |> Result.bind (fun request ->
             ClientSettings.handle root effective request
-            |> Result.map JsonSerializer.SerializeToElement)
+            |> Result.map HostJson.serializeToElement)
     with failure ->
         Error failure.Message
 
@@ -400,7 +400,7 @@ let private unitTests =
                           node[parent] |> Option.ofObj |> Option.get
 
                   target.AsObject().Remove name |> ignore
-                  JsonSerializer.SerializeToElement node
+                  HostJson.serializeToElement node
 
               for name in
                   [ "version"

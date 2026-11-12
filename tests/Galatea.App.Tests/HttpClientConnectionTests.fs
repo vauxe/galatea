@@ -23,7 +23,7 @@ let private query id =
     Request.Sessions(id, SessionsQuery.empty)
 
 let private queryReply kind id =
-    use body = JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
+    use body = JsonDocument.Parse "{\"entries\":[]}"
 
     (if kind = "history" then
          HistoryResponseFixtures.notification (id, body.RootElement.Clone())

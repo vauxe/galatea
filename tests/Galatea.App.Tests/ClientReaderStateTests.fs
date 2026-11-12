@@ -379,7 +379,7 @@ let tests =
                             | _ -> None)
 
                     let malformed =
-                        JsonSerializer.SerializeToElement
+                        HostJson.serializeToElement
                             {| entry = item.id
                                field = "text"
                                complete = true |}
@@ -457,7 +457,7 @@ let tests =
                             (ClientEvent.Received(
                                 HistoryResponseFixtures.notification (
                                     request,
-                                    JsonSerializer.SerializeToElement
+                                    HostJson.serializeToElement
                                         {| entry = item.id
                                            field = "text"
                                            range_start = start
@@ -1316,7 +1316,7 @@ let tests =
                                 (ClientEvent.Received(
                                     HistoryResponseFixtures.notification (
                                         id,
-                                        JsonSerializer.SerializeToElement
+                                        HostJson.serializeToElement
                                             {| digest = digest
                                                media_type = "text/plain"
                                                range_start = 0L
@@ -1375,7 +1375,7 @@ let tests =
                             availability = Some ContentAvailability.Chunked
                             metadata =
                                 Some(
-                                    JsonSerializer.SerializeToElement
+                                    HostJson.serializeToElement
                                         {| output_offset = 1
                                            output_length = 2 |}
                                 ) }
@@ -1425,7 +1425,7 @@ let tests =
                             (ClientEvent.Received(
                                 HistoryResponseFixtures.notification (
                                     request effects,
-                                    JsonSerializer.SerializeToElement
+                                    HostJson.serializeToElement
                                         {| entry = item.id
                                            field = "text"
                                            range_start = 0L
@@ -1479,7 +1479,7 @@ let tests =
                             (ClientEvent.Received(
                                 HistoryResponseFixtures.notification (
                                     id,
-                                    JsonSerializer.SerializeToElement
+                                    HostJson.serializeToElement
                                         {| entry = oldItem.id
                                            field = "text"
                                            range_start = start

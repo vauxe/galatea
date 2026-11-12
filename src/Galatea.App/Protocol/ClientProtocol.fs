@@ -8,12 +8,13 @@ open Galatea.App.ResultWorkflow
 open Galatea.Runtime
 
 /// Shapes of the host notifications. Field names are the JSON member names.
-/// A reply keeps its `items` as a `JsonElement`; the reply decoders own its shape.
+/// A reply keeps its `items` as a `JsonElement`, because the reply decoders choose its shape by `view` or `operation`.
+/// A diagnostics `data` object is free-form.
 module NotificationWire =
     type Diagnostics =
         { kind: string
           id: string
-          data: JsonElement }
+          data: JsonElement option }
 
     type Quitting = { kind: string; id: string }
 
@@ -60,25 +61,25 @@ module NotificationWire =
 
     type HistoryLimit =
         { kind: string
-          retained_bytes: JsonElement }
+          retained_bytes: int64 option }
 
     type History =
         { kind: string
           id: string
           view: string
-          items: JsonElement }
+          items: JsonElement option }
 
     type Workspace =
         { kind: string
           id: string
           operation: string
-          items: JsonElement }
+          items: JsonElement option }
 
     /// The sessions, settings, and renamed replies.
     type Items =
         { kind: string
           id: string
-          items: JsonElement }
+          items: JsonElement option }
 
     type Rename = { session: string }
 
@@ -159,7 +160,7 @@ module ClientProtocol =
     let private diagnostics (root: JsonElement) =
         result {
             let! wire = StrictJson.decodeElement<NotificationWire.Diagnostics> root
-            let! data = ReplyChecks.present "$" "data" wire.data
+            let! data = wire.data |> ofOption "$.data is required"
             return Notification.Diagnostics(wire.id, data)
         }
 
@@ -226,18 +227,20 @@ module ClientProtocol =
     let private historyLimit (root: JsonElement) =
         result {
             let! wire = StrictJson.decodeElement<NotificationWire.HistoryLimit> root
-            let! retained = ReplyChecks.nullable<int64> "$" "retained_bytes" wire.retained_bytes
 
-            do! check (retained |> Option.forall (fun count -> count >= 0L)) "$.retained_bytes must be nonnegative."
+            do!
+                check
+                    (wire.retained_bytes |> Option.forall (fun count -> count >= 0L))
+                    "$.retained_bytes must be nonnegative."
 
-            return Notification.HistoryLimit retained
+            return Notification.HistoryLimit wire.retained_bytes
         }
 
     let private history =
         correlated (fun root ->
             result {
                 let! wire = StrictJson.decodeElement<NotificationWire.History> root
-                let! items = ReplyChecks.present "$" "items" wire.items
+                let! items = wire.items |> ofOption "$.items is required"
 
                 do!
                     check
@@ -255,7 +258,7 @@ module ClientProtocol =
         correlated (fun root ->
             result {
                 let! wire = StrictJson.decodeElement<NotificationWire.Items> root
-                let! items = ReplyChecks.present "$" "items" wire.items
+                let! items = wire.items |> ofOption "$.items is required"
                 let! page = SessionPage.decode items |> Result.mapError (StrictJson.under "$.items")
                 return Notification.Sessions(wire.id, page)
             })
@@ -265,7 +268,7 @@ module ClientProtocol =
             result {
                 let! wire = StrictJson.decodeElement<NotificationWire.Workspace> root
                 let! operation = WorkspaceOperation.parse wire.operation
-                let! items = ReplyChecks.present "$" "items" wire.items
+                let! items = wire.items |> ofOption "$.items is required"
 
                 let! reply =
                     WorkspaceResponse.decode operation items
@@ -281,7 +284,7 @@ module ClientProtocol =
         correlated (fun root ->
             result {
                 let! wire = StrictJson.decodeElement<NotificationWire.Items> root
-                let! items = ReplyChecks.present "$" "items" wire.items
+                let! items = wire.items |> ofOption "$.items is required"
 
                 if isCapabilityPage items then
                     let! page = CapabilityPage.decode items |> Result.mapError (StrictJson.under "$.items")
@@ -295,7 +298,7 @@ module ClientProtocol =
         correlated (fun root ->
             result {
                 let! wire = StrictJson.decodeElement<NotificationWire.Items> root
-                let! items = ReplyChecks.present "$" "items" wire.items
+                let! items = wire.items |> ofOption "$.items is required"
 
                 let! rename = ReplyChecks.wire<NotificationWire.Rename> "$.items" items
 

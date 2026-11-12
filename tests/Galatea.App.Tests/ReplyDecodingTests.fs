@@ -457,25 +457,40 @@ let tests =
                       "metadata"
               | other -> failtestf "%A" other
 
-          testCase "a required member that may be null must be present"
+          testCase "an absent optional member is None, null is rejected, and a required member must be present"
           <| fun () ->
-              let raw =
+              let absentKey =
                   mutate (Notification.Settings("s", settings)) (fun root ->
                       (child (child root "items") "saved").Remove("key_env") |> ignore)
 
-              Expect.equal (decode raw) (problemOf "s" "$.items.saved.key_env is required") "absent"
+              match decode absentKey with
+              | Ok(Notification.Settings(_, value)) -> Expect.isNone value.saved.key_env "absent is None"
+              | other -> failtestf "%A" other
 
               let nullValue =
                   mutate (Notification.Settings("s", settings)) (fun root ->
                       (child (child root "items") "saved")["key_env"] <- null)
 
-              Expect.isOk (decode nullValue) "explicit null"
+              Expect.equal (decode nullValue) (problemOf "s" "$.items.saved.key_env cannot be null") "null"
+
+              let modelAbsent =
+                  mutate (Notification.Settings("s", settings)) (fun root ->
+                      (child (child root "items") "saved").Remove("model") |> ignore)
+
+              Expect.equal (decode modelAbsent) (problemOf "s" "$.items.saved.model is required") "required"
 
               let cursorAbsent =
                   mutate (Notification.Sessions("l", sessions)) (fun root ->
                       (child root "items").Remove("cursor") |> ignore)
 
-              Expect.equal (decode cursorAbsent) (problemOf "l" "$.items.cursor is required") "page cursor"
+              match decode cursorAbsent with
+              | Ok(Notification.Sessions(_, page)) -> Expect.isNone page.cursor "page cursor"
+              | other -> failtestf "%A" other
+
+              let cursorNull =
+                  mutate (Notification.Sessions("l", sessions)) (fun root -> (child root "items")["cursor"] <- null)
+
+              Expect.equal (decode cursorNull) (problemOf "l" "$.items.cursor cannot be null") "page cursor null"
 
           testCase "an omitted optional member rejects an explicit null"
           <| fun () ->
@@ -494,27 +509,50 @@ let tests =
 
               Expect.equal (decode problem) (Error "$.id cannot be null") "problem id"
 
-          testCase "a member older messages omit accepts absence and null"
+          testCase "a Call snapshot decodes absent optional members, rejects null, and requires the others"
           <| fun () ->
               let original =
                   Notification.Call(call (CallTargetView.Tool "shell") CallRunState.Running 1L)
 
-              let legacy =
+              let bare =
                   { call (CallTargetView.Unclassified "shell") CallRunState.Running 1L with
                       arguments = None
+                      result = None
                       problem = None
                       approval = None }
 
+              let optional = [ "target_kind"; "arguments"; "result"; "problem"; "approval" ]
+
               let absent (root: JsonObject) =
-                  for name in [ "target_kind"; "arguments"; "problem"; "approval" ] do
+                  for name in optional do
                       root.Remove name |> ignore
 
-              let nulled (root: JsonObject) =
-                  for name in [ "target_kind"; "arguments"; "problem"; "approval" ] do
-                      root[name] <- null
+              Expect.equal (decode (mutate original absent)) (Ok(Notification.Call bare)) "absent members are None"
 
-              for change in [ absent; nulled ] do
-                  Expect.equal (decode (mutate original change)) (Ok(Notification.Call legacy)) "legacy Call"
+              for name in optional do
+                  Expect.equal
+                      (decode (mutate original (fun root -> root[name] <- null)))
+                      (Error("$." + name + " cannot be null"))
+                      (name + " null")
+
+              Expect.equal
+                  (decode (mutate original (fun root -> (child root "approval")["rationale"] <- null)))
+                  (Error "$.approval.rationale cannot be null")
+                  "nested null"
+
+              for name in [ "session"; "call"; "target"; "state"; "sequence" ] do
+                  Expect.equal
+                      (decode (mutate original (fun root -> root.Remove name |> ignore)))
+                      (Error("$." + name + " is required"))
+                      (name + " required")
+
+              Expect.equal
+                  (decode (
+                      mutate (Notification.Session snapshot) (fun root ->
+                          (((root["active_calls"] |> nonNull).AsArray()[0]) |> nonNull)["arguments"] <- null)
+                  ))
+                  (Error "$.active_calls[0].arguments cannot be null")
+                  "nested Call null"
 
               let nestedAbsent =
                   mutate (Notification.Session snapshot) (fun root ->
@@ -538,6 +576,96 @@ let tests =
                       "calls without a category stay unclassified"
               | other -> failtestf "%A" other
 
+          testCase "a history item decodes absent optional members, rejects null, and requires the others"
+          <| fun () ->
+              let page =
+                  Notification.History(
+                      "h",
+                      HistoryReply.Conversation
+                          { snapshot = Some 1L
+                            entries = [ item ]
+                            cursor = None }
+                  )
+
+              let entry (root: JsonObject) =
+                  let first = ((child root "items")["entries"] |> nonNull).AsArray()[0]
+                  (first |> nonNull).AsObject()
+
+              let optional =
+                  [ "record"; "tool"; "text"; "state"; "call"; "turn"; "source"; "arguments" ]
+
+              let bare =
+                  { item with
+                      record = None
+                      tool = None
+                      text = None
+                      state = None
+                      call = None
+                      turn = None
+                      source = None
+                      arguments = None }
+
+              let bareItem =
+                  decode (
+                      mutate page (fun root ->
+                          for name in optional do
+                              (entry root).Remove name |> ignore)
+                  )
+
+              match bareItem with
+              | Ok(Notification.History(_, HistoryReply.Conversation value)) ->
+                  Expect.equal value.entries.Head bare "absent members are None"
+              | other -> failtestf "%A" other
+
+              for name in optional @ [ "metadata" ] do
+                  Expect.equal
+                      (decode (mutate page (fun root -> (entry root)[name] <- null)))
+                      (problemOf "h" ("$.items.entries[0]." + name + " cannot be null"))
+                      (name + " null")
+
+              for name in
+                  [ "session"
+                    "sequence"
+                    "recorded_at_ms"
+                    "kind"
+                    "label"
+                    "parts"
+                    "part_count"
+                    "availability" ] do
+                  Expect.equal
+                      (decode (mutate page (fun root -> (entry root).Remove name |> ignore)))
+                      (problemOf "h" ("$.items.entries[0]." + name + " is required"))
+                      (name + " required")
+
+              let part (root: JsonObject) =
+                  (((entry root)["parts"] |> nonNull).AsArray()[0] |> nonNull).AsObject()
+
+              for name in [ "text"; "digest"; "media_type"; "byte_length"; "preview" ] do
+                  Expect.equal
+                      (decode (mutate page (fun root -> (part root)[name] <- null)))
+                      (problemOf "h" ("$.items.entries[0].parts[0]." + name + " cannot be null"))
+                      ("part " + name + " null")
+
+              Expect.equal
+                  (decode (mutate page (fun root -> (part root).Remove "kind" |> ignore)))
+                  (problemOf "h" "$.items.entries[0].parts[0].kind is required")
+                  "part kind required"
+
+          testCase "a host-encoded Call snapshot with absent values contains no null and decodes to an equal value"
+          <| fun () ->
+              let bare =
+                  { call (CallTargetView.Unclassified "legacy") CallRunState.Running 1L with
+                      arguments = None
+                      result = None
+                      problem = None
+                      approval = None }
+
+              let encoded = Protocol.encode (Notification.Call bare)
+
+              Expect.isFalse (encoded.Contains "null") "the host omits absent members"
+              Expect.isFalse (encoded.Contains "target_kind") "an unclassified Call has no category"
+              Expect.equal (decode encoded) (Ok(Notification.Call bare)) "the value survives"
+
           testCase "an unknown member names its path"
           <| fun () ->
               let extra =
@@ -554,8 +682,7 @@ let tests =
           testCase "a malformed reply body becomes a problem for its request"
           <| fun () ->
               Expect.equal
-                  (decode
-                      """{"kind":"history","id":"h","view":"conversation","items":{"entries":[{"id":3}],"snapshot":null,"cursor":null}}""")
+                  (decode """{"kind":"history","id":"h","view":"conversation","items":{"entries":[{"id":3}]}}""")
                   (problemOf "h" "$.items.entries[0].id has the wrong value type")
                   "history"
 
@@ -657,4 +784,9 @@ let tests =
                   (Error "$.retained_bytes must be nonnegative.")
                   "negative limit"
 
-              Expect.equal (decode """{"kind":"history_limit"}""") (Error "$.retained_bytes is required") "absent limit" ]
+              Expect.equal
+                  (decode """{"kind":"history_limit","retained_bytes":null}""")
+                  (Error "$.retained_bytes cannot be null")
+                  "null limit"
+
+              Expect.equal (decode """{"kind":"history_limit"}""") (Ok(Notification.HistoryLimit None)) "absent limit" ]

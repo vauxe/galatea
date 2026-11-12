@@ -298,7 +298,7 @@ let tests =
                         "empty values are generic"
 
                     let listed =
-                        JsonSerializer.SerializeToElement
+                        HostJson.serializeToElement
                             {| title = "日程"
                                preview = "Other"
                                selector = "random" |}
@@ -605,7 +605,7 @@ let tests =
                             | ClientEffect.Send(HistoryRequest(id, _)) -> Some id
                             | _ -> None)
 
-                    use newest = JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
+                    use newest = JsonDocument.Parse "{\"entries\":[]}"
 
                     let refreshed, _ =
                         (ClientTransition.update 120 40)
@@ -731,7 +731,7 @@ let tests =
 
                     use page =
                         JsonDocument.Parse
-                            "{\"entries\":[{\"id\":\"stream:turn\",\"kind\":\"assistant\",\"label\":\"Agent\",\"text\":\"confirmed\",\"sequence\":3,\"state\":\"complete\"}],\"cursor\":null}"
+                            "{\"entries\":[{\"id\":\"stream:turn\",\"kind\":\"assistant\",\"label\":\"Agent\",\"text\":\"confirmed\",\"sequence\":3,\"state\":\"complete\"}]}"
 
                     let confirmed =
                         loading |> receive (HistoryResponseFixtures.notification (id, page.RootElement))
@@ -789,7 +789,7 @@ let tests =
                     let bytes = int64 (Encoding.UTF8.GetByteCount source)
 
                     let response =
-                        JsonSerializer.SerializeToElement
+                        HostJson.serializeToElement
                             {| entry = entry.id
                                field = "text"
                                range_start = 0L
@@ -835,7 +835,7 @@ let tests =
 
                     use page =
                         JsonDocument.Parse
-                            """{"entries":[{"id":"stream:turn","kind":"assistant","text":"exact retained answer","sequence":3,"state":"complete","availability":"exact"}],"cursor":null}"""
+                            """{"entries":[{"id":"stream:turn","kind":"assistant","text":"exact retained answer","sequence":3,"state":"complete","availability":"exact"}]}"""
 
                     let exact, _ =
                         (ClientTransition.update 120 40)
@@ -974,7 +974,7 @@ let tests =
                         "background reply"
                         "background reply is stored with its source Session"
 
-                    use data = JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
+                    use data = JsonDocument.Parse "{\"entries\":[]}"
 
                     let afterLateResponse, _ =
                         (ClientTransition.update 120 40)
@@ -1592,7 +1592,7 @@ let tests =
                         + "; 12 bytes; text/plain]\n"
 
                     let page =
-                        JsonSerializer.SerializeToElement
+                        HostJson.serializeToElement
                             {| entries =
                                 [| {| id = "observation:open"
                                       kind = "observation"
@@ -1798,7 +1798,7 @@ let tests =
 
                     use page =
                         JsonDocument.Parse
-                            "{\"entries\":[{\"id\":\"input:input-id\",\"kind\":\"context\",\"text\":\"retained copy\",\"sequence\":2,\"state\":\"complete\"}],\"cursor\":null}"
+                            "{\"entries\":[{\"id\":\"input:input-id\",\"kind\":\"context\",\"text\":\"retained copy\",\"sequence\":2,\"state\":\"complete\"}]}"
 
                     let retained, _ =
                         (ClientTransition.update 120 40)
@@ -1934,7 +1934,7 @@ let tests =
 
                     use page =
                         JsonDocument.Parse
-                            "{\"entries\":[{\"id\":\"stream:turn\",\"record\":\"observation-raw\",\"kind\":\"assistant\",\"label\":\"Assistant\",\"text\":\"preview\",\"sequence\":5,\"state\":\"complete\",\"availability\":\"chunked\",\"part_count\":1}],\"cursor\":null}"
+                            "{\"entries\":[{\"id\":\"stream:turn\",\"record\":\"observation-raw\",\"kind\":\"assistant\",\"label\":\"Assistant\",\"text\":\"preview\",\"sequence\":5,\"state\":\"complete\",\"availability\":\"chunked\",\"part_count\":1}]}"
 
                     let listed, _ =
                         (ClientTransition.update 120 40)

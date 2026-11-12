@@ -128,26 +128,21 @@ let tests =
               Expect.equal (decode """{"operation":1}""") (Error "$.operation has the wrong value type") "tag type"
               Expect.equal (decode "[]") (Error "$ must be an object") "not an object"
               Expect.isError (decode """{"operation":"run","operation":"stop"}""") "repeated tag"
-          testCase "members decode under their path and nullable members must be explicit"
+          testCase "members decode under their path"
           <| fun () ->
               let retained text =
                   StrictJson.decode<Reply> text
-                  |> Result.bind (fun reply -> StrictJson.nullable<Entry> "$.retained" reply.retained)
+                  |> Result.bind (fun reply -> StrictJson.decodeMember<Entry> "$.retained" reply.retained)
 
-              Expect.equal (retained """{"retained":null}""") (Ok None) "explicit null"
-              Expect.equal (retained """{"retained":{"name":"a"}}""") (Ok(Some { name = "a"; note = None })) "value"
-              Expect.equal (retained "{}") (Error "$.retained is required") "absent"
+              Expect.equal (retained """{"retained":{"name":"a"}}""") (Ok { name = "a"; note = None }) "value"
               Expect.equal (retained """{"retained":{}}""") (Error "$.retained.name is required") "nested path"
+
+              Expect.equal
+                  (retained """{"retained":{"name":"a","note":null}}""")
+                  (Error "$.retained.note cannot be null")
+                  "nested null"
 
               Expect.equal
                   (retained """{"retained":{"name":"a","x":1}}""")
                   (Error "$.retained.x is not a known field")
-                  "nested unknown member"
-
-              let tolerant text =
-                  StrictJson.decode<Reply> text
-                  |> Result.bind (fun reply -> StrictJson.absentOrNull<Entry> "$.retained" reply.retained)
-
-              Expect.equal (tolerant "{}") (Ok None) "absent is no value"
-              Expect.equal (tolerant """{"retained":null}""") (Ok None) "null is no value"
-              Expect.equal (tolerant """{"retained":{}}""") (Error "$.retained.name is required") "value is strict" ]
+                  "nested unknown member" ]

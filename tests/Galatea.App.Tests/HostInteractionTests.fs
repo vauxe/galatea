@@ -10,6 +10,12 @@ open Galatea.Protocol
 open Galatea.Core
 open Galatea.Runtime
 
+/// The next-page cursor of a host page; the host omits it on the last page.
+let private cursorOf (page: JsonElement) =
+    match page.TryGetProperty "cursor" with
+    | true, value -> value.GetString() |> Option.ofObj
+    | _ -> None
+
 let private ok =
     function
     | Ok value -> value
@@ -196,7 +202,7 @@ let tests =
 
                             let reply = ClientHistory.read store request |> ok
                             let wire = Protocol.encode (Notification.History("history-page", reply))
-                            let page = HistoryReply.encode reply |> JsonSerializer.SerializeToElement
+                            let page = HistoryReply.encode reply |> HostJson.serializeToElement
 
                             Expect.isLessThanOrEqual
                                 (Utf8.byteCount wire)
@@ -218,7 +224,7 @@ let tests =
                             |> List.iter (fun entry ->
                                 ids.Add(entry.GetProperty("id").GetString() |> Option.ofObj |> Option.get))
 
-                            cursor <- page.GetProperty("cursor").GetString() |> Option.ofObj
+                            cursor <- (cursorOf page)
                             reading <- cursor.IsSome
                             pages <- pages + 1
 

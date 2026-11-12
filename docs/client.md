@@ -75,7 +75,7 @@ Local drafts remain unchanged.
 Call snapshots retain the string `target` and include `target_kind`: `model`, `compaction`, or `tool`.
 The model and compaction categories use `model` and `compact` as their target names.
 Tool names remain unrestricted, including these same names.
-Missing or null categories from older messages remain unclassified; clients must not infer a category from the name.
+An absent category is unclassified; clients must not infer a category from the name.
 The same fields apply to Call notifications and nested Session snapshots.
 An older notification cannot restore an operation absent from a newer snapshot.
 These rules require neither a second client event queue nor a durable event broker.
@@ -279,11 +279,11 @@ It includes the saved estimate, reported usage, retained request provenance, and
 `compaction` contains the saved plan and completion result when the selected compaction request remains available.
 Its plan reports `estimated_input_tokens_before`, `required_input_tokens`, `estimated_input_tokens_target`, `estimated_input_tokens_limit`, and `covered_items`.
 The target limits optional original retention; the limit bounds the complete replacement request.
-Successful results report `retained_user_count`, `retained_user_items`, and `retained_user_items_more`; failed and cancelled results leave these fields null.
+Successful results report `retained_user_count`, `retained_user_items`, and `retained_user_items_more`; failed and cancelled results omit these fields.
 Retained item indices are capped at 32, with `retained_user_items_more` indicating omitted indices.
-The result distinguishes `installed`, `failed`, and `cancelled`; it remains null before completion or when no result was recorded.
-`elapsed_ms` uses the saved invocation timestamps and remains null until both exist.
-Unavailable historical data remains null; `exact_request_available` is false.
+The result distinguishes `installed`, `failed`, and `cancelled`; it is absent before completion or when no result was recorded.
+`elapsed_ms` uses the saved invocation timestamps and is absent until both exist.
+Unavailable historical data is absent; `exact_request_available` is false.
 The query reads at most two model records and never reconstructs historical wire bytes.
 
 ### Input withdrawal
@@ -358,7 +358,7 @@ Standalone Tui calls in-process operations; attached clients receive serialized 
 | query result | Requested history, content, workspace, settings, or Session data. |
 
 Host command snapshots can include `approval` with `reviewer`, `status`, and `rationale`.
-The optional field defaults to absent for older snapshots and unrelated Calls.
+The field is absent for unrelated Calls.
 Approval changes advance the Call sequence and appear in reconnect snapshots.
 Review states are defined by [Host execution](shell.md#host-execution), separately from process outcomes.
 Retained tool items carry the same decision in their metadata.
@@ -367,6 +367,9 @@ Send host metadata before initial Session snapshots, even when the store has no 
 Host metadata includes `protocol_version: 5`; clients reject missing or incompatible versions.
 Requests omit absent optional members.
 A request accepts null only where its field documents it: settings edits and `bind` `reasoning_effort`.
+Host messages omit absent members the same way, and clients reject `null` members.
+A member the host always writes is required, so a client rejects a message that lacks it.
+Free-form payloads, such as a `diagnostics` `data` object and an item's `metadata`, keep their content as written.
 Host approval questions permit 32,768 UTF-8 bytes; ordinary `ask_user` text remains limited to 4,096 bytes.
 One invocation ID associates its operation, saved result, and stream; no separate Attempt ID crosses this interface.
 
@@ -420,7 +423,7 @@ History reads retain record identity, source, byte range, completeness, and avai
 A history item's `record` locates retained data; its `id` identifies a displayed entry.
 Clients use `record` for reads and pass `id` separately when selecting an entry within that record.
 Record identities use `RecordId` in client contracts and remain JSON strings on the wire.
-Missing or null history provenance remains unavailable. An explicitly empty record identity fails decoding.
+Absent history provenance is unavailable. An explicitly empty record identity fails decoding.
 Search results without provenance remain visible, but cannot initiate a history jump.
 Conversation navigation uses the record identity and keeps the desired display entry locally.
 Legacy `stream:` and `reply:` request identities normalize at JSON decoding; internal callers use retained record identities.
@@ -487,7 +490,7 @@ Saved defaults take effect after host restart.
 
 Clients retain settings as typed snapshots, including their version and model choices.
 Required response fields must be present; missing data fails instead of becoming an empty value.
-Nullable fields must be explicit.
+A field without a value is absent, as in every host message.
 A failed local edit displays its reason and preserves drafts.
 A settings reply cannot satisfy a capability query, or the reverse.
 

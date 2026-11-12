@@ -20,7 +20,7 @@ type WorkspaceText =
     member this.complete = this.rangeEnd = this.totalBytes
 
 /// Shapes of the file preview and Git diff replies. Field names are the JSON member names.
-/// A preview may omit `line_start` when it has no line, so that member also accepts absence.
+/// The host omits `line_start` and `text` when they have no value.
 module WorkspaceTextWire =
     type Preview =
         { path: string
@@ -28,9 +28,9 @@ module WorkspaceTextWire =
           file_byte_length: int64
           range_start: int64
           range_end: int64
-          line_start: JsonElement
+          line_start: int64 option
           complete: bool
-          text: JsonElement
+          text: string option
           media_type: string }
 
     type Diff =
@@ -66,10 +66,8 @@ module WorkspaceText =
     let private previewValue (wire: WorkspaceTextWire.Preview) =
         result {
             do! checkRange wire.range_start wire.range_end wire.file_byte_length wire.complete false
-            let! text = nullable<string> "$" "text" wire.text
-            do! checkBytes text wire.range_start wire.range_end
-            let! line = tolerant<int64> "$" "line_start" wire.line_start
-            do! check (line |> Option.forall (fun value -> value >= 1L)) "$.line_start must be positive."
+            do! checkBytes wire.text wire.range_start wire.range_end
+            do! check (wire.line_start |> Option.forall (fun value -> value >= 1L)) "$.line_start must be positive."
             let! path = nonBlank "$" "path" wire.path
             let! version = nonBlank "$" "source_version" wire.source_version
             let! mediaType = nonBlank "$" "media_type" wire.media_type
@@ -77,13 +75,13 @@ module WorkspaceText =
             return
                 { path = path
                   version = version
-                  text = text
+                  text = wire.text
                   rangeStart = wire.range_start
                   rangeEnd = wire.range_end
                   totalBytes = wire.file_byte_length
                   comparison = None
                   mediaType = Some mediaType
-                  lineStart = line }
+                  lineStart = wire.line_start }
         }
 
     let private diffValue (wire: WorkspaceTextWire.Diff) =

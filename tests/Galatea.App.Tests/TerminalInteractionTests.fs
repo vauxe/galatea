@@ -336,7 +336,7 @@ let private expectRequest
 
                 loop ()
             | HistoryRequest(id, _) ->
-                sendQuery writer "history" id """{"entries":[],"cursor":null}""" cancellation
+                sendQuery writer "history" id """{"entries":[]}""" cancellation
                 loop ()
             | other -> failtestf "Expected %s, got %A. Screen: %s" expected other presentation.Screen
 
@@ -897,7 +897,7 @@ let tests =
                                     cancellation.Token
 
                             let projectSettings =
-                                JsonSerializer.Serialize
+                                HostJson.serialize
                                     {| version = "project-v1"
                                        effective = {| kind = "stub"; model = "echo" |}
                                        saved = {| kind = "stub"; model = "echo" |}
@@ -1353,12 +1353,7 @@ let tests =
                                     | Request.Sessions _ -> true
                                     | _ -> false)
 
-                            sendQuery
-                                writer
-                                "sessions"
-                                (Request.id sessions)
-                                "{\"entries\":[],\"cursor\":null}"
-                                cancellation.Token
+                            sendQuery writer "sessions" (Request.id sessions) "{\"entries\":[]}" cancellation.Token
 
                             presentation.WaitFor("State: all", cancellation.Token).GetAwaiter().GetResult()
                             presentation.WaitForFocusedRegion("panel", cancellation.Token).GetAwaiter().GetResult()
@@ -1736,7 +1731,7 @@ let tests =
                                 writer
                                 "sessions"
                                 (Request.id sessionsByMouse)
-                                "{\"entries\":[],\"cursor\":null}"
+                                "{\"entries\":[]}"
                                 cancellation.Token
 
                             presentation.WaitForFocusedRegion("panel", cancellation.Token).GetAwaiter().GetResult()
@@ -2262,7 +2257,7 @@ let tests =
                                 writer
                                 "history"
                                 (Request.id initialHistory)
-                                """{"entries":[],"cursor":null}"""
+                                """{"entries":[]}"""
                                 cancellation.Token
 
                             presentation.Push("\u001b[A")
@@ -2522,7 +2517,7 @@ let tests =
                                 | Request.Message value ->
                                     failtestf "Shell text was sent as an agent message: %s" value.text
                                 | HistoryRequest(id, _) ->
-                                    use empty = System.Text.Json.JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
+                                    use empty = System.Text.Json.JsonDocument.Parse "{\"entries\":[]}"
 
                                     send
                                         writer
@@ -2588,7 +2583,7 @@ let tests =
                                 | WorkspaceRequest(id, body) when ClientJson.text "operation" body = "search" ->
                                     referenceSearch <- Some(id, body)
                                 | HistoryRequest(id, _) ->
-                                    use empty = System.Text.Json.JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
+                                    use empty = System.Text.Json.JsonDocument.Parse "{\"entries\":[]}"
 
                                     send
                                         writer
@@ -2604,7 +2599,7 @@ let tests =
                                 "attachment"
                                 "single-chunk @ query routes to file search"
 
-                            use found = System.Text.Json.JsonDocument.Parse "{\"entries\":[],\"cursor\":null}"
+                            use found = System.Text.Json.JsonDocument.Parse "{\"entries\":[]}"
 
                             send
                                 writer
@@ -2822,7 +2817,7 @@ let tests =
                             let file = Path.Combine(Path.GetTempPath(), "review-note.txt")
 
                             let searchBody =
-                                JsonSerializer.Serialize
+                                HostJson.serialize
                                     {| complete = true
                                        skipped_excluded = 0
                                        skipped_links = 0
@@ -2963,7 +2958,7 @@ let tests =
                                 writer
                                 "history"
                                 (Request.id searchHistory)
-                                """{"entries":[{"id":"call:reply-call","label":"Agent","text":"review answer"}],"cursor":null}"""
+                                """{"entries":[{"id":"call:reply-call","label":"Agent","text":"review answer"}]}"""
                                 cancellation.Token
 
                             presentation.WaitFor("Agent · review answer", cancellation.Token).GetAwaiter().GetResult()
@@ -3012,7 +3007,7 @@ let tests =
                                     | _ -> false)
 
                             let changesBody =
-                                JsonSerializer.Serialize
+                                HostJson.serialize
                                     {| repository = Path.GetTempPath()
                                        complete = true
                                        source_version = "status-v1"
@@ -3081,7 +3076,7 @@ let tests =
                             let diffLength = Encoding.UTF8.GetByteCount diffText
 
                             let diffBody =
-                                JsonSerializer.Serialize
+                                HostJson.serialize
                                     {| path = file
                                        repository = Path.GetTempPath()
                                        comparison = "index to working tree"
@@ -3251,7 +3246,7 @@ let tests =
                             | _ -> failtest "Expected Sessions query."
 
                             let sessionsBody =
-                                JsonSerializer.Serialize
+                                HostJson.serialize
                                     {| entries =
                                         [| {| session = "session-id"
                                               selector = (Message.selector message).Value
@@ -3298,12 +3293,7 @@ let tests =
                                         true
                                     | _ -> false)
 
-                            sendQuery
-                                writer
-                                "history"
-                                (Request.id childHistory)
-                                """{"entries":[],"cursor":null}"""
-                                cancellation.Token
+                            sendQuery writer "history" (Request.id childHistory) """{"entries":[]}""" cancellation.Token
 
                             // Wait for the conversation frame, not the title still visible in the Sessions picker.
                             // The compact footer can abbreviate the title, but retains the Session ID.
@@ -3354,7 +3344,7 @@ let tests =
                                 writer
                                 "history"
                                 (Request.id toolDetail)
-                                """{"entries":[{"id":"call:tool-call","kind":"tool","label":"demo.inspect","text":"inspection argument marker","state":"running","call":"tool-call","sequence":4,"record":"call:tool-call","arguments":"inspection argument marker"}],"cursor":null}"""
+                                """{"entries":[{"id":"call:tool-call","kind":"tool","label":"demo.inspect","text":"inspection argument marker","state":"running","call":"tool-call","sequence":4,"record":"call:tool-call","arguments":"inspection argument marker"}]}"""
                                 cancellation.Token
 
                             presentation

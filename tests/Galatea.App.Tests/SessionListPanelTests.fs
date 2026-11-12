@@ -19,7 +19,7 @@ let rec private pageActions =
     | action -> [ action ]
 
 let private item id parent selector activity priority lastActivity =
-    JsonSerializer.SerializeToElement
+    HostJson.serializeToElement
         {| session = id
            parent = parent
            selector = selector
@@ -355,7 +355,7 @@ let tests =
                 testCase "session list uses title then preview and never labels a row with selector"
                 <| fun () ->
                     let entries =
-                        [ JsonSerializer.SerializeToElement
+                        [ HostJson.serializeToElement
                               {| session = "one"
                                  selector = "random-one"
                                  title = "会议计划"
@@ -365,7 +365,7 @@ let tests =
                                  priority = 2
                                  last_activity = 3L
                                  binding = {| workdir = (absolutePath "/project") |} |}
-                          JsonSerializer.SerializeToElement
+                          HostJson.serializeToElement
                               {| session = "two"
                                  selector = "random-two"
                                  title = ""
@@ -375,7 +375,7 @@ let tests =
                                  priority = 2
                                  last_activity = 2L
                                  binding = {| workdir = (absolutePath "/project") |} |}
-                          JsonSerializer.SerializeToElement
+                          HostJson.serializeToElement
                               {| session = "three"
                                  selector = "random-three"
                                  title = ""
@@ -595,7 +595,7 @@ let tests =
                             reading
 
                     let data =
-                        JsonSerializer.SerializeToElement
+                        HostJson.serializeToElement
                             {| path = (absolutePath "/project/note.txt")
                                source_version = "preview-v1"
                                media_type = "text/plain"
@@ -706,7 +706,7 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "draft"
 
                     let data =
-                        JsonSerializer.SerializeToElement
+                        HostJson.serializeToElement
                             {| model_choices = [| "current"; "candidate" |]
                                reasoning_choices = [| "low" |]
                                saved = {| model = "saved" |}
@@ -811,7 +811,7 @@ let tests =
                     "selected Session details show a concise preview without shrinking a narrow list"
                 <| fun () ->
                     let entry id preview activity =
-                        JsonSerializer.SerializeToElement
+                        HostJson.serializeToElement
                             {| session = id
                                parent = (None: string option)
                                selector = "Shared work"

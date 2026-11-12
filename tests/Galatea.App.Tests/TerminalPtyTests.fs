@@ -342,7 +342,7 @@ type private PtyBackend(directory: string) =
 
                         respond
                             context.Response
-                            (JsonSerializer.Serialize
+                            (HostJson.serialize
                                 {| kind = "sessions"
                                    id = id
                                    items =
@@ -408,7 +408,7 @@ type private PtyBackend(directory: string) =
                 Expect.equal (requireText request "kind") "history" "exit only leaves background history reads"
 
                 this.Emit(
-                    JsonSerializer.Serialize
+                    HostJson.serialize
                         {| kind = "history"
                            view = "conversation"
                            id = requireText request "id"
@@ -555,7 +555,7 @@ let private run () =
                 emit (
                     "{\"kind\":\"history\",\"view\":\"conversation\",\"id\":"
                     + JsonSerializer.Serialize(requireText request "id")
-                    + ",\"items\":{\"entries\":[],\"snapshot\":null,\"cursor\":null}}"
+                    + ",\"items\":{\"entries\":[]}}"
                 )
 
                 nextWorkRequest ()
@@ -647,7 +647,7 @@ let private run () =
         )
 
         emit
-            "{\"kind\":\"call\",\"session\":\"s\",\"call\":\"turn\",\"target\":\"model\",\"state\":\"running\",\"sequence\":2,\"arguments\":null,\"result\":null,\"problem\":null}"
+            "{\"kind\":\"call\",\"session\":\"s\",\"call\":\"turn\",\"target\":\"model\",\"state\":\"running\",\"sequence\":2}"
 
         let draft = "中文草稿\nsecond line"
         write ("\u001b[200~" + draft + "\u001b[201~")
@@ -732,7 +732,7 @@ let private run () =
                 emit (
                     "{\"kind\":\"history\",\"view\":\"conversation\",\"id\":"
                     + JsonSerializer.Serialize(requireText request "id")
-                    + ",\"items\":{\"entries\":[],\"snapshot\":null,\"cursor\":null}}"
+                    + ",\"items\":{\"entries\":[]}}"
                 )
 
                 completionRead ()
@@ -741,7 +741,7 @@ let private run () =
         let exact = "committed-answer"
 
         let response =
-            JsonSerializer.Serialize
+            HostJson.serialize
                 {| kind = "history"
                    view = "record_text"
                    id = requireText confirmation "id"
@@ -1173,7 +1173,7 @@ let private runKeyboardWorkflow () =
                     respond "settings" (text "id" request) settings
                     expectRequest description matches
                 | "history" ->
-                    respond "history" (text "id" request) """{"entries":[],"cursor":null}"""
+                    respond "history" (text "id" request) """{"entries":[]}"""
                     expectRequest description matches
                 | "sessions" when sessionsResponse <> "" ->
                     respond "sessions" (text "id" request) sessionsResponse
@@ -1278,7 +1278,7 @@ let private runKeyboardWorkflow () =
                 text "kind" request = "workspace" && text "operation" request = "search")
 
         let searchBody =
-            JsonSerializer.Serialize
+            HostJson.serialize
                 {| complete = true
                    skipped_excluded = 0
                    skipped_links = 0
@@ -1380,7 +1380,7 @@ let private runKeyboardWorkflow () =
         respond
             "history"
             (text "id" history)
-            """{"entries":[{"id":"call:reply-call","label":"Agent","text":"reply selection marker"}],"cursor":null}"""
+            """{"entries":[{"id":"call:reply-call","label":"Agent","text":"reply selection marker"}]}"""
 
         until (fun () -> screen.Contains "Agent · reply selection marker") "visible search hit"
         Expect.isTrue (screen.Contains "Find in conversation") "search picker is visible before dismissal"
@@ -1418,7 +1418,7 @@ let private runKeyboardWorkflow () =
                 text "kind" request = "workspace" && text "operation" request = "git_status")
 
         let changesBody =
-            JsonSerializer.Serialize
+            HostJson.serialize
                 {| repository = workspace
                    complete = true
                    source_version = "status-v1"
@@ -1456,7 +1456,7 @@ let private runKeyboardWorkflow () =
         let diffLength = Encoding.UTF8.GetByteCount diffText
 
         let diffBody =
-            JsonSerializer.Serialize
+            HostJson.serialize
                 {| path = referenceFile
                    repository = workspace
                    comparison = "index to working tree"
@@ -1587,7 +1587,7 @@ let private runKeyboardWorkflow () =
             expectRequest "child history" (fun request ->
                 text "kind" request = "history" && text "session_id" request = "child-id")
 
-        respond "history" (text "id" childHistory) """{"entries":[],"cursor":null}"""
+        respond "history" (text "id" childHistory) """{"entries":[]}"""
         settle ()
 
         let call =
@@ -1615,7 +1615,7 @@ let private runKeyboardWorkflow () =
         respond
             "history"
             (text "id" toolDetail)
-            """{"entries":[{"id":"call:tool-call","kind":"tool","label":"demo.inspect","text":"inspection argument marker","state":"running","call":"tool-call","sequence":4,"record":"call:tool-call","arguments":"inspection argument marker"}],"cursor":null}"""
+            """{"entries":[{"id":"call:tool-call","kind":"tool","label":"demo.inspect","text":"inspection argument marker","state":"running","call":"tool-call","sequence":4,"record":"call:tool-call","arguments":"inspection argument marker"}]}"""
 
         until (fun () -> screen.Contains "No output is available yet.") "ordinary tool outcome"
         Expect.isFalse (screen.Contains "inspection argument marker") "ordinary expansion omits argument detail"

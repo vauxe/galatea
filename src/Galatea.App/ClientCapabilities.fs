@@ -263,14 +263,14 @@ module ClientCapabilities =
 
             let mutable result = output ()
 
-            while int64 (JsonSerializer.SerializeToUtf8Bytes(result).Length) > 524_288
+            while int64 (HostJson.serializeToUtf8Bytes(result).Length) > 524_288
                   && page.Length > 1 do
                 page <- page |> List.take (page.Length - 1)
                 result <- output ()
 
             do!
                 check
-                    (int64 (JsonSerializer.SerializeToUtf8Bytes(result).Length) <= 524_288)
+                    (int64 (HostJson.serializeToUtf8Bytes(result).Length) <= 524_288)
                     "Capability binding or entry exceeds the inspection output limit."
 
             return result

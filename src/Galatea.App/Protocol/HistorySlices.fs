@@ -28,7 +28,7 @@ type ContentSlice =
       base64: string }
 
 /// Shapes of the retained-content responses. Field names are the JSON member names.
-/// Content text accepts absence and null: both mean the bytes have no text form.
+/// The host omits content `text` when the bytes have no text form.
 module SliceWire =
     type RecordText =
         { entry: string
@@ -46,7 +46,7 @@ module SliceWire =
           range_end: int64
           byte_length: int64
           complete: bool
-          text: JsonElement
+          text: string option
           base64: string }
 
 module private SliceChecks =
@@ -107,12 +107,11 @@ module ContentSlice =
             do! SliceChecks.range wire.range_start wire.range_end wire.byte_length wire.complete
             do! check (not (String.IsNullOrWhiteSpace wire.media_type)) "$.media_type must not be empty."
             let! bytes = SliceChecks.bytes wire.base64
-            let! text = ReplyChecks.tolerant<string> "$" "text" wire.text
 
             do!
                 check
                     (int64 bytes.Length = wire.range_end - wire.range_start
-                     && text |> Option.forall (fun value -> Encoding.UTF8.GetBytes value = bytes))
+                     && wire.text |> Option.forall (fun value -> Encoding.UTF8.GetBytes value = bytes))
                     "$.base64 does not match its byte range."
 
             return
@@ -122,7 +121,7 @@ module ContentSlice =
                   range_end = wire.range_end
                   byte_length = wire.byte_length
                   complete = wire.complete
-                  text = text
+                  text = wire.text
                   base64 = wire.base64 }
         }
 

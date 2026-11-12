@@ -127,20 +127,23 @@ module ClientProjection =
                 metadata =
                     match control.operation with
                     | SessionControl.WithdrawInput input ->
-                        Some(JsonSerializer.SerializeToElement {| withdrawn_input = EntryId.toText input |})
+                        Some(HostJson.serializeToElement {| withdrawn_input = EntryId.toText input |})
                     | _ -> None
                 availability = ContentAvailability.Exact }
         | ConversationPayload.Input input ->
             let kind, metadata =
                 match input.kind with
                 | InputKind.Message when input.source = InputSource.User ->
-                    ItemKind.User, Some(JsonSerializer.SerializeToElement {| starts_turn = record.startsTurn |})
+                    ItemKind.User, Some(HostJson.serializeToElement {| starts_turn = record.startsTurn |})
                 | InputKind.Message -> ItemKind.Message, None
                 | InputKind.ContextOnly value ->
                     let parsed =
                         try
                             use document = JsonDocument.Parse value
+
+                            // A null document is no metadata; the wire has no `null` member.
                             Some(document.RootElement.Clone())
+                            |> Option.filter (fun root -> root.ValueKind <> JsonValueKind.Null)
                         with :? JsonException ->
                             None
 
@@ -181,13 +184,13 @@ module ClientProjection =
                 metadata =
                     if call.target = CallTarget.Model then
                         Some(
-                            JsonSerializer.SerializeToElement
+                            HostJson.serializeToElement
                                 {| included_inputs = record.includedInputs |> List.map EntryId.toText |}
                         )
                     else
                         record.approval
                         |> Option.map (fun approval ->
-                            JsonSerializer.SerializeToElement {| approval = approvalSnapshot approval |})
+                            HostJson.serializeToElement {| approval = approvalSnapshot approval |})
                 availability =
                     if body.IsSome || kind <> ItemKind.Reply then
                         ContentAvailability.Exact
@@ -247,12 +250,11 @@ module ClientProjection =
                 turn = Some(CallId.toText observation.id)
                 metadata =
                     match record.approval with
-                    | Some approval ->
-                        Some(JsonSerializer.SerializeToElement {| approval = approvalSnapshot approval |})
+                    | Some approval -> Some(HostJson.serializeToElement {| approval = approvalSnapshot approval |})
                     | None ->
                         observation.request
                         |> Option.map (fun request ->
-                            JsonSerializer.SerializeToElement
+                            HostJson.serializeToElement
                                 {| included_inputs = request.inputs |> List.map EntryId.toText |})
                 availability =
                     if kind = ItemKind.Assistant || body.IsSome then

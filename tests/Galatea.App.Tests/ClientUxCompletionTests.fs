@@ -88,7 +88,7 @@ let private nextUserRequest reader writer cancellation =
             respond writer "settings" id settings cancellation
             loop ()
         | HistoryRequest(id, _) ->
-            respond writer "history" id """{"entries":[],"cursor":null}""" cancellation
+            respond writer "history" id """{"entries":[]}""" cancellation
             loop ()
         | request -> request
 
@@ -304,7 +304,7 @@ let tests =
                         | Request.Sessions(id, payload) ->
                             Expect.equal payload.attention_only true "attention is a backend filter"
 
-                            respond writer "sessions" id "{\"entries\":[],\"cursor\":null}" cancellation
+                            respond writer "sessions" id "{\"entries\":[]}" cancellation
                         | request -> failtestf "Expected attention Sessions query, got %A" request
 
                         presentation.WaitFor("No matching Sessions.", cancellation) |> waitUnit
@@ -840,7 +840,7 @@ let tests =
                                 writer
                                 "workspace"
                                 id
-                                """{"repository":"/tmp","entries":[{"path":"edited.fs","index":" ","worktree":"M","untracked":false,"conflicted":false,"renamed_from":null}],"cursor":null,"complete":true,"source_version":"v1","total_entries":1}"""
+                                """{"repository":"/tmp","entries":[{"path":"edited.fs","index":" ","worktree":"M","untracked":false,"conflicted":false}],"complete":true,"source_version":"v1","total_entries":1}"""
                                 cancellation
                         | request -> failtestf "Expected a workspace Git status query, got %A" request
 
