@@ -1,40 +1,35 @@
 # Terminal client
 
-This document defines interaction behavior. [Client architecture](client-architecture.md)
-owns state and rendering boundaries; [Client protocol](client.md) owns operation fields.
-[Client acceptance](client-acceptance.md) defines regression journeys and real-terminal checks.
+This document defines interaction principles and controls.
+[Client architecture](client-architecture.md) owns state and rendering;
+[Client protocol](client.md) owns operation fields;
+[Client acceptance](client-acceptance.md) owns component regression cases and real-terminal journeys.
 [Status](status.md#client-architecture) records implementation and acceptance gaps.
-Use [README](../README.md) for launch and [keys and commands](#keys-and-commands) for controls.
+Use [README](../README.md) to launch and [keys and commands](#keys-and-commands) for controls.
 
-Standalone launch owns Runtime; `/quit` stops it. An attached client leaves its shared
-host running when it closes. `/quit-agent` stops that host and all its Sessions.
-Each window owns its drafts, selection, and reading position. Shared Session updates
-never imply another execution loop or authority to redirect an action.
+Standalone launch owns Runtime; `/quit` stops it. Closing an attached client leaves its shared host running.
+`/quit-agent` stops the host and all its Sessions. Each window owns its drafts, selection, and reading position.
 
 ## Scope
 
-The required workflow is compose, send, inspect progress and retained evidence, control
-work, and recover after interruption. Preserve drafts, request identities, explicit
-targets, and source completeness. Keyboard access, selectable conversation text,
-copyable diagnostics, and native clipboard access are baseline requirements.
+The required workflow is compose, send, inspect progress and retained evidence, control work, and recover.
+Preserve drafts, request identities, explicit targets, and source completeness.
+Keyboard access, selectable conversation text, copyable diagnostics, and native clipboard access are baseline.
 
-File trees and excerpt capture are optional; path or attachment input, source inspection,
-and read-only diffs remain baseline. Arbitrary selection in every panel, folded paste,
-timing-based paste detection, custom palettes, and OSC 52 are optional extensions.
-Qualify each claimed operating system, terminal, and assistive technology combination.
+File trees and excerpt capture are optional. Path or attachment input, source inspection, and read-only diffs remain baseline.
+Arbitrary selection in every panel, folded paste, timing-based paste detection, custom palettes, and OSC 52 are optional.
+Qualify each claimed operating system, terminal, and assistive technology combination separately.
 
-## User journey
+## Interaction principles
 
-Editing, reading, and execution remain independent. Inspection never commits an action.
-Sending, capture, configuration, and execution controls require explicit acceptance.
-Consumed input reaches one interaction owner. Navigation and background updates preserve
-local editing and reading state unless their source becomes invalid.
+- Keep editing, reading, and execution independent. Inspection never submits work, captures a reference, changes authority, or starts a model request.
+- Give consumed input one interaction owner. Preserve the target selected when an operation begins; navigation and late results cannot redirect it.
+- Require explicit acceptance for sending, capture, configuration, and execution controls. Show the target, effect, pending state, and supported recovery.
+- Distinguish admission, execution, retained content, and model-context inclusion. A process exit, answered question, or completed child report does not establish task success.
+- Preserve local drafts and reading positions through navigation, refresh, resize, and shared Session updates. Invalidate a source selection only when its source changes or disappears.
+- Keep literal content separate from decoration. Copy source whitespace, punctuation, and newlines; never copy soft wraps or substitute current files for retained evidence.
 
-Show the outcome, target, and supported next action before long diagnostics.
-Admission, execution, retained content, and model-context inclusion are separate facts.
-A model question, process exit, or completed child report does not establish task success.
-
-## Screen
+## Screen and reading
 
 | task | surface |
 |---|---|
@@ -45,467 +40,196 @@ A model question, process exit, or completed child report does not establish tas
 | choose a value or action | anchored menu or inline editor |
 | complete input | suggestions above the composer, retaining editor focus |
 
-Work-area views keep the composer available. Browsers cover it and preserve its state.
-Opening a reader requires an action; new output never changes its inspected object.
-Settings, Status, Help, and nested choices retain their return origin. Back to conversation
-is a separate destination. Files and Changes are filters of one browser.
+Work-area readers keep the composer available; fullscreen browsers preserve it while covered.
+Settings, Status, Help, and nested choices retain their return origin. Back to conversation is a separate destination.
+Opening a reader requires an action. New output cannot change its inspected object or steal focus.
 
-The footer has one context row and at most one supporting row. Identity, directory,
-connection problems, and attention take priority over optional model, effort, and estimated
-context fields. Keep complete values in Status; missing values are unavailable, not zero.
-Shorten paths in the middle without losing the basename or the supporting row.
-A context percentage requires both an estimate and a known window.
+The footer has one context row and at most one supporting row.
+Identity, directory, connection problems, and attention outrank optional model, effort, and context estimates.
+Keep complete values in Status. Missing values are unavailable, never zero; a percentage requires an estimate and known window.
+The supporting row prioritizes recovery, contextual actions, then discovery hints. Passive status is not a Tab stop.
 
-The supporting row shows recovery, then contextual actions, then discovery hints.
-Hints follow the focused surface. Passive status is not a Tab stop; its actions are controls.
-An empty eligible composer can show Left: Sessions, Up: History, and `/` commands.
-A nonempty draft shows its Send binding; restrictions show their reason and a Status action.
-
-The composer has a visible prompt and focus cue without a title or side border.
-Startup focuses it and adds no synthetic history or introductory message.
-Initialization or configuration failure keeps it editable and explains why Send is unavailable.
-Opening saved work or saving settings never submits its draft.
-Git metadata uses bounded asynchronous reads in the selected directory, never rendering I/O.
-Late branch results must match their Session and directory; omit unavailable metadata.
-
-### Visual roles and shared components
-
-Use consistent roles for content, focus, list selection, text selection, activity, attention,
-failure, and recorded success. Labels and markers carry meaning without color.
-Focus, selection, and activity may coexist. Loading, empty, failed, and unavailable are distinct.
-
-User messages start with `>`; replies use a bullet, or `*` with Simple symbols.
-Reasoning stays labelled and separate. Tool headers use the host's Call summary:
-state, action, subject, and outcome. Missing summaries fall back to the tool name.
-The client uses one generic argument/result formatter and never branches on tool names.
-Keep long arguments and technical metadata in Diagnostics.
-
-Disclosures, links, and controls have their own hit targets. Selecting a summary never
-activates it. Diff signs, links, focus, and selections remain distinguishable together.
-
-### Symbols and text layout
-
-Unicode is the default; Simple symbols replaces interface decoration with ASCII.
-It never rewrites content, paths, copied text, or model output. No icon font is required.
-Changing symbols recomputes layout while preserving source selection and drafts.
-
-Measure terminal cells and clip only at grapheme boundaries, reserving omission markers.
-Wrap prose at language boundaries where possible; keep code, diffs, and paths literal.
-Copies retain original whitespace, punctuation, and newlines rather than soft wraps.
-
-### Appearance and accessibility
-
-Appearance defaults to Auto. Explicit high-contrast dark/light appearances override it.
-Color Off uses terminal-default colors with labels, emphasis, underline, and reverse selection;
-it retains the chosen appearance for later use. Symbols are independent.
-Preview, Apply, persistence, and failure follow [Settings](#settings).
-
-Unknown backgrounds retain terminal-default text and surfaces with named ANSI accents.
-Do not assume darkness or claim measured contrast for transparency or custom indexed colors.
-For known output colors, target 4.5:1 text contrast and 3:1 necessary control/focus indicators,
-including palette reduction, code, diffs, and selected text. Terminal bold is not a larger font.
-
-Focus must remain visible through resize and overlays. Essential information cannot depend
-only on color, hover, motion, or font. Disabling motion preserves information.
-Screen-reader support requires named-environment acceptance: control/value discovery,
-reading order, errors, selection, expansion, status, and usable stream announcements.
-A cell grid, JSONL access, or keyboard-only test alone does not establish accessibility.
-
-### Status and recovery feedback
-
-| fact | behavior |
-|---|---|
-| delivery | identify pending, rejected, or unknown admission beside its message/recovery |
-| execution | distinguish running, waiting, interruption, cancellation, and unknown effects |
-| attention/failure | retain target, reason, diagnostics, and only supported recovery |
-| stale results | retain their original query and label the pending or failed refresh |
-
-Update routine progress in place. Never infer percentages or stalls from elapsed time or prose.
-Unresolved failures and required actions outrank progress; current-action blockers outrank
-other selected-Session conditions, then other Sessions. Equal-priority announcements stay stable.
-Conditions retain operation and occurrence identities; late success cannot clear a newer failure.
-
-Status and Warnings inspect without resolving. Hide notice suppresses announcements while
-keeping details reachable, until the required action or severity changes.
-Admission retry reuses identity and payload; retrying a read never reruns a tool.
-Reconnect refreshes facts without replaying mutations. Every action reports pending state or refusal.
-
-### Status details
-
-Status is a read-only selectable reader, grouped as identity/execution, work/attention,
-model/context, usage/budget, Goal, and authority. Use authoritative snapshots and recorded
-operations; label disconnected values last known. Local drafts show candidate settings without
-fabricated Session IDs or usage. Context estimates and reserved token charges are not bills.
-
-Keep full directories, IDs, source links, and diagnostics accessible. Opening linked inspection
-retains Status as the return target; missing sources fail locally without blocking other groups.
-Opening or copying Status starts no model/provider request.
-
-### Waiting and immediate feedback
-
-Local edits, focus, and selection respond locally. Accepted asynchronous work shows pending
-state on the next frame, or its result directly if already available; no artificial loading delay.
-Waiting preserves the target, reported phase/reason, return path, and supported cancellation.
-Leaving a view does not cancel execution or create a retry policy.
-
-### Content provenance and completeness
-
-| content condition | required meaning |
-|---|---|
-| folded or shortened | retained source unchanged; disclosure reveals loaded content |
-| paged or unloaded | identify loaded range and offer further reads |
-| capture/retention truncation | discarded bytes cannot be restored by expansion |
-| unavailable retained content | report it; never substitute the current file |
-| current workspace content | identify path/version; Refresh is a new observation |
-| capture or retained result | preserve observed source; inspection never recaptures |
-| stale query | name original query and refresh state |
-
-An absent total is unknown. An ellipsis alone cannot express completeness.
-Copies name selection, excerpt, displayed output, or retained-source scope when ambiguous.
-A failed full-content copy never falls back to partial text, a summary, or a different source.
-
-### Pickers and actions
-
-`/` at the start of a message opens at most eight suggestions above the composer.
-Keep one action list, showing purpose, target, and unavailability reasons.
-Up/Down selects, Tab completes without running, and Enter/click accepts.
-Esc hides suggestions until that command token changes. Acceptance removes only the prefix
-through the cursor and preserves its suffix. Unknown commands fail locally; paste stays literal.
-
-Browsers preserve stable row identity, query, selection, details, and scroll through refresh.
-Highlighting never activates or captures an object. Keep one transient menu and consume
-outside-dismissal clicks. Esc/Ctrl+C dismiss without applying or interrupting execution.
-Nested choices return to their field. Later navigation supersedes an obsolete return origin.
-If the origin disappears, retain surviving drafts and resolve focus within its region first.
-
-Ordinary navigation and exit need no extra confirmation. Consequential actions explain their
-actual target, scope, and effect in the owning view before explicit acceptance.
-
-### Fullscreen context and feedback
-
-Browsers retain Session/workspace identity, connection problems, attention, and keyboard
-routes to inspection. Background updates cannot reorder rows under the pointer or change the
-action target. Shorten secondary metadata before required identity, problems, or controls.
-
-### Available space
-
-Allocate actual footer, composer, reference, and Shell controls before the work area.
-Reclaim decorative margins and symmetric input padding before required controls.
-The composer grows from one to six text rows, earlier capped to retain four work rows.
-Focus-only changes do not change its allocated height.
-If the compact view cannot fit its active control and one work row, show a resize notice
-while keeping interruption available and preserving state.
+Startup focuses an empty composer without synthetic history. Initialization failure keeps it editable and explains Send refusal.
+The composer grows from one to six text rows, capped earlier to preserve four work rows; focus alone never changes its height.
+Reclaim decoration before required controls. If the compact view cannot fit a control and one work row, show a resize notice and preserve interruption.
+Git labels use bounded asynchronous reads; late results must match the Session and directory.
 
 | available content space | reader arrangement |
 |---|---|
-| at least 109 columns and 10 rows | conversation left, roughly 40% bounded to 48–84 columns; at least 60 reader columns and one separator |
-| otherwise at least 21 rows | conversation above, roughly 40%; at least eight conversation rows, twelve reader rows, and one separator |
+| at least 109 columns and 10 rows | conversation left, about 40% bounded to 48–84 columns; at least 60 reader columns and one separator |
+| otherwise at least 21 rows | conversation above, about 40%; at least eight conversation rows, twelve reader rows, and one separator |
 | otherwise | one full-width reading region |
 
-These are initial layout rules, not platform guarantees. Wide content scrolls horizontally.
-Resize preserves source cursor, selection, inspected object, and active reading region.
-When a split collapses, prefer its focused region or the last reading region if editing.
-Expanding restores an open reader without stealing focus. Back to conversation closes it
-but retains its source for reopening.
+Wide content scrolls horizontally. Collapsing a split preserves the focused or last reading region; expansion restores the reader without stealing focus.
+Follow new output only at the bottom without a text selection. Reading older output preserves its anchor and exposes Jump to latest.
+Only explicit return resumes following. Stream confirmation replaces previews in place without duplicate entries.
+Search belongs to the selected Session, includes retained hidden reasoning/tool details, and preserves its query, folds, and anchor when returning.
 
-### Reading and updates
+Use consistent roles for content, focus, list selection, text selection, activity, attention, failure, and recorded success.
+Labels carry meaning without color. User messages use `>`; replies use a bullet or `*` with Simple symbols.
+Reasoning stays labelled. Tool headers use the host's state/action/subject/outcome summary, falling back to its name.
+The client uses one generic argument/result formatter; technical metadata belongs in Diagnostics.
+Tool output and reasoning initially show up to 20 wrapped body rows, excluding headers and disclosure controls.
+Streaming preserves expansion and cannot hide an already visible preview. Distinct structured parts retain their order and identity.
 
-Streams confirm in place without duplicate entries. Commentary, visible reasoning, and tool
-results retain their identities. Follow new output only at the bottom without a text selection.
-Reading older output preserves its anchor and shows Jump to latest; explicit return resumes following.
-Admission, copying, and menu dismissal never jump there implicitly.
+Measure cells and clip at grapheme boundaries. Wrap prose at language boundaries while keeping code, paths, and diffs literal.
+Simple symbols changes only interface decoration. Appearance defaults to Auto; explicit dark/light appearances override it.
+Color Off retains terminal-default colors with labels, emphasis, underline, and reverse selection.
+Unknown backgrounds keep default text and surfaces with named ANSI accents.
+For known colors, target 4.5:1 text contrast and 3:1 required control/focus contrast, including palette reduction.
+Essential information cannot depend only on color, hover, motion, or font. Keyboard and cell-grid tests alone do not establish screen-reader support.
 
-Search belongs to the selected Session and includes retained hidden reasoning/tool details.
-Reveal expands its source and highlights the match; return restores query, folds, and anchor.
-Paged searches distinguish unavailable matches, incomplete scans, exhaustion, and failure.
+## Feedback and retained sources
 
-### Attention and decisions
+Show unresolved failures and required actions before routine progress. Update progress in place without invented percentages or stall detection.
+Current-action blockers outrank other selected-Session conditions, then other Sessions; equal-priority announcements remain stable.
+Conditions retain operation/occurrence identities so late success cannot clear a newer failure.
+Pending work appears on the next frame, or its result appears directly when already available. Do not add an artificial loading delay.
+Leaving a view neither cancels work nor creates a retry policy.
 
-Ordinary model questions remain conversation text. Structured questions use the Question panel
-under [input controls](#input-and-session-controls); never derive fields or authority from prose.
-Background attention neither selects another Session nor opens a modal over editing.
-Sessions offers a Needs attention filter and an explicit source/reason action.
-Unresolved or missing sources remain labelled rather than guessed or marked resolved.
+Status and Warnings inspect without resolving. Hide notice suppresses announcements until severity or required action changes, while retaining details.
+Status groups identity/execution, work/attention, model/context, usage/budget, Goal, and authority. Disconnected values are last known.
+Local candidates never acquire fabricated Session IDs or usage. Estimates and token reservations are not monetary bills.
+Links retain the inspection return path. Missing sources fail locally without disabling other groups.
 
-Approval follows [tool authority](tool-interface.md#authority), bound to the exact proposed
-action and scope. A short affirmative message is not a general grant.
-Review, approval, and execution outcomes remain distinct. Esc, hiding a notice, stopping work,
-and declining a proposal have different effects. Unknown results retain arguments,
-observations, and inspection handles; user evidence cannot fabricate a confirmed tool return.
-
-## Conversation details
-
-| content | default / inspection |
+| source condition | required behavior |
 |---|---|
-| messages/replies | readable prose; Details exposes retained source/provenance |
-| tool output and visible reasoning | up to 20 wrapped body rows; disclose remaining loaded text |
-| references/attachments | meaningful name or preview; read retained content explicitly |
-| failures/required actions | visible reason even while folded; full diagnostics and supported recovery |
+| folded/shortened | retain source; disclose remaining loaded content |
+| paged/unloaded | identify loaded range and offer further reads; unknown totals stay unknown |
+| capture/retention truncation | label discarded bytes; expansion cannot recover them |
+| unavailable retained content | report failure; never substitute a current file or summary |
+| current workspace content | identify path/version; Refresh records a new observation |
+| capture or retained result | preserve observed bytes; inspection never recaptures |
+| stale query | retain the original query and pending/failed refresh state |
 
-The 20-row bound excludes headers and disclosure controls. Hidden-row counts describe loaded
-content only. Streaming preserves expansion; it cannot hide a preview already shown.
-Distinct structured parts remain in source order even when their text is identical.
-Full reads replace the matching preview; missing/nontext parts stay accurately labelled.
-
-Host commands retain one entry through review and execution. Show literal command, directory,
-account access scope, requested/recorded reasons, approval state, and separate execution outcome.
-Reviewed stdin/EOF retain the launch scope. Reviewer records remain inspectable without becoming
-assistant replies on reload. [Tool authorization](tool-interface.md#tool-authorization) owns validity.
-
-Keep technical metadata, ranges, arguments, and raw records in Diagnostics unless they explain
-an immediate failure or limit. Inspection uses source records, never reconstructed display cells.
-Display never changes model-context selection; a fully displayed item can still enter a request
-only as a reference or preview. Loading, disclosure, and copying never rerun work.
+Full reads replace only their matching previews. Copy scope names selection, excerpt, display text, or retained source when ambiguous.
+An ellipsis alone cannot describe completeness. A failed complete copy never falls back to partial or different content.
+Disclosure, loading, copying, and display never rerun work or change model-context selection.
+Host command review retains one entry with literal command, directory, account scope, reasons, approval, and separate execution outcome.
+Reviewed stdin/EOF keep the launch scope; [tool authorization](tool-interface.md#tool-authorization) owns validity.
 
 ## Input and Session controls
 
-Each conversation owns message and Shell drafts, including text, references, cursor, selection,
-and undo history. Completion and input recall operate on that editor rather than replacement copies.
-Submission captures its payload/reference versions before clearing only the matching draft revision.
+Each conversation owns independent Message and Shell editors with text, references, cursor, selection, and undo.
+Submission captures its payload and reference versions, then clears only the matching draft revision.
+Retain the submitted editor until admission resolves. Rejection/uncertainty restores it only while that cleared editor is untouched.
+Otherwise preserve newer typing and offer separate recovery. Restore and Return to newer draft swap complete editors/references without losing either.
+Recoveries retain their own request identities; finish one return before restoring another. Unsaved local drafts do not survive process exit.
 
-Retain the submitted editor until admission resolves. Rejection/uncertainty restores it only if
-its cleared editor remains untouched. Otherwise preserve newer typing and show a separate recovery.
-Restore swaps editors/references and retains the newer draft for Return to newer draft.
-Keep each request's recovery and identity separate; finish a return before restoring another recovery.
-Client-local drafts/recoveries do not promise survival after process exit.
-
-Bracketed paste is one literal undoable insertion, including `/`, `!`, `@`, and newlines.
-Rejected paste inserts nothing; ordinary keys without paste markers cannot promise this distinction.
-An oversized message draft stays editable with references and undo intact; submission checks
-its complete UTF-8 byte limit. Editing a draft larger than that limit is permitted.
+Bracketed paste is one literal undoable insertion, including `/`, `!`, `@`, and newlines. Rejected paste inserts nothing.
+Without paste markers, ordinary keys cannot promise this distinction. Oversized drafts remain editable with references and undo intact; Send checks the full UTF-8 bound.
 
 | input | behavior |
 |---|---|
-| `/` at message start | command completion; Shell mode keeps it literal |
-| `!` at composer start | enter local Shell mode; both modes retain their own drafts |
-| `@` at message start or after whitespace | permitted file-name completion, except code/paste/Shell; capture before attachment |
+| `/` at message start | up to eight command suggestions; Up/Down selects, Tab completes, Enter/click accepts |
+| `!` at composer start | enter local Shell mode, preserving both drafts |
+| `@` at message start or after whitespace | permitted file completion outside code, paste, and Shell; capture before attaching |
 | `#` | ordinary text |
-| Enter | accept active choice first; otherwise send to idle or running Session for a later request |
+| Enter | accept an active choice first; otherwise send guidance to the selected Session for a later request |
 
-File completion replaces only its token, preserves suffix/cursor/references, and never sends the
-message. Dismissal belongs to that token occurrence. Late responses must match conversation,
-directory, query, and editor revision. An unselected path remains literal text.
+Completion replaces only its token through the cursor and preserves the suffix. Esc hides it until that token changes.
+Late file completion must match conversation, directory, query, and editor revision. An unselected path remains literal.
+Unknown commands fail locally; paste never invokes them. New guidance does not interrupt an in-flight model request.
+A receipt establishes admission, not processing. Setup or shutdown refusal preserves edits.
 
-Structured questions show the oldest unanswered question and this client's unconfirmed answers.
-A new question opens automatically only with an empty composer and no other panel.
-Choice selection and free-text answer drafts are separate from message drafts.
-Up/Down selects, Enter submits, Tab reaches the reader/free-text field, and Esc leaves unanswered.
-Resolved questions preserve unsent text and disable new submissions. Retry after reconnect uses
-the original answer, Session, question, and request identity, even after the shared question changes.
-
-New guidance never interrupts a model request already in flight. A receipt means admission,
-not processing. Input is consumed by the topmost picker, then active completion, then editor action.
-While setup/shutdown prevents submission, retain edits and show the reason.
+The Question panel shows the oldest unanswered structured question, independent answer drafts, and explicit choice/free-text submission.
+It opens automatically only with an empty composer and no other panel. Ordinary model prose never creates question fields or authority.
+Esc leaves the question unanswered. Resolution preserves unsent text and disables new submissions.
+Retry retains the original Session, question, answer, and request identity, even after the shared question changes.
 
 | control | effect |
 |---|---|
 | Pause | prevent new dispatch; running results may still arrive |
-| Resume | continue under current pause/resource/authority conditions |
+| Resume | continue under current independent pause, resource, and authority conditions |
 | Stop | cancel selected Session and owned descendants; no rollback promise |
-| close attached client | release client connection/terminal/local commands; shared host continues |
-| standalone exit / Quit agent | stop host admission/dispatch, save unfinished work, bound owned cleanup |
+| close attached client | release its connection, terminal, and local commands; shared host continues |
+| standalone exit / Quit agent | stop admission/dispatch, save unfinished work, and bound owned cleanup |
 
-Session resume does not reactivate a terminal Goal decision. Exit never needs a separate
-confirmation merely because work is running. Report unknown effects and save failures honestly.
+Pause, Resume, Stop, and Compact execute directly. Close confirms because it ends the Session.
+Session resume never reactivates a terminal Goal decision. Work in progress alone requires no exit confirmation.
+Report unknown effects and failed saves honestly.
+
+## Navigation, settings, and recovery
+
+Browsers retain identity, query, stable selection, details, scroll, connection problems, attention, and return path.
+Highlighting never opens, captures, or retargets an object. Keep one transient menu and consume outside-dismissal clicks.
+Esc/Ctrl+C dismiss without applying or interrupting work. Nested choices return to their field; missing origins retain surviving drafts.
+Background updates do not reorder rows under the pointer or change action targets.
+
+Sessions is a paged overview with directory/state/search filters and recorded activity, parent/child relations, and retained excerpts.
+Roots disclose children; Enter/Right opens the selected identity. Returning preserves the original conversation and editor.
+The empty-composer Left shortcut requires no text, references, selection, completion, or paste.
+New conversations remain local until first admission creates a root atomically. Idle children accept authorized follow-ups; closed children remain inspectable.
+Names use manual titles or bounded ordinary-message/objective excerpts, never model-generated summaries.
+`/rename` accepts a nonblank single line of at most 80 Unicode text elements without changing IDs or context.
+
+Goal displays the complete objective, revision, recorded judgment, reason, and observation links.
+Conflicts retain edits for explicit review. Clear stops continuation without cancelling admitted effects; Stop cancels work.
+Reactivation is distinct from Session resume. Child controls use authorized [follow-up operations](subagents.md).
+Budget identifies its root owner, total limit, charged tokens, and balance. Children share the root ceiling.
+A new total is a nonnegative integer that cannot decrease; refusal preserves the candidate, and raising it clears no independent pause.
+
+Withdraw applies only to retained pending user input under [input withdrawal](client.md#input-withdrawal).
+A dispatch race refuses atomically. Preserve and label the original; a shorter replacement is a new message and Resume stays explicit.
+Double Esc from an empty idle composer or `/rewind` opens retained initial-user-turn selection.
+Rewind keeps the Session; fork creates a successor. Read complete prompt/attachments before confirmation; stale or missing preparation cannot change history.
+Acceptance restores prepared content while preserving newer drafts. Neither operation changes external files.
+Unconfirmed operations retain their original identity across reconnect; repeating `/fork` confirms that request instead of creating another branch.
+[Conversation selection](client.md#conversation-selection) owns the shared operation.
+
+Files/Changes share one optional browser in the selected Session's directory. Preserve its query, expanded paths, selection, and source versions.
+Inspection is read-only, including Git diffs. Non-Git directories still browse; label binary data and bounded previews.
+Capture selected bytes/path ranges or diff bases explicitly. Sending uses captured bytes without rereading paths.
+Pending capture blocks only its originating draft; late replies cannot close a newer picker. Before Session creation, reads/capture create no model request.
+Host reads enforce roots, exclusions, link refusal, and OS access. A reference grants its bytes, not a directory.
+
+Tools shows selected tools, current host availability, activation sources, and explicit Edit access.
+Inspection uses the [capability query](client.md#capability-inspection-query), without scans, model discovery, MCP connections, or tool execution.
+Selected, activated, loaded, and available are distinct. Changed bindings invalidate availability; late replies cannot replace newer inspection.
+
+Settings separates current Session, backend defaults, and interface scope, with explicit Apply.
+Session changes wait for a model boundary; defaults affect new Sessions. Saving never grants authority, establishes readiness, restarts work, or resends input.
+Default/setup forms share editors and a reviewed configuration version. Send only edited fields; an empty optional value clears it.
+Refresh updates untouched fields and preserves edits/undo. A changed version needs explicit keep-edits review or discard.
+Allow one default save per client until its response. Confirmation updates covered views without erasing newer edits; failure/uncertainty retains drafts for explicit retry.
+Interface preview stays a draft until Apply. Discard restores effective values; Restore defaults still needs Apply.
+Preference persistence is asynchronous and serialized, retaining only the latest waiting snapshot. Failure does not undo effective preferences.
 
 ## User shell commands
 
-`!` enters Shell mode. Enter runs a client-owned noninteractive command under the user's local
-account/environment in the displayed, existing local directory. stdin reaches EOF immediately;
-there is no PTY, terminal handoff, or interactive retry. Missing/remote/sandbox-only directories
-require a local choice rather than a same-named substitution. `cd` affects that invocation only.
-Model/backend output cannot launch client commands.
+`!` runs a client-owned noninteractive command under the local account/environment in the displayed existing directory.
+stdin reaches EOF immediately; there is no PTY or interactive retry. Missing, remote, or sandbox-only directories require a local choice.
+`cd` affects that invocation only. Backend/model output cannot launch local commands.
+Shell mode persists after completion; Esc dismisses interactions, then interrupts a command, then returns idle Shell mode to messages.
+Backspace on an empty Shell draft also returns. Agent Stop does not stop a local command; client exit cleans up its owned command/descendants.
+[Process requirements](sandbox.md#host-side-adapters) define the supported environment.
 
-Shell mode persists after completion. Esc dismisses interactions, then interrupts a running
-command, then returns idle Shell mode to messages. Backspace on an empty Shell draft also returns.
-A Message button preserves both drafts. Stopping an agent does not stop a local command.
-Normal client exit cleans up owned commands/descendants and reports unconfirmed termination.
-[Process requirements](sandbox.md#host-side-adapters) define the supported owner environment.
+One entry retains command, host, directory, outcome, and separate stdout/stderr.
+Preview uses at most six wrapped rows, recent live output, then a short result or head/tail excerpt.
+Sanitize terminal controls, apply progress-line edits, and mark ambiguous screen rewrites as partial capture.
+Retain at most 131,072 UTF-8 bytes per stream while draining excess. Preview updates at most ten times per second and at completion.
+Pipes still open two seconds after exit make the result incomplete. Process exit alone does not prove descendant cleanup.
 
-One User shell entry retains command, host, directory, outcome, and separate stdout/stderr.
-Its preview uses at most six wrapped rows, recent output while running, then a short result or
-head/tail excerpt. Disclosure/copy never reruns it or changes sharing. Failed sharing remains visible.
-Completion includes descendant cleanup; command exit alone cannot establish cleanup.
-
-Sanitize terminal controls before display/sharing. Apply ordinary progress-line edits; omit
-alternate-screen or ambiguous screen rewrites and mark partial capture.
-Retain at most 131,072 UTF-8 bytes per stream, draining beyond that bound and marking truncation.
-Live preview updates at most ten times per second and on completion. Pipes still open two seconds
-after exit make the result incomplete. Preview, capture, and sharing limits are distinct.
-
-Share with agent is the default. Capture the target and sharing choice at launch.
-The observed command becomes one deduplicated context-only message, without waking the model
-or changing a request in flight. Its entire text, including prefix, must fit 65,536 UTF-8 bytes;
-otherwise keep it local and visibly refuse sharing instead of truncating it.
-An explicit delivery retry reuses payload/identity without executing again.
-A first context-only message can create a Session without a model call.
-
-Local only keeps the record outside backend history, model context, and application logs.
-It does not hide files or other command effects. Later sharing choices do not retract prior records.
-
-## Sessions
-
-Sessions is a fullscreen paged overview with search and directory/state filters.
-Show recognizable title, workspace, recorded activity, parent/child relation, and a bounded
-retained excerpt where available. Do not create a model summary or fill missing facts from another Session.
-Roots summarize child activity; disclosure reveals children. Search may show a child with its parent.
-
-Highlighting previews without retargeting the conversation. Up/Down selects; Enter or Right opens.
-Child disclosure uses its own labelled control. Back/Esc/Ctrl+C retains the original target,
-editor, filters, selection, and anchor. Reopening refreshes facts while preserving that view.
-Prioritize attention/running/recent work on entry or explicit refresh; background changes keep row order stable.
-Actions follow Session identity if rows disappear or refresh.
-
-The empty focused composer's Left shortcut requires no text, references, selection, completion,
-or paste in progress. Otherwise it remains an editing/navigation key.
-
-A manual title overrides the first nonblank ordinary-message excerpt. Children may use their
-objective; unnamed roots use New session. Collapse whitespace; naming calls no model.
-`/rename [title]` uses a nonblank single line of at most 80 Unicode text elements.
-Names do not change selectors, IDs, history, or model context.
-
-New conversation stays local until its first admitted message atomically creates a root with
-the chosen binding. Rejection preserves draft/settings. Opening existing roots/children exposes
-recorded evidence and explicit target controls, never implicit parent mutation.
-Idle children can receive authorized follow-ups; closed children remain inspectable but reject work.
-
-## Goal and budget
-
-Goal shows objective, revision, status, reason, and observation links; No goal is explicit.
-Completion is the model's recorded judgment, not independent verification.
-Show Session suspension separately. Resume uses current authority without replaying unknown actions;
-Reactivate goal separately revises a completed/failed/cancelled Goal.
-
-Editing preserves the complete objective and reviewed revision. Conflicts retain the draft
-until explicit review of the current definition. Clear stops automatic continuation without
-cancelling admitted effects; Stop cancels work. Child changes use parent-authorized
-[follow-up controls](subagents.md), never an implicit target switch.
-
-Budget names its root owner, total limit, charged tokens, and balance from snapshots.
-Children share that ceiling; offer Open root budget without redirecting an edit.
-Missing is unavailable/unconfigured, not zero. Charges include reservations, retries, compaction,
-and children; this is not a monetary guarantee. New total token budget is a nonnegative integer
-that cannot decrease. Refusal/uncertainty retains the proposed value; raising it clears no independent pause.
-
-### Pending input recovery
-
-A context-fit blocker identifies its retained message. Withdraw applies only to pending user input
-under [input withdrawal](client.md#input-withdrawal); preserve and label the original afterward.
-A shorter replacement is a new message. A dispatch race refuses atomically. Resume remains explicit.
-
-### Conversation rewind and fork
-
-With an empty idle composer, Esc twice opens previous-turn selection; `/rewind` opens it directly.
-Left/Down selects older, Right/Up newer, Enter confirms, Esc cancels, and older pages remain available.
-Only retained initial user-turn messages qualify.
-Read the complete original text/attachments before rewind. Stale preparation, navigation, edits,
-or missing content cannot change history. Acceptance restores the prepared prompt, followed by any
-newer draft and its references. Rewind keeps the Session; fork creates/selects a new one.
-Neither changes external files/resources.
-
-Unconfirmed rewinds retain prepared content across reconnect and are explicitly confirmed through
-the picker even if refreshed history excludes that prompt. Repeating an unconfirmed `/fork` or its
-same turn action confirms the existing request instead of creating a new branch. Finish it before
-choosing a different turn. Changed paths reload in all connected views without replacing their drafts.
-[Conversation selection](client.md#conversation-selection) owns the shared operation.
-
-## Workspace and review
-
-Files/Changes share one optional browser, following the selected Session's actual directory.
-Its path/search, selected identity, expanded directories, and source metadata survive navigation.
-Opening a file/diff replaces only the reader; highlighting never opens or captures it.
-Reader returns show unread conversation output without changing the inspected object.
-
-Files uses path/name, Files/Changes, and Options. Enter searches; Options exposes refresh,
-ignored files, browse-path, and explicit directory operations. Changes shows staged/unstaged
-comparison and Git entries, including deleted/conflicted/untracked files.
-Non-Git directories still browse; large previews are bounded and binary content is labelled.
-Reviewing differences is not permission to execute, attribution to an agent, or checkpoint rollback.
-
-Add to message and `@` capture selected bytes with path/range, message identity, or diff bases.
-A reference is ready only after capture succeeds. Changed versioned sources require refresh or
-an explicitly available snapshot. Sending retains captured bytes, never rereading the path.
-A failed capture/admission retains text and references. Pending capture blocks only its originating
-draft; closing its picker neither retargets it nor lets a late result close a newer picker.
-
-Before Session creation, queries/capture use the draft directory and create no model request.
-A reference authorizes its bytes, not a directory. Host reads enforce configured roots, exclusions,
-link refusal, and OS access. The client does not provide editing or Git writes.
-
-## Client operation boundary
-
-[Client protocol](client.md#inbound-objects) owns targets, receipts, cursors, and redelivery.
-Selectors may create roots; Session IDs address existing work. Missing targets are never
-reinterpreted or redirected. Queries match request IDs, filters, versions, and source ranges.
-Keep saved/effective/candidate settings distinct. Never blindly retry an uncertain mutation.
-
-## Tools and access
-
-The read-only view shows selected tools, host-reported current availability, activation sources,
-reasons, and explicit Edit access. Offered model-request tools are a separate fact.
-An activated Skill need not be loaded into context; an MCP mount need not be healthy now.
-Inspection uses the [capability query](client.md#capability-inspection-query), not filesystem scans,
-model discovery, server connections, or tool execution. Changed bindings invalidate availability;
-late results cannot replace newer inspections. Drafts show candidate/default facts as such.
-
-## Settings
-
-Settings groups current-Session, backend-default, and interface scope with explicit Apply.
-Session binding changes wait for a model boundary; refusal retains the choice.
-Saved defaults apply to new Sessions, and restart-required changes never restart work implicitly.
-Credentials follow [configuration](layout-and-config.md) and never enter history.
-
-Default/setup forms share field editors and a reviewed configuration version per conversation.
-Save sends only edited fields; an empty optional field clears its saved value.
-Refresh replaces untouched values, preserves edits/undo, and does not silently change their reviewed version.
-A changed version requires explicit keep-edits review or discard.
-
-Each client allows one default save until its response. Saving cannot erase newer edits.
-Successful writes update visible/covered configuration panels and retire obsolete editor reads;
-late reads cannot replace confirmation. Failed/unknown writes keep drafts and require explicit retry.
-Opening setup reads saved settings rather than startup defaults. Saving establishes neither
-connection readiness nor authority and never resends input.
-
-Model choice names Use in this Session and distinguishes effective, candidate, and default model/effort.
-It never changes defaults implicitly or invents capability rankings.
-Interface preview edits only a draft; Apply changes effective local preferences immediately.
-Discard restores the effective value; Restore defaults still requires Apply.
-Persistence is asynchronous, serialized with at most the latest waiting snapshot, and reports failure
-without undoing the effective preference. Old completions cannot replace newer feedback.
+Share with agent is the default. Capture target/sharing at launch and deliver one deduplicated context-only message without waking the model.
+Its complete text, including prefix, must fit 65,536 UTF-8 bytes; otherwise retain it locally and visibly refuse sharing.
+Retry reuses identity/payload without rerunning the command. A first context-only message can create a Session without a model call.
+Local only keeps the record outside backend history, model context, and application logs; it does not hide command effects or retract earlier records.
+Disclosure and copying never rerun commands or change sharing.
 
 ## Selection and copying
 
-Conversation/composer text supports visible pointer selection; diagnostics are selectable readers.
-List selection identifies an object and need not make every label selectable. Headings and generated
-summaries own their own source ranges, separate from bodies, controls, and decoration.
+Conversation/composer text supports pointer selection; Diagnostics uses selectable readers.
+List selection identifies an object and need not make every label selectable. Summary/body/control source ranges stay separate.
+Completed nonempty pointer selection copies once. Right-click copies and clears only that initiating selection after confirmed success.
+Right-click without selection preserves cursor/viewport and opens no menu. A drag never activates a link/control.
+Reader arrows, PageUp/Down, and Ctrl+Home/End move the reading cursor/viewport; Shift extends selection and Space starts/finishes it.
+Wheel movement scrolls the pointed region without moving keyboard focus. Esc clears selection before leaving the reading interaction.
 
-| gesture | behavior |
-|---|---|
-| drag / double-click text | select; completed nonempty selection copies once when copy-on-selection is enabled |
-| right-click selected text | copy and clear only that initiating selection after confirmed success |
-| right-click without selection | preserve cursor/viewport and open no menu |
-| control/link click | its labelled action; a drag never activates it |
-| wheel / pointer movement | scroll pointed region without changing keyboard focus |
-| reader arrows, PageUp/Down, Ctrl+Home/End | reading cursor, viewport, or ends; load history as needed |
-| Shift+arrows / Space | extend selection; Space starts/finishes keyboard selection |
-| Esc | clear selection before closing its reading interaction |
-
-Copy-on-selection defaults on and can be disabled. Redraw, streams, empty clicks, and programmatic
-selection do not copy. A late clipboard success cannot clear a newer selection; failure preserves it.
-Copy and selection preserve reading position, submit nothing, and never implicitly attach context.
-
-Message actions expose Copy message, Add to message, Details, and applicable code/disclosure actions.
-Selected text offers Copy selection and Add to message. Copies close the menu and restore its origin.
-Name the scope: selection, retained Markdown, code, raw record, or displayed output.
-Selection copies exactly visible selected text, including selected summaries but not folded bodies.
-Retained-source copying fetches missing content or fails; it cannot substitute a preview/current file.
-
-Copies preserve source newlines, code indentation, punctuation, and literal formulas, without
-soft wraps, line numbers, fences for Copy code, or decorative markers.
-Endpoints use stable item/text-region identity and grapheme boundaries, never screen coordinates.
-Reflow preserves valid source selection; changed/unavailable sources invalidate it rather than
-silently selecting different text. Cache eviction cannot change source identity or copy scope.
-A mixed/generated attachment is labelled display text, not an exact tool/model-request extract.
+Redraws, streams, empty clicks, and programmatic selection never copy. Late clipboard success cannot clear a newer selection; failure preserves it.
+Name the scope: selection, retained Markdown, code, raw record, or display text. A selection excludes folded bodies.
+Full-source copying fetches missing content or fails. Preserve source newlines, indentation, punctuation, and formulas without soft wraps, line numbers, or decoration.
+Reflow and cache eviction preserve valid source identity. Changed/unavailable content invalidates selection instead of silently choosing different text.
+Selection and copying preserve reading position, submit nothing, and never implicitly attach context.
 
 ## Keys and commands
 
