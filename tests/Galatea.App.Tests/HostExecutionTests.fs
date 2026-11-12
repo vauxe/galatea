@@ -2108,23 +2108,26 @@ let tests =
                             "literal directory name"
 
                         Expect.isFalse (File.Exists(Path.Combine(fixture.root, "escaped"))) "path never becomes code"
-                        let denied = Path.Combine(fixture.root, "unreadable")
-                        Directory.CreateDirectory denied |> ignore
-                        let mode = File.GetUnixFileMode denied
 
-                        try
-                            File.SetUnixFileMode(denied, enum<UnixFileMode> 0)
+                        // A privileged process ignores mode bits, so only an ordinary account can observe the denial.
+                        if not Environment.IsPrivilegedProcess then
+                            let denied = Path.Combine(fixture.root, "unreadable")
+                            Directory.CreateDirectory denied |> ignore
+                            let mode = File.GetUnixFileMode denied
 
-                            ReviewFiles.execute
-                                limits
-                                fixture.store
-                                action.workspace
-                                (exact """{"operation":"list","path":"unreadable"}""")
-                                CancellationToken.None
-                            |> wait
-                            |> refused
-                        finally
-                            File.SetUnixFileMode(denied, mode))
+                            try
+                                File.SetUnixFileMode(denied, enum<UnixFileMode> 0)
+
+                                ReviewFiles.execute
+                                    limits
+                                    fixture.store
+                                    action.workspace
+                                    (exact """{"operation":"list","path":"unreadable"}""")
+                                    CancellationToken.None
+                                |> wait
+                                |> refused
+                            finally
+                                File.SetUnixFileMode(denied, mode))
                 testCase "non-shell calls use isolated review and exact retained arguments"
                 <| fun () ->
                     withFixture true (fun fixture ->
