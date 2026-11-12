@@ -679,31 +679,32 @@ let tests =
 
                                 let session = startSession fixture command
                                 let pids = [ awaitPid fixture.root "escaped.pid"; awaitPid fixture.root "leaf.pid" ]
-                                let descendants = pids |> List.map Process.GetProcessById
 
-                                try
-                                    if rootExits then
-                                        // The owner ends descendants when the main process exits.
-                                        match (awaitStopped fixture session).commandState with
-                                        | ShellCommandState.Exited 0 -> ()
-                                        | other -> failtestf "the main process exit is natural: %A" other
-                                    elif hostClose then
-                                        fixture.commands.Close()
-                                    else
-                                        match (terminate fixture session 5000 |> ok).commandState with
-                                        | ShellCommandState.Terminated _ -> ()
-                                        | other -> failtestf "termination must complete: %A" other
+                                // The owner may end descendants before the test can open them, so track pids.
+                                let reaped pid =
+                                    not (alive pid) && not (Directory.Exists(sprintf "/proc/%d" pid))
 
-                                    for descendant in descendants do
-                                        Expect.isTrue (descendant.WaitForExit 2000) "escaped process exits"
+                                if rootExits then
+                                    // The owner ends descendants when the main process exits.
+                                    match (awaitStopped fixture session).commandState with
+                                    | ShellCommandState.Exited 0 -> ()
+                                    | other -> failtestf "the main process exit is natural: %A" other
+                                elif hostClose then
+                                    fixture.commands.Close()
+                                else
+                                    match (terminate fixture session 5000 |> ok).commandState with
+                                    | ShellCommandState.Terminated _ -> ()
+                                    | other -> failtestf "termination must complete: %A" other
 
-                                        Expect.isFalse
-                                            (Directory.Exists(sprintf "/proc/%d" descendant.Id))
-                                            "adopted exit is reaped before ownership completes"
+                                for pid in pids do
+                                    let waited = Stopwatch.StartNew()
 
-                                    Expect.isFalse unrelated.HasExited "another process family remains alive"
-                                finally
-                                    descendants |> List.iter (fun child -> child.Dispose())
+                                    while not (reaped pid) && waited.Elapsed < TimeSpan.FromSeconds 2. do
+                                        Thread.Sleep 20
+
+                                    Expect.isTrue (reaped pid) "escaped process exits and is reaped"
+
+                                Expect.isFalse unrelated.HasExited "another process family remains alive"
                             finally
                                 if not unrelated.HasExited then
                                     unrelated.Kill()
