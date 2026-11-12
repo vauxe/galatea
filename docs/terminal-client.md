@@ -1045,7 +1045,7 @@ redirect the result. The client owns these processes.
 
 Stopping an agent does not stop a user command. On normal client exit, terminate
 owned commands and report any unconfirmed termination. They do not inherit the
-backend's durable shell recovery. Never rerun a command because recording or
+backend's shell sessions, which also end with the backend. Never rerun a command because recording or
 delivery failed.
 
 Command completion includes owned descendant cleanup, even when a descendant creates a new operating system session.

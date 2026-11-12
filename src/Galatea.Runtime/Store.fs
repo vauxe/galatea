@@ -98,7 +98,8 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
     member internal _.CompleteStartupRecovery() =
         lock gate (fun () -> startupRoots <- [])
 
-    member internal _.Changed = changed.Publish
+    /// Fires inside the Store lock after a committed change. Handlers must only signal.
+    member _.Changed = changed.Publish
 
     /// Process-local notification version; durable records remain authoritative.
     member internal _.ChangeVersion = System.Threading.Volatile.Read(&changeVersion)
@@ -297,49 +298,6 @@ type Store internal (connection: SqliteConnection, ownership: FileStream) =
                     ownership.Dispose()))
 
 module Store =
-    /// Observe persistent cancellation without acquiring executor ownership.
-    let callOwnerStopped directory callId : Result<bool, string> =
-        try
-            use connection =
-                new SqliteConnection(
-                    SqliteConnectionStringBuilder(
-                        DataSource = Path.Combine(directory, "agent.sqlite"),
-                        Mode = SqliteOpenMode.ReadOnly,
-                        Pooling = false,
-                        DefaultTimeout = 1
-                    )
-                        .ToString()
-                )
-
-            connection.Open()
-            use snapshot = connection.BeginTransaction(deferred = true)
-
-            let transaction =
-                { connection = connection
-                  transaction = snapshot
-                  limits = ExecutionLimits.defaults
-                  providerCalls = Set.empty
-                  stopping = false }
-
-            let owner, position, cancelled =
-                StoreRecords.query
-                    transaction
-                    "SELECT session_id, position, cancelled FROM calls WHERE id = @id;"
-                    [ "@id", box (CallId.toText callId) ]
-                    (fun reader ->
-                        (SessionId.tryParse (reader.GetString 0)
-                         |> Result.mapError _.Message
-                         |> Database.require),
-                        reader.GetInt64 1,
-                        reader.GetInt64 2 <> CallCancellation.Active)
-                |> List.tryHead
-                |> Option.defaultWith (fun () -> invalidOp "Call owner is unavailable: Call not found.")
-
-            let controls = StoreRecords.dispatchControlsIn transaction owner
-            Ok(controls.ended || cancelled || position < controls.cancelPosition)
-        with failure ->
-            Error failure.Message
-
     let tryOpenDirectory directory =
         try
             Directory.CreateDirectory directory |> ignore

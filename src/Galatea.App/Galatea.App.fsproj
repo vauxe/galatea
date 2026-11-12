@@ -136,9 +136,7 @@
     <Compile Include="DockerSandbox.fs" />
     <Compile Include="ExecutionEnvironment.fs" />
     <Compile Include="ShellContracts.fs" />
-    <Compile Include="ShellWorkerStore.fs" />
-    <Compile Include="ShellWorkerProcess.fs" />
-    <Compile Include="ShellWorker.fs" />
+    <Compile Include="ShellCommands.fs" />
     <Compile Include="ReviewFiles.fs" />
     <Compile Include="ToolApprovalReviewer.fs" />
     <Compile Include="ToolAuthorizationCoordinator.fs" />

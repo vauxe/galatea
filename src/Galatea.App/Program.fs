@@ -162,7 +162,7 @@ let private run arguments =
         | Error detail -> complete (Error detail)
         | Ok() ->
             printfn "Backup saved to %s." (Path.GetFullPath destination)
-            printfn "It includes history, retained content, notes, and available shell evidence."
+            printfn "It includes history, retained content, and notes."
 
             printfn
                 "Workspace files, configuration, credentials, packages, and user AGENTS.md require separate backups."
@@ -188,16 +188,13 @@ let private run arguments =
 
 [<EntryPoint>]
 let main arguments =
-    match ShellWorkerProcess.tryRun arguments with
-    | Some result -> result
-    | None ->
-        try
-            match OwnedProcess.tryRun arguments with
+    try
+        match OwnedProcess.tryRun arguments with
+        | Some result -> result
+        | None ->
+            match Galatea.Avatar.WorkerProcess.tryRun arguments with
             | Some result -> result
-            | None ->
-                match Galatea.Avatar.WorkerProcess.tryRun arguments with
-                | Some result -> result
-                | None -> run arguments
-        with error ->
-            eprintfn "galatea: %s" (ProviderErrors.describeException error)
-            2
+            | None -> run arguments
+    with error ->
+        eprintfn "galatea: %s" (ProviderErrors.describeException error)
+        2

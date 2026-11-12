@@ -710,7 +710,7 @@ let tests =
                             |> ok
 
                         let first = admit "first" original
-                        let firstCall, _ = turn store binding first.session [] []
+                        turn store binding first.session [] [] |> ignore
 
                         for n in 1..3 do
                             admit (string n) (body (String.replicate 4000 "history")) |> ignore
@@ -743,10 +743,6 @@ let tests =
                             (store.Conversation(first.session, limits) |> ok)
                             context
                             "current summary and tail stay intact"
-
-                        Expect.isTrue
-                            (store.HasReturnedObservation firstCall.id |> ok)
-                            "known success does not depend on retained text"
 
                         Expect.isTrue
                             (admit "first" original).duplicate

@@ -483,7 +483,7 @@ Selecting `view_image` does not require selecting `shell`.
 Selecting shell permits commands under the configured sandbox policy; path fields cannot make that shell read-only.
 For read-only tasks, select only suitable tools or configure a genuinely read-only execution environment.
 Changing the command directory does not change sandbox policy.
-[Durable shell](shell.md) owns command arguments, output, and operation handles.
+[Shell](shell.md) owns command arguments, output, and operation handles.
 
 Client browsing and attachment capture use host reads under configured roots, exclusions, and link checks.
 These user operations are not model tools.
@@ -552,7 +552,7 @@ Provider adapters check image capability and source integrity before presenting 
 `ExecutionEnvironment` owns file reads, execution planning, policy checks, bounded command I/O, and process cleanup.
 The Docker reader uses bounded `head` execution because this backend has no filesystem RPC.
 This implementation detail belongs to the execution environment; the tool does not construct shell commands.
-The shell worker uses the same environment and keeps its durable command lifecycle.
+The shell command session uses the same environment and ends with the backend.
 Production `view_image` selects Docker Sandbox; its direct host filesystem reader is available only to tests.
 The Docker reader requires `head`, uses a 30-second deadline, and bounds each diagnostic stream to 65,536 bytes.
 Runtime cancellation can end the operation earlier.

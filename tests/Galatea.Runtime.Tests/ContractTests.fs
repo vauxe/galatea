@@ -1401,7 +1401,7 @@ let tests =
                             |> ok
 
                         Expect.isFalse accepted.duplicate "failed admission created no receipt")
-                testCase "Call owner observation retains Stop after Resume without executor ownership"
+                testCase "Call owner observation retains Stop after Resume"
                 <| fun () ->
                     temporary (fun root store ->
                         let admitted = admit store root "owner" []
@@ -1411,21 +1411,15 @@ let tests =
                         |> ok
                         |> ignore
 
-                        Expect.equal (Store.callOwnerStopped root call.id) (Ok false) "the live owner stays open"
+                        Expect.equal (store.CallOwnerStopped call.id) (Ok false) "the live owner stays open"
                         control store admitted.session "cancel-owner" SessionControl.Cancel
 
-                        Expect.equal
-                            (Store.callOwnerStopped root call.id)
-                            (Ok true)
-                            "Stop invalidates a settled launch"
+                        Expect.equal (store.CallOwnerStopped call.id) (Ok true) "Stop invalidates a settled launch"
 
                         control store admitted.session "resume-owner" SessionControl.Resume
                         Expect.isFalse (store.Controls admitted.session |> ok).ended "the Session remains open"
 
-                        Expect.equal
-                            (Store.callOwnerStopped root call.id)
-                            (Ok true)
-                            "Resume cannot revive the old launch"
+                        Expect.equal (store.CallOwnerStopped call.id) (Ok true) "Resume cannot revive the old launch"
 
                         store.Transact(fun transaction ->
                             StoreRecords.execute
@@ -1436,33 +1430,12 @@ let tests =
                         |> ok
 
                         Expect.equal
-                            (Store.callOwnerStopped root call.id)
+                            (store.CallOwnerStopped call.id)
                             (Ok true)
                             "retained columns preserve cancellation after payload removal"
 
                         control store admitted.session "close-owner" SessionControl.Close
-                        Expect.equal (Store.callOwnerStopped root call.id) (Ok true) "root close ends the owner")
-                testCase "Call owner observation reads committed state during an executor write transaction"
-                <| fun () ->
-                    temporary (fun root store ->
-                        let admitted = admit store root "owner" []
-                        let call, _ = claimOwnerTurn store admitted.session []
-
-                        store.Transact(fun transaction ->
-                            let controls = StoreRecords.controlsIn transaction admitted.session
-
-                            StoreRecords.saveControls transaction admitted.session { controls with ended = true }
-
-                            Expect.equal
-                                (Store.callOwnerStopped root call.id)
-                                (Ok false)
-                                "the reader neither sees uncommitted controls nor waits for writer ownership")
-                        |> ok
-
-                        Expect.equal
-                            (Store.callOwnerStopped root call.id)
-                            (Ok true)
-                            "a later observation sees the commit")
+                        Expect.equal (store.CallOwnerStopped call.id) (Ok true) "root close ends the owner")
                 testCase "Call owner observation follows child completion and inherited end boundaries"
                 <| fun () ->
                     for ending in [ "complete"; "parent-cancel"; "parent-close"; "delegation-cancel" ] do
@@ -1503,7 +1476,7 @@ let tests =
                             |> ignore
 
                             let call, childObservation = claimOwnerTurn store child []
-                            Expect.equal (Store.callOwnerStopped root call.id) (Ok false) "the child starts open"
+                            Expect.equal (store.CallOwnerStopped call.id) (Ok false) "the child starts open"
 
                             match ending with
                             | "complete" ->
@@ -1537,19 +1510,12 @@ let tests =
                                         .ended
                                     "the observer must follow inherited controls"
 
-                            Expect.equal (Store.callOwnerStopped root call.id) (Ok true) ending)
+                            Expect.equal (store.CallOwnerStopped call.id) (Ok true) ending)
                 testCase "Call owner observation fails explicitly for missing storage or ownership"
                 <| fun () ->
                     temporary (fun root store ->
                         let missing = CallId.derive [ "missing-owner" ] |> ok
-                        let absent = Path.Combine(root, "absent")
-
-                        Expect.isError
-                            (Store.callOwnerStopped absent missing)
-                            "an unavailable database is not an open owner"
-
-                        Expect.isFalse (Directory.Exists absent) "observation never creates a store"
-                        Expect.isError (Store.callOwnerStopped root missing) "a missing Call is not an open owner"
+                        Expect.isError (store.CallOwnerStopped missing) "a missing Call is not an open owner"
                         let admitted = admit store root "owner" []
                         let call, _ = claimOwnerTurn store admitted.session []
 
@@ -1558,7 +1524,7 @@ let tests =
                             command.CommandText <- "PRAGMA foreign_keys = OFF; DELETE FROM sessions;"
                             command.ExecuteNonQuery() |> ignore)
 
-                        Expect.isError (Store.callOwnerStopped root call.id) "a missing Session is not an open owner")
+                        Expect.isError (store.CallOwnerStopped call.id) "a missing Session is not an open owner")
                 testCase "cancelled source preparation cannot claim a turn with newer guidance"
                 <| fun () ->
                     temporary (fun root store ->

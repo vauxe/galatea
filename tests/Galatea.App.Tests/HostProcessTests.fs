@@ -799,7 +799,7 @@ let tests =
                                         child.WaitForExit(2000) |> ignore
                                 with :? ArgumentException ->
                                     ())
-                testCase "standalone EOF signal and host death release shell workers"
+                testCase "standalone EOF signal and host death stop shell commands"
                 <| fun () ->
                     if not (OperatingSystem.IsLinux()) then
                         skiptest "Linux process regression"
@@ -891,18 +891,8 @@ let tests =
                                          "shell command did not start")
 
                                 let pid = Int32.Parse(File.ReadAllText commandPid)
-                                let shellRoot = Path.Combine(data, "store", "shell-sessions")
 
-                                let sessionDirectory =
-                                    Directory.EnumerateDirectories(shellRoot, "session_*") |> Seq.exactlyOne
-
-                                waitUntil "worker identity publication" (fun () ->
-                                    let state = ShellWorkerStore.readState sessionDirectory
-                                    state.workerPid > 1 && state.workerStartTicks > 0L && state.childPid = Some pid)
-
-                                let started = ShellWorkerStore.readState sessionDirectory
-
-                                for owned in [ pid; started.workerPid ] do
+                                for owned in [ pid ] do
                                     Expect.isGreaterThan
                                         owned
                                         1
@@ -913,7 +903,7 @@ let tests =
                                         Environment.ProcessId
                                         "the test runner is never a cleanup target"
 
-                                    Expect.notEqual owned host.Id "helper identities differ from the host"
+                                    Expect.notEqual owned host.Id "command identity differs from the host"
                                     use candidate = Process.GetProcessById owned
                                     identities.Add(owned, candidate.StartTime.ToUniversalTime().Ticks)
                                 // Let the initial result settle; closing the frontend must still stop its long command.
@@ -929,20 +919,7 @@ let tests =
                                 if ending <> "killed" then
                                     Expect.equal host.ExitCode 0 (errors.GetAwaiter().GetResult())
 
-                                waitUntil "helper and local command exit" (fun () ->
-                                    not (alive pid) && not (alive started.workerPid))
-
-                                let stopped = ShellWorkerStore.readState sessionDirectory
-                                Expect.equal stopped.status "lost" "local fixture exit cannot prove Docker termination"
-
-                                Expect.isFalse
-                                    stopped.ownershipComplete
-                                    "the configured remote boundary remains unknown"
-
-                                Expect.stringContains
-                                    (stopped.reason |> Option.defaultValue "")
-                                    "host connection closed"
-                                    "EOF records the cleanup source"
+                                waitUntil "local command exits" (fun () -> not (alive pid))
 
                                 output.GetAwaiter().GetResult() |> ignore
                             finally

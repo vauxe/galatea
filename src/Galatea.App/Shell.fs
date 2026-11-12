@@ -6,18 +6,19 @@ open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading
+open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 
 [<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type ShellFailure =
-    | UnsupportedPlatform
+    | UnavailableCommandProgram
     | InvalidContentLimits
     | InvalidObservationLimit
 
     member this.Message =
         match this with
-        | ShellFailure.UnsupportedPlatform -> "The durable shell is unavailable on this platform."
+        | ShellFailure.UnavailableCommandProgram -> "The shell command launcher /usr/bin/setsid is unavailable."
         | ShellFailure.InvalidContentLimits -> "The shell content limits are invalid."
         | ShellFailure.InvalidObservationLimit -> "The shell observation limit is invalid."
 
@@ -121,7 +122,7 @@ module Shell =
             optional "eof" boolean root,
             optional "wait_ms" integer32 root
         with
-        | Ok session, Ok input, Ok eof, Ok wait when ShellWorkerStore.validSession session ->
+        | Ok session, Ok input, Ok eof, Ok wait when ShellHandle.valid session ->
             try
                 Ok(
                     Interact(
@@ -141,8 +142,7 @@ module Shell =
 
     let private parseTerminate (root: JsonElement) =
         match required "session" root |> Result.bind (nonBlank "session"), optional "wait_ms" integer32 root with
-        | Ok session, Ok wait when ShellWorkerStore.validSession session ->
-            Ok(Terminate(session, Option.defaultValue 0 wait))
+        | Ok session, Ok wait when ShellHandle.valid session -> Ok(Terminate(session, Option.defaultValue 0 wait))
         | Ok _, Ok _ -> Error "field 'session' is not a shell session identity"
         | Error failure, _
         | _, Error failure -> Error failure
@@ -189,10 +189,10 @@ module Shell =
         (delivery: string)
         =
         let root = JsonObject()
-        let state = ShellSnapshot.commandState snapshot
+        let state = snapshot.commandState
         root["status"] <- JsonValue.Create "ok"
         root["transport"] <- JsonValue.Create "pipe"
-        root["session"] <- JsonValue.Create(ShellSnapshot.session snapshot)
+        root["session"] <- JsonValue.Create(snapshot.session)
         root["execution_target"] <- JsonValue.Create(target: string)
 
         approval
@@ -220,24 +220,24 @@ module Shell =
         | ShellCommandState.Running
         | ShellCommandState.Terminated None -> ()
 
-        match ShellSnapshot.captureState snapshot with
+        match snapshot.captureState with
         | ShellCaptureState.Complete -> root["capture_state"] <- JsonValue.Create "complete"
         | ShellCaptureState.Incomplete(offset, reason) ->
             root["capture_state"] <- JsonValue.Create "incomplete"
             root["first_missing_byte"] <- JsonValue.Create offset
             root["capture_reason"] <- JsonValue.Create(UnicodeText.prefixUtf8Bytes 384L reason)
 
-        root["input_closed"] <- JsonValue.Create(ShellSnapshot.inputClosed snapshot)
-        root["output_start"] <- JsonValue.Create(ShellSnapshot.outputStart snapshot)
-        root["output_end"] <- JsonValue.Create(ShellSnapshot.outputEnd snapshot)
-        root["more_output"] <- JsonValue.Create(ShellSnapshot.moreOutput snapshot)
-        root["ownership_complete"] <- JsonValue.Create(ShellSnapshot.ownershipComplete snapshot)
+        root["input_closed"] <- JsonValue.Create(snapshot.inputClosed)
+        root["output_start"] <- JsonValue.Create(snapshot.outputStart)
+        root["output_end"] <- JsonValue.Create(snapshot.outputEnd)
+        root["more_output"] <- JsonValue.Create(snapshot.moreOutput)
+        root["ownership_complete"] <- JsonValue.Create(snapshot.ownershipComplete)
 
-        if ShellSnapshot.moreOutput snapshot || state = ShellCommandState.Running then
+        if snapshot.moreOutput || state = ShellCommandState.Running then
             root["next_read"] <-
                 JsonSerializer.SerializeToNode(
                     {| operation = "interact"
-                       session = ShellSnapshot.session snapshot
+                       session = snapshot.session
                        wait_ms = 0 |}
                 )
 
@@ -245,7 +245,7 @@ module Shell =
         root.ToJsonString()
 
     let private resultContent target approval scope (limits: ContentLimits) (store: Store) (snapshot: ShellSnapshot) =
-        let output = ShellSnapshot.output snapshot
+        let output = snapshot.output
 
         if output.Length = 0 then
             metadata target approval scope snapshot "none" |> Content.text limits
@@ -281,8 +281,8 @@ module Shell =
         (contentLimits: ContentLimits)
         (environment: ExecutionEnvironment option)
         (store: Store)
-        (backend: ShellWorker.Backend option)
-        (hostBackend: ShellWorker.Backend option)
+        (backend: ShellCommands option)
+        (hostBackend: ShellCommands option)
         (reviewer: ToolApprovalReviewer option)
         (approvalChanged: CallId -> unit)
         =
@@ -352,7 +352,14 @@ module Shell =
                             let request = approved.request
 
                             let! result =
-                                worker.StartAsync(action, request.workingDirectory, request.command, wait, cancellation)
+                                worker.Start(
+                                    context.session,
+                                    action,
+                                    request.workingDirectory,
+                                    request.command,
+                                    wait,
+                                    cancellation
+                                )
 
                             return complete "host" action result
                 | Run(command, requested, wait) ->
@@ -365,12 +372,12 @@ module Shell =
                         match ExecutionEnvironment.workingDirectory context.binding.workingDirectory requested with
                         | Error reason -> return refuse reason
                         | Ok directory ->
-                            let! result = worker.StartAsync(action, directory, command, wait, cancellation)
+                            let! result = worker.Start(context.session, action, directory, command, wait, cancellation)
                             return complete "sandbox" action result
                 | Interact(session, _, _, _)
                 | Terminate(session, _) ->
                     match findBackend session with
-                    | None -> return refuse "Shell session is unavailable."
+                    | None -> return refuse "Shell session is unavailable; commands end when the backend exits."
                     | Some(target, worker, launch) ->
                         match store.Call launch with
                         | Ok call when call.session = context.session ->
@@ -384,8 +391,7 @@ module Shell =
                                     match approved.input with
                                     | Some input when input.session = session ->
                                         let! result =
-                                            worker.InteractAsync(
-                                                action,
+                                            worker.Interact(
                                                 session,
                                                 Some(Utf8.encode input.text),
                                                 input.eof,
@@ -399,8 +405,8 @@ module Shell =
                                 let! result =
                                     match input with
                                     | Interact(_, bytes, eof, wait) ->
-                                        worker.InteractAsync(action, session, bytes, eof, wait, cancellation)
-                                    | Terminate(_, wait) -> worker.TerminateAsync(action, session, wait, cancellation)
+                                        worker.Interact(session, bytes, eof, wait, cancellation)
+                                    | Terminate(_, wait) -> worker.Terminate(session, wait, cancellation)
                                     | _ -> invalidOp "Expected a shell session operation."
 
                                 return complete target action result
@@ -443,11 +449,11 @@ module Shell =
         let declaration =
             ToolContracts.operationDeclaration
                 "shell"
-                ("Run, interact with, or terminate durable command sessions. run uses "
+                ("Run, interact with, or terminate command sessions. run uses "
                  + (environment
                     |> Option.map ExecutionEnvironment.description
                     |> Option.defaultValue "an unavailable Docker Sandbox")
-                 + ". Commands use pipes. Empty interact polls output. Never replay an unknown outcome."
+                 + ". Commands use pipes. Commands end when the backend exits; a later backend cannot resume them. Empty interact polls output. Never replay an unknown outcome."
                  + (if hostBackend.IsSome then
                         " For backend host access, run with target host requires command, absolute cwd, reason, and permissions:{unrestricted:true}. The backend reviews and executes that exact command in this call with its account permissions and inherited environment, outside Docker. Model review is the default; user review waits for an explicit answer. Refusal or review failure never runs the command. Cancel, Close, or backend restart invalidates pending authorization. Model review rechecks guidance before execution. Docker grants are fixed by backend configuration, not command arguments. Host stdin and EOF require reason and a separate review. Polling and termination need no additional approval."
                     else
@@ -462,7 +468,7 @@ module Shell =
                 |> Result.mapError (ToolContracts.diagnosticText "shell" "invalid_arguments")
                 |> Result.map (function
                     | Run _
-                    | RunHost _ -> CallResources.execution (Some("shell:" + ShellWorker.deriveSession callId))
+                    | RunHost _ -> CallResources.execution (Some("shell:" + ShellHandle.derive callId))
                     | Interact(session, _, _, _)
                     | Terminate(session, _) -> CallResources.execution (Some("shell:" + session)))
           execute =
@@ -477,82 +483,83 @@ module Shell =
                     | Ok input -> return! invoke context context.callId input cancellation
                 } }
 
-    let internal evidenceRoots directory =
-        [ "shell-sessions"; "host-shell-sessions" ]
-        |> List.map (fun name -> name, Path.Combine(directory, name))
-
-    let internal closeChild (store: Store) session cancellation =
-        task {
-            let! results =
-                evidenceRoots store.Directory
-                |> List.map (fun (_, root) -> ShellWorker.closeChild store root session cancellation)
-                |> System.Threading.Tasks.Task.WhenAll
-
-            let failures =
-                results
-                |> Array.choose (function
-                    | Error reason -> Some reason
-                    | Ok() -> None)
-
-            return
-                if Array.isEmpty failures then
-                    Ok()
-                else
-                    Error(String.concat "\n" failures)
-        }
-
     type Mount =
         { adapter: ToolAdapter
           approvalChanged: IEvent<CallId>
+          closeOwner: SessionId -> CancellationToken -> Task<Result<unit, string>>
           close: unit -> unit }
 
         interface IDisposable with
             member this.Dispose() = this.close ()
 
     let createWithHost
-        (workerLimits: ShellWorkerLimits)
+        (limits: ShellLimits)
         (contentLimits: ContentLimits)
         (environment: ExecutionEnvironment option)
         (hostEnabled: bool)
         (reviewer: ToolApprovalReviewer option)
         (store: Store)
         =
-        if
-            not (OperatingSystem.IsLinux() || OperatingSystem.IsAndroid())
-            || not (File.Exists "/usr/bin/setsid")
-        then
-            Error ShellFailure.UnsupportedPlatform
+        let linux = OperatingSystem.IsLinux() || OperatingSystem.IsAndroid()
+
+        if linux && not (File.Exists "/usr/bin/setsid") then
+            Error ShellFailure.UnavailableCommandProgram
         elif contentLimits.maxParts < 2 || contentLimits.maxInlineUtf8Bytes < 1024L then
             Error ShellFailure.InvalidContentLimits
-        elif int64 (ShellWorkerLimits.maximumObservationBytes workerLimits) > contentLimits.maxReferencedBytes then
+        elif int64 limits.observationBytes > contentLimits.maxReferencedBytes then
             Error ShellFailure.InvalidObservationLimit
         else
-            let make root environment =
-                ShellWorker.Backend(
-                    Path.Combine(store.Directory, root),
+            let make environment =
+                ShellCommands(
                     (fun workingDirectory command -> ExecutionEnvironment.plan workingDirectory command environment),
-                    workerLimits,
-                    store
+                    limits,
+                    store.CallOwnerStopped
                 )
 
-            let backend = environment |> Option.map (make "shell-sessions")
+            let backend = environment |> Option.map make
 
             let hostBackend =
                 if hostEnabled then
-                    Some(make "host-shell-sessions" (ExecutionEnvironment.createHost "/bin/sh" [ "-c" ]))
+                    Some(make (ExecutionEnvironment.createHost "/bin/sh" [ "-c" ]))
                 else
                     None
+
+            let targets = [ backend; hostBackend ] |> List.choose id
+            // The Store raises Changed inside its lock, so the handler only signals.
+            let changes =
+                store.Changed.Subscribe(fun () -> targets |> List.iter (fun target -> target.Signal()))
 
             let approvalChanged = Event<CallId>()
 
             Ok
                 { adapter = handler contentLimits environment store backend hostBackend reviewer approvalChanged.Trigger
                   approvalChanged = approvalChanged.Publish
+                  closeOwner =
+                    fun session cancellation ->
+                        task {
+                            let! results =
+                                targets
+                                |> List.map (fun target -> target.CloseOwner(session, cancellation))
+                                |> Task.WhenAll
+
+                            let failures =
+                                results
+                                |> Array.choose (function
+                                    | Error reason -> Some reason
+                                    | Ok() -> None)
+
+                            return
+                                if Array.isEmpty failures then
+                                    Ok()
+                                else
+                                    Error(String.concat "\n" failures)
+                        }
                   close =
                     fun () ->
+                        changes.Dispose()
+
                         let failures =
-                            [ backend; hostBackend ]
-                            |> List.choose id
+                            targets
                             |> List.mapi (fun index worker -> "shell backend " + string index, worker.Close)
                             |> ResourceCleanup.close ResourceCleanup.timeout
                             |> fun work -> work.GetAwaiter().GetResult()
@@ -560,5 +567,5 @@ module Shell =
                         if not failures.IsEmpty then
                             invalidOp (String.concat "\n" failures) }
 
-    let create workerLimits contentLimits environment store =
-        createWithHost workerLimits contentLimits (Some environment) false None store
+    let create limits contentLimits environment store =
+        createWithHost limits contentLimits (Some environment) false None store

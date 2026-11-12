@@ -28,8 +28,6 @@ host.log
 store/agent.sqlite
 store/agent.lock
 store/content/<sha256>
-store/shell-sessions/
-store/host-shell-sessions/
 ```
 
 First launch installs missing bundled configuration and creates a fresh store.
@@ -383,7 +381,7 @@ Read-only command execution requires a read-only execution environment.
 }
 ```
 
-`sandbox` enables the durable shell.
+`sandbox` enables the shell.
 Its configured `workspace` identifies the mounted workspace.
 Host file roots do not determine shell availability.
 The sandbox workspace must not overlap application data.
@@ -401,12 +399,13 @@ The activated binding retains the CLI path, sandbox name, workspace, and canonic
 Before a new Docker shell launch, App checks the policy digest again.
 If the digest differs from the activated binding, App refuses the launch.
 
-Production requires Linux or Android with `/usr/bin/setsid`.
+On Linux or Android, shell execution requires `/usr/bin/setsid`.
+macOS and Windows run commands without that requirement.
 From WSL, configuration can select a Windows `sbx.exe`.
 Workspace paths remain Linux paths.
 
 Runtime checks shell selection against both admitted and current Session settings.
-See [Durable shell](shell.md).
+See [Shell](shell.md).
 
 ### Task resource scope
 
@@ -499,7 +498,8 @@ They use backend account permissions and inherited environment. Docker and `tool
 The backend machine can differ from the terminal client's machine.
 In WSL, host execution means the Linux backend environment, not an automatic Windows desktop execution target.
 
-Host execution uses the same Linux process-owner requirements as the durable shell.
+Host execution uses the same process-owner requirements as the shell on Linux.
+macOS and Windows host execution terminates the process tree without descendant containment.
 Without Docker, only approved host commands can start; ordinary `run` remains unavailable and `view_image` is not offered.
 A Docker error never triggers automatic host execution.
 See [host execution](shell.md#host-execution) for request fields, approval expiration, and control restrictions.
@@ -768,7 +768,7 @@ This limit excludes database files, metadata, notes, staging files, and unavaila
 
 ## Store and backup
 
-Portable backup preserves unknown observations and available local execution evidence.
+Portable backup preserves unknown observations.
 
 `Store` owns SQLite and content files.
 [Schema.fs](../src/Galatea.Runtime/Schema.fs) contains the complete SQL schema.
@@ -802,20 +802,20 @@ The read-only setting belongs to the execution environment, not merely a command
 The live database uses WAL.
 A copy of `agent.sqlite` alone does not give a consistent backup.
 Before you create a portable snapshot, stop the host.
-The backup command must obtain exclusive access to retained worker evidence.
 Run this command:
 
 ```sh
 dotnet run --project src/Galatea.App --no-build -- backup /absolute/backup
 ```
 
-`backup` takes a SQLite snapshot and copies retained content, notes, and available shell evidence with a SHA-256 manifest.
+`backup` takes a SQLite snapshot and copies retained content and notes with a SHA-256 manifest.
+Shell commands live in backend memory, so a backup contains no shell state.
 The manifest contains the notes root and file entries, without a separate format number.
-It refuses active local evidence writers, changed source files, links, and an existing destination.
-Historical unknown outcomes and unread saved output do not prevent backup.
+It refuses changed source files, links, and an existing destination.
+Historical unknown outcomes do not prevent backup.
 
-Evidence is archived under `store/evidence/`; it is never restored as a live shell handle.
-`availability.json` records missing evidence roots. Only manifest-listed files are available after restore.
+Backups from earlier builds can contain evidence under `store/evidence/`.
+Backup and restore keep that archive unchanged. It is never restored as a live shell handle.
 
 Avoid editing notes during the snapshot.
 The snapshot excludes workspace files, live processes, configuration, credentials, packages, and user `AGENTS.md`.
@@ -838,5 +838,5 @@ Runtime does not replay interrupted external operations.
 Unknown outcomes remain saved; subsequent inspection is a new authorized action.
 
 Runtime callers can use `Backup.create` and `Backup.restore` directly.
-The App command additionally locks local worker evidence and includes it through `Backup.createWithEvidence`.
+The App command calls `Backup.create` after it opens the store.
 Neither backup path replaces a filesystem backup of the workspace.

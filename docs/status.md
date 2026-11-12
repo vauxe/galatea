@@ -40,8 +40,10 @@ Retain the matching build for old history, or select a fresh data directory.
   Bounded shutdown waits report unfinished work; they do not prove cancellation completed.
 - Real Docker command termination is unqualified.
   After a Session ends, its model tools cannot collect remaining shell output.
-- Backups preserve saved evidence, not workspace contents or external process state.
-  Active local writers can prevent a consistent backup; restore grants no authority over copied process handles.
+- Shell command sessions live in backend memory. A restart ends every command and discards its output.
+  macOS and Windows shell execution terminates the process tree without descendant containment and remains unqualified.
+- Backups preserve history, content, and notes, not workspace contents or external process state.
+  Shell commands end with the backend, so backups hold no shell state.
 - Compaction uses actual summary size to retain complete user originals within the retention target at the latest eligible complete boundary.
   Summaries use model output and content limits.
   Diagnostics expose planned sizes, installed retention counts, completion status, and invocation duration.
@@ -239,7 +241,7 @@ Linux PTY checks exercise the real client with fixtures; they do not establish h
 | Terminal output cancellation | Unix exercised; Windows synchronous I/O cancellation remains unqualified. |
 | Native avatar | Local discrete GPU through WSL/D3D12. Windows and macOS execution remain unqualified. |
 | GPU checks | Fitting oracle, synthetic scenes, fixed-sequence output comparison, and native-thread cleanup on that local environment. |
-| Shell | Local process fixtures with a test Docker CLI. Real Docker deployment and termination remain unqualified. |
+| Shell | Local process fixtures with a test Docker CLI. Real Docker deployment and termination remain unqualified. macOS and Windows execution paths are not qualified on their own platforms. |
 | Providers | Fake servers and protocol fixtures. Earlier live runs predate the current code. |
 
 These checks do not establish real-model recovery quality, task-quality gains, provider reliability, or physical terminal refresh rates.

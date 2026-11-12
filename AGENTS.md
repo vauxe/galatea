@@ -16,7 +16,7 @@ This file defines development workflow. [CONTRIBUTING.md](CONTRIBUTING.md) defin
 | request composition, compaction, notes, history access, retention | [Context and memory](docs/memory.md) |
 | model adapters, dialects, operating instruction | [Provider boundary](docs/providers.md) |
 | Call lifecycle, authority, tools, checks, packages, MCP client | [Tool interface](docs/tool-interface.md) |
-| Docker Sandbox shell | [Durable shell](docs/shell.md) |
+| Docker Sandbox shell | [Shell](docs/shell.md) |
 | child Sessions and briefs | [Delegation](docs/subagents.md) |
 | client wire messages and transports | [Client protocol](docs/client.md) |
 | client state, effects, and rendering | [Client architecture](docs/client-architecture.md) |
@@ -53,7 +53,7 @@ The [source maps](README.md#documentation) identify implementation files.
   These include Context and memory, Provider boundary, Tool interface, Delegation, and Evaluation.
   Client protocol, Client architecture, Terminal client, and Client testing and acceptance also define intended behavior.
 - Operational documents describe the running code.
-  These include the README quick start, Layout and configuration, Common operations, Durable shell, Process and network boundary, Terminal avatar, and Security.
+  These include the README quick start, Layout and configuration, Common operations, Shell, Process and network boundary, Terminal avatar, and Security.
   Only `docs/status.md` records gaps between design and implementation.
   When code or design changes a gap, update that page in the same change.
 - English documents are the committed source. Optional `*.zh-CN.md`

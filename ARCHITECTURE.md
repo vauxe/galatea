@@ -43,7 +43,7 @@ Shell defaults to Docker Sandbox. Optional host execution requires separate appr
 Docker mounts and network policy define a fixed scope; command arguments and tool approvals cannot expand it.
 Explicit host requests use account-level execution outside Docker.
 App executes the retained action without another model-issued tool call.
-[Durable shell](docs/shell.md#host-execution) defines host execution scope.
+[Shell](docs/shell.md#host-execution) defines host execution scope.
 Local transport access checks apply to connected clients; browser requests also require origin checks.
 Direct in-process operations do not need connection credentials.
 Other users, agents, and processes can change workspace files independently.

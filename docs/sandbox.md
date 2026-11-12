@@ -8,7 +8,7 @@ Text from a model, tool, or package cannot expand that authority.
 ## Agent activation
 
 Application data belongs to the process account.
-It includes configuration, optional user instructions, history, provider envelopes, content objects, and shell records.
+It includes configuration, optional user instructions, history, provider envelopes, and content objects.
 `agent.lock` allows one scheduler to own the store.
 
 App initializes missing data.
@@ -61,11 +61,11 @@ Optional approved host execution is a separate authority path.
 The binding, workspace, and policy checks are specified in [configuration](layout-and-config.md#docker-sandbox-and-local-tools).
 
 Docker supplies filesystem, process, and network isolation.
-Galatea supplies command handles, durable pipe capture, result retention, and bounded waits.
-The host worker owns the local `sbx exec` client.
+Galatea supplies command handles, in-memory pipe capture, result retention, and bounded waits.
+The backend owns the local `sbx exec` client.
 Killing that client does not prove that its sandbox command stopped.
 Such termination remains indeterminate.
-See [Durable shell](shell.md).
+See [Shell](shell.md).
 
 The Session must select each requested sandbox tool from the activated catalog.
 Runtime withholds a call when its admitted or current tool selection excludes that tool.
@@ -83,7 +83,7 @@ Approval does not provide filesystem or network isolation; restricted work remai
 Additional stdin and EOF require separate approval within the original process scope.
 Reviewer file inspections have an independent read-only workspace scope.
 The existing process owner handles descendants, cancellation, and cleanup.
-[Durable shell](shell.md#host-execution) owns the request and approval contract.
+[Shell](shell.md#host-execution) owns the request and approval contract.
 
 ## Host-side adapters
 

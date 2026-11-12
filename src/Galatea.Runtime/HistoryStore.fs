@@ -445,16 +445,32 @@ module HistoryStore =
         member this.CallCancelled(id) =
             this.Transact(fun transaction -> callIn transaction id |> fst |> callCancelled transaction)
 
+        /// Report whether the Call's owning Session ended or the Call was cancelled.
+        /// Failures return Error so callers do not mistake an unreadable Store for an ended Session.
+        member this.CallOwnerStopped(callId: CallId) : Result<bool, string> =
+            try
+                this.Transact(fun transaction ->
+                    let owner, position, cancelled =
+                        query
+                            transaction
+                            "SELECT session_id, position, cancelled FROM calls WHERE id = @id;"
+                            [ "@id", box (CallId.toText callId) ]
+                            (fun reader ->
+                                (SessionId.tryParse (reader.GetString 0)
+                                 |> Result.mapError _.Message
+                                 |> Database.require),
+                                reader.GetInt64 1,
+                                reader.GetInt64 2 <> CallCancellation.Active)
+                        |> List.tryHead
+                        |> Option.defaultWith (fun () -> invalidOp "Call owner is unavailable: Call not found.")
+
+                    let controls = dispatchControlsIn transaction owner
+                    controls.ended || cancelled || position < controls.cancelPosition)
+            with failure ->
+                Error failure.Message
+
         member this.Call(id) =
             this.Transact(fun transaction -> callIn transaction id |> fst)
-
-        member this.HasReturnedObservation(call: CallId) =
-            this.Transact(fun transaction ->
-                scalar
-                    transaction
-                    "SELECT COUNT(*) FROM observations WHERE id = @call AND completed = 1 AND json_extract(metadata, '$.outcome') = 'returned';"
-                    [ "@call", box (CallId.toText call) ]
-                |> unbox<int64> > 0L)
 
         member this.Conversation(session, _limits) =
             this.Transact(fun transaction -> SessionContext.read transaction session)
@@ -595,18 +611,6 @@ module HistoryStore =
                     "SELECT payload FROM observations WHERE payload IS NOT NULL ORDER BY position;"
                     []
                     (fun reader -> Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 0)))
-
-        /// Retained identities also cover adapter handles whose invocation payload was pruned.
-        member this.CallIds(session) =
-            this.Transact(fun transaction ->
-                query
-                    transaction
-                    "SELECT id FROM calls WHERE session_id = @session ORDER BY position;"
-                    [ "@session", box (SessionId.toText session) ]
-                    (fun reader ->
-                        CallId.tryParse (reader.GetString 0)
-                        |> Result.mapError _.Message
-                        |> Database.require))
 
         member this.Calls() =
             this.Transact(fun transaction ->

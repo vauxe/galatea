@@ -394,20 +394,13 @@ module internal AgentHost =
 
                         let authorization = ToolAuthorizationCoordinator(store, reviewer, approvalChanged)
 
-                        let workspaceTools =
+                        let shellMount =
                             if sandbox.IsSome || config.hostExecution then
                                 let environment = sandbox |> Option.map ExecutionEnvironment.createDocker
 
                                 let bounds =
-                                    ShellWorkerLimits.tryCreate
-                                        65_536L
-                                        65_536L
-                                        limits.maxReferencedBytes
-                                        65_536
-                                        60_000
-                                        64
-                                    |> Result.mapError _.Message
-                                    |> Result.defaultWith invalidOp
+                                    { ShellLimits.defaults with
+                                        bufferedOutputBytes = limits.maxReferencedBytes }
 
                                 let mount =
                                     Shell.createWithHost bounds limits environment config.hostExecution reviewer store
@@ -417,16 +410,17 @@ module internal AgentHost =
                                 mount.approvalChanged.Add approvalChanged
 
                                 resources.Add("shell", mount.close)
-
-                                Some(
-                                    mount.adapter
-                                    :: (environment
-                                        |> Option.map (fun value ->
-                                            ViewImageTool.create limits store value config.model)
-                                        |> Option.toList)
-                                )
+                                Some(mount, environment)
                             else
                                 None
+
+                        let workspaceTools =
+                            shellMount
+                            |> Option.map (fun (mount, environment) ->
+                                mount.adapter
+                                :: (environment
+                                    |> Option.map (fun value -> ViewImageTool.create limits store value config.model)
+                                    |> Option.toList))
                             |> Option.defaultValue []
 
                         let tools =
@@ -540,7 +534,10 @@ module internal AgentHost =
 
                                   limits = config.limits },
                                 ?historyBytes = config.historyBytes,
-                                closeChild = Shell.closeChild store
+                                closeChild =
+                                    (match shellMount with
+                                     | Some(mount, _) -> mount.closeOwner
+                                     | None -> fun _ _ -> Task.FromResult(Ok()))
                             )
 
                         let publicationGate = transport.PublicationGate

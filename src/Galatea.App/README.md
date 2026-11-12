@@ -23,11 +23,11 @@ It coordinates recovery, scheduling, client requests, and Runtime notifications.
 MCP setup accepts host cancellation and retains ownership until cleanup.
 On startup failure or exit, the host attempts every registered mount cleanup independently.
 The shared wait limit reports unfinished cleanup without hiding earlier failures.
-Shell workers retain a host lifetime pipe; host cleanup closes every owned pipe and joins the workers.
-Workers also check persistent launch cancellation, so Resume cannot preserve an old stopped command.
+Shell command sessions end with the backend; host cleanup terminates every command and waits within the shared limit.
+The shell rechecks launch cancellation after every Store change, so Resume cannot preserve an old stopped command.
 
 App supplies child cleanup independently of tool activation.
-It finds saved shell handles through retained invocation identities and requests cleanup for that child.
+It asks each shell target to terminate and confirm the commands that child launched.
 Runtime receives confirmed completion or a reason containing unresolved handles.
 
 ## Source map
@@ -51,7 +51,7 @@ Runtime receives confirmed completion or a reason containing unresolved handles.
 | [HostFileAccess.fs](HostFileAccess.fs), `HostFile*.fs` | Bound host reads for clients and workspace instructions. |
 | [ToolAuthorizationCoordinator.fs](ToolAuthorizationCoordinator.fs) | Apply backend tool policy and coordinate shared authorization before adapter execution. |
 | [ReviewFiles.fs](ReviewFiles.fs), [ToolApprovalReviewer.fs](ToolApprovalReviewer.fs) | Run bounded independent review with descriptor-bound read-only workspace inspections. |
-| [Shell.fs](Shell.fs), other `Shell*.fs` files | Run sandbox commands and explicitly approved host commands through the durable worker. |
+| [Shell.fs](Shell.fs), [ShellCommands.fs](ShellCommands.fs), [ShellContracts.fs](ShellContracts.fs) | Run sandbox commands and explicitly approved host commands through host-owned command sessions. |
 | [DockerSandbox.fs](DockerSandbox.fs) | Activate a Docker Sandbox binding and verify its identity and policy. |
 | [LinuxChildProcesses.fs](LinuxChildProcesses.fs) | Check Linux helper ownership, signal stable process handles, and reap adopted child exits. |
 | [HelperProcess.fs](HelperProcess.fs) | Start the application helper from the current executable or assembly. |

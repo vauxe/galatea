@@ -22,7 +22,10 @@ let private limits =
       maxPreviewUtf8Bytes = 4096L }
 
 let private bounds =
-    ShellWorkerLimits.tryCreate 65_536L 65_536L 1_048_576L 65_536 5000 8 |> ok
+    { ShellLimits.defaults with
+        bufferedOutputBytes = 1_048_576L
+        waitMilliseconds = 5000
+        sessions = 8 }
 
 let private exact text = ExactText.tryCreate 65_536L text |> ok
 let private body text = Content.text limits text |> ok
@@ -56,9 +59,6 @@ let private createSession (store: Store) root selector =
     |> _.session
 
 let private withFixture enabled test =
-    if not (OperatingSystem.IsLinux()) then
-        skiptest "Linux durable shell"
-
     let root =
         Path.Combine(Path.GetTempPath(), "galatea-host-approval-" + Guid.NewGuid().ToString("N"))
 
@@ -428,6 +428,7 @@ let private withAuthorizedService fixture access respond test =
     let makeMount authority : Shell.Mount =
         { adapter = ToolAuthorizationPolicy.protect limits fixture.store coordinator access authority adapter
           approvalChanged = changes.Publish
+          closeOwner = fun _ _ -> Task.FromResult(Ok())
           close = ignore }
 
     let session =
@@ -1579,6 +1580,9 @@ let tests =
                                     "approved EOF delivered"))
                 testCase "reviewer inspections are bounded read-only evidence and are charged across turns"
                 <| fun () ->
+                    if not (OperatingSystem.IsLinux()) then
+                        skiptest "Reviewer file inspection requires Linux"
+
                     withFixture true (fun fixture ->
                         File.WriteAllText(Path.Combine(fixture.root, "script.sh"), "printf inspected > marker")
                         let mutable turns = 0
@@ -2095,6 +2099,9 @@ let tests =
                                     Expect.isFalse (File.Exists(Path.Combine(fixture.root, "escaped"))) "no execution"))
                 testCase "review file chunks preserve UTF-8 and literal path names"
                 <| fun () ->
+                    if not (OperatingSystem.IsLinux()) then
+                        skiptest "Reviewer file inspection requires Linux"
+
                     withFixture true (fun fixture ->
                         let filename = "中文'$(touch escaped)"
                         let text = String.replicate 1400 "中"
