@@ -165,7 +165,6 @@ The band modifies direct diffuse shape shading before cast-shadow attenuation.
 Fill, rim, specular, clear coat, reflections, and the final authored blend retain their existing calculations.
 This artistic response can illuminate back-facing normals; it does not simulate physical light transmission.
 It uses deformed surface normals, not an authored face shadow mask or SDF.
-Use the [project comparison](avatar-quality-plan.md#public-rendering-project-review) to select further asset controls.
 
 An optional `paintColor` supplies three sRGB components between zero and one.
 `paintWeight` blends decoded pigment into unpremultiplied texture RGB in linear space, before material tint and lighting.
@@ -557,7 +556,6 @@ It excludes worker communication, terminal writes, and physical presentation.
 
 Reconstructed images use atlas coverage; they do not establish actual terminal font agreement.
 Capture actual terminal screenshots separately when qualifying terminal presentation.
-The [visual quality plan](avatar-quality-plan.md) defines reference selection and comparative review.
 
 ## Character fitting
 

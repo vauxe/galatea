@@ -11,21 +11,8 @@ The store uses format 11. The host protocol uses version 4.
 Clients reject missing or incompatible host versions.
 Stores require the exact current schema and store format version.
 
-Store formats 1 through 10 are incompatible.
 No automatic migration or importer exists; incompatible stores are rejected without modification.
-Stores containing the removed `tool_selections` table are incompatible.
 Retain the matching build for old history, or select a fresh data directory.
-
-Session bindings and settings have no path-scope fields.
-`read_scope`, `write_scope`, and MCP mount `writes` are rejected in controls, delegation arguments, and configuration where applicable.
-Use explicit tool selections for restricted tasks; selecting shell grants commands under the configured sandbox policy.
-
-The `check` and `tools` model tools, configured snapshot reviews, and `tools.checks` configuration have been removed.
-Remove `tools.checks` from existing configuration.
-The model-facing `status` tool has also been removed; remove it from explicit tool selections and delegation presets.
-Runtime supplies necessary context notices; the terminal `/status` command remains available.
-Run checks through `shell` or MCP tools, and request reviews through `delegate`.
-See [layout and configuration](layout-and-config.md) for supported settings and storage behavior.
 
 ## Runtime and storage
 
@@ -79,7 +66,7 @@ Use `openai-chatgpt` for subscription access. `openai-chat` endpoints must accep
   Generic task grants cover the configured tool's complete service boundary, not inferred per-file or per-recipient restrictions.
   Service-specific narrower grants and automatic Docker resource reconfiguration remain unimplemented.
   Review and manual approval share the existing cancellation, provider-budget, presentation, and atomic-consumption lifecycle.
-  Legacy approval settings and durable review metadata remain readable without changing the storage or wire version.
+  Durable review metadata remains readable without changing the storage or wire version.
 - Optional `tools.host_execution` adds review and backend execution within one Session-bound shell invocation.
   Host commands require explicit unrestricted account access; native resource sandboxing has been removed.
   Retired restricted requests remain readable but cannot enter approval or execution.
@@ -93,7 +80,7 @@ Use `openai-chatgpt` for subscription access. `openai-chat` endpoints must accep
   Manual answers bind the exact action independently of later messages; pause delays consumption until resume.
   Requests expire on stop or backend restart. Host stdin and EOF receive independent review within the launch scope.
   Fixed reviewer operations inspect workspace files through directory-bound descriptors; normal inspection rounds do not consume retry attempts.
-  Backend settings default to three evidence attempts, 90 seconds, and a 262,144-token reservation budget per review.
+  Each review has fixed budgets of three evidence attempts, 90 seconds, and a 262,144-token reservation.
   Manual questions support complete bounded stdin and launch text through wire protocol version 4.
   Host bodies and approval reasons use payload retention; issued launch arguments remain protected until Session closure.
   Docker manages destination-based network policy; Galatea does not mutate those rules. PTY interaction remains unimplemented.

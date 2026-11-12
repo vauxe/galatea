@@ -4,10 +4,7 @@ research/
 /eval/
 .DS_Store
 
-# Local runtime config holding provider key env-var names. Only the example is tracked.
-# Local overrides are never committed.
-galatea.config.json
-galatea.config.local.json
+# Credential files are never committed.
 *.secrets.json
 
 # Trimmed from `dotnet new gitignore` to the tooling this repo actually uses:

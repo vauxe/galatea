@@ -53,7 +53,6 @@ It is disabled by default and requires user-supplied model assets and a compatib
   [terminal interactions](docs/terminal-client.md),
   [client architecture](docs/client-architecture.md),
   [client testing and acceptance](docs/client-acceptance.md), [avatar](docs/avatar.md).
-- Avatar quality work: [visual quality plan](docs/avatar-quality-plan.md).
 - Source navigation: [Core](src/Galatea.Runtime/Core/README.md),
   [Runtime](src/Galatea.Runtime/README.md), [App](src/Galatea.App/README.md),
   [Protocol](src/Galatea.App/Protocol/README.md), [Terminal](src/Galatea.App/Terminal/README.md),
