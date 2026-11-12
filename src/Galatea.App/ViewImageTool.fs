@@ -40,8 +40,9 @@ module internal ViewImageTool =
 
         let retain detail bytes =
             let retained =
+                // The file was read; content that is not a usable image is a failed read, not a refusal.
                 ImagePreparation.tryValidate bytes
-                |> Result.mapError (fun reason -> CallOutcome.Refused(problem reason))
+                |> Result.mapError (fun reason -> CallOutcome.Failed(problem reason))
                 |> Result.bind (fun media ->
                     store.RetainContent(limits.maxReferencedBytes, media, None, bytes)
                     |> Result.mapError (fun reason -> CallOutcome.Failed(problem reason)))
