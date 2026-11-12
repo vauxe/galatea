@@ -75,7 +75,7 @@ module PresentationStore =
 
                 if presented = box epoch then None else Some epoch)
 
-        member internal this.RecordPresentationForDispatch
+        member internal this.RecordPresentation
             (limits, session, epoch, ?expectedBinding: SessionBinding, ?expectedCancelPosition: int64)
             =
             this.TransactDispatchWithContent(fun transaction ->
@@ -157,7 +157,7 @@ module PresentationStore =
                     |> List.iter (fun (name, body) ->
                         ContentPart.validateAll limits (AgentContent.parts body)
                         |> Result.mapError _.Message
-                        |> Database.require
+                        |> Stored.corruptOnError
 
                         let position = nextPosition transaction
 
@@ -165,7 +165,7 @@ module PresentationStore =
                             { id =
                                 EntryId.derive [ "presentation"; SessionId.toText session; string position; name ]
                                 |> Result.mapError _.Message
-                                |> Database.require
+                                |> Stored.corruptOnError
                               session = session
                               position = position
                               source = InputSource.Runtime "context"
@@ -179,7 +179,3 @@ module PresentationStore =
                         "UPDATE sessions SET presentation_epoch = @epoch WHERE id = @session;"
                         [ "@session", box (SessionId.toText session); "@epoch", box epoch ]
                     |> ignore)
-
-        member this.RecordPresentation(limits, session, epoch, ?expectedBinding: SessionBinding) =
-            this.RecordPresentationForDispatch(limits, session, epoch, ?expectedBinding = expectedBinding)
-            |> Result.mapError DispatchError.message

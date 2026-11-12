@@ -32,7 +32,7 @@ module RecoveryStore =
                                 (fun reader ->
                                     SessionId.tryParse (reader.GetString 0)
                                     |> Result.mapError _.Message
-                                    |> Database.require)
+                                    |> Stored.corruptOnError)
 
                         for session in sessions do
                             execute
@@ -50,7 +50,7 @@ module RecoveryStore =
                             { id =
                                 EntryId.derive [ "shutdown"; SessionId.toText root; string position ]
                                 |> Result.mapError _.Message
-                                |> Database.require
+                                |> Stored.corruptOnError
                               session = root
                               position = position
                               source = InputSource.Runtime "shutdown"
@@ -137,7 +137,7 @@ module RecoveryStore =
                             { id =
                                 EntryId.derive [ "restart"; SessionId.toText session; string (position: int64) ]
                                 |> Result.mapError _.Message
-                                |> Database.require
+                                |> Stored.corruptOnError
                               session = session
                               position = position
                               source = InputSource.Runtime "recovery"

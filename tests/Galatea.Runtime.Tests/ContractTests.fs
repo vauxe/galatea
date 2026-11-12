@@ -1537,7 +1537,7 @@ let tests =
                         let afterCancel = (store.Controls session.id |> ok).cancelPosition
 
                         Expect.equal
-                            (store.RecordPresentationForDispatch(
+                            (store.RecordPresentation(
                                 limits,
                                 session.id,
                                 epoch,
@@ -1568,7 +1568,7 @@ let tests =
                         Expect.contains request.inputs fresh.entry "the request contains ready post-cancel guidance"
 
                         Expect.equal
-                            (store.BeginModelStepForDispatch(request, now (), expectedCancelPosition = beforeCancel))
+                            (store.BeginModelStep(request, now (), expectedCancelPosition = beforeCancel))
                             (Error DispatchError.StaleRequest)
                             "ready new input does not authorize reusing pre-cancel sources"
 
@@ -1584,7 +1584,7 @@ let tests =
                                 prefixDigest = "current-prefix" }
 
                         let _, observation =
-                            store.BeginModelStepForDispatch(current, now (), expectedCancelPosition = afterCancel)
+                            store.BeginModelStep(current, now (), expectedCancelPosition = afterCancel)
                             |> ok
 
                         Expect.equal

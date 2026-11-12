@@ -18,7 +18,8 @@ type private BackupManifest =
 
 module Backup =
     let private manifestLimit = 33_554_432L
-    let private require = Database.require
+    /// Backup input is outside the store, so failures stay ordinary invalid operations.
+    let private invalidOnError (result: Result<_, string>) = Result.defaultWith invalidOp result
 
     let private fullPath path =
         if not (Path.IsPathFullyQualified(path: string)) then
@@ -191,7 +192,7 @@ module Backup =
                             let digest =
                                 ContentDigest.tryParse (reader.GetString 0)
                                 |> Result.mapError _.Message
-                                |> require
+                                |> invalidOnError
                                 |> ContentDigest.toText
 
                             let relative = "store/content/" + digest
@@ -304,7 +305,7 @@ module Backup =
 
             ContentDigest.tryParse parts[2]
             |> Result.mapError _.Message
-            |> require
+            |> invalidOnError
             |> ignore
 
         if
@@ -369,7 +370,7 @@ module Backup =
 
                     ContentDigest.tryParse entry.digest
                     |> Result.mapError _.Message
-                    |> require
+                    |> invalidOnError
                     |> ignore
 
                     let copied = copyFile sourcePath targetPath entry.path
@@ -380,7 +381,9 @@ module Backup =
                 let filesByPath =
                     manifest.files |> List.map (fun entry -> entry.path, entry) |> Map.ofList
 
-                use restored = Store.openDirectory (Path.Combine(staging, "store")) |> require
+                use restored =
+                    Store.openDirectory (Path.Combine(staging, "store")) |> invalidOnError
+
                 let notes = Path.Combine(destination, "notes")
 
                 let remap (path: string) =
@@ -458,7 +461,7 @@ module Backup =
                                       string position
                                       Guid.NewGuid().ToString("N") ]
                                 |> Result.mapError _.Message
-                                |> require
+                                |> invalidOnError
                               session = session.id
                               position = position
                               source = InputSource.Runtime "restore"
@@ -469,7 +472,7 @@ module Backup =
                                     "Restored from a verified backup. This Session is paused. Notes paths refer to the restored notes directory; existing Call bindings are unchanged." }
 
                         appendInput transaction input "restore")
-                |> require)
+                |> invalidOnError)
 
             Ok()
         with failure ->

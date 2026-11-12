@@ -64,6 +64,11 @@ type ExecutionSettings =
       inlineResultBytes: int64
       limits: ExecutionLimits }
 
+/// A failure here is a programming error, not bad stored data or bad input.
+module internal Invariant =
+    let hold (result: Result<'value, string>) =
+        Result.defaultWith (fun error -> invalidOp ("Invariant violated: " + error)) result
+
 module Content =
     let text limits value =
         ExactText.tryCreate limits.maxInlineUtf8Bytes value
@@ -80,12 +85,12 @@ module Content =
               maxPreviewUtf8Bytes = Int64.MaxValue }
             parts
         |> Result.mapError _.Message
-        |> Database.require
+        |> Invariant.hold
 
     let resultText value =
         ExactText.tryCreate Int64.MaxValue value
         |> Result.mapError _.Message
-        |> Database.require
+        |> Invariant.hold
         |> ContentPart.Text
         |> List.singleton
         |> result
@@ -203,13 +208,12 @@ type private ChildCleanup =
 
 /// Owns asynchronous instruction reads and the estimates valid for their preparation scope.
 type private RequestPreparation(store: Store, settings: ExecutionSettings, wake: unit -> unit) =
-    let require result = Result.defaultWith invalidOp result
     let preparations = ConcurrentDictionary<SessionId, PendingPreparation>()
     let estimates = ConcurrentDictionary<SessionId, PreparedEstimate>()
 
     let composeRequest (session: Session) prefix =
         let inputs, history, envelopes, hasGoal =
-            store.RequestContext session |> Database.requireDispatch
+            store.RequestContext session |> Dispatch.propagate
 
         let declarations = ToolAdapter.offered hasGoal session settings.tools
 
@@ -231,8 +235,8 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
 
     let preparationKey (session: Session) =
         { binding = session.binding
-          epoch = store.PresentationEpoch session.id |> require
-          cancelPosition = (store.Controls session.id |> require).cancelPosition }
+          epoch = store.PresentationEpoch session.id |> Stored.corruptOnError
+          cancelPosition = (store.Controls session.id |> Stored.corruptOnError).cancelPosition }
 
     member _.TryRequest(session: Session) =
         let key = preparationKey session
@@ -247,18 +251,18 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
                 estimates.TryRemove session.id |> ignore
                 raise (DispatchException DispatchError.StaleRequest)
 
-            let sources = preparation.work.GetAwaiter().GetResult() |> Database.requireDispatch
+            let sources = preparation.work.GetAwaiter().GetResult() |> Dispatch.propagate
 
             match key.epoch with
             | Some epoch ->
-                store.RecordPresentationForDispatch(
+                store.RecordPresentation(
                     settings.contentLimits,
                     session.id,
                     epoch,
                     expectedBinding = session.binding,
                     expectedCancelPosition = key.cancelPosition
                 )
-                |> Database.requireDispatch
+                |> Dispatch.propagate
             | None -> ()
 
             let request = composeRequest session sources
@@ -295,15 +299,15 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
 
     member _.Prune() =
         for pair in estimates.ToArray() do
-            match store.Session pair.Key |> require with
-            | Some session when not (store.Controls session.id |> require).ended -> ()
+            match store.Session pair.Key |> Stored.corruptOnError with
+            | Some session when not (store.Controls session.id |> Stored.corruptOnError).ended -> ()
             | _ -> estimates.TryRemove pair.Key |> ignore
 
         for pair in preparations.ToArray() do
             if pair.Value.work.IsCompleted then
-                match store.Session pair.Key |> require with
+                match store.Session pair.Key |> Stored.corruptOnError with
                 | Some session ->
-                    let controls = store.Controls session.id |> require
+                    let controls = store.Controls session.id |> Stored.corruptOnError
 
                     if
                         controls.ended
@@ -312,7 +316,7 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
                         || controls.budgetPaused
                         || preparationKey session <> pair.Value.key
                         || (not controls.compactRequested
-                            && not (store.HasUsefulInput session.id |> require))
+                            && not (store.HasUsefulInput session.id |> Stored.corruptOnError))
                     then
                         preparations.TryRemove pair.Key |> ignore
                 | None -> preparations.TryRemove pair.Key |> ignore
@@ -323,9 +327,9 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
         match estimates.TryGetValue sessionId with
         | true, estimate ->
             try
-                match store.Session sessionId |> require with
+                match store.Session sessionId |> Stored.corruptOnError with
                 | Some session when
-                    not (store.Controls sessionId |> require).ended
+                    not (store.Controls sessionId |> Stored.corruptOnError).ended
                     && preparationKey session = estimate.key
                     ->
                     Some estimate.tokens
@@ -354,10 +358,6 @@ type Execution
         ?shutdownTimeout: TimeSpan,
         ?closeChild: SessionId -> CancellationToken -> Task<Result<unit, string>>
     ) =
-    let require =
-        function
-        | Ok value -> value
-        | Error error -> invalidOp error
 
     let shutdownTimeout = defaultArg shutdownTimeout (TimeSpan.FromSeconds 5.)
     let callbacks = obj ()
@@ -403,7 +403,9 @@ type Execution
           execute =
             fun _ _ _ ->
                 Task.FromResult(
-                    CallOutcome.Returned(Some(Content.text settings.contentLimits "Goal decision received." |> require))
+                    CallOutcome.Returned(
+                        Some(Content.text settings.contentLimits "Goal decision received." |> Invariant.hold)
+                    )
                 ) }
 
     let adapters = goalTool :: settings.tools
@@ -439,7 +441,7 @@ type Execution
         let body =
             match Content.text settings.contentLimits value with
             | Ok body -> body
-            | Error _ -> Content.text settings.contentLimits "" |> require
+            | Error _ -> Content.text settings.contentLimits "" |> Invariant.hold
 
         Problem.create body
 
@@ -482,7 +484,7 @@ type Execution
         | Ok() -> closedChildResources[session] <- pending.response
         | Error reason ->
             store.SuspendChildCleanup(settings.contentLimits, session, pending.response, reason)
-            |> require
+            |> Stored.corruptOnError
             |> Option.iter (RuntimeEvent.Notice >> notify)
 
         // Keep script drain busy until this cleanup result has been scanned for child report delivery.
@@ -499,7 +501,7 @@ type Execution
                 if pair.Value.operation.Work.IsCompleted then
                     finishChildCleanup pair.Key pair.Value (pair.Value.operation.Work.GetAwaiter().GetResult())
 
-            for session, response in store.ChildClosures() |> require do
+            for session, response in store.ChildClosures() |> Stored.corruptOnError do
                 if not (canCloseChild session response) && not (childCleanups.ContainsKey session) then
                     closedChildResources.TryRemove session |> ignore
 
@@ -520,7 +522,7 @@ type Execution
                             ) }
 
             for session in closedChildResources.Keys do
-                if (store.Controls session |> require).ended then
+                if (store.Controls session |> Stored.corruptOnError).ended then
                     closedChildResources.TryRemove session |> ignore
 
     let toolResources id (call: ToolRequest) =
@@ -539,7 +541,7 @@ type Execution
             fun usage ->
                 lock callbacks (fun () ->
                     if callbacksOpen then
-                        store.ObserveUsage(observation.id, usage) |> require)
+                        store.ObserveUsage(observation.id, usage) |> Stored.corruptOnError)
           stream =
             fun delta ->
                 if
@@ -591,7 +593,7 @@ type Execution
                 | Some adapter ->
                     let current =
                         store.Session call.session
-                        |> require
+                        |> Stored.corruptOnError
                         |> Option.defaultWith (fun () -> invalidOp "Session not found.")
 
                     if
@@ -647,13 +649,14 @@ type Execution
                 lock streamGate (fun () -> streaming <- false)
         }
 
-    let state (call: Call) = store.CallState call.id |> require
+    let state (call: Call) =
+        store.CallState call.id |> Stored.corruptOnError
 
 
     let presentOutcome outcome =
         let present body =
             store.PresentContent(settings.contentLimits, settings.inlineResultBytes, body)
-            |> require
+            |> Stored.corruptOnError
 
         let presentProblem (value: Problem) =
             { value with
@@ -666,7 +669,10 @@ type Execution
         | CallOutcome.Indeterminate value -> CallOutcome.Indeterminate(presentProblem value)
 
     let retireEndedGoal session at =
-        if store.RetireEndedGoal(session, settings.contentLimits, at) |> require then
+        if
+            store.RetireEndedGoal(session, settings.contentLimits, at)
+            |> Stored.corruptOnError
+        then
             notify (RuntimeEvent.SessionChanged session)
 
     let commitResult (pending: RunningOperation) result =
@@ -685,26 +691,26 @@ type Execution
             | ModelPurpose.Compact _, _ ->
                 { observation =
                     store.CompleteCompaction(settings.contentLimits, observation.id, outcome, at)
-                    |> require
+                    |> Stored.corruptOnError
                   admitted = []
                   replies = [] }
             | ModelPurpose.Respond, CallOutcome.Returned response ->
                 let completed, admitted, replies =
                     store.CommitTurn(settings.contentLimits, observation.id, response, toolResources, at)
-                    |> require
+                    |> Stored.corruptOnError
 
                 { observation = completed
                   admitted = admitted
                   replies = replies }
             | _ ->
-                { observation = store.FailTurn(observation.id, outcome, at) |> require
+                { observation = store.FailTurn(observation.id, outcome, at) |> Stored.corruptOnError
                   admitted = []
                   replies = [] }
         | ToolResult(outcome, _) ->
             let completed, _ =
                 store.WithContentLock(fun () ->
                     store.CompleteTool(settings.contentLimits, observation.id, presentOutcome outcome, at)
-                    |> require)
+                    |> Stored.corruptOnError)
 
             { observation = completed
               admitted = []
@@ -725,7 +731,7 @@ type Execution
 
               match call.target with
               | CallTarget.Tool(tool, _) when tool.name = GoalTool.toolName ->
-                  match store.Goal call.session |> require with
+                  match store.Goal call.session |> Stored.corruptOnError with
                   | Some goal when Goal.isOpen goal && goal.continuations >= settings.limits.maxGoalContinuations ->
                       yield
                           RuntimeEvent.Problem(
@@ -850,11 +856,12 @@ type Execution
 
         (not (resources.consumesSlot)
          || occupied.Length < settings.limits.maxRunningCalls)
-        && (target <> CallTarget.Model || (store.ProviderCapacityAvailable() |> require))
+        && (target <> CallTarget.Model
+            || (store.ProviderCapacityAvailable() |> Stored.corruptOnError))
 
     let reportDispatch session error =
         if error = DispatchError.BudgetInsufficient then
-            store.PauseBudget session |> require
+            store.PauseBudget session |> Stored.corruptOnError
 
         let error = DispatchError.message error
 
@@ -877,7 +884,7 @@ type Execution
                 && physical.Values |> Seq.exists (fun (_, work) -> not work.IsCompleted))
 
         hasWorkers ()
-        || (store.HasDispatchWork(closeChild.IsNone) |> require)
+        || (store.HasDispatchWork(closeChild.IsNone) |> Stored.corruptOnError)
         || hasWorkers ()
 
     /// A stale preparation counts as progress because composition reruns.
@@ -893,7 +900,7 @@ type Execution
 
     let pauseForContext sessionId detail =
         store.RecordContextNotice(settings.contentLimits, sessionId, detail, true)
-        |> require
+        |> Stored.corruptOnError
         |> RuntimeEvent.Notice
         |> notify
 
@@ -902,7 +909,7 @@ type Execution
             if
                 pending.call.session = sessionId
                 && not pending.operation.IsCancellationRequested
-                && (store.CallCancelled pending.call.id |> require)
+                && (store.CallCancelled pending.call.id |> Stored.corruptOnError)
             then
                 pending.operation.Cancel() |> ignore
 
@@ -910,7 +917,7 @@ type Execution
         calls
         |> List.exists (fun call ->
             if hasCapacity call.target call.resources && physicallyEligible call then
-                store.StartToolForDispatch(call.id, settings.clock ())
+                store.StartTool(call.id, settings.clock ())
                 |> fun claimed -> launch call.session startTool claimed cancellation
             else
                 false)
@@ -920,7 +927,7 @@ type Execution
 
         let pending =
             store.PendingInputs session.id
-            |> require
+            |> Stored.corruptOnError
             |> List.filter (fun input -> Set.contains input.id included)
 
         match Context.fitPending settings.context.windowTokens settings.limits.maxOutputTokens request pending with
@@ -949,7 +956,7 @@ type Execution
                             settings.context.thresholdTokens,
                             settings.contentLimits
                         )
-                        |> require
+                        |> Stored.corruptOnError
                     else
                         None
 
@@ -975,7 +982,7 @@ type Execution
                         "Context unchanged: no complete history prefix is eligible for compaction.",
                         false
                     )
-                    |> require
+                    |> Stored.corruptOnError
                     |> RuntimeEvent.Notice
                     |> notify
 
@@ -1002,9 +1009,9 @@ type Execution
             let claimed =
                 match request.purpose with
                 | ModelPurpose.Respond ->
-                    store.BeginModelStepForDispatch(request, settings.clock (), expectedCancelPosition = cancelPosition)
+                    store.BeginModelStep(request, settings.clock (), expectedCancelPosition = cancelPosition)
                 | ModelPurpose.Compact _ ->
-                    store.BeginCompactionForDispatch(
+                    store.BeginCompaction(
                         request,
                         settings.clock (),
                         expectedBinding = session.binding,
@@ -1029,7 +1036,7 @@ type Execution
         | Ok(Some _) ->
             notify (RuntimeEvent.SessionChanged sessionId)
 
-            match store.Goal sessionId |> require with
+            match store.Goal sessionId |> Stored.corruptOnError with
             | Some goal when goal.continuations >= settings.limits.maxGoalContinuations ->
                 notify (
                     RuntimeEvent.Problem(
@@ -1061,7 +1068,7 @@ type Execution
         else if snapshot.usefulInput || snapshot.controls.compactRequested then
             let session =
                 store.Session sessionId
-                |> require
+                |> Stored.corruptOnError
                 |> Option.defaultWith (fun () -> invalidOp "Session not found.")
 
             startTurn session snapshot.controls snapshot.contextRejected cancellation
@@ -1079,7 +1086,8 @@ type Execution
         then
             invalidOp "Recovery requires an Execution with no active work."
 
-        store.AbandonRunning(settings.contentLimits, settings.clock ()) |> require
+        store.AbandonRunning(settings.contentLimits, settings.clock ())
+        |> Stored.corruptOnError
 
     member internal this.Recover() =
         use _owner = ownScheduler ()
@@ -1096,7 +1104,7 @@ type Execution
         maintainChildCleanup cancellation
 
         store.AdvanceChildren(settings.contentLimits, settings.clock (), canClose = canCloseChild)
-        |> require
+        |> Stored.corruptOnError
         |> ignore
 
         Volatile.Write(&completionNeedsScan, false)
@@ -1112,7 +1120,8 @@ type Execution
 
         if settings.clock () >= retentionAt then
             let report =
-                store.CleanHistory(defaultArg historyBytes Int64.MaxValue, 128) |> require
+                store.CleanHistory(defaultArg historyBytes Int64.MaxValue, 128)
+                |> Stored.corruptOnError
 
             let stalled = not report.budgetMet && report.removedRecords = 0
 
@@ -1134,7 +1143,7 @@ type Execution
 
     member private _.StepSession(sessionId, cancellation: CancellationToken) =
         cancellation.ThrowIfCancellationRequested()
-        let snapshot = store.DispatchSnapshot sessionId |> require
+        let snapshot = store.DispatchSnapshot sessionId |> Stored.corruptOnError
         cancelStoppedOperations sessionId
 
         // One admission per visit. A blocked operation does not consume a slot.
@@ -1194,7 +1203,7 @@ type Execution
                 while not cancellation.IsCancellationRequested do
 
                     let sessions =
-                        [ yield! store.SchedulingSessions() |> require
+                        [ yield! store.SchedulingSessions() |> Stored.corruptOnError
                           yield! preparation.Sessions
                           yield! running.Values |> Seq.map (fun pending -> pending.call.session)
                           yield! physical.Values |> Seq.map (fun (call, _) -> call.session) ]
@@ -1312,7 +1321,8 @@ type Execution
                 Volatile.Write(&closed, true)
 
                 try
-                    store.SuspendExecution(settings.contentLimits, settings.clock ()) |> require
+                    store.SuspendExecution(settings.contentLimits, settings.clock ())
+                    |> Stored.corruptOnError
                 with failure ->
                     failures.Add failure
 
@@ -1372,7 +1382,7 @@ type Execution
 
             try
                 store.AdvanceChildren(settings.contentLimits, settings.clock (), canClose = canCloseChild)
-                |> require
+                |> Stored.corruptOnError
                 |> ignore
 
                 Volatile.Write(&completionNeedsScan, false)

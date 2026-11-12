@@ -6,10 +6,6 @@ open System.Collections.Generic
 open Microsoft.Data.Sqlite
 open Galatea.Core
 
-/// Storage failure: callers must stop dispatch and preserve the original cause.
-type StoreFailure(cause: exn) =
-    inherit Exception("Store operation failed: " + cause.Message, cause)
-
 type EntryReceipt =
     { entry: EntryId
       session: SessionId
@@ -26,7 +22,7 @@ module EntryReceipt =
                 let session =
                     SessionId.tryParse (reader.GetString 0)
                     |> Result.mapError _.Message
-                    |> Database.require
+                    |> Stored.corruptOnError
 
                 if
                     reader.GetString 2 <> meaning
@@ -350,7 +346,7 @@ module Store =
                                 File.Delete staging
 
                     connection.Open()
-                    Schema.validate connection |> Database.require |> ignore
+                    Schema.validate connection |> Stored.corruptOnError |> ignore
                     use command = connection.CreateCommand()
 
                     command.CommandText <-

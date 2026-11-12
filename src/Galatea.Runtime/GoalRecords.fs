@@ -74,13 +74,13 @@ module internal GoalRecords =
                     reason =
                         ExactText.tryCreate limits.maxInlineUtf8Bytes reason
                         |> Result.mapError _.Message
-                        |> Database.require }
+                        |> Stored.corruptOnError }
 
             save transaction session ended
         | _ -> ()
 
     let start transaction limits session source definition =
-        Goal.validateObjective definition |> Dispatch.require
+        Goal.validateObjective definition |> Dispatch.rejectOnError
 
         let previousRevision =
             query
@@ -102,7 +102,7 @@ module internal GoalRecords =
               reason =
                 ExactText.tryCreate limits.maxInlineUtf8Bytes "Authorized goal."
                 |> Result.mapError _.Message
-                |> Database.require
+                |> Stored.corruptOnError
               lastDecision = None
               continuations = 0 }
 
@@ -113,7 +113,7 @@ module internal GoalRecords =
               id =
                 EntryId.derive [ "goal"; EntryId.toText source ]
                 |> Result.mapError _.Message
-                |> Database.require
+                |> Stored.corruptOnError
               position = nextPosition transaction
               source = InputSource.Runtime "goal"
               kind = InputKind.Continuation

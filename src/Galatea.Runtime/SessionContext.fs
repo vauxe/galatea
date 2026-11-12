@@ -14,13 +14,13 @@ module internal SessionContext =
             Input(
                 EntryId.tryParse (reader.GetString 0)
                 |> Result.mapError _.Message
-                |> Database.require
+                |> Stored.corruptOnError
             )
         else
             Response(
                 CallId.tryParse (reader.GetString 1)
                 |> Result.mapError _.Message
-                |> Database.require,
+                |> Stored.corruptOnError,
                 reader.GetInt32 2
             )
 
@@ -62,7 +62,7 @@ module internal SessionContext =
             (fun reader ->
                 CallId.tryParse (reader.GetString 0)
                 |> Result.mapError _.Message
-                |> Database.require,
+                |> Stored.corruptOnError,
                 reader.GetInt32 1,
                 reader.GetInt64 2 <> 0L)
 
@@ -293,7 +293,7 @@ module internal SessionContext =
                 """ [ "@session", box (SessionId.toText source); "@count", box count ] (fun reader ->
                 (EntryId.tryParse (reader.GetString 0)
                  |> Result.mapError _.Message
-                 |> Database.require),
+                 |> Stored.corruptOnError),
                 reader.GetInt64 1)
             |> List.tryHead
 
@@ -354,7 +354,7 @@ module internal SessionContext =
             let observation =
                 CallId.tryParse id
                 |> Result.mapError _.Message
-                |> Database.require
+                |> Stored.corruptOnError
                 |> observationIn transaction
 
             let output = response observation

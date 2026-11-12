@@ -48,13 +48,6 @@ module internal Database =
         [ while reader.Read() do
               yield read reader ]
 
-    let require (result: Result<'value, string>) = Result.defaultWith invalidOp result
-
-    let requireDispatch =
-        function
-        | Ok value -> value
-        | Error error -> raise (DispatchException error)
-
     let blob value = Serialization.encode value |> box
 
     let optionalText value =
@@ -107,7 +100,7 @@ module internal StoreRecords =
             """ [] (fun reader ->
             SessionId.tryParse (reader.GetString 0)
             |> Result.mapError _.Message
-            |> Database.require)
+            |> Stored.corruptOnError)
 
     let controlsIn transaction id =
         query
@@ -143,7 +136,7 @@ module internal StoreRecords =
         |> unbox<string>
         |> SessionId.tryParse
         |> Result.mapError _.Message
-        |> Database.require
+        |> Stored.corruptOnError
 
     let budgetUsageIn transaction session =
         scalar
@@ -190,7 +183,7 @@ module internal StoreRecords =
                     Dispatch.reject "Call detail is unavailable after retention."
 
                 Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
-                (CallState.parse (reader.GetString 1) |> Database.require))
+                (CallState.parse (reader.GetString 1) |> Stored.corruptOnError))
         |> List.tryHead
         |> Option.defaultWith (fun () -> Dispatch.reject "Call not found.")
 
@@ -519,7 +512,7 @@ module internal StoreRecords =
                             Some(
                                 CallId.tryParse (value.GetString() |> nonNull)
                                 |> Result.mapError _.Message
-                                |> Dispatch.require
+                                |> Dispatch.rejectOnError
                             )
                         | _ ->
                             legacy
@@ -545,7 +538,7 @@ module internal StoreRecords =
 
             match call.target, workspace, launch with
             | CallTarget.Tool(tool, _), Some workspace, None when tool.name = "shell" ->
-                call, HostExecutionRequest.decode tool.arguments |> Dispatch.require, workspace
+                call, HostExecutionRequest.decode tool.arguments |> Dispatch.rejectOnError, workspace
             | _ -> Dispatch.reject "Expected a retained host launch."
 
         let _, launch = hostReferencesIn transaction id
@@ -561,7 +554,7 @@ module internal StoreRecords =
             match call.target with
             | CallTarget.Tool(tool, _) when tool.name = "shell" && origin.session = call.session ->
                 let input, reason =
-                    HostExecutionRequest.decodeInput tool.arguments |> Dispatch.require
+                    HostExecutionRequest.decodeInput tool.arguments |> Dispatch.rejectOnError
 
                 HostExecutionAction.Input(launch, { request with reason = reason }, workspace, input)
             | _ -> Dispatch.reject "Expected input for a retained host launch in this Session."
@@ -605,7 +598,7 @@ module internal StoreRecords =
             match call.target with
             | CallTarget.Tool _ when toolApprovalIn transaction call.id |> Option.isSome ->
                 AuthorizationAction.question call.id (authorizationActionIn transaction call.id)
-            | CallTarget.Tool(tool, _) -> UserQuestions.decodeTool call.id tool |> Database.require
+            | CallTarget.Tool(tool, _) -> UserQuestions.decodeTool call.id tool |> Stored.corruptOnError
             | _ -> invalidOp "Invalid retained question.")
 
     let pendingQuestionsIn transaction session =
@@ -840,7 +833,7 @@ module internal StoreRecords =
             query transaction "SELECT id FROM calls WHERE kind = 'model' AND state = 'running';" [] (fun reader ->
                 CallId.tryParse (reader.GetString 0)
                 |> Result.mapError _.Message
-                |> Database.require)
+                |> Stored.corruptOnError)
             |> Set.ofList
 
         Set.union reserved transaction.providerCalls |> Set.count < transaction.limits.maxProviderTurns
@@ -1046,15 +1039,17 @@ module internal StoreRecords =
         recordObservationEvidence transaction completed
         call, completed
 
-    let content limits text =
+    /// Text content that can fail the content limits; use it when the text includes caller input.
+    let tryContent limits text =
         ExactText.tryCreate limits.maxInlineUtf8Bytes text
         |> Result.mapError _.Message
-        |> Database.require
-        |> ContentPart.Text
-        |> List.singleton
-        |> AgentContent.tryCreate limits
-        |> Result.mapError _.Message
-        |> Database.require
+        |> Result.bind (fun text ->
+            AgentContent.tryCreate limits [ ContentPart.Text text ]
+            |> Result.mapError _.Message)
+
+    /// Text content from runtime-authored text, whose failure to fit the limits is a broken invariant.
+    let content limits text =
+        tryContent limits text |> Stored.corruptOnError
 
     let boundedModelOutcomeIn transaction limits observationId outcome =
         match outcome with
@@ -1122,7 +1117,7 @@ module internal StoreRecords =
             { id =
                 EntryId.derive [ CallId.toText sourceCall; suffix ]
                 |> Result.mapError _.Message
-                |> Database.require
+                |> Stored.corruptOnError
               session = session
               position = nextPosition transaction
               source = InputSource.Call sourceCall
@@ -1205,7 +1200,7 @@ module internal StoreRecords =
                   "@active", box CallCancellation.Active ]
                 (fun reader ->
                     Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
-                    (CallState.parse (reader.GetString 1) |> Database.require))
+                    (CallState.parse (reader.GetString 1) |> Stored.corruptOnError))
 
         for call, state in unstarted do
             if state = CallState.Admitted then
@@ -1253,7 +1248,7 @@ module internal StoreRecords =
                   "@active", box CallCancellation.Active ]
                 (fun reader ->
                     Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
-                    (CallState.parse (reader.GetString 1) |> Database.require))
+                    (CallState.parse (reader.GetString 1) |> Stored.corruptOnError))
 
         for call, state in unpaired do
             match call.target with

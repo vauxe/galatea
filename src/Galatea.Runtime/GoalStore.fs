@@ -31,7 +31,7 @@ module internal GoalQueries =
             (fun reader ->
                 CallId.tryParse (reader.GetString 0)
                 |> Result.mapError _.Message
-                |> Database.require)
+                |> Stored.corruptOnError)
 
     let stoppingObservation transaction session (goal: Goal) =
         query
@@ -61,7 +61,7 @@ module internal GoalQueries =
         let id =
             EntryId.derive [ CallId.toText observation.id; continuationKey observation ]
             |> Result.mapError _.Message
-            |> Database.require
+            |> Stored.corruptOnError
 
         scalar transaction "SELECT COUNT(*) FROM entries WHERE id = @id;" [ "@id", box (EntryId.toText id) ]
         |> unbox<int64>
@@ -128,7 +128,7 @@ module internal GoalTransitions =
         let identity =
             CallId.derive [ CallId.toText parentId; "tool:" + providerId ]
             |> Result.mapError _.Message
-            |> Database.require
+            |> Stored.corruptOnError
 
         if
             call.id <> identity
@@ -174,7 +174,7 @@ module internal GoalTransitions =
               cancelled = callCancelled transaction call || callCancelled transaction parent
               unseenGuidance = GoalQueries.hasUnseenGuidance transaction call.session requestPosition
               newerRequest = newerModel <> 0L }
-        |> Dispatch.require
+        |> Dispatch.rejectOnError
 
         goal
 
@@ -195,7 +195,8 @@ module internal GoalTransitions =
         then
             Dispatch.reject "goal_decide must be the only tool in a complete model response."
 
-        let decision = GoalTool.decodeArguments limits tool.arguments |> Dispatch.require
+        let decision =
+            GoalTool.decodeArguments limits tool.arguments |> Dispatch.rejectOnError
 
         if decision.action = GoalAction.Wait then
             let unread =
@@ -231,7 +232,7 @@ module internal GoalTransitions =
         then
             Dispatch.reject "New unfinished work must be inspected before completion."
 
-        Goal.validateDecision goal decision |> Dispatch.require
+        Goal.validateDecision goal decision |> Dispatch.rejectOnError
 
         for id in decision.observations do
             let observed, _ = callIn transaction id
@@ -282,7 +283,7 @@ module internal GoalTransitions =
                 let reason =
                     ExactText.tryCreate limits.maxInlineUtf8Bytes reason
                     |> Result.mapError _.Message
-                    |> Database.require
+                    |> Stored.corruptOnError
 
                 Goal.finish outcome reason work |> GoalRecords.save transaction session
                 true

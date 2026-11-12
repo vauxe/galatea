@@ -7,7 +7,7 @@ open StoreRecords
 [<AutoOpen>]
 module CallStore =
     type Store with
-        member internal this.BeginModelStepForDispatch(request: TurnRequest, now, ?expectedCancelPosition: int64) =
+        member internal this.BeginModelStep(request: TurnRequest, now, ?expectedCancelPosition: int64) =
             this.TransactDispatch(fun transaction ->
                 validateCancellation transaction request.session expectedCancelPosition
 
@@ -40,7 +40,7 @@ module CallStore =
                     { id =
                         CallId.derive [ "model"; SessionId.toText request.session; string (position: int64) ]
                         |> Result.mapError _.Message
-                        |> Database.require
+                        |> Stored.corruptOnError
                       session = request.session
                       position = position
                       parent = None
@@ -54,10 +54,6 @@ module CallStore =
                 GoalRecords.resume transaction call.session
 
                 call, observation)
-
-        member this.BeginModelStep(request: TurnRequest, now) =
-            this.BeginModelStepForDispatch(request, now)
-            |> Result.mapError DispatchError.message
 
         member this.CommitTurn(limits, observationId, response: TurnResponse, toolResources, now) =
             this.Transact(fun transaction ->
@@ -175,7 +171,7 @@ module CallStore =
                                     { id =
                                         CallId.derive [ CallId.toText call.id; identity ]
                                         |> Result.mapError _.Message
-                                        |> Database.require
+                                        |> Stored.corruptOnError
                                       session = call.session
                                       position = nextPosition transaction
                                       parent = Some call.id
@@ -192,7 +188,7 @@ module CallStore =
                                 let toolId =
                                     CallId.derive [ CallId.toText call.id; "tool:" + tool.providerCallId ]
                                     |> Result.mapError _.Message
-                                    |> Database.require
+                                    |> Stored.corruptOnError
 
                                 match toolResources toolId (ToolRequest.ofNative tool) with
                                 | Ok resources ->
@@ -274,7 +270,7 @@ module CallStore =
         member this.ReadyTools(session) =
             this.Transact(fun transaction -> readyToolsIn transaction session (dispatchControlsIn transaction session))
 
-        member internal this.StartToolForDispatch(id, now) =
+        member internal this.StartTool(id, now) =
             this.TransactDispatch(fun transaction ->
                 let call, _ = callIn transaction id
 
@@ -282,9 +278,6 @@ module CallStore =
                     Dispatch.reject "A model operation cannot be replayed. Compose a fresh request."
 
                 call, startToolIn transaction call now)
-
-        member this.StartTool(id, now) =
-            this.StartToolForDispatch(id, now) |> Result.mapError DispatchError.message
 
         member internal this.CompleteTool
             (contentLimits, observationId, outcome: CallOutcome<AgentContent option>, now)

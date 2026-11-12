@@ -164,7 +164,7 @@ module ToolApprovalStore =
                 (fun reader ->
                     CallId.tryParse (reader.GetString 0)
                     |> Result.mapError _.Message
-                    |> Dispatch.require)
+                    |> Dispatch.rejectOnError)
             |> List.tryHead
             |> Option.filter (fun id ->
                 let source, _ = callIn transaction id
@@ -185,7 +185,7 @@ module ToolApprovalStore =
                     match call.target, launch with
                     | CallTarget.Tool(tool, _), None when tool.name = "shell" ->
                         let command =
-                            HostExecutionRequest.decodeForExecution tool.arguments |> Dispatch.require
+                            HostExecutionRequest.decodeForExecution tool.arguments |> Dispatch.rejectOnError
 
                         let root =
                             rootSessionIn transaction session
@@ -215,14 +215,14 @@ module ToolApprovalStore =
 
                         origin.request
                         |> HostExecutionRequest.requireAccountAccess
-                        |> Dispatch.require
+                        |> Dispatch.rejectOnError
                         |> ignore
 
                         if origin.input.IsSome then
                             Dispatch.reject "Expected a process launch."
 
                         let input, reason =
-                            HostExecutionRequest.decodeInput tool.arguments |> Dispatch.require
+                            HostExecutionRequest.decodeInput tool.arguments |> Dispatch.rejectOnError
 
                         HostExecutionAction.Input(
                             launch,
@@ -445,7 +445,7 @@ module ToolApprovalStore =
                             else
                                 CallId.derive [ "host-review"; CallId.toText approval; string (round: int) ]
                                 |> Result.mapError _.Message
-                                |> Dispatch.require
+                                |> Dispatch.rejectOnError
                           session = parent.session
                           position = nextPosition transaction
                           parent = Some approval
@@ -637,7 +637,7 @@ module ToolApprovalStore =
                     { id =
                         CallId.derive [ "host-review-inspect"; CallId.toText review; string (index: int) ]
                         |> Result.mapError _.Message
-                        |> Dispatch.require
+                        |> Dispatch.rejectOnError
                       session = action.session
                       parent = Some review
                       position = nextPosition tx

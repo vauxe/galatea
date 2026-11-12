@@ -37,7 +37,7 @@ module ContentStore =
         let reference =
             ExactContentRef.tryCreate digest mediaType bytes.LongLength preview
             |> Result.mapError _.Message
-            |> Database.require
+            |> Stored.corruptOnError
 
         let directory = Path.Combine(root, "content")
         Directory.CreateDirectory directory |> ignore
@@ -134,13 +134,13 @@ module ContentStore =
             | Ok text ->
                 AgentContent.tryCreate limits [ ContentPart.Text text ]
                 |> Result.mapError _.Message
-                |> Database.require
+                |> Stored.corruptOnError
             | Error _ ->
                 let preview =
                     ContentPreview.text limits.maxPreviewUtf8Bytes value
                     |> ExactText.tryCreate limits.maxPreviewUtf8Bytes
                     |> Result.mapError _.Message
-                    |> Database.require
+                    |> Stored.corruptOnError
                     |> Some
 
                 let bytes = Utf8.encode value
@@ -152,7 +152,7 @@ module ContentStore =
 
                 AgentContent.tryCreate limits [ ContentPart.Reference reference ]
                 |> Result.mapError _.Message
-                |> Database.require
+                |> Stored.corruptOnError
 
         member this.ReadContent(reference, offset: int64, count: int, maximumReadBytes: int) =
             this.WithContentLock(fun () ->
@@ -170,7 +170,7 @@ module ContentStore =
                                 [ "@digest", box (ContentDigest.toText digest) ]
                                 (fun reader -> reader.GetInt64 0)
                             |> List.tryHead)
-                        |> Database.require
+                        |> Stored.corruptOnError
 
                     let length =
                         metadata |> Option.defaultWith (fun () -> invalidOp "Content is unavailable.")
@@ -257,7 +257,7 @@ module ContentStore =
                         ContentPreview.text limits.maxPreviewUtf8Bytes (Utf8.decode bytes)
                         |> ExactText.tryCreate limits.maxPreviewUtf8Bytes
                         |> Result.mapError _.Message
-                        |> Database.require
+                        |> Stored.corruptOnError
                     )
                 with :? DecoderFallbackException ->
                     None
@@ -281,12 +281,12 @@ module ContentStore =
                 let preview =
                     ExactText.tryCreate limits.maxPreviewUtf8Bytes problem
                     |> Result.mapError _.Message
-                    |> Database.require
+                    |> Stored.corruptOnError
                     |> Some
 
                 ExactContentRef.tryCreate digest mediaType bytes.LongLength preview
                 |> Result.mapError _.Message
-                |> Database.require
+                |> Stored.corruptOnError
 
         member this.ContentReference(digest: ContentDigest) =
             this.Transact(fun transaction ->
@@ -297,7 +297,7 @@ module ContentStore =
                     (fun reader ->
                         ExactContentRef.tryCreate digest (reader.GetString 1) (reader.GetInt64 0) None
                         |> Result.mapError _.Message
-                        |> Database.require)
+                        |> Stored.corruptOnError)
                 |> List.tryHead)
 
         member this.PresentContent(limits: ContentLimits, inlineBytes: int64, value: AgentContent) =

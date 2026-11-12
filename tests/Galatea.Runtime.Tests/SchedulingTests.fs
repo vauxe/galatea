@@ -2262,7 +2262,7 @@ let tests =
                             match denied with
                             | Error reason ->
                                 Expect.stringContains
-                                    reason
+                                    (DispatchError.message reason)
                                     "initial result"
                                     "the transaction enforces the same barrier"
                             | Ok _ -> failtest "model admission bypassed an outstanding tool"
@@ -2759,7 +2759,7 @@ let tests =
                             "insufficient budget prevents provider IO"
 
                         Expect.equal
-                            (store.BeginModelStepForDispatch(request store directory receipt, now ()))
+                            (store.BeginModelStep(request store directory receipt, now ()))
                             (Error DispatchError.BudgetInsufficient)
                             "the scheduler receives the budget precondition without parsing its message"
 

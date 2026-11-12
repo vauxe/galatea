@@ -110,7 +110,7 @@ module internal ChildMessages =
         let id =
             EntryId.derive [ "child-message"; CallId.toText source; identity ]
             |> Result.mapError _.Message
-            |> Database.require
+            |> Stored.corruptOnError
 
         if not (capacity transaction assignment.parent) then
             Dispatch.reject "Recipient inbox capacity is full."

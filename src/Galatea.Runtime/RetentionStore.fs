@@ -188,7 +188,7 @@ module RetentionStore =
                                     let digest =
                                         ContentDigest.tryParse digest
                                         |> Result.mapError _.Message
-                                        |> Database.require
+                                        |> Stored.corruptOnError
                                         |> ContentDigest.toText
 
                                     deletions.Add(Path.Combine(this.Directory, "content", digest)) |> ignore

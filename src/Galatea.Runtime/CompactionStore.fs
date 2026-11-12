@@ -46,7 +46,7 @@ module CompactionStore =
                     let source =
                         CallId.derive [ "summary-estimate" ]
                         |> Result.mapError _.Message
-                        |> Database.require
+                        |> Stored.corruptOnError
                         |> InputSource.Call
 
                     let requiredTokens =
@@ -119,7 +119,7 @@ module CompactionStore =
 
                     Some compact)
 
-        member internal this.BeginCompactionForDispatch
+        member internal this.BeginCompaction
             (request: TurnRequest, now, ?expectedBinding: SessionBinding, ?expectedCancelPosition: int64)
             =
             this.TransactDispatch(fun transaction ->
@@ -144,7 +144,7 @@ module CompactionStore =
                     { id =
                         CallId.derive [ "compact"; SessionId.toText request.session; string (position: int64) ]
                         |> Result.mapError _.Message
-                        |> Database.require
+                        |> Stored.corruptOnError
                       session = request.session
                       position = position
                       parent =
@@ -155,17 +155,13 @@ module CompactionStore =
                             (fun reader ->
                                 CallId.tryParse (reader.GetString 0)
                                 |> Result.mapError _.Message
-                                |> Database.require)
+                                |> Stored.corruptOnError)
                         |> List.tryHead
                       target = CallTarget.Model
                       binding = request.binding
                       resources = CallResources.execution None }
 
                 call, beginModelIn transaction call request now)
-
-        member this.BeginCompaction(request: TurnRequest, now, ?expectedBinding: SessionBinding) =
-            this.BeginCompactionForDispatch(request, now, ?expectedBinding = expectedBinding)
-            |> Result.mapError DispatchError.message
 
         member this.CompleteCompaction(limits, observationId, outcome: CallOutcome<TurnResponse>, now) =
             this.Transact(fun transaction ->

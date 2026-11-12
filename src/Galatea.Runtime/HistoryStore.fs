@@ -124,7 +124,7 @@ module HistoryStore =
                         reader.GetString 0,
                         (EntryId.tryParse (reader.GetString 1)
                          |> Result.mapError _.Message
-                         |> Database.require))
+                         |> Stored.corruptOnError))
                 |> List.groupBy fst
                 |> List.map (fun (call, entries) -> call, entries |> List.map snd)
                 |> Map.ofList
@@ -458,7 +458,7 @@ module HistoryStore =
                             (fun reader ->
                                 (SessionId.tryParse (reader.GetString 0)
                                  |> Result.mapError _.Message
-                                 |> Database.require),
+                                 |> Stored.corruptOnError),
                                 reader.GetInt64 1,
                                 reader.GetInt64 2 <> CallCancellation.Active)
                         |> List.tryHead
@@ -620,7 +620,7 @@ module HistoryStore =
                     []
                     (fun reader ->
                         Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
-                        (CallState.parse (reader.GetString 1) |> Database.require)))
+                        (CallState.parse (reader.GetString 1) |> Stored.corruptOnError)))
 
         member this.ActiveCalls(?session: SessionId) =
             this.Transact(fun transaction ->
@@ -634,7 +634,7 @@ module HistoryStore =
                      |> Option.defaultValue [])
                     (fun reader ->
                         Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
-                        (CallState.parse (reader.GetString 1) |> Database.require)))
+                        (CallState.parse (reader.GetString 1) |> Stored.corruptOnError)))
 
         member this.CallState(id) =
             this.Transact(fun transaction -> callIn transaction id |> snd)

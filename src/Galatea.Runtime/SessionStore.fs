@@ -226,7 +226,7 @@ module SessionStore =
             """ [ "@revoked", box CallCancellation.AuthorityRevoked ] (fun reader ->
             SessionId.tryParse (reader.GetString 0)
             |> Result.mapError _.Message
-            |> Database.require)
+            |> Stored.corruptOnError)
 
     let private messageIdentity
         (admission: MessageAdmission)
@@ -237,18 +237,6 @@ module SessionStore =
         requestedModel
         requestedReasoningEffort
         =
-        let session =
-            target
-            |> Option.defaultWith (fun () ->
-                SessionId.ofSelector admission.selector
-                |> Result.mapError _.Message
-                |> Database.require)
-
-        let input =
-            InputSource.request InputSource.User admission.requestId
-            |> Result.mapError _.Message
-            |> Database.require
-
         let meaning =
             Canonical.encodeFields
                 [ admission.selector
@@ -265,7 +253,20 @@ module SessionStore =
             |> ContentDigest.compute
             |> ContentDigest.toText
 
-        session, input, meaning
+        // The selector and request identity are caller input, so a bad value refuses this request.
+        let session =
+            match target with
+            | Some session -> Ok session
+            | None -> SessionId.ofSelector admission.selector |> Result.mapError _.Message
+
+        let input =
+            InputSource.request InputSource.User admission.requestId
+            |> Result.mapError _.Message
+
+        match session, input with
+        | Ok session, Ok input -> Ok(session, input, meaning)
+        | Error reason, _
+        | _, Error reason -> Error reason
 
     let private controlRequestIn transaction sessionId requestId source control =
         requireAdmission transaction
@@ -274,7 +275,7 @@ module SessionStore =
             sessionIn transaction sessionId
             |> Option.defaultWith (fun () -> Dispatch.reject "Session not found.")
 
-        Admission.source source |> Dispatch.require |> ignore
+        Admission.source source |> Dispatch.rejectOnError |> ignore
 
         // The user and Runtime control every Session. A parent controls only its child's lifecycle.
         let authorized =
@@ -293,7 +294,7 @@ module SessionStore =
         let id =
             InputSource.request source requestId
             |> Result.mapError _.Message
-            |> Database.require
+            |> Dispatch.rejectOnError
 
         let meaning =
             Serialization.encode (sessionId, source, control)
@@ -325,7 +326,7 @@ module SessionStore =
                     Dispatch.reject "Request identity and Session selector are required."
 
                 Admission.message limits InputSource.User (AgentContent.parts admission.content)
-                |> Dispatch.require
+                |> Dispatch.rejectOnError
                 |> ignore
 
                 match
@@ -484,55 +485,54 @@ module SessionStore =
             if (not attachments.IsEmpty || not captures.IsEmpty) && capture.IsNone then
                 Error "Attachments need a content capture."
             else
-                let sessionId, inputId, meaning =
-                    messageIdentity
-                        admission
-                        attachments
-                        captures
-                        target
-                        contextOnly
-                        requestedModel
-                        requestedReasoningEffort
+                messageIdentity
+                    admission
+                    attachments
+                    captures
+                    target
+                    contextOnly
+                    requestedModel
+                    requestedReasoningEffort
+                |> Result.bind (fun (sessionId, inputId, meaning) ->
+                    this.Transact(fun transaction ->
+                        requireAdmission transaction
 
-                this.Transact(fun transaction ->
-                    requireAdmission transaction
+                        let receipt =
+                            EntryReceipt.duplicateIn
+                                transaction
+                                inputId
+                                meaning
+                                (Some sessionId)
+                                "Request identity was reused for different content or a different target."
 
-                    let receipt =
-                        EntryReceipt.duplicateIn
-                            transaction
-                            inputId
-                            meaning
-                            (Some sessionId)
-                            "Request identity was reused for different content or a different target."
+                        receipt, (effectiveSessionIn transaction sessionId |> Option.map _.binding))
+                    |> Result.bind (function
+                        | Some receipt, _ -> Ok receipt
+                        | None, expectedBinding ->
+                            if
+                                attachments.Length + captures.Length > limits.maxParts
+                                                                       - (AgentContent.parts admission.content).Length
+                            then
+                                Error "Too many attachments."
+                            else
+                                let content =
+                                    match capture with
+                                    | Some read -> read ()
+                                    | None -> Ok admission.content
 
-                    receipt, (effectiveSessionIn transaction sessionId |> Option.map _.binding))
-                |> Result.bind (function
-                    | Some receipt, _ -> Ok receipt
-                    | None, expectedBinding ->
-                        if
-                            attachments.Length + captures.Length > limits.maxParts
-                                                                   - (AgentContent.parts admission.content).Length
-                        then
-                            Error "Too many attachments."
-                        else
-                            let content =
-                                match capture with
-                                | Some read -> read ()
-                                | None -> Ok admission.content
-
-                            content
-                            |> Result.bind (fun content ->
-                                this.AdmitPreparedMessage(
-                                    limits,
-                                    { admission with content = content },
-                                    sessionId,
-                                    inputId,
-                                    meaning,
-                                    target,
-                                    contextOnly,
-                                    question,
-                                    expectedBinding
-                                )))
+                                content
+                                |> Result.bind (fun content ->
+                                    this.AdmitPreparedMessage(
+                                        limits,
+                                        { admission with content = content },
+                                        sessionId,
+                                        inputId,
+                                        meaning,
+                                        target,
+                                        contextOnly,
+                                        question,
+                                        expectedBinding
+                                    ))))
 
         member this.Session(id) =
             this.Transact(fun transaction -> effectiveSessionIn transaction id)
@@ -562,7 +562,7 @@ module SessionStore =
                                     else
                                         Some(Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 2))
 
-                                let state = CallState.parse (reader.GetString 1) |> Database.require
+                                let state = CallState.parse (reader.GetString 1) |> Stored.corruptOnError
 
                                 call, observation, state)
 
@@ -636,7 +636,7 @@ module SessionStore =
                 query transaction "SELECT id FROM sessions WHERE ended = 0 ORDER BY id;" [] (fun reader ->
                     SessionId.tryParse (reader.GetString 0)
                     |> Result.mapError _.Message
-                    |> Database.require)
+                    |> Stored.corruptOnError)
                 |> List.choose (effectiveSessionIn transaction))
 
         member internal this.SchedulingSessions() = this.Transact schedulingSessionsIn
@@ -754,7 +754,7 @@ module SessionStore =
                             reader.GetInt64 0,
                             SessionId.tryParse (reader.GetString 1)
                             |> Result.mapError _.Message
-                            |> Database.require,
+                            |> Stored.corruptOnError,
                             reader.GetInt64 2)
 
                 let ordered =
@@ -862,7 +862,7 @@ module SessionStore =
                     { id =
                         EntryId.derive [ "context-problem"; SessionId.toText session; string position ]
                         |> Result.mapError _.Message
-                        |> Database.require
+                        |> Stored.corruptOnError
                       session = session
                       position = position
                       source = InputSource.Runtime "context"
@@ -942,7 +942,9 @@ module SessionStore =
                                 Dispatch.reject "Only the user can fork a root Session."
 
                             let target =
-                                SessionId.ofSelector selector |> Result.mapError _.Message |> Database.require
+                                SessionId.ofSelector selector
+                                |> Result.mapError _.Message
+                                |> Dispatch.rejectOnError
 
                             if sessionIn transaction target |> Option.isSome then
                                 Dispatch.reject "The fork selector already exists."

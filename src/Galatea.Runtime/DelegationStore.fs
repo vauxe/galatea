@@ -8,26 +8,27 @@ module internal Delegation =
     let childId call =
         SessionId.derive [ "child"; CallId.toText call ]
         |> Result.mapError _.Message
-        |> Database.require
+        |> Stored.corruptOnError
 
+    /// The model supplies the objective and inputs. Their combination with the heading can exceed
+    /// the content limits even when each part is valid, so this refuses the assignment.
     let presentation limits (assignment: ChildAssignment) =
-        let heading =
-            content
-                limits
-                ("Assignment from Session "
-                 + SessionId.toText assignment.parent
-                 + ". Objective:\n"
-                 + ExactText.value assignment.definition)
-
-        AgentContent.tryCreate limits (AgentContent.parts heading @ AgentContent.parts assignment.inputs)
-        |> Result.mapError _.Message
-        |> Database.require
+        tryContent
+            limits
+            ("Assignment from Session "
+             + SessionId.toText assignment.parent
+             + ". Objective:\n"
+             + ExactText.value assignment.definition)
+        |> Result.bind (fun heading ->
+            AgentContent.tryCreate limits (AgentContent.parts heading @ AgentContent.parts assignment.inputs)
+            |> Result.mapError _.Message)
+        |> Dispatch.rejectOnError
 
     let meaning value =
         Serialization.encode value |> ContentDigest.compute |> ContentDigest.toText
 
     let validateBrief (brief: DelegationBrief) =
-        Goal.validateObjective brief.definition |> Dispatch.require
+        Goal.validateObjective brief.definition |> Dispatch.rejectOnError
 
     let sessionTarget transaction source target allowParent =
         let caller = requireDelegationCall transaction source
@@ -79,7 +80,7 @@ module internal Delegation =
             |> unbox<string>
             |> CallId.tryParse
             |> Result.mapError _.Message
-            |> Database.require
+            |> Stored.corruptOnError
 
         let executionPosition =
             scalar
@@ -263,7 +264,7 @@ module DelegationStore =
                             { id =
                                 EntryId.derive [ "child-cleanup"; SessionId.toText session; string position ]
                                 |> Result.mapError _.Message
-                                |> Database.require
+                                |> Stored.corruptOnError
                               session = session
                               position = position
                               source = InputSource.Runtime "child-cleanup"
@@ -424,7 +425,7 @@ module DelegationStore =
                                 EntryId.derive
                                     [ SessionId.toText child.id; string state.executionPosition; "child-report" ]
                                 |> Result.mapError _.Message
-                                |> Database.require
+                                |> Stored.corruptOnError
                               session = assignment.parent
                               position = nextPosition transaction
                               source = InputSource.Session child.id
@@ -532,7 +533,7 @@ module DelegationStore =
                         { id =
                             EntryId.derive [ CallId.toText sourceCall; "assignment" ]
                             |> Result.mapError _.Message
-                            |> Database.require
+                            |> Stored.corruptOnError
                           session = id
                           position = nextPosition transaction
                           source = InputSource.Session parent.id
@@ -571,12 +572,12 @@ module DelegationStore =
 
                 ContentPart.validateAll limits (AgentContent.parts body)
                 |> Result.mapError _.Message
-                |> Dispatch.require
+                |> Dispatch.rejectOnError
 
                 let id =
                     EntryId.derive [ CallId.toText sourceCall; "delegate-message" ]
                     |> Result.mapError _.Message
-                    |> Database.require
+                    |> Stored.corruptOnError
 
                 let meaning = Delegation.meaning (target, body, followup, goalChange)
 
@@ -694,7 +695,7 @@ module DelegationStore =
                                         id
                                         (ExactText.tryCreate limits.maxInlineUtf8Bytes "Cleared goal."
                                          |> Result.mapError _.Message
-                                         |> Database.require)
+                                         |> Stored.corruptOnError)
 
                                     GoalRecords.retireContinuation transaction target
 

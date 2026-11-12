@@ -125,7 +125,7 @@ module internal ConversationPath =
             { id =
                 EntryId.derive [ "conversation-path"; SessionId.toText session; string (position: int64) ]
                 |> Result.mapError _.Message
-                |> Database.require
+                |> Stored.corruptOnError
               session = session
               position = nextPosition transaction
               source = InputSource.Runtime "conversation"
