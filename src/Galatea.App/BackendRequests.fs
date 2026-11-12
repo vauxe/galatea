@@ -123,7 +123,7 @@ module internal BackendRequests =
                     ?target = explicitTarget,
                     ?contextOnly =
                         (if message.context_only then
-                             Some(message.capture |> Option.map _.GetRawText() |> Option.defaultValue "{}")
+                             Some(message.capture |> Option.map HostJson.serialize |> Option.defaultValue "{}")
                          else
                              None),
                     capture = capture

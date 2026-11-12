@@ -1,13 +1,12 @@
 namespace Galatea.Tui
 
 open System
-open System.Collections.Generic
 open System.Diagnostics
 open System.IO
 open System.Text
-open System.Text.Json
 open Galatea.Avatar
 open Galatea.App.ResultWorkflow
+open Galatea.Protocol
 open Galatea.Runtime
 open System.Threading
 
@@ -32,10 +31,19 @@ module ClientPreferences =
           simpleSymbols = false }
 
 
+    type AvatarFile =
+        { model: string
+          toons: string option
+          materials: string option
+          motion: string option
+          gpu: string option
+          lighting: string option
+          render_fps: float option
+          output_fps: float option }
+
     /// Wire shape of `tui.json`. Field names are the JSON member names.
-    /// `avatar` stays a `JsonElement` because `AvatarOptions.tryParse` owns its shape and accepts null.
     type File =
-        { avatar: JsonElement
+        { avatar: AvatarFile option
           appearance: string option
           color_enabled: bool option
           simple_symbols: bool option }
@@ -98,12 +106,35 @@ module ClientPreferences =
         | :? IOException as failure -> Error failure.Message
         | :? UnauthorizedAccessException as failure -> Error failure.Message
 
+    let private parseLighting =
+        function
+        | None
+        | Some "studio" -> Ok AvatarLighting.Studio
+        | Some "authored" -> Ok AvatarLighting.Authored
+        | Some _ -> Error "$.avatar.lighting must be studio or authored."
+
+    let private parseAvatar (file: AvatarFile) =
+        result {
+            let! lighting = parseLighting file.lighting
+
+            let options =
+                { Model = file.model
+                  Toons = file.toons
+                  Materials = file.materials
+                  Motion = file.motion
+                  Gpu = file.gpu
+                  Lighting = lighting
+                  RenderFps = defaultArg file.render_fps 60.
+                  OutputFps = defaultArg file.output_fps 60. }
+
+            return!
+                AvatarOptions.tryValidate options
+                |> Result.mapError (fun reason -> "$.avatar." + reason)
+        }
+
     let private fromFile (file: File) : Result<ClientPreferences, string> =
         result {
-            let! avatar =
-                AvatarOptions.tryParse file.avatar
-                |> Result.mapError (fun reason -> "$.avatar: " + reason)
-
+            let! avatar = file.avatar |> traverseOption parseAvatar
             let! appearance = parseAppearance file.appearance
 
             return
@@ -121,8 +152,7 @@ module ClientPreferences =
             | None -> return defaults
             | Some text ->
                 let! file = StrictJson.decode<File> text
-                let! preferences = fromFile file
-                return! validate preferences
+                return! fromFile file
         }
 
     /// Writes the temporary file beside the target, then replaces the target. Only platform I/O failures are caught.
@@ -174,12 +204,30 @@ module ClientPreferences =
                 |> Option.filter Directory.Exists
                 |> ofOption "Preferences directory does not exist."
 
+            let avatar =
+                valid.avatar
+                |> Option.map (fun options ->
+                    { model = options.Model
+                      toons = options.Toons
+                      materials = options.Materials
+                      motion = options.Motion
+                      gpu = options.Gpu
+                      lighting =
+                        Some(
+                            if options.Lighting = AvatarLighting.Studio then
+                                "studio"
+                            else
+                                "authored"
+                        )
+                      render_fps = Some options.RenderFps
+                      output_fps = Some options.OutputFps })
+
             let bytes =
-                JsonSerializer.SerializeToUtf8Bytes
-                    {| avatar = AvatarOptions.toJson valid.avatar
-                       appearance = appearanceName valid.appearance
-                       color_enabled = valid.colorEnabled
-                       simple_symbols = valid.simpleSymbols |}
+                HostJson.serializeToUtf8Bytes
+                    { avatar = avatar
+                      appearance = Some(appearanceName valid.appearance)
+                      color_enabled = Some valid.colorEnabled
+                      simple_symbols = Some valid.simpleSymbols }
 
             do! check (int64 bytes.Length <= maximumBytes) "Preferences exceed 64 KiB."
             return! write parent path bytes

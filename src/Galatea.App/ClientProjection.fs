@@ -1,7 +1,6 @@
 namespace Galatea.App
 
 open System
-open System.Text.Json
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.Protocol
@@ -172,27 +171,30 @@ module ClientProjection =
                 metadata =
                     match control.operation with
                     | SessionControl.WithdrawInput input ->
-                        Some(HostJson.serializeToElement {| withdrawn_input = EntryId.toText input |})
+                        Some
+                            { ItemMetadata.empty with
+                                withdrawn_input = Some(EntryId.toText input) }
                     | _ -> None
                 availability = ContentAvailability.Exact }
         | ConversationPayload.Input input ->
             let kind, metadata =
                 match input.kind with
                 | InputKind.Message when input.source = InputSource.User ->
-                    ItemKind.User, Some(HostJson.serializeToElement {| starts_turn = record.startsTurn |})
+                    ItemKind.User,
+                    Some
+                        { ItemMetadata.empty with
+                            starts_turn = Some record.startsTurn }
                 | InputKind.Message -> ItemKind.Message, None
                 | InputKind.ContextOnly value ->
-                    let parsed =
-                        try
-                            use document = JsonDocument.Parse value
+                    let shell =
+                        match StrictJson.decode<ShellCapture> value with
+                        | Ok parsed when parsed <> ShellCapture.empty ->
+                            Some
+                                { ItemMetadata.empty with
+                                    shell = Some parsed }
+                        | _ -> None
 
-                            // A null document is no metadata; the wire has no `null` member.
-                            Some(document.RootElement.Clone())
-                            |> Option.filter (fun root -> root.ValueKind <> JsonValueKind.Null)
-                        with :? JsonException ->
-                            None
-
-                    ItemKind.Context, parsed
+                    ItemKind.Context, shell
                 | InputKind.ToolResult _ -> ItemKind.ToolResult, None
                 | InputKind.Notice -> ItemKind.Control, None
                 | _ -> ItemKind.Input, None
@@ -228,14 +230,14 @@ module ClientProjection =
                 arguments = arguments
                 metadata =
                     if call.target = CallTarget.Model then
-                        Some(
-                            HostJson.serializeToElement
-                                {| included_inputs = record.includedInputs |> List.map EntryId.toText |}
-                        )
+                        Some
+                            { ItemMetadata.empty with
+                                included_inputs = Some(record.includedInputs |> List.map EntryId.toText) }
                     else
                         record.approval
                         |> Option.map (fun approval ->
-                            HostJson.serializeToElement {| approval = approvalSnapshot approval |})
+                            { ItemMetadata.empty with
+                                approval = Some(approvalSnapshot approval) })
                 availability =
                     if body.IsSome || kind <> ItemKind.Reply then
                         ContentAvailability.Exact
@@ -295,12 +297,15 @@ module ClientProjection =
                 turn = Some(CallId.toText observation.id)
                 metadata =
                     match record.approval with
-                    | Some approval -> Some(HostJson.serializeToElement {| approval = approvalSnapshot approval |})
+                    | Some approval ->
+                        Some
+                            { ItemMetadata.empty with
+                                approval = Some(approvalSnapshot approval) }
                     | None ->
                         observation.request
                         |> Option.map (fun request ->
-                            HostJson.serializeToElement
-                                {| included_inputs = request.inputs |> List.map EntryId.toText |})
+                            { ItemMetadata.empty with
+                                included_inputs = Some(request.inputs |> List.map EntryId.toText) })
                 availability =
                     if kind = ItemKind.Assistant || body.IsSome then
                         ContentAvailability.Exact

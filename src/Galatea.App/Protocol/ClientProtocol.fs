@@ -135,7 +135,7 @@ module ClientProtocol =
             root.Add("context_only", JsonValue.Create message.context_only)
 
             message.capture
-            |> Option.iter (fun capture -> root.Add("capture", JsonSerializer.SerializeToNode capture))
+            |> Option.iter (fun capture -> root.Add("capture", HostJson.serializeToNode capture))
 
             root.ToJsonString()
 

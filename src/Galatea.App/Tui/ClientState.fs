@@ -3,8 +3,6 @@ namespace Galatea.Tui
 open System
 open System.IO
 open System.Text
-open System.Text.Json
-open System.Text.Json.Nodes
 open Galatea.Protocol
 open Galatea.Terminal
 
@@ -258,10 +256,7 @@ module ClientState =
         |> List.filter (fun item ->
             item.kind = ItemKind.User
             && item.record.IsSome
-            && item.metadata
-               |> Option.exists (fun value ->
-                   ClientJson.field "starts_turn" value
-                   |> Option.exists (fun field -> field.ValueKind = JsonValueKind.True)))
+            && (item.metadata |> Option.bind _.starts_turn) = Some true)
 
     let canBacktrack (state: ClientSnapshot) =
         let view = conversation state
@@ -364,7 +359,7 @@ module ClientState =
             RequestContext.SettingsRead(state.panel |> Option.map _.name |> Option.defaultValue PanelKind.Settings)
         | _ -> RequestContext.Default
 
-    let private requestSessionMetadata target session state =
+    let private requestSessionMetadata initiatedByUser target session state =
         let id, next = requestId state
 
         let request =
@@ -375,7 +370,10 @@ module ClientState =
                     include_ended = true }
             )
 
-        sendAs target None RequestContext.SessionMetadata request next
+        if initiatedByUser then
+            sendAs target None RequestContext.SessionMetadata request next
+        else
+            sendBackground target None RequestContext.SessionMetadata request next
 
     let private sendRequest context request (state: ClientSnapshot) =
         let view =
@@ -471,7 +469,7 @@ module ClientState =
 
             sendAs state.selected None RequestContext.Default (Request.Rename(id, payload)) state
 
-    let private requestHistory target reveal (query: ConversationQuery) state =
+    let private requestHistory initiatedByUser target reveal (query: ConversationQuery) state =
         let view = state.conversations[target]
 
         match view.session with
@@ -496,7 +494,10 @@ module ClientState =
                             reveal = reveal |> Option.orElse value.reveal })
                     state
 
-            sendAs target None RequestContext.Default request next
+            if initiatedByUser then
+                sendAs target None RequestContext.Default request next
+            else
+                sendBackground target None RequestContext.Default request next
 
     let private historyBoundary target state =
         state.conversations[target].session
@@ -505,7 +506,7 @@ module ClientState =
             state.sessionInstance = Some snapshot.instance && snapshot.history_position > 0L)
         |> Option.map _.history_position
 
-    let private synchronizeHistory target state =
+    let private synchronizeHistory initiatedByUser target state =
         let view = state.conversations[target]
 
         match historyBoundary target state with
@@ -514,6 +515,7 @@ module ClientState =
             && boundary > defaultArg view.historyThrough 0L
             ->
             requestHistory
+                initiatedByUser
                 target
                 None
                 { query = None
@@ -526,15 +528,16 @@ module ClientState =
                 state
         | _ -> state, []
 
-    let private history target (cursor: string option) (around: HistoryTarget option) state =
+    let private history initiatedByUser target (cursor: string option) (around: HistoryTarget option) state =
         if
             cursor.IsNone
             && around.IsNone
             && state.conversations[target].historyThrough.IsSome
         then
-            synchronizeHistory target state
+            synchronizeHistory initiatedByUser target state
         else
             requestHistory
+                initiatedByUser
                 target
                 around
                 { query = None
@@ -576,7 +579,7 @@ module ClientState =
                     state
 
             match wanted with
-            | Some targetId -> history target None (Some targetId) next
+            | Some targetId -> history false target None (Some targetId) next
             | None -> next, []
         | _ -> state, []
 
@@ -598,7 +601,8 @@ module ClientState =
             |> Seq.choose (fun item ->
                 if shell then
                     item.metadata
-                    |> Option.map (ClientJson.text "command")
+                    |> Option.bind _.shell
+                    |> Option.bind _.command
                     |> Option.filter (String.IsNullOrWhiteSpace >> not)
                 elif item.kind = ItemKind.User then
                     item.fullText.TryFind RecordField.Text
@@ -797,7 +801,7 @@ module ClientState =
         (id: string)
         (text: string)
         (origin: MessageOrigin)
-        (capture: JsonElement option)
+        (capture: ShellCapture option)
         (state: ClientSnapshot)
         =
         let contextOnly = origin.shellDisplayId.IsSome
@@ -907,6 +911,8 @@ module ClientState =
                     { next with
                         queued = next.queued.Add(target, waiting @ [ { message = message; origin = origin } ]) },
                     []
+                elif contextOnly then
+                    sendBackground target None (RequestContext.Message origin) (Request.Message message) next
                 else
                     sendAs target None (RequestContext.Message origin) (Request.Message message) next
 
@@ -927,7 +933,25 @@ module ClientState =
                                         view.references |> List.filter (fun r -> not (captured.Contains r.token)) })
                             next
 
+                // A new submission deliberately supersedes recovered delivery failures in
+                // that draft. Unresolved operations in other drafts remain owned there.
+                let feedback =
+                    if effects.IsEmpty then
+                        next.feedback
+                    else
+                        { next.feedback with
+                            conditions =
+                                next.feedback.conditions
+                                |> Map.filter (fun owner condition ->
+                                    not (
+                                        (match owner with
+                                         | FeedbackOwner.Message _ -> true
+                                         | _ -> false)
+                                        && condition.target = Some target
+                                    )) }
+
                 { next with
+                    feedback = feedback
                     submittedDrafts =
                         next.submittedDrafts.Add(
                             id,
@@ -936,131 +960,6 @@ module ClientState =
                               recoveryPresented = false }
                         ) },
                 effects
-
-    let private reconcileFeedback event (before: ClientSnapshot) (next: ClientSnapshot) (effects: ClientEffect list) =
-        let mutable feedback = next.feedback
-
-        let report owner operation target text =
-            feedback <- ClientFeedback.report owner operation target text feedback
-
-        for effect in effects do
-            match effect with
-            | ClientEffect.Send request ->
-                next.pending.TryFind(Request.id request)
-                |> Option.iter (fun pending ->
-                    let owner = requestOwner pending
-
-                    match event with
-                    | ClientEvent.Act _ when pending.target = next.selected ->
-                        feedback <-
-                            { feedback with
-                                actionOwner = Some owner }
-                    | _ -> ())
-            | ClientEffect.SavePreferences _ ->
-                feedback <-
-                    { feedback with
-                        actionOwner = Some FeedbackOwner.Preferences }
-            | _ -> ()
-
-        match event with
-        | ClientEvent.Received(Notification.HistoryLimit retainedBytes) ->
-            match retainedBytes with
-            | Some bytes ->
-                report
-                    FeedbackOwner.HistoryLimit
-                    "history_limit"
-                    None
-                    (sprintf
-                        "History cleanup cannot meet its payload budget: %d bytes remain protected. Cleanup will retry."
-                        bytes)
-            | None -> feedback <- ClientFeedback.resolve FeedbackOwner.HistoryLimit feedback
-        | ClientEvent.PreferencesSaved(operation, result) when before.interaction.preferencesPending = Some operation ->
-            match result with
-            | Ok() -> feedback <- ClientFeedback.resolve FeedbackOwner.Preferences feedback
-            | Error text ->
-                report FeedbackOwner.Preferences operation None ("Interface preferences were not saved: " + text)
-        | ClientEvent.Received(Notification.Problem problem) ->
-            match problem.id |> Option.bind before.pending.TryFind with
-            | Some pending ->
-                let owner = requestOwner pending
-
-                let applies =
-                    if pending.context = RequestContext.Configuration then
-                        currentDefaults pending before
-                    elif
-                        (match pending.request with
-                         | Request.Workspace(_, { action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ }) ->
-                             true
-                         | _ -> false)
-                    then
-                        before.conversations.TryFind pending.target
-                        |> Option.bind _.reader
-                        |> Option.exists (fun reader -> reader.request = problem.id)
-                    else
-                        true
-
-                if pending.current && applies then
-                    report owner problem.id.Value (Some pending.target) problem.text
-            | None when problem.id.IsNone ->
-                let target = problem.session |> Option.map (fun session -> keyFor session next)
-
-                let owner = FeedbackOwner.Server problem.session
-
-                report owner (string (feedback.sequence + 1L)) target problem.text
-            | None -> ()
-        | ClientEvent.Act(ClientAction.ChangePreferences(_, false)) ->
-            feedback <- ClientFeedback.resolve FeedbackOwner.Preferences feedback
-        | _ -> ()
-
-        // A new submission deliberately supersedes recovered delivery failures in
-        // that draft. Unresolved operations in other drafts remain owned there.
-        match event with
-        | ClientEvent.Act(ClientAction.SubmitDraft _)
-        | ClientEvent.Act(ClientAction.SendMessage _) when not effects.IsEmpty ->
-            let target =
-                match event with
-                | ClientEvent.Act(ClientAction.SubmitDraft(_, target, _, _, _, _)) -> target
-                | _ -> next.selected
-
-            feedback <-
-                { feedback with
-                    conditions =
-                        feedback.conditions
-                        |> Map.filter (fun owner condition ->
-                            not (
-                                (match owner with
-                                 | FeedbackOwner.Message _ -> true
-                                 | _ -> false)
-                                && condition.target = Some target
-                            )) }
-        | _ -> ()
-
-        match event with
-        | ClientEvent.Received(Notification.Accepted(id, _, _, _)) ->
-            before.pending.TryFind id
-            |> Option.iter (fun pending ->
-                let wasDraft =
-                    before.conversations.TryFind pending.target
-                    |> Option.exists (fun view -> view.session.IsNone)
-
-                let hasSession =
-                    next.conversations.TryFind pending.target
-                    |> Option.exists (fun view -> view.session.IsSome)
-
-                if wasDraft && hasSession then
-                    feedback <- ClientFeedback.resolve (localOwner pending.target ClientOperation.Rename) feedback)
-        | _ -> ()
-
-        feedback <-
-            { feedback with
-                actionOwner =
-                    if before.selected <> next.selected then
-                        None
-                    else
-                        feedback.actionOwner }
-
-        { next with
-            feedback = ClientFeedback.select next.selected feedback }
 
     let private applyTransition event transition (state: ClientSnapshot) =
         let input =
@@ -1114,7 +1013,9 @@ module ClientState =
             else
                 next
 
-        reconcileFeedback event state next effects, effects
+        { next with
+            feedback = ClientFeedback.select next.selected next.feedback },
+        effects
 
     /// Nested actions keep feedback and request invalidation around their direct handler call.
     let private applyAction action transition state =
@@ -1311,6 +1212,8 @@ module ClientState =
             else
                 id, state
 
+        let selectionChanged = id <> state.selected
+
         let next =
             { state with
                 selected = id
@@ -1321,10 +1224,22 @@ module ClientState =
                 activePanel = None
                 feedback = { state.feedback with transient = None } }
 
-        applyAction ClientAction.QueryConfiguration actQueryConfiguration next
+        let configured, effects =
+            applyAction ClientAction.QueryConfiguration actQueryConfiguration next
 
-    and private actSelectSession id (state: ClientSnapshot) =
+        if selectionChanged then
+            { configured with
+                feedback =
+                    { configured.feedback with
+                        actionOwner = None } },
+            effects
+        else
+            configured, effects
+
+    and private selectSession initiatedByUser id (state: ClientSnapshot) =
         let key = keyFor id state
+        let selectionChanged = key <> state.selected
+        let userOwned = initiatedByUser && not selectionChanged
 
         let next =
             if state.conversations.ContainsKey key then
@@ -1348,22 +1263,37 @@ module ClientState =
                 activePanel = None
                 feedback = { next.feedback with transient = None } }
 
-        let next, historyEffects = history key None None next
+        let next, historyEffects = history userOwned key None None next
 
-        if
-            next.sessions.TryFind id
-            |> Option.exists (fun snapshot ->
-                snapshot.state <> SessionRunState.Ended
-                && next.sessionInstance = Some snapshot.instance)
-        then
-            next, historyEffects
+        let result, effects =
+            if
+                next.sessions.TryFind id
+                |> Option.exists (fun snapshot ->
+                    snapshot.state <> SessionRunState.Ended
+                    && next.sessionInstance = Some snapshot.instance)
+            then
+                next, historyEffects
+            else
+                let loading, metadataEffects =
+                    applyAction
+                        ClientAction.RefreshSelectedSessionMetadata
+                        (refreshSelectedSessionMetadata userOwned)
+                        next
+
+                loading, historyEffects @ metadataEffects
+
+        if selectionChanged then
+            { result with
+                feedback =
+                    { result.feedback with
+                        actionOwner = None } },
+            effects
         else
-            let loading, metadataEffects =
-                applyAction ClientAction.RefreshSelectedSessionMetadata actRefreshSelectedSessionMetadata next
+            result, effects
 
-            loading, historyEffects @ metadataEffects
+    and private actSelectSession id (state: ClientSnapshot) = selectSession true id state
 
-    and private actRefreshSelectedSessionMetadata (state: ClientSnapshot) =
+    and private refreshSelectedSessionMetadata initiatedByUser (state: ClientSnapshot) =
         match (conversation state).session with
         | None -> state, []
         | Some session when
@@ -1376,7 +1306,10 @@ module ClientState =
                 feedback = localFeedback ClientOperation.SessionMetadata "Reconnect to load Session metadata." state },
             []
         | Some _ when hasPendingMetadata (Some state.selected) state -> state, []
-        | Some session -> requestSessionMetadata state.selected session state
+        | Some session -> requestSessionMetadata initiatedByUser state.selected session state
+
+    and private actRefreshSelectedSessionMetadata (state: ClientSnapshot) =
+        refreshSelectedSessionMetadata true state
 
     and private actOpenPanel name (state: ClientSnapshot) =
         let data =
@@ -1434,7 +1367,7 @@ module ClientState =
 
         match requested with
         | Some action -> dispatchAction action next
-        | None when name = PanelKind.Rewind -> history next.selected None None next
+        | None when name = PanelKind.Rewind -> history true next.selected None None next
         | None when name = PanelKind.Tools ->
             applyAction (ClientAction.RefreshCapabilities("", None)) (actRefreshCapabilities ("") (None)) next
         | None -> next, []
@@ -1951,7 +1884,15 @@ module ClientState =
         | Some pending when state.connected ->
             match pending.request with
             | Request.Message _
-            | Request.Answer _ -> state, [ ClientEffect.Send pending.request ]
+            | Request.Answer _ ->
+                { state with
+                    feedback =
+                        if pending.target = state.selected then
+                            { state.feedback with
+                                actionOwner = Some(requestOwner pending) }
+                        else
+                            state.feedback },
+                [ ClientEffect.Send pending.request ]
             | _ -> state, []
         | _ ->
             { state with
@@ -2372,7 +2313,7 @@ module ClientState =
                         reveal = if activeAround = Some target then Some target else None })
                 state,
             []
-        | _ -> history state.selected cursor around state
+        | _ -> history true state.selected cursor around state
 
     and private actClearReveal id (state: ClientSnapshot) =
         change
@@ -2529,13 +2470,14 @@ module ClientState =
                     state.selected
                     { item ("shell:" + id) ItemKind.Shell "User shell" "" ClientItemSource.Local ItemState.Running with
                         metadata =
-                            Some(
-                                JsonSerializer.SerializeToElement
-                                    {| command = command
-                                       directory = view.workdir
-                                       host = state.machineName
-                                       share = view.shareShell |}
-                            ) }
+                            Some
+                                { ItemMetadata.empty with
+                                    shell =
+                                        Some
+                                            { ShellCapture.empty with
+                                                command = Some command
+                                                directory = Some view.workdir
+                                                host = Some state.machineName } } }
 
             let previous =
                 next.interaction.shellHistory.TryFind state.selected |> Option.defaultValue []
@@ -2602,6 +2544,11 @@ module ClientState =
         match ClientPreferences.validate value with
         | Error problem ->
             { state with
+                feedback =
+                    if persist then
+                        state.feedback
+                    else
+                        ClientFeedback.resolve FeedbackOwner.Preferences state.feedback
                 interaction =
                     { state.interaction with
                         preferencesNotice = Some problem } },
@@ -2610,6 +2557,12 @@ module ClientState =
             let operation, next = requestId state
 
             { next with
+                feedback =
+                    if persist then
+                        { next.feedback with
+                            actionOwner = Some FeedbackOwner.Preferences }
+                    else
+                        ClientFeedback.resolve FeedbackOwner.Preferences next.feedback
                 interaction =
                     { next.interaction with
                         preferences = value
@@ -2645,7 +2598,21 @@ module ClientState =
             []
         | Notification.Session snapshot -> receivedSession snapshot state
         | Notification.Accepted(id, session, input, sequence) -> receivedAccepted id session input sequence state
-        | Notification.HistoryLimit _ -> state, []
+        | Notification.HistoryLimit retainedBytes ->
+            { state with
+                feedback =
+                    match retainedBytes with
+                    | Some bytes ->
+                        ClientFeedback.report
+                            FeedbackOwner.HistoryLimit
+                            "history_limit"
+                            None
+                            (sprintf
+                                "History cleanup cannot meet its payload budget: %d bytes remain protected. Cleanup will retry."
+                                bytes)
+                            state.feedback
+                    | None -> ClientFeedback.resolve FeedbackOwner.HistoryLimit state.feedback },
+            []
         | Notification.Problem problem -> receivedProblem problem state
         | Notification.Settings(id, settings) -> receivedSettings id settings state
         | Notification.Workspace(id, reply) -> receivedWorkspace id reply state
@@ -2859,7 +2826,7 @@ module ClientState =
                                 pending)
                     else
                         next.pending }
-            |> synchronizeHistory key
+            |> synchronizeHistory false key
 
         showNewQuestion key snapshot state next, callEffects @ effects
 
@@ -2913,6 +2880,10 @@ module ClientState =
                     shellInputs = next.shellInputs.Add("input:" + input, displayId) }
             | None -> next
 
+        let wasDraft =
+            next.conversations.TryFind pending.target
+            |> Option.exists (fun view -> view.session.IsNone)
+
         let next =
             change
                 pending.target
@@ -2925,6 +2896,13 @@ module ClientState =
 
                     { ConversationItems.rename ("pending:" + id) confirmedId v with
                         session = Some session })
+                next
+
+        let next =
+            if wasDraft then
+                { next with
+                    feedback = ClientFeedback.resolve (localOwner pending.target ClientOperation.Rename) next.feedback }
+            else
                 next
 
         let label =
@@ -2960,7 +2938,7 @@ module ClientState =
             { next with
                 queued = next.queued.Remove pending.target }
 
-        let next, historyEffects = history pending.target None None next
+        let next, historyEffects = history false pending.target None None next
 
         if not next.connected then
             next, historyEffects
@@ -2973,7 +2951,7 @@ module ClientState =
                             target = MessageTarget.Session session }
 
                     let updated, emitted =
-                        sendAs
+                        sendBackground
                             pending.target
                             None
                             (RequestContext.Message queued.origin)
@@ -3022,7 +3000,7 @@ module ClientState =
                     next
             | _ -> next
 
-        let next, effects = requestSessionMetadata pending.target session next
+        let next, effects = requestSessionMetadata false pending.target session next
 
         { next with
             feedback =
@@ -3048,8 +3026,8 @@ module ClientState =
             { next with
                 feedback = ClientFeedback.progress "Answer recorded." next.feedback }
 
-        let next, metadataEffects = requestSessionMetadata pending.target session next
-        let next, historyEffects = history pending.target None None next
+        let next, metadataEffects = requestSessionMetadata false pending.target session next
+        let next, historyEffects = history false pending.target None None next
         next, metadataEffects @ historyEffects
 
     and private receivedAccepted id session input sequence (state: ClientSnapshot) =
@@ -3061,7 +3039,7 @@ module ClientState =
             match pending.request with
             | Request.Message message -> acceptedMessage id session input sequence pending message next
             | Request.Control(_, ControlRequest.Fork _) when next.selected = pending.target && pending.current ->
-                applyAction (ClientAction.SelectSession session) (actSelectSession session) next
+                applyAction (ClientAction.SelectSession session) (selectSession false session) next
             | Request.Control(_, ControlRequest.Rewind _) -> acceptedRewind session pending next
             | Request.Answer(_, _, question, _) -> acceptedAnswer session question pending next
             | _ ->
@@ -3100,6 +3078,33 @@ module ClientState =
 
         match pending with
         | Some request ->
+            let applies =
+                if request.context = RequestContext.Configuration then
+                    currentDefaults request state
+                elif
+                    (match request.request with
+                     | Request.Workspace(_, { action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ }) -> true
+                     | _ -> false)
+                then
+                    state.conversations.TryFind request.target
+                    |> Option.bind _.reader
+                    |> Option.exists (fun reader -> reader.request = problem.id)
+                else
+                    true
+
+            let next =
+                if request.current && applies then
+                    { next with
+                        feedback =
+                            ClientFeedback.report
+                                (requestOwner request)
+                                problem.id.Value
+                                (Some request.target)
+                                problem.text
+                                next.feedback }
+                else
+                    next
+
             let next =
                 change
                     request.target
@@ -3212,6 +3217,14 @@ module ClientState =
 
                 finishHistory request.target id next
             | _ -> next, []
+        | None when problem.id.IsNone ->
+            let target = problem.session |> Option.map (fun session -> keyFor session next)
+            let owner = FeedbackOwner.Server problem.session
+
+            { next with
+                feedback =
+                    ClientFeedback.report owner (string (next.feedback.sequence + 1L)) target problem.text next.feedback },
+            []
         | None -> next, []
 
     and private receivedSettings id (settings: SettingsSnapshot) (state: ClientSnapshot) =
@@ -3444,7 +3457,7 @@ module ClientState =
                     ->
                     let controlId, next = requestId next
 
-                    sendAs
+                    sendBackground
                         pending.target
                         pending.view
                         (RequestContext.RestorePrompt draft)
@@ -3477,19 +3490,10 @@ module ClientState =
                     let included =
                         data.entries
                         |> List.collect (fun entry ->
-                            match entry.metadata with
-                            | Some metadata when metadata.ValueKind = JsonValueKind.Object ->
-                                match metadata.TryGetProperty "included_inputs" with
-                                | true, values when values.ValueKind = JsonValueKind.Array ->
-                                    values.EnumerateArray()
-                                    |> Seq.choose (fun value ->
-                                        if value.ValueKind = JsonValueKind.String then
-                                            Some("input:" + value.GetString())
-                                        else
-                                            None)
-                                    |> Seq.toList
-                                | _ -> []
-                            | _ -> [])
+                            entry.metadata
+                            |> Option.bind _.included_inputs
+                            |> Option.defaultValue []
+                            |> List.map ((+) "input:"))
                         |> Set.ofList
 
                     let next =
@@ -3507,10 +3511,9 @@ module ClientState =
 
                             (kind = ItemKind.Control
                              && (entry.source = Some "runtime:context"
-                                 || ((match entry.metadata with
-                                      | Some metadata when metadata.ValueKind = JsonValueKind.Object ->
-                                          ClientJson.text "withdrawn_input" metadata <> ""
-                                      | _ -> false))))
+                                 || (entry.metadata
+                                     |> Option.bind _.withdrawn_input
+                                     |> Option.exists (fun id -> id <> ""))))
                             || not (
                                 List.contains
                                     kind
@@ -3573,12 +3576,13 @@ module ClientState =
                         next, effects
                     elif catchingUp && freshCursor.IsSome then
                         requestHistory
+                            false
                             pending.target
                             next.conversations[pending.target].reveal
                             { query with cursor = freshCursor }
                             next
                     elif snapshot.IsSome then
-                        synchronizeHistory pending.target next
+                        synchronizeHistory false pending.target next
                     else
                         next, []
                 | ClientOperation.Detail, _ ->
@@ -3791,7 +3795,9 @@ module ClientState =
                     summary = call.summary
                     metadata =
                         call.approval
-                        |> Option.map (fun approval -> JsonSerializer.SerializeToElement {| approval = approval |}) }
+                        |> Option.map (fun approval ->
+                            { ItemMetadata.empty with
+                                approval = Some approval }) }
 
             let next = if call.target.isModel then next else add target entry next
 
@@ -3834,7 +3840,7 @@ module ClientState =
                 call.state <> CallRunState.Running
                 && (target = next.selected || next.conversations[target].historyLoaded)
             then
-                history target None None next
+                history false target None None next
             else
                 next, []
 
@@ -4051,6 +4057,16 @@ module ClientState =
             state, []
         else
             { state with
+                feedback =
+                    match result with
+                    | Ok() -> ClientFeedback.resolve FeedbackOwner.Preferences state.feedback
+                    | Error text ->
+                        ClientFeedback.report
+                            FeedbackOwner.Preferences
+                            operation
+                            None
+                            ("Interface preferences were not saved: " + text)
+                            state.feedback
                 interaction =
                     { state.interaction with
                         preferencesPending = None
@@ -4226,7 +4242,7 @@ module ClientState =
         next, []
 
     and private onShellFinished target id share result (state: ClientSnapshot) =
-        let entry, message = ClientShell.capture state.machineName id share result
+        let entry, shell, message = ClientShell.capture state.machineName id share result
 
         let next =
             change
@@ -4244,7 +4260,7 @@ module ClientState =
             let origin = MessageOrigin.Shell entry.id
 
             let sent, effects =
-                beginMessage target [] ("shell-" + id) message origin entry.metadata next
+                beginMessage target [] ("shell-" + id) message origin (Some shell) next
 
             let accepted =
                 sent.pending.ContainsKey("shell-" + id)
@@ -4276,7 +4292,7 @@ module ClientState =
                 let current = { current with metadataRefresh = rest }
 
                 match current.conversations.TryFind target |> Option.bind _.session with
-                | Some session -> requestSessionMetadata target session current
+                | Some session -> requestSessionMetadata false target session current
                 | None -> refresh current
             | _ -> current, []
 

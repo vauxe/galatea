@@ -32,20 +32,9 @@ type ContextSnapshot =
     { estimated_tokens: int64 option
       window_tokens: int64 }
 
-/// Review status belongs to the command; it does not describe process completion.
-type ApprovalSnapshot =
-    { reviewer: string
-      status: string
-      rationale: string }
-
 /// Shapes of the Session snapshot objects. Field names are the JSON member names.
 /// The host omits a member that has no value, so those members are `option` fields.
 module SnapshotWire =
-    type Approval =
-        { reviewer: string
-          status: string
-          rationale: string }
-
     /// The `kind` member appears only on a Call notification.
     type Call =
         { kind: string option
@@ -59,7 +48,7 @@ module SnapshotWire =
           result: string option
           problem: string option
           summary: ToolSummary option
-          approval: Approval option }
+          approval: ApprovalSnapshot option }
 
     type Goal =
         { revision: int64
@@ -178,28 +167,8 @@ and CallSnapshotDecoder private () =
         }
 
     static member private approval (path: string) (wire: SnapshotWire.Call) =
-        result {
-            match wire.approval with
-            | None -> return None
-            | Some approval ->
-                let at = ReplyChecks.at (ReplyChecks.at path "approval")
-
-                do!
-                    check
-                        (List.contains approval.reviewer [ "model"; "user" ])
-                        (at "reviewer" + " is not a known reviewer.")
-
-                do!
-                    check
-                        (ApprovalStatus.tryOfKey approval.status |> Option.isSome)
-                        (at "status" + " is not a known review status.")
-
-                return
-                    Some
-                        { reviewer = approval.reviewer
-                          status = approval.status
-                          rationale = approval.rationale }
-        }
+        wire.approval
+        |> traverseOption (ApprovalSnapshot.validate (ReplyChecks.at path "approval"))
 
     static member decode (path: string) (wire: SnapshotWire.Call) : Result<CallSnapshot, string> =
         result {

@@ -32,8 +32,9 @@ let private message target extra : Request =
     )
 
 let private context =
-    use document = JsonDocument.Parse """{"origin":"test"}"""
-    document.RootElement.Clone()
+    { ShellCapture.empty with
+        command = Some "printf hi"
+        exit_code = Some 0 }
 
 let private binding model effort workdir tools : Request =
     Request.Control(
@@ -173,13 +174,6 @@ let private requests: (string * Request) list =
       "workspace capture file bare", workspace session (WorkspaceAction.CaptureFile("a", 0L, None, None))
       "workspace capture text", workspace root (WorkspaceAction.CaptureText("body", source)) ]
 
-/// A JSON element compares by identity, so a capture compares by its text.
-let private comparable (request: Request) =
-    match request with
-    | Request.Message value ->
-        Choice1Of2(Request.Message { value with capture = None }, value.capture |> Option.map _.GetRawText())
-    | other -> Choice2Of2 other
-
 let private problem raw =
     match Protocol.decode 65_536 raw with
     | Error problem -> problem
@@ -197,7 +191,7 @@ let tests =
           <| fun () ->
               for name, request in requests do
                   match ClientProtocol.encode request |> Protocol.decode 65_536 with
-                  | Ok decoded -> Expect.equal (comparable decoded) (comparable request) name
+                  | Ok decoded -> Expect.equal decoded request name
                   | Error found -> failtestf "%s: %A" name found
 
           testCase "a missing member names its path and keeps the request id"

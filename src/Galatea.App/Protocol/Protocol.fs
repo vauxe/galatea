@@ -33,7 +33,7 @@ type Message =
       attachments: string list
       captures: string list
       context_only: bool
-      capture: JsonElement option }
+      capture: ShellCapture option }
 
 module Message =
     let selector message =
@@ -212,7 +212,6 @@ type IClientConnection =
     abstract Close: unit -> Task
 
 /// Shapes of the single-object client requests. Field names are the JSON member names.
-/// `capture` is a `JsonElement` member because it accepts only an object.
 module RequestWire =
     type Diagnostics =
         { kind: string
@@ -241,7 +240,7 @@ module RequestWire =
           model: string option
           reasoning_effort: string option
           context_only: bool option
-          capture: JsonElement }
+          capture: ShellCapture option }
 
     type Rename =
         { kind: string
@@ -313,13 +312,13 @@ module Protocol =
         }
 
     let private messageCapture (wire: RequestWire.Submit) =
-        match wire.capture.ValueKind with
-        | JsonValueKind.Undefined -> Ok None
-        | JsonValueKind.Object ->
-            match RequestChecks.utf8Length (wire.capture.GetRawText()) with
-            | Some length when length <= 16_384 -> Ok(Some(wire.capture.Clone()))
-            | _ -> Error "$.capture metadata exceeds 16 KiB."
-        | _ -> Error "$.capture must be an object."
+        match wire.capture with
+        | Some capture when
+            RequestChecks.utf8Length (HostJson.serialize capture)
+            |> Option.forall (fun length -> length > 16_384)
+            ->
+            Error "$.capture metadata exceeds 16 KiB."
+        | capture -> Ok capture
 
     let private message id root =
         result {

@@ -201,7 +201,80 @@ type ToolSummary =
       outcome: string option
       detail: string option }
 
-/// A neutral retained conversation item; metadata remains an operation-specific payload.
+/// Review status belongs to the command; it does not describe process completion.
+type ApprovalSnapshot =
+    { reviewer: string
+      status: string
+      rationale: string }
+
+module ApprovalSnapshot =
+    let validate (path: string) (approval: ApprovalSnapshot) =
+        let at = ReplyChecks.at path
+
+        result {
+            do!
+                check
+                    (List.contains approval.reviewer [ "model"; "user" ])
+                    (at "reviewer" + " is not a known reviewer.")
+
+            do!
+                check
+                    (Galatea.Core.ApprovalStatus.tryOfKey approval.status |> Option.isSome)
+                    (at "status" + " is not a known review status.")
+
+            return approval
+        }
+
+/// A user shell command run by a client, with its captured outcome.
+/// `output_offset` and `output_length` locate the command output in the sourced message text.
+type ShellCapture =
+    { command: string option
+      directory: string option
+      host: string option
+      exit_code: int option
+      interrupted: bool option
+      captured: bool option
+      truncated: bool option
+      output_kind: string option
+      screen_omitted: bool option
+      partial: bool option
+      problem: string option
+      output_offset: int option
+      output_length: int option }
+
+module ShellCapture =
+    let empty =
+        { command = None
+          directory = None
+          host = None
+          exit_code = None
+          interrupted = None
+          captured = None
+          truncated = None
+          output_kind = None
+          screen_omitted = None
+          partial = None
+          problem = None
+          output_offset = None
+          output_length = None }
+
+/// The facts a client needs about a retained item. The host writes only the members that apply to it.
+type ItemMetadata =
+    { starts_turn: bool option
+      withdrawn_input: string option
+      included_inputs: string list option
+      approval: ApprovalSnapshot option
+      shell: ShellCapture option }
+
+module ItemMetadata =
+    let empty =
+        { starts_turn = None
+          withdrawn_input = None
+          included_inputs = None
+          approval = None
+          shell = None }
+
+/// A neutral retained conversation item.
 type HistoryItem =
     { id: string
       record: RecordId option
@@ -221,7 +294,7 @@ type HistoryItem =
       part_count: int
       arguments: string option
       summary: ToolSummary option
-      metadata: JsonElement option
+      metadata: ItemMetadata option
       availability: ContentAvailability }
 
 /// Shape of a retained history item. The host omits the members that have no value.
@@ -252,7 +325,7 @@ module HistoryItemWire =
           part_count: int
           arguments: string option
           summary: ToolSummary option
-          metadata: JsonElement option
+          metadata: ItemMetadata option
           availability: string }
 
 module HistoryItem =
@@ -277,6 +350,13 @@ module HistoryItem =
         result {
             let! record = record path wire
             let! parts = traverseAt path "parts" decodePart wire.parts
+
+            do!
+                match wire.metadata |> Option.bind _.approval with
+                | None -> Ok()
+                | Some approval ->
+                    ApprovalSnapshot.validate (at (at path "metadata") "approval") approval
+                    |> Result.map ignore
 
             return
                 { id = wire.id

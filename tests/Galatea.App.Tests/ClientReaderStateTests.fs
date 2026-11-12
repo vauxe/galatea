@@ -266,21 +266,22 @@ let tests =
                     let initial = ClientState.create "/project" "main"
 
                     for offset, length, expected in
-                        [ "7", "3", Some "out"
-                          "0", "0", Some ""
-                          "null", "null", None
-                          "\"7\"", "3", None
-                          "7", "false", None
-                          "7", "0.5", None
-                          "-1", "3", None
-                          "7", "4", None
-                          "9223372036854775808", "3", None ] do
-                        use metadata =
-                            JsonDocument.Parse(sprintf "{\"output_offset\":%s,\"output_length\":%s}" offset length)
-
+                        [ Some 7, Some 3, Some "out"
+                          Some 0, Some 0, Some ""
+                          None, None, None
+                          Some -1, Some 3, None
+                          Some 7, Some 4, None
+                          Some Int32.MaxValue, Some 3, None ] do
                         let item =
                             { original with
-                                metadata = Some(metadata.RootElement.Clone()) }
+                                metadata =
+                                    Some
+                                        { ItemMetadata.empty with
+                                            shell =
+                                                Some
+                                                    { ShellCapture.empty with
+                                                        output_offset = offset
+                                                        output_length = length } } }
 
                         let state =
                             { initial with
@@ -1407,11 +1408,13 @@ let tests =
                         { toolItem "call:tool" ItemKind.Tool 10L ItemState.Returned "preview" with
                             availability = Some ContentAvailability.Chunked
                             metadata =
-                                Some(
-                                    HostJson.serializeToElement
-                                        {| output_offset = 1
-                                           output_length = 2 |}
-                                ) }
+                                Some
+                                    { ItemMetadata.empty with
+                                        shell =
+                                            Some
+                                                { ShellCapture.empty with
+                                                    output_offset = Some 1
+                                                    output_length = Some 2 } } }
 
                     let initial = ClientState.create "/project" "main"
 

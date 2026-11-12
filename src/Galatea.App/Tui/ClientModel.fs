@@ -3,51 +3,8 @@ namespace Galatea.Tui
 open System
 open System.IO
 open System.Text
-open System.Text.Json
 open Galatea.Protocol
 open Galatea.Terminal
-
-module ClientJson =
-    let field name (value: JsonElement) =
-        if value.ValueKind = JsonValueKind.Object then
-            match value.TryGetProperty(name: string) with
-            | true, found -> Some found
-            | _ -> None
-        else
-            None
-
-    let optionalText name value =
-        field name value
-        |> Option.bind (fun item ->
-            if item.ValueKind = JsonValueKind.String then
-                Option.ofObj (item.GetString())
-            else
-                None)
-
-    let text name value =
-        optionalText name value |> Option.defaultValue ""
-
-    let number name value =
-        field name value
-        |> Option.bind (fun item ->
-            if item.ValueKind <> JsonValueKind.Number then
-                None
-            else
-                match item.TryGetInt64() with
-                | true, n -> Some n
-                | _ -> None)
-        |> Option.defaultValue 0L
-
-    let flag name value =
-        field name value
-        |> Option.exists (fun item -> item.ValueKind = JsonValueKind.True)
-
-    let array name value =
-        field name value
-        |> Option.filter (fun item -> item.ValueKind = JsonValueKind.Array)
-        |> Option.map (fun item -> item.EnumerateArray() |> Seq.map _.Clone() |> Seq.toList)
-        |> Option.defaultValue []
-
 
 module SessionDisplay =
     let private meaningful (value: string) =
@@ -168,7 +125,7 @@ type ClientItem =
       partCount: int64 option
       fullText: Map<RecordField, string>
       contentSlices: Map<int, ContentSlice>
-      metadata: JsonElement option }
+      metadata: ItemMetadata option }
 
     member this.text = ClientText.materialize this.textContent
 
@@ -184,33 +141,22 @@ module ClientItem =
     let isShell (item: ClientItem) =
         item.kind = ItemKind.Shell
         || (item.kind = ItemKind.Context
-            && item.metadata
-               |> Option.exists (fun metadata -> ClientJson.field "output_offset" metadata |> Option.isSome))
+            && item.metadata |> Option.bind _.shell |> Option.isSome)
 
     /// Output coordinates count UTF-16 characters in the complete sourced message.
     let outputText (item: ClientItem) (text: string) =
         if item.kind = ItemKind.Shell then
             Ok text
         else
-            let number name =
-                item.metadata
-                |> Option.bind (ClientJson.field name)
-                |> Option.bind (fun value ->
-                    if value.ValueKind = JsonValueKind.Number then
-                        match value.TryGetInt64() with
-                        | true, n -> Some n
-                        | _ -> None
-                    else
-                        None)
-
-            match number "output_offset", number "output_length" with
-            | Some offset, Some length when
-                offset >= 0L
-                && length >= 0L
-                && offset <= int64 text.Length
-                && length <= int64 text.Length - offset
+            match item.metadata |> Option.bind _.shell with
+            | Some { output_offset = Some offset
+                     output_length = Some length } when
+                offset >= 0
+                && length >= 0
+                && offset <= text.Length
+                && length <= text.Length - offset
                 ->
-                Ok(text.Substring(int offset, int length))
+                Ok(text.Substring(offset, length))
             | _ -> Error "The complete command output is unavailable."
 
     let displayText unavailable (item: ClientItem) =
@@ -359,13 +305,7 @@ module ConversationItems =
         let targets =
             items
             |> Map.toSeq
-            |> Seq.choose (fun (_, item) ->
-                item.metadata
-                |> Option.bind (fun metadata ->
-                    match metadata.TryGetProperty "withdrawn_input" with
-                    | true, value when value.ValueKind = JsonValueKind.String ->
-                        value.GetString() |> Option.ofObj |> Option.map (fun id -> "input:" + id)
-                    | _ -> None))
+            |> Seq.choose (fun (_, item) -> item.metadata |> Option.bind _.withdrawn_input |> Option.map ((+) "input:"))
             |> Set.ofSeq
 
         items

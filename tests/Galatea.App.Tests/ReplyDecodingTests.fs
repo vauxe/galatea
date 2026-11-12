@@ -444,30 +444,37 @@ let tests =
                   Expect.equal (data.GetRawText()) (diagnostics.GetRawText()) "data"
               | other -> failtestf "%A" other
 
-          testCase "history metadata survives as an independent element"
+          testCase "history metadata round-trips as typed item facts and rejects unknown fields"
           <| fun () ->
-              use metadata = JsonDocument.Parse """{"future":{"value":42}}"""
+              let metadata =
+                  { ItemMetadata.empty with
+                      starts_turn = Some true
+                      included_inputs = Some [ "i1"; "i2" ] }
 
-              let encoded =
-                  Protocol.encode (
-                      Notification.History(
-                          "h",
-                          HistoryReply.Conversation
-                              { snapshot = None
-                                entries =
-                                  [ { item with
-                                        metadata = Some metadata.RootElement } ]
-                                cursor = None }
-                      )
+              let notification =
+                  Notification.History(
+                      "h",
+                      HistoryReply.Conversation
+                          { snapshot = None
+                            entries = [ { item with metadata = Some metadata } ]
+                            cursor = None }
                   )
 
-              match decode encoded with
+              match decode (Protocol.encode notification) with
               | Ok(Notification.History(_, HistoryReply.Conversation page)) ->
-                  Expect.equal
-                      (page.entries.Head.metadata |> Option.map _.GetRawText())
-                      (Some """{"future":{"value":42}}""")
-                      "metadata"
+                  Expect.equal page.entries.Head.metadata (Some metadata) "metadata"
               | other -> failtestf "%A" other
+
+              let unknownField =
+                  mutate notification (fun root ->
+                      let entries = ((child root "items")["entries"] |> nonNull).AsArray()
+                      let entry = (entries[0] |> nonNull).AsObject()
+                      (child entry "metadata")["future"] <- JsonValue.Create 42)
+
+              Expect.equal
+                  (decode unknownField)
+                  (problemOf "h" "$.items.entries[0].metadata.future is not a known field")
+                  "unknown metadata field is rejected"
 
           testCase "an absent optional member is None, null is rejected, and a required member must be present"
           <| fun () ->

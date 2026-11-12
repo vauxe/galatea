@@ -3,7 +3,6 @@ namespace Galatea.Tui
 open Galatea.Protocol
 
 open System
-open System.Text.Json
 open Galatea.Terminal
 
 /// Pure transcript projection and layout preparation, separate from host resources.
@@ -35,18 +34,17 @@ module ClientPresentation =
         ClientItem.displayText "Output preview unavailable · View output."
 
     let private shellWarnings (item: ClientItem) =
-        item.metadata
-        |> Option.map (fun metadata ->
-            [ if ClientJson.field "captured" metadata |> Option.isSome then
-                  if not (ClientJson.flag "captured" metadata) then
-                      "Output was not captured"
-              if ClientJson.flag "screen_omitted" metadata then
+        match item.metadata |> Option.bind _.shell with
+        | None -> []
+        | Some shell ->
+            [ if shell.captured = Some false then
+                  "Output was not captured"
+              if shell.screen_omitted = Some true then
                   "Screen-control output omitted"
-              if ClientJson.flag "partial" metadata then
+              if shell.partial = Some true then
                   "Output capture partial"
-              if ClientJson.flag "truncated" metadata then
-                  "Output capture limit reached" ])
-        |> Option.defaultValue []
+              if shell.truncated = Some true then
+                  "Output capture limit reached" ]
 
     let private toolOutput text (item: ClientItem) =
         let exactText = item.fullText.TryFind RecordField.Text
@@ -109,16 +107,7 @@ module ClientPresentation =
         item.call
         |> Option.bind calls.TryFind
         |> Option.bind _.approval
-        |> Option.orElseWith (fun () ->
-            item.metadata
-            |> Option.bind (fun metadata ->
-                match metadata.TryGetProperty "approval" with
-                | true, value ->
-                    try
-                        value.Deserialize<ApprovalSnapshot>() |> Option.ofObj
-                    with :? JsonException ->
-                        None
-                | _ -> None))
+        |> Option.orElseWith (fun () -> item.metadata |> Option.bind _.approval)
 
     let private toolText calls conversation item itemText problem =
         let projection =
@@ -224,24 +213,18 @@ module ClientPresentation =
 
             TranscriptPresentation.withApproval (toolApproval calls item) label
         elif kind = TranscriptKind.Shell then
-            let command = item.metadata |> Option.bind (ClientJson.optionalText "command")
+            let shell = item.metadata |> Option.bind _.shell
+            let command = shell |> Option.bind _.command
 
             let outcome =
-                item.metadata
-                |> Option.bind (fun metadata ->
-                    ClientJson.optionalText "problem" metadata
+                shell
+                |> Option.bind (fun shell ->
+                    shell.problem
                     |> Option.orElseWith (fun () ->
-                        if ClientJson.flag "interrupted" metadata then
+                        if shell.interrupted = Some true then
                             Some "Interrupted"
                         else
-                            ClientJson.field "exit_code" metadata
-                            |> Option.bind (fun value ->
-                                if value.ValueKind = JsonValueKind.Number then
-                                    match value.TryGetInt32() with
-                                    | true, code -> Some(sprintf "Exit %d" code)
-                                    | _ -> None
-                                else
-                                    None)))
+                            shell.exit_code |> Option.map (sprintf "Exit %d")))
 
             let delivery =
                 match item.state with

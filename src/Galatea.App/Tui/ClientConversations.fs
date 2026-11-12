@@ -1,7 +1,6 @@
 namespace Galatea.Tui
 
 open System
-open System.Text.Json
 open Galatea.Protocol
 
 /// Conversation identity and merging of local, delivered, and retained items.

@@ -792,10 +792,7 @@ let tests =
                                             record.kind = ConversationKind.Call && record.id = CallId.toText model.id)
                                         |> ClientProjection.conversation first.session
 
-                                    let included =
-                                        item.metadata.Value.GetProperty("included_inputs").EnumerateArray()
-                                        |> Seq.map _.GetString()
-                                        |> Seq.toList
+                                    let included = item.metadata.Value.included_inputs.Value
 
                                     Expect.equal
                                         included

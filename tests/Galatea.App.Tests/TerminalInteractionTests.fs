@@ -669,7 +669,9 @@ let tests =
                                                   arguments = None
                                                   summary = None
                                                   metadata =
-                                                    Some(JsonSerializer.SerializeToElement {| starts_turn = true |})
+                                                    Some
+                                                        { ItemMetadata.empty with
+                                                            starts_turn = Some true }
                                                   availability = ContentAvailability.Exact }
 
                                             do!
@@ -2743,10 +2745,7 @@ let tests =
 
                                     match request with
                                     | Request.Message value when value.context_only ->
-                                        let command =
-                                            value.capture
-                                            |> Option.map (ClientJson.text "command")
-                                            |> Option.defaultValue ""
+                                        let command = value.capture |> Option.bind _.command |> Option.defaultValue ""
 
                                         if command = "keep" then
                                             preservedCommand <- Some value

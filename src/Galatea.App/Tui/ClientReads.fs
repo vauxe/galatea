@@ -21,7 +21,7 @@ module internal ClientReads =
             else
                 None)
 
-    let private loadRecordText target (read: RecordRead) state =
+    let private loadRecordText initiatedByUser target (read: RecordRead) state =
         let session = state.conversations[target].session
 
         let alreadyLoading =
@@ -51,7 +51,10 @@ module internal ClientReads =
                         ) }
                 )
 
-            sendAs target None RequestContext.Default request state
+            if initiatedByUser then
+                sendAs target None RequestContext.Default request state
+            else
+                sendBackground target None RequestContext.Default request state
 
     let private loadContentPart target (source: ContentReadTarget) digest offset state =
         match state.conversations[target].session with
@@ -79,7 +82,7 @@ module internal ClientReads =
         else
             Ok text
 
-    let loadTextFor target displayId field (state: ClientSnapshot) =
+    let private loadTextWith initiatedByUser target displayId field (state: ClientSnapshot) =
 
         let view = state.conversations[target]
 
@@ -95,6 +98,7 @@ module internal ClientReads =
                 |> Option.defaultValue 0L
 
             loadRecordText
+                initiatedByUser
                 target
                 { source = source
                   field = field
@@ -105,8 +109,11 @@ module internal ClientReads =
                 feedback = localFeedback ClientOperation.RecordText "This item has no retained record identity." state },
             []
 
+    let loadTextFor target displayId field (state: ClientSnapshot) =
+        loadTextWith false target displayId field state
+
     let loadText displayId field (state: ClientSnapshot) =
-        loadTextFor state.selected displayId field state
+        loadTextWith true state.selected displayId field state
 
     let loadPart displayId index (state: ClientSnapshot) =
 
@@ -344,7 +351,7 @@ module internal ClientReads =
                     { next with
                         recordProgress = next.recordProgress.Add(key, (slice.range_end, accumulated)) }
 
-                loadRecordText pending.target { read with offset = slice.range_end } continuing
+                loadRecordText false pending.target { read with offset = slice.range_end } continuing
 
     let failed (pending: PendingRequest option) (state: ClientSnapshot) =
         match

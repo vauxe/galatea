@@ -1122,9 +1122,12 @@ let tests =
                             (ClientProtocol.decode 4096 malformed)
                             "missing or invalid cutoff cannot become zero"
 
-                testCase "retained History DTOs preserve options parts and independent metadata"
+                testCase "retained History DTOs preserve options parts and typed metadata"
                 <| fun _ ->
-                    use metadata = JsonDocument.Parse """{"future":{"value":42}}"""
+                    let metadata =
+                        { ItemMetadata.empty with
+                            starts_turn = Some true
+                            included_inputs = Some [ "i1" ] }
 
                     let source: HistoryItem =
                         { id = "input:i"
@@ -1157,23 +1160,18 @@ let tests =
                           part_count = 2
                           arguments = None
                           summary = None
-                          metadata = Some metadata.RootElement
+                          metadata = Some metadata
                           availability = ContentAvailability.Exact }
 
                     let decoded =
                         use wire = JsonDocument.Parse(JsonSerializer.Serialize(source, HostJson.options))
                         (HistoryItem.decode wire.RootElement |> Result.defaultWith failwith)
 
-                    metadata.Dispose()
                     Expect.equal decoded.id source.id "identity survives"
                     Expect.equal decoded.text (Some "hello") "Some text survives"
                     Expect.isNone decoded.state "None state survives"
                     Expect.equal decoded.parts source.parts "part options and order survive"
-
-                    Expect.equal
-                        (decoded.metadata.Value.GetProperty("future").GetProperty("value").GetInt32())
-                        42
-                        "metadata outlives both source documents"
+                    Expect.equal decoded.metadata (Some metadata) "typed metadata survives"
 
                     use compact =
                         JsonDocument.Parse(HistoryResponseFixtures.itemText "minimal" ",\"text\":\"preview\"")
@@ -1259,8 +1257,8 @@ let tests =
                     let shellItem = (ClientState.conversation running).items["shell:shell"]
 
                     Expect.equal
-                        (shellItem.metadata.Value.GetProperty("host").GetString())
-                        "test-host"
+                        shellItem.metadata.Value.shell.Value.host
+                        (Some "test-host")
                         "metadata uses the snapshot environment"
 
                     let refused, effects =

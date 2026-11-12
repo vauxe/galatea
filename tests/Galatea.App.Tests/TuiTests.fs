@@ -566,9 +566,9 @@ let tests =
                             (marker + " appears once")
 
                     let metadata = sent.capture.Value
-                    Expect.equal (metadata.GetProperty("output_kind").GetString()) "stdio" "pipe output is identified"
-                    Expect.isTrue (metadata.GetProperty("screen_omitted").GetBoolean()) "screen omission is metadata"
-                    Expect.isTrue (metadata.GetProperty("partial").GetBoolean()) "partial capture is metadata"
+                    Expect.equal metadata.output_kind (Some "stdio") "pipe output is identified"
+                    Expect.equal metadata.screen_omitted (Some true) "screen omission is metadata"
+                    Expect.equal metadata.partial (Some true) "partial capture is metadata"
 
                     Expect.stringContains
                         (finished.conversations["main"].items["shell:run"].text)
@@ -1828,10 +1828,12 @@ let tests =
                         "/tmp"
                         "display body is captured output, without execution metadata"
 
-                    let metadata = retained.conversations["main"].items["shell:run"].metadata.Value
-                    Expect.equal (ClientJson.text "command" metadata) "pwd" "command remains inspectable"
-                    Expect.equal (ClientJson.text "directory" metadata) "/tmp" "directory remains inspectable"
-                    Expect.isTrue (ClientJson.flag "captured" metadata) "capture state retained"
+                    let metadata =
+                        retained.conversations["main"].items["shell:run"].metadata.Value.shell.Value
+
+                    Expect.equal metadata.command (Some "pwd") "command remains inspectable"
+                    Expect.equal metadata.directory (Some "/tmp") "directory remains inspectable"
+                    Expect.equal metadata.captured (Some true) "capture state retained"
                 testCase "reopened shell copies output separately from the shared model record"
                 <| fun _ ->
                     let bound, _ =
@@ -1929,10 +1931,10 @@ let tests =
                     let item = finished.conversations["main"].items["shell:terminal"]
                     Expect.equal item.state ItemState.LocalOnly "local result is marked unshared"
                     Expect.equal item.text "" "no invented output or metadata preamble"
-                    let metadata = item.metadata.Value
-                    Expect.equal (ClientJson.text "command" metadata) "top" "command persists"
-                    Expect.equal (ClientJson.text "directory" metadata) "/work" "directory persists"
-                    Expect.isFalse (ClientJson.flag "captured" metadata) "capture state remains explicit"
+                    let metadata = item.metadata.Value.shell.Value
+                    Expect.equal metadata.command (Some "top") "command persists"
+                    Expect.equal metadata.directory (Some "/work") "directory persists"
+                    Expect.equal metadata.captured (Some false) "capture state remains explicit"
                 testCase "copy reply loads exact UTF-8 ranges once and cancels clipboard delivery when the user leaves"
                 <| fun _ ->
                     let initial = ClientState.create "/tmp" "main"

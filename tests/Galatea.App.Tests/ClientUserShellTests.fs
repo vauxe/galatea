@@ -252,8 +252,8 @@ let tests =
               Expect.equal view.items["shell:local"].text shell.text "local output stays readable"
 
               Expect.equal
-                  (ClientJson.number "output_length" view.items["shell:local"].metadata.Value)
-                  (ClientJson.number "output_length" shell.metadata.Value)
+                  view.items["shell:local"].metadata.Value.shell.Value.output_length
+                  shell.metadata.Value.shell.Value.output_length
                   "output metadata stays attached"
 
               Expect.equal view.items["shell:local"].state ItemState.Shared "admission confirms sharing" ]

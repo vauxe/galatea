@@ -1,7 +1,6 @@
 namespace Galatea.Tui
 
 open System
-open System.Text.Json
 open Galatea.Protocol
 
 /// Pure shell-output presentation. Message admission belongs to the client coordinator.
@@ -52,21 +51,20 @@ module internal ClientShell =
             + outcome
             + "\n"
 
-        let metadata =
-            JsonSerializer.SerializeToElement
-                {| command = result.command
-                   directory = result.directory
-                   host = host
-                   exit_code = result.exitCode
-                   interrupted = result.interrupted
-                   captured = result.captured
-                   truncated = result.truncated
-                   output_kind = "stdio"
-                   screen_omitted = result.screenOmitted
-                   partial = result.partial
-                   problem = result.problem
-                   output_offset = prefix.Length
-                   output_length = result.output.Length |}
+        let shell =
+            { command = Some result.command
+              directory = Some result.directory
+              host = Some host
+              exit_code = result.exitCode
+              interrupted = Some result.interrupted
+              captured = Some result.captured
+              truncated = Some result.truncated
+              output_kind = Some "stdio"
+              screen_omitted = Some result.screenOmitted
+              partial = Some result.partial
+              problem = result.problem
+              output_offset = Some prefix.Length
+              output_length = Some result.output.Length }
 
         let entry =
             { ClientConversations.item
@@ -76,6 +74,9 @@ module internal ClientShell =
                   result.output
                   ClientItemSource.Local
                   (if share then ItemState.NotShared else ItemState.LocalOnly) with
-                metadata = Some metadata }
+                metadata =
+                    Some
+                        { ItemMetadata.empty with
+                            shell = Some shell } }
 
-        entry, prefix + text
+        entry, shell, prefix + text

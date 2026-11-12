@@ -142,6 +142,7 @@ module internal ClientRequests =
                     feedback =
                         (state.feedback, retired)
                         ||> Map.fold (fun feedback _ pending -> ClientFeedback.resolve (requestOwner pending) feedback)
+                        |> ClientFeedback.select state.selected
                     panelModels =
                         (state.panelModels, changed)
                         ||> Map.fold (fun models target view ->
@@ -216,7 +217,7 @@ module internal ClientRequests =
     let savingDefaults (state: ClientSnapshot) =
         state.pending |> Map.exists (fun _ pending -> isDefaultSave pending.request)
 
-    let sendAs target view context request state =
+    let private send initiatedByUser target view context request state =
         let pending =
             { target = target
               view = view
@@ -263,6 +264,12 @@ module internal ClientRequests =
 
             { state with
                 messageOrder = order
+                feedback =
+                    if initiatedByUser && target = state.selected then
+                        { state.feedback with
+                            actionOwner = Some owner }
+                    else
+                        state.feedback
                 pending =
                     state.pending
                     |> Map.map (fun _ previous ->
@@ -283,3 +290,9 @@ module internal ClientRequests =
                         next
                 | None -> next),
             [ ClientEffect.Send request ]
+
+    let sendAs target view context request state =
+        send true target view context request state
+
+    let sendBackground target view context request state =
+        send false target view context request state

@@ -223,9 +223,9 @@ let tests =
                                 { item "input:display" ItemKind.User "original prompt" None with
                                     record = Some(RecordId.create "retained-input")
                                     metadata =
-                                        Some(
-                                            System.Text.Json.JsonSerializer.SerializeToElement {| starts_turn = true |}
-                                        ) }
+                                        Some
+                                            { ItemMetadata.empty with
+                                                starts_turn = Some true } }
 
                             do!
                                 withItemMenu
