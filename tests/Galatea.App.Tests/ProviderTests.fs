@@ -3359,17 +3359,25 @@ let tests =
                             Expect.equal (providerError problem).kind expected "native failure category is preserved"
                             problem
 
-                        // Reserve a port without listening so another process cannot take it.
-                        use unavailable =
-                            new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
-
-                        unavailable.Bind(IPEndPoint(IPAddress.Loopback, 0))
-                        let port = (unavailable.LocalEndPoint |> nonNull :?> IPEndPoint).Port
+                        // Reset the connection before any handshake response. The listener keeps the
+                        // port, and the reset arrives on every platform; macOS never answers a
+                        // connection to a port that is bound but not listening.
+                        use unavailable = new TcpListener(IPAddress.Loopback, 0)
+                        unavailable.Start()
+                        let port = (unavailable.LocalEndpoint :?> IPEndPoint).Port
                         use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+                        let reset =
+                            task {
+                                use! connection = unavailable.AcceptSocketAsync deadline.Token
+                                connection.LingerState <- LingerOption(true, 0)
+                            }
 
                         invoke $"http://127.0.0.1:{port}" deadline.Token
                         |> check ProviderErrorKind.Transport
                         |> ignore
+
+                        reset.GetAwaiter().GetResult()
 
                         for status in [ 200; 503 ] do
                             let outcome, _ =
