@@ -98,12 +98,16 @@ let forRequest id (request: Galatea.Protocol.Request option) (data: JsonElement)
 /// Decode wire-shaped test inputs before exercising client transitions.
 let query operation fields state =
     JsonFixture.objectValue fields
-    |> Galatea.Protocol.WorkspaceAction.ofJson operation
+    |> JsonFixture.withRequestHead "workspace" [ "operation", Galatea.Protocol.WorkspaceOperation.name operation ]
+    |> Galatea.Protocol.WorkspaceAction.decode
+    |> Result.defaultWith failwith
     |> fun action -> Galatea.Tui.ClientState.workspace action state
 
 let request id operation fields =
     Galatea.Protocol.Request.Workspace(
         id,
         JsonFixture.objectValue fields
-        |> Galatea.Protocol.WorkspaceRequest.ofJson operation
+        |> JsonFixture.withRequestHead "workspace" [ "operation", Galatea.Protocol.WorkspaceOperation.name operation ]
+        |> Galatea.Protocol.WorkspaceRequest.decode
+        |> Result.defaultWith failwith
     )

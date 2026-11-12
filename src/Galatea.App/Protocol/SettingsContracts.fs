@@ -3,6 +3,7 @@ namespace Galatea.Protocol
 open System
 open System.Text.Json
 open System.Text.Json.Nodes
+open Galatea.App.ResultWorkflow
 
 [<RequireQualifiedAccess>]
 type SettingsOperation =
@@ -16,13 +17,6 @@ module SettingsOperation =
         | SettingsOperation.Get -> "get"
         | SettingsOperation.SetDefaults -> "set_defaults"
         | SettingsOperation.Capabilities -> "capabilities"
-
-    let parse =
-        function
-        | "get" -> SettingsOperation.Get
-        | "set_defaults" -> SettingsOperation.SetDefaults
-        | "capabilities" -> SettingsOperation.Capabilities
-        | _ -> invalidOp "Unknown settings operation."
 
 /// Each edit carries the value type accepted by its configuration field.
 /// None removes the saved field and restores its configured default.
@@ -51,6 +45,43 @@ type SettingsRequest =
     | SetDefaults of expectedVersion: string * edits: SettingEdit list
     | Capabilities of CapabilityQuery
 
+/// Shapes of the `settings` requests. Field names are the JSON member names.
+/// `values` members are `JsonElement` so that null (restore the default) differs from a value.
+module SettingsWire =
+    type Get =
+        { kind: string
+          id: string
+          operation: string
+          workdir: JsonElement }
+
+    type SetDefaults =
+        { kind: string
+          id: string
+          operation: string
+          expected_version: string
+          values: JsonElement }
+
+    type Capabilities =
+        { kind: string
+          id: string
+          operation: string
+          session_id: string
+          query: JsonElement
+          cursor: JsonElement
+          page_size: int64 option }
+
+    type Values =
+        { kind: JsonElement
+          model: JsonElement
+          base_url: JsonElement
+          key_env: JsonElement
+          auth_file: JsonElement
+          context_window: JsonElement
+          max_tokens: JsonElement
+          reasoning_effort: JsonElement
+          ``local.enabled``: JsonElement
+          ``local.root``: JsonElement }
+
 module SettingEdit =
     let field =
         function
@@ -65,66 +96,67 @@ module SettingEdit =
         | SettingEdit.LocalEnabled value -> "local.enabled", JsonSerializer.SerializeToNode value
         | SettingEdit.LocalRoot value -> "local.root", JsonSerializer.SerializeToNode value
 
-    let ofJson (values: JsonElement) =
-        if values.ValueKind <> JsonValueKind.Object then
-            invalidOp "Settings values must be an object."
+    let private edit (item: JsonProperty) =
+        let path = "$.values." + item.Name
 
-        WireJson.fields
-            "settings value"
-            (set
-                [ "kind"
-                  "model"
-                  "base_url"
-                  "key_env"
-                  "auth_file"
-                  "context_window"
-                  "max_tokens"
-                  "reasoning_effort"
-                  "local.enabled"
-                  "local.root" ])
-            values
+        let nullable parse =
+            if item.Value.ValueKind = JsonValueKind.Null then
+                Ok None
+            else
+                parse item.Value |> Result.map Some
 
-        let edits =
-            values.EnumerateObject()
-            |> Seq.map (fun item ->
-                let optional parse =
-                    if item.Value.ValueKind = JsonValueKind.Null then
-                        None
-                    else
-                        Some(parse item.Value)
+        let text (value: JsonElement) =
+            if value.ValueKind = JsonValueKind.String then
+                RequestChecks.tryText value |> ofOption (path + " must be valid text.")
+            else
+                Error(path + " must be text or null.")
 
-                let text (value: JsonElement) =
-                    if value.ValueKind <> JsonValueKind.String then
-                        invalidOp (item.Name + " must be text or null.")
+        let number (value: JsonElement) =
+            match value.ValueKind with
+            | JsonValueKind.Number ->
+                match value.TryGetInt64() with
+                | true, number -> Ok number
+                | _ -> Error(path + " must be an integer or null.")
+            | _ -> Error(path + " must be an integer or null.")
 
-                    value.GetString() |> nonNull
+        let flag (value: JsonElement) =
+            match value.ValueKind with
+            | JsonValueKind.True -> Ok true
+            | JsonValueKind.False -> Ok false
+            | _ -> Error(path + " must be a boolean or null.")
 
-                let number (value: JsonElement) =
-                    let mutable result = 0L
+        let kind value =
+            text value
+            |> Result.bind (fun key ->
+                ProviderKind.tryParse key
+                |> Result.mapError (fun _ -> path + " must be a known model dialect."))
 
-                    if value.ValueKind <> JsonValueKind.Number || not (value.TryGetInt64(&result)) then
-                        invalidOp (item.Name + " must be an integer or null.")
+        match item.Name with
+        | "kind" -> nullable kind |> Result.map SettingEdit.Kind
+        | "model" -> nullable text |> Result.map SettingEdit.Model
+        | "base_url" -> nullable text |> Result.map SettingEdit.BaseUrl
+        | "key_env" -> nullable text |> Result.map SettingEdit.KeyEnvironment
+        | "auth_file" -> nullable text |> Result.map SettingEdit.AuthFile
+        | "context_window" -> nullable number |> Result.map SettingEdit.ContextWindow
+        | "max_tokens" -> nullable number |> Result.map SettingEdit.MaxTokens
+        | "reasoning_effort" -> nullable text |> Result.map SettingEdit.ReasoningEffort
+        | "local.enabled" -> nullable flag |> Result.map SettingEdit.LocalEnabled
+        | _ -> nullable text |> Result.map SettingEdit.LocalRoot
 
-                    result
+    /// Decodes the `values` object. Edits keep the order in which the document wrote them.
+    let decode (values: JsonElement) : Result<SettingEdit list, string> =
+        result {
+            do! check (values.ValueKind = JsonValueKind.Object) "$.values must be an object."
 
-                match item.Name with
-                | "kind" -> SettingEdit.Kind(optional (text >> ProviderKind.ofKey))
-                | "model" -> SettingEdit.Model(optional text)
-                | "base_url" -> SettingEdit.BaseUrl(optional text)
-                | "key_env" -> SettingEdit.KeyEnvironment(optional text)
-                | "auth_file" -> SettingEdit.AuthFile(optional text)
-                | "context_window" -> SettingEdit.ContextWindow(optional number)
-                | "max_tokens" -> SettingEdit.MaxTokens(optional number)
-                | "reasoning_effort" -> SettingEdit.ReasoningEffort(optional text)
-                | "local.enabled" -> SettingEdit.LocalEnabled(optional (fun value -> value.GetBoolean()))
-                | "local.root" -> SettingEdit.LocalRoot(optional text)
-                | _ -> invalidOp "Unknown setting.")
-            |> Seq.toList
+            do!
+                Galatea.Runtime.StrictJson.decodeElement<SettingsWire.Values> values
+                |> Result.mapError (RequestChecks.under "$.values")
+                |> Result.map ignore
 
-        if edits.IsEmpty then
-            invalidOp "No settings were supplied."
-
-        edits
+            let! edits = values.EnumerateObject() |> Seq.toList |> traverse edit
+            do! check (not edits.IsEmpty) "$.values must contain at least one setting."
+            return edits
+        }
 
 module SettingsRequest =
     let operation =
@@ -133,41 +165,51 @@ module SettingsRequest =
         | SettingsRequest.SetDefaults _ -> SettingsOperation.SetDefaults
         | SettingsRequest.Capabilities _ -> SettingsOperation.Capabilities
 
-    let ofJson operation (root: JsonElement) =
-        let fields names =
-            WireJson.fields "settings request" (set ([ "kind"; "id"; "operation" ] @ names)) root
+    let private version (path: string) (value: string) =
+        check (not (RequestChecks.isBlank value)) (path + " must not be empty.")
+        |> Result.map (fun () -> value)
 
-        let required name =
-            let value = WireJson.text root name
+    let private get root =
+        result {
+            let! wire = Galatea.Runtime.StrictJson.decodeElement<SettingsWire.Get> root
+            let! workdir = RequestChecks.optionalText "$.workdir" wire.workdir
+            return SettingsRequest.Get workdir
+        }
 
-            if String.IsNullOrWhiteSpace value then
-                invalidOp (name + " must not be empty.")
+    let private setDefaults root =
+        result {
+            let! wire = Galatea.Runtime.StrictJson.decodeElement<SettingsWire.SetDefaults> root
+            let! expected = version "$.expected_version" wire.expected_version
+            let! edits = SettingEdit.decode wire.values
+            return SettingsRequest.SetDefaults(expected, edits)
+        }
 
-            value
+    let private capabilities root =
+        result {
+            let! wire = Galatea.Runtime.StrictJson.decodeElement<SettingsWire.Capabilities> root
 
-        match operation with
-        | SettingsOperation.Get ->
-            fields [ "workdir" ]
-            SettingsRequest.Get(WireJson.optionalText root "workdir")
-        | SettingsOperation.SetDefaults ->
-            fields [ "expected_version"; "values" ]
-            SettingsRequest.SetDefaults(required "expected_version", SettingEdit.ofJson (root.GetProperty "values"))
-        | SettingsOperation.Capabilities ->
-            fields [ "session_id"; "query"; "cursor"; "page_size" ]
-            let query = WireJson.optionalText root "query" |> Option.defaultValue ""
-            let size = WireJson.optionalInt64 root "page_size" |> Option.defaultValue 30L
+            let! query =
+                RequestChecks.optionalText "$.query" wire.query
+                |> Result.map (Option.defaultValue "")
 
-            if query.Length > 256 then
-                invalidOp "Capability search is too long."
+            let! cursor = RequestChecks.optionalText "$.cursor" wire.cursor
+            do! check (query.Length <= 256) "$.query is too long."
+            let! size = RequestChecks.size "$.page_size" 30 100 wire.page_size
+            let! session = version "$.session_id" wire.session_id
 
-            if size < 1L || size > 100L then
-                invalidOp "Capability page size must be between 1 and 100."
+            return
+                SettingsRequest.Capabilities
+                    { session_id = session
+                      query = query
+                      cursor = cursor
+                      page_size = size }
+        }
 
-            SettingsRequest.Capabilities
-                { session_id = required "session_id"
-                  query = query
-                  cursor = WireJson.optionalText root "cursor"
-                  page_size = int size }
+    let decode (root: JsonElement) : Result<SettingsRequest, string> =
+        Galatea.Runtime.StrictJson.decodeTaggedElement
+            "operation"
+            [ "get", get; "set_defaults", setDefaults; "capabilities", capabilities ]
+            root
 
     let toJson id request =
         let root = JsonObject()

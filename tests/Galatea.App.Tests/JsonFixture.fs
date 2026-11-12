@@ -15,3 +15,13 @@ let objectValue (fields: (string * JsonElement) list) =
         result[name] <- JsonNode.Parse(value.GetRawText())
 
     JsonSerializer.SerializeToElement result
+
+/// Adds the members every client request carries, unless the fixture already wrote them.
+let withRequestHead (kind: string) (extra: (string * string) list) (element: JsonElement) =
+    let result = (JsonNode.Parse(element.GetRawText()) |> nonNull).AsObject()
+
+    for name, text in [ "kind", kind; "id", "fixture" ] @ extra do
+        if not (result.ContainsKey name) then
+            result[name] <- JsonValue.Create text
+
+    JsonSerializer.SerializeToElement result

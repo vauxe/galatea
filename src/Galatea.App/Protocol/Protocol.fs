@@ -7,6 +7,7 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
+open Galatea.App.ResultWorkflow
 
 module ClientLimits =
     /// Maximum UTF-8 bytes in one message's inline text, including context-only messages.
@@ -206,204 +207,195 @@ type IClientConnection =
     abstract Reconnect: CancellationToken -> Task<IClientConnection>
     abstract Close: unit -> Task
 
+/// Shapes of the single-object client requests. Field names are the JSON member names.
+/// Text members that accept null as absent, and `capture`, which accepts only an object, are `JsonElement` members.
+module RequestWire =
+    type Diagnostics =
+        { kind: string
+          id: string
+          session_id: string
+          call_id: JsonElement }
+
+    type Answer =
+        { kind: string
+          id: string
+          session_id: string
+          question_id: string
+          text: string }
+
+    type Quit = { kind: string; id: string }
+
+    type Submit =
+        { kind: string
+          id: string
+          session: JsonElement
+          session_id: JsonElement
+          text: string
+          workdir: JsonElement
+          attachments: string list option
+          captures: string list option
+          model: JsonElement
+          reasoning_effort: JsonElement
+          context_only: bool option
+          capture: JsonElement }
+
+    type Rename =
+        { kind: string
+          id: string
+          session_id: string
+          title: string }
+
 module Protocol =
-    let private strictUtf8 = UTF8Encoding(false, true)
+    let private identity = RequestChecks.identity
 
-    let private requiredString = WireJson.text
+    let private diagnostics id root =
+        result {
+            let! wire = Galatea.Runtime.StrictJson.decodeElement<RequestWire.Diagnostics> root
+            let! session = identity "$.session_id" wire.session_id
+            let! call = RequestChecks.optionalText "$.call_id" wire.call_id
+            return Request.Diagnostics(id, session, call)
+        }
 
-    let private identity root name =
-        let value = requiredString root name
+    let private answer id root =
+        result {
+            let! wire = Galatea.Runtime.StrictJson.decodeElement<RequestWire.Answer> root
+            let! session = identity "$.session_id" wire.session_id
+            let! question = identity "$.question_id" wire.question_id
 
-        if String.IsNullOrWhiteSpace value || strictUtf8.GetByteCount value > 256 then
-            invalidOp (name + " must be nonempty and at most 256 UTF-8 bytes.")
+            let fits =
+                RequestChecks.utf8Length wire.text
+                |> Option.exists (fun length -> int64 length <= ClientLimits.maxMessageUtf8Bytes)
 
-        value
+            do!
+                check
+                    (not (RequestChecks.isBlank wire.text) && fits)
+                    "$.text must be nonempty and fit the message limit."
 
-    let private optionalString = WireJson.optionalText
+            return Request.Answer(id, session, question, wire.text)
+        }
 
-    let decode maximumBytes line =
-        let mutable requestId = None
+    let private quit id root =
+        Galatea.Runtime.StrictJson.decodeElement<RequestWire.Quit> root
+        |> Result.map (fun _ -> Request.QuitAgent id)
 
-        try
-            if strictUtf8.GetByteCount(line: string) > maximumBytes then
-                invalidOp "Input line exceeds its byte limit."
+    let private rename id root =
+        result {
+            let! wire = Galatea.Runtime.StrictJson.decodeElement<RequestWire.Rename> root
+            let! session = identity "$.session_id" wire.session_id
 
-            use document = JsonDocument.Parse line
-            let root = document.RootElement
-
-            if root.ValueKind <> JsonValueKind.Object then
-                invalidOp "A JSON object is required."
-
-            let names = root.EnumerateObject() |> Seq.map _.Name |> Seq.toList
-
-            if (Set.ofList names).Count <> names.Length then
-                invalidOp "Duplicate JSON property."
-
-            let id = identity root "id"
-            requestId <- Some id
-
-            match requiredString root "kind" with
-            | "diagnostics" ->
-                WireJson.fields "diagnostics" (set [ "kind"; "id"; "session_id"; "call_id" ]) root
-                Ok(Request.Diagnostics(id, identity root "session_id", optionalString root "call_id"))
-            | "answer" ->
-                WireJson.fields "answer" (set [ "kind"; "id"; "session_id"; "question_id"; "text" ]) root
-                let text = requiredString root "text"
-
-                if
-                    String.IsNullOrWhiteSpace text
-                    || int64 (strictUtf8.GetByteCount text) > ClientLimits.maxMessageUtf8Bytes
-                then
-                    invalidOp "Answer text must be nonempty and fit the message limit."
-
-                Ok(Request.Answer(id, identity root "session_id", identity root "question_id", text))
-            | "quit_agent" ->
-                WireJson.fields "quit_agent" (set [ "kind"; "id" ]) root
-                Ok(Request.QuitAgent id)
-            | "message" ->
-                if
-                    names
-                    |> List.exists (fun name ->
-                        not (
-                            Set.contains
-                                name
-                                (set
-                                    [ "kind"
-                                      "id"
-                                      "session"
-                                      "session_id"
-                                      "text"
-                                      "workdir"
-                                      "attachments"
-                                      "captures"
-                                      "model"
-                                      "reasoning_effort"
-                                      "context_only"
-                                      "capture" ])
-                        ))
-                then
-                    invalidOp "Unknown message field."
-
-                let stringList (field: string) =
-                    match root.TryGetProperty field with
-                    | false, _ -> []
-                    | true, value when value.ValueKind = JsonValueKind.Array ->
-                        value.EnumerateArray()
-                        |> Seq.map (fun value ->
-                            if value.ValueKind <> JsonValueKind.String then
-                                invalidOp (field + " entries must be text.")
-
-                            value.GetString()
-                            |> Option.ofObj
-                            |> Option.defaultWith (fun () -> invalidOp ("Invalid " + field + " entry.")))
-                        |> Seq.toList
-                    | _ -> invalidOp (field + " must be an array.")
-
-                let target name =
-                    optionalString root name
-                    |> Option.map (fun value ->
-                        if String.IsNullOrWhiteSpace value || strictUtf8.GetByteCount value > 256 then
-                            invalidOp (name + " must be nonempty and at most 256 UTF-8 bytes.")
-
-                        value)
-
-                let selector = target "session"
-                let sessionId = target "session_id"
-
-                let contextOnly =
-                    match root.TryGetProperty "context_only" with
-                    | false, _ -> false
-                    | true, value when value.ValueKind = JsonValueKind.True -> true
-                    | true, value when value.ValueKind = JsonValueKind.False -> false
-                    | _ -> invalidOp "context_only must be a boolean."
-
-                let capture =
-                    match root.TryGetProperty "capture" with
-                    | false, _ -> None
-                    | true, value when value.ValueKind = JsonValueKind.Object ->
-                        if strictUtf8.GetByteCount(value.GetRawText()) > 16_384 then
-                            invalidOp "capture metadata exceeds 16 KiB."
-
-                        Some(value.Clone())
-                    | _ -> invalidOp "capture must be an object."
-
-                if capture.IsSome && not contextOnly then
-                    invalidOp "capture requires context_only."
-
-                let target =
-                    match selector, sessionId with
-                    | Some selector, None ->
-                        MessageTarget.Selector(
-                            selector,
-                            optionalString root "workdir",
-                            optionalString root "model",
-                            optionalString root "reasoning_effort"
-                        )
-                    | None, Some id ->
-                        if
-                            [ "workdir"; "model"; "reasoning_effort" ]
-                            |> List.exists (fun name -> (optionalString root name).IsSome)
-                        then
-                            invalidOp "workdir, model, and reasoning_effort are accepted only with a root selector."
-
-                        MessageTarget.Session id
-                    | _ -> invalidOp "Exactly one of session and session_id is required."
-
-                Ok(
-                    Request.Message
-                        { id = id
-                          target = target
-                          text = requiredString root "text"
-                          attachments = stringList "attachments"
-                          captures = stringList "captures"
-                          context_only = contextOnly
-                          capture = capture }
+            return
+                Request.Rename(
+                    id,
+                    { session_id = session
+                      title = wire.title }
                 )
-            | "sessions" -> Ok(Request.Sessions(id, SessionsQuery.ofJson root))
-            | "control" -> Ok(Request.Control(id, ControlRequest.ofJson (requiredString root "control") root))
-            | "workspace" ->
-                let operation = requiredString root "operation" |> WorkspaceOperation.parse
-                Ok(Request.Workspace(id, WorkspaceRequest.ofJson operation root))
-            | "settings" ->
-                let operation = requiredString root "operation" |> SettingsOperation.parse
-                Ok(Request.Settings(id, SettingsRequest.ofJson operation root))
-            | "history" -> Ok(Request.ReadHistory(id, HistoryRead.ofJson root))
-            | "rename" ->
-                if
-                    names
-                    |> List.exists (fun name -> not (Set.contains name (set [ "kind"; "id"; "session_id"; "title" ])))
-                then
-                    invalidOp "Unknown rename field."
+        }
 
-                Ok(
-                    Request.Rename(
-                        id,
-                        { session_id = identity root "session_id"
-                          title = requiredString root "title" }
-                    )
-                )
-            | _ -> invalidOp "Unknown request kind."
-        with
-        | :? JsonException as failure ->
-            Error
-                { id = requestId
-                  session = None
-                  text = failure.Message }
-        | :? InvalidOperationException as failure ->
-            Error
-                { id = requestId
-                  session = None
-                  text = failure.Message }
-        | :? Collections.Generic.KeyNotFoundException ->
-            Error
-                { id = requestId
-                  session = None
-                  text = "A required property is missing." }
-        | :? EncoderFallbackException ->
-            Error
-                { id = requestId
-                  session = None
-                  text = "Input is not valid UTF-8 text." }
+    let private messageTarget (wire: RequestWire.Submit) =
+        result {
+            let! selector = RequestChecks.optionalText "$.session" wire.session
+            let! selector = selector |> traverseOption (identity "$.session")
+            let! sessionId = RequestChecks.optionalText "$.session_id" wire.session_id
+            let! sessionId = sessionId |> traverseOption (identity "$.session_id")
+            let! workdir = RequestChecks.optionalText "$.workdir" wire.workdir
+            let! model = RequestChecks.optionalText "$.model" wire.model
+            let! effort = RequestChecks.optionalText "$.reasoning_effort" wire.reasoning_effort
+
+            match selector, sessionId with
+            | Some selector, None -> return MessageTarget.Selector(selector, workdir, model, effort)
+            | None, Some id ->
+                do!
+                    check
+                        (workdir.IsNone && model.IsNone && effort.IsNone)
+                        "$.session_id cannot be combined with workdir, model, or reasoning_effort."
+
+                return MessageTarget.Session id
+            | _ -> return! Error "$ requires exactly one of session and session_id."
+        }
+
+    let private messageCapture (wire: RequestWire.Submit) =
+        match wire.capture.ValueKind with
+        | JsonValueKind.Undefined -> Ok None
+        | JsonValueKind.Object ->
+            match RequestChecks.utf8Length (wire.capture.GetRawText()) with
+            | Some length when length <= 16_384 -> Ok(Some(wire.capture.Clone()))
+            | _ -> Error "$.capture metadata exceeds 16 KiB."
+        | _ -> Error "$.capture must be an object."
+
+    let private message id root =
+        result {
+            let! wire = Galatea.Runtime.StrictJson.decodeElement<RequestWire.Submit> root
+            let! target = messageTarget wire
+            let! capture = messageCapture wire
+            let contextOnly = defaultArg wire.context_only false
+            do! check (capture.IsNone || contextOnly) "$.capture requires context_only."
+
+            return
+                Request.Message
+                    { id = id
+                      target = target
+                      text = wire.text
+                      attachments = defaultArg wire.attachments []
+                      captures = defaultArg wire.captures []
+                      context_only = contextOnly
+                      capture = capture }
+        }
+
+    let private requestCases id =
+        [ "diagnostics", diagnostics id
+          "answer", answer id
+          "quit_agent", quit id
+          "message", message id
+          "sessions", SessionsQuery.decode >> Result.map (fun query -> Request.Sessions(id, query))
+          "control",
+          ControlRequest.decode
+          >> Result.map (fun request -> Request.Control(id, request))
+          "workspace",
+          WorkspaceRequest.decode
+          >> Result.map (fun request -> Request.Workspace(id, request))
+          "settings",
+          SettingsRequest.decode
+          >> Result.map (fun request -> Request.Settings(id, request))
+          "history",
+          HistoryRead.decode
+          >> Result.map (fun request -> Request.ReadHistory(id, request))
+          "rename", rename id ]
+
+    let private readId (root: JsonElement) =
+        match root.EnumerateObject() |> Seq.filter _.NameEquals("id") |> Seq.toList with
+        | [ property ] when property.Value.ValueKind = JsonValueKind.String ->
+            RequestChecks.tryText property.Value
+            |> ofOption "$.id must be valid text."
+            |> Result.bind (identity "$.id")
+        | [ _ ] -> Error "$.id has the wrong value type"
+        | [] -> Error "$.id is required"
+        | _ -> Error "$.id is repeated"
+
+    let private problem id text =
+        Error { id = id; session = None; text = text }
+
+    /// Reads `id` first, so that every later failure names the request it belongs to.
+    let private decodeRoot (root: JsonElement) =
+        if root.ValueKind <> JsonValueKind.Object then
+            problem None "$ must be an object"
+        else
+            match readId root with
+            | Error text -> problem None text
+            | Ok id ->
+                match Galatea.Runtime.StrictJson.decodeTaggedElement "kind" (requestCases id) root with
+                | Ok request -> Ok request
+                | Error text -> problem (Some id) text
+
+    let decode maximumBytes (line: string) : Result<Request, ProtocolProblem> =
+        match RequestChecks.utf8Length line with
+        | None -> problem None "Input is not valid UTF-8 text."
+        | Some length when length > maximumBytes -> problem None "Input line exceeds its byte limit."
+        | Some _ ->
+            try
+                use document = JsonDocument.Parse line
+                decodeRoot document.RootElement
+            with :? JsonException as failure ->
+                problem None failure.Message
 
     let encode notification =
         let root =

@@ -43,6 +43,7 @@
     <Compile Include="DelegateTests.fs" />
     <Compile Include="BindingTests.fs" />
     <Compile Include="ClientTransportTests.fs" />
+    <Compile Include="RequestDecodingTests.fs" />
     <Compile Include="InProcessTransportTests.fs" />
     <Compile Include="HttpInputTests.fs" />
     <Compile Include="ClientLayoutStateTests.fs" />

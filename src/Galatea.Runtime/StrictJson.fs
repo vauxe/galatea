@@ -142,24 +142,36 @@ module StrictJson =
         with :? JsonException as failure ->
             Error(describe failure)
 
+    /// Dispatch an already parsed object on its string member `tag`.
+    /// Each case decoder receives the whole object, so its record includes the tag member.
+    let decodeTaggedElement
+        (tag: string)
+        (cases: (string * (JsonElement -> Result<'T, string>)) list)
+        (root: JsonElement)
+        : Result<'T, string> =
+        if root.ValueKind <> JsonValueKind.Object then
+            Error "$ must be an object"
+        else
+            match root.TryGetProperty tag with
+            | true, value when value.ValueKind = JsonValueKind.String ->
+                let name =
+                    try
+                        value.GetString() |> nonNull
+                    with :? InvalidOperationException ->
+                        // Unpaired surrogate escapes never name a case.
+                        ""
+
+                match cases |> List.tryFind (fun (case, _) -> case = name) with
+                | Some(_, decodeCase) -> decodeCase root
+                | None -> Error($"$.{tag} must be one of: " + (cases |> List.map fst |> String.concat ", "))
+            | true, _ -> Error($"$.{tag} has the wrong value type")
+            | false, _ -> Error($"$.{tag} is required")
+
     /// Decode an object whose string member `tag` selects the case decoder.
     /// Each case decoder receives the whole object, so its record includes the tag member.
     let decodeTagged (tag: string) (cases: (string * (JsonElement -> Result<'T, string>)) list) (json: string) =
         try
             use document = JsonDocument.Parse json
-            let root = document.RootElement
-
-            if root.ValueKind <> JsonValueKind.Object then
-                Error "$ must be an object"
-            else
-                match root.TryGetProperty tag with
-                | true, value when value.ValueKind = JsonValueKind.String ->
-                    let name = value.GetString() |> nonNull
-
-                    match cases |> List.tryFind (fun (case, _) -> case = name) with
-                    | Some(_, decodeCase) -> decodeCase root
-                    | None -> Error($"$.{tag} must be one of: " + (cases |> List.map fst |> String.concat ", "))
-                | true, _ -> Error($"$.{tag} has the wrong value type")
-                | false, _ -> Error($"$.{tag} is required")
+            decodeTaggedElement tag cases document.RootElement
         with :? JsonException as failure ->
             Error(describe failure)

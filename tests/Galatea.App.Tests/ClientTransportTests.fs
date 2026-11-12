@@ -197,18 +197,28 @@ let tests =
               "unit"
               [ testCase "protocol validates identity and fields"
                 <| fun () ->
-                    Expect.isError
+                    Expect.equal
                         (Protocol.decode 1024 "{\"kind\":\"message\",\"id\":\"a\",\"id\":\"b\"}")
+                        (Error
+                            { id = None
+                              session = None
+                              text = "$.id is repeated" })
                         "duplicate properties are rejected"
 
                     let missing = Protocol.decode 1024 "{\"kind\":\"message\",\"id\":\"a\"}"
 
                     match missing with
-                    | Error problem -> Expect.equal problem.id (Some "a") "valid request id correlates the error"
+                    | Error problem ->
+                        Expect.equal problem.id (Some "a") "valid request id correlates the error"
+                        Expect.equal problem.text "$.text is required" "the missing member is named by path"
                     | _ -> failtest "Missing fields were accepted"
 
-                    Expect.isError
+                    Expect.equal
                         (Protocol.decode 1024 "{\"kind\":\"sessions\",\"id\":\"a\",\"extra\":0}")
+                        (Error
+                            { id = Some "a"
+                              session = None
+                              text = "$.extra is not a known field" })
                         "unknown fields are rejected"
                 testCase "bad frames drain to the next line without corrupting it"
                 <| fun () ->
@@ -1213,7 +1223,11 @@ let tests =
                         match Protocol.decode 4096 wire with
                         | Error problem ->
                             Expect.equal problem.id (Some "invalid-kind") "wire refusal remains correlated"
-                            Expect.equal problem.text error "wire retains the diagnostic"
+
+                            Expect.equal
+                                problem.text
+                                "$.values.kind must be a known model dialect."
+                                "wire names the member and the requirement"
                         | Ok _ -> failtest "Unknown provider was accepted"
 
                     Expect.equal

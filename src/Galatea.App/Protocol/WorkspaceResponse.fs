@@ -355,7 +355,9 @@ module WorkspaceResponse =
                             require (version = Some digest) "Capture version disagrees with its digest."
                             CaptureOrigin.File(required "path" root, start, ending)
                         else
-                            let source = CaptureSource.ofJson (field "source" root)
+                            let source =
+                                CaptureSource.decode (field "source" root) |> Result.defaultWith invalidOp
+
                             require (version = source.version) "Capture version differs from its source."
                             CaptureOrigin.Text source
 

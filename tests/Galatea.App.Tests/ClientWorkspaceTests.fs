@@ -45,17 +45,8 @@ let private temporary action =
 let private invoke store authority root raw =
     let body = request raw
 
-    let operation =
-        body.GetProperty("operation").GetString()
-        |> Option.ofObj
-        |> Option.get
-        |> WorkspaceOperation.parse
-
     let decoded =
-        try
-            Ok(WorkspaceAction.ofJson operation body)
-        with failure ->
-            Error failure.Message
+        JsonFixture.withRequestHead "workspace" [] body |> WorkspaceAction.decode
 
     decoded
     |> Result.bind (fun action ->
@@ -70,7 +61,11 @@ let private invoke store authority root raw =
 
     |> Result.map (fun reply ->
         let response = WorkspaceReply.toJson reply |> JsonSerializer.SerializeToElement
-        Expect.isOk (WorkspaceResponse.decode operation response) "backend emits a valid workspace response"
+
+        Expect.isOk
+            (WorkspaceResponse.decode (WorkspaceReply.operation reply) response)
+            "backend emits a valid workspace response"
+
         response)
 
 let private git = Galatea.GitFixture.run

@@ -143,7 +143,12 @@ let tests =
                       JsonSerializer.Serialize {| operation = "get"; workdir = root |} |> parse
 
                   let view =
-                      ClientSettings.handle home configuration (SettingsRequest.ofJson SettingsOperation.Get request)
+                      ClientSettings.handle
+                          home
+                          configuration
+                          (JsonFixture.withRequestHead "settings" [] request
+                           |> SettingsRequest.decode
+                           |> ok)
                       |> ok
 
                   Expect.equal view.project.Value.model "project-model" "project projection"

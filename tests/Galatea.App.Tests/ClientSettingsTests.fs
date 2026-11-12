@@ -56,14 +56,11 @@ let private refresh snapshot state =
 
 let private handle root effective (request: JsonElement) =
     try
-        let operation =
-            request.GetProperty("operation").GetString()
-            |> Option.ofObj
-            |> Option.get
-            |> SettingsOperation.parse
-
-        ClientSettings.handle root effective (SettingsRequest.ofJson operation request)
-        |> Result.map JsonSerializer.SerializeToElement
+        JsonFixture.withRequestHead "settings" [] request
+        |> SettingsRequest.decode
+        |> Result.bind (fun request ->
+            ClientSettings.handle root effective request
+            |> Result.map JsonSerializer.SerializeToElement)
     with failure ->
         Error failure.Message
 

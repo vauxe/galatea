@@ -381,15 +381,18 @@ type RecordField =
         | RecordField.Part index when index >= 0 -> "part:" + string index
         | RecordField.Part _ -> invalidOp "Part index is invalid."
 
-    static member ofKey(value: string) =
+    static member tryOfKey(value: string) =
         match value with
-        | "text" -> RecordField.Text
-        | "arguments" -> RecordField.Arguments
+        | "text" -> Ok RecordField.Text
+        | "arguments" -> Ok RecordField.Arguments
         | value when value.StartsWith("part:", StringComparison.Ordinal) ->
             match Int32.TryParse(value.Substring(5)) with
-            | true, index when index >= 0 -> RecordField.Part index
-            | _ -> invalidOp "Part index is invalid."
-        | _ -> invalidOp "Unknown record text field."
+            | true, index when index >= 0 -> Ok(RecordField.Part index)
+            | _ -> Error "Part index is invalid."
+        | _ -> Error "Unknown record text field."
+
+    static member ofKey(value: string) =
+        RecordField.tryOfKey value |> Result.defaultWith invalidOp
 
 and RecordFieldConverter() =
     inherit WireValueConverter<RecordField>()
@@ -410,13 +413,17 @@ type CaptureKind =
         | CaptureKind.Log -> "log"
         | CaptureKind.Text -> "text"
 
-    static member ofKey =
+    static member tryOfKey =
         function
-        | "diff" -> CaptureKind.Diff
-        | "message" -> CaptureKind.Message
-        | "log" -> CaptureKind.Log
-        | "text" -> CaptureKind.Text
-        | _ -> invalidOp "Unknown CaptureKind."
+        | "diff" -> Some CaptureKind.Diff
+        | "message" -> Some CaptureKind.Message
+        | "log" -> Some CaptureKind.Log
+        | "text" -> Some CaptureKind.Text
+        | _ -> None
+
+    static member ofKey(value: string) =
+        CaptureKind.tryOfKey value
+        |> Option.defaultWith (fun () -> invalidOp "Unknown CaptureKind.")
 
 and CaptureKindConverter() =
     inherit WireValueConverter<CaptureKind>()

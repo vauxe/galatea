@@ -10,6 +10,7 @@
     <Compile Include="HelperProcess.fs" />
     <Compile Include="OwnedProcess.fs" />
     <Compile Include="WindowsProcessJob.fs" />
+    <Compile Include="ResultWorkflow.fs" />
     <Compile Include="Protocol/ClientValues.fs" />
     <Compile Include="Protocol/ClientContracts.fs" />
     <Compile Include="Protocol/HistorySlices.fs" />
@@ -63,7 +64,6 @@
     <Compile Include="Avatar/AvatarOptions.fs" />
     <Compile Include="Avatar/WorkerProtocol.fs" />
     <Compile Include="Avatar/WorkerProcess.fs" />
-    <Compile Include="ResultWorkflow.fs" />
     <Compile Include="Tui/UserShell.fs" />
     <Compile Include="Tui/TerminalInput.fs" />
     <Compile Include="Tui/ClientPreferences.fs" />

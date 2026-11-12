@@ -54,6 +54,7 @@ let private run argv =
               HttpClientConnectionTests.tests
               TerminalPtyTests.tests
               ClientTransportTests.tests
+              RequestDecodingTests.tests
               InProcessTransportTests.tests
               HttpInputTests.tests
               BindingTests.tests
