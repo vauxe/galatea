@@ -9,6 +9,10 @@ open System.Threading
 open System.Threading.Tasks
 open Galatea.App.ResultWorkflow
 
+/// The host and its clients must run the same protocol version.
+module WireProtocol =
+    let version = 5L
+
 module ClientLimits =
     /// Maximum UTF-8 bytes in one message's inline text, including context-only messages.
     let maxMessageUtf8Bytes = 65_536L
@@ -413,7 +417,7 @@ module Protocol =
             text "id" id
         | Notification.Host host ->
             text "kind" "host"
-            number "protocol_version" 5L
+            number "protocol_version" WireProtocol.version
             text "instance" host.instance
 
             text
