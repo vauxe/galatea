@@ -177,7 +177,7 @@ let tests =
                     Expect.isFalse (failed.pending.ContainsKey id) "refusal permits correction"
 
                     Expect.equal
-                        ((ClientState.panelModel failed).text (PanelField.QuestionAnswer question.id) "")
+                        (ClientState.panelText (PanelField.QuestionAnswer question.id) "" failed)
                         "Full"
                         "refused answer stays editable"
                 testCase "resolved or foreign questions cannot redirect an answer"

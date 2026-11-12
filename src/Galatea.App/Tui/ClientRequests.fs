@@ -162,6 +162,18 @@ module internal ClientRequests =
                             else
                                 view) }
 
+            let state =
+                { state with
+                    interaction =
+                        { state.interaction with
+                            editors =
+                                (state.interaction.editors, state.panels)
+                                ||> Map.fold (fun editors _ panel ->
+                                    if changed.ContainsKey panel.owner then
+                                        editors.Remove(EditorKey.Page(panel.viewIdentity, PanelField.Path))
+                                    else
+                                        editors) } }
+
             ClientPanels.map
                 (fun target panel ->
                     if
@@ -169,12 +181,15 @@ module internal ClientRequests =
                         && (List.contains panel.name [ PanelKind.Files; PanelKind.Changes; PanelKind.Reference ]
                             || panel.request |> Option.exists retired.ContainsKey)
                     then
-                        { panel with
+                        let cleared =
+                            panel
+                            |> ClientPanel.withData None
+                            |> ClientPanel.withTree DirectoryTree.empty
+                            |> ClientPanel.withSearchSource None
+
+                        { cleared with
                             request = None
-                            data = None
-                            tree = DirectoryTree.empty
                             view = PanelViewState.resetWorkspace panel.view
-                            searchSource = None
                             notice = Some "Workspace changed. Refresh to browse." }
                     else
                         panel)

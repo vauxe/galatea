@@ -16,7 +16,7 @@ let private act action state =
     transition (ClientEvent.Act action) state
 
 let private updatePage action (state: ClientSnapshot) =
-    act (ClientAction.UpdatePage(state.activePanel.Value, action)) state
+    act (ClientAction.UpdatePanel(PanelOwner.Page(state.activePanel.Value), action)) state
 
 let private sentId effects =
     effects
@@ -104,10 +104,12 @@ let private referencePicker state =
     ClientPanels.update
         opened.activePanel.Value
         (fun panel ->
-            { panel with
-                request = None
-                searchSource = Some("", ".")
-                data = Some(ClientPanelData.Workspace(WorkspaceReply.Search page)) })
+            let loaded =
+                panel
+                |> ClientPanel.withData (Some(ClientPanelData.Workspace(WorkspaceReply.Search page)))
+                |> ClientPanel.withSearchSource (Some("", "."))
+
+            { loaded with request = None })
         opened
 
 let private referenceList state dispatch =
@@ -155,7 +157,7 @@ let tests =
                             initial
                             |> act (ClientAction.OpenPanel PanelKind.Sessions)
                             |> fst
-                            |> updatePage (PageAction.SetFieldText(PageField.SessionQuery, "original"))
+                            |> updatePage (PanelAction.SetFieldText(PanelField.SessionQuery, "original"))
                             |> fst
 
                         let sessions, effects = act (ClientAction.OpenPanel PanelKind.Sessions) filtered
@@ -177,7 +179,11 @@ let tests =
 
                         let returned, _ = act ClientAction.ClosePanel loaded
                         Expect.equal returned.activePanel (Some originalId) "return to original page identity"
-                        Expect.equal (ClientState.pageState returned).sessionQuery "original" "restore original query"
+
+                        Expect.equal
+                            (ClientState.pageText PanelField.SessionQuery "" returned)
+                            "original"
+                            "restore original query"
 
                         Expect.equal
                             returned.panel.Value.sessionPage
@@ -304,8 +310,7 @@ let tests =
                             panels =
                                 opened.panels.Add(
                                     opened.activePanel.Value,
-                                    { opened.panel.Value with
-                                        data = Some(ClientPanelData.History page) }
+                                    ClientPanel.withData (Some(ClientPanelData.History page)) opened.panel.Value
                                 ) }
 
                     let mutable revealed = None
@@ -395,7 +400,7 @@ let tests =
                         ClientState.create (absolutePath "/project") "draft"
                         |> act (ClientAction.OpenPanel PanelKind.Sessions)
                         |> fst
-                        |> updatePage (PageAction.SetFieldText(PageField.SessionQuery, "original"))
+                        |> updatePage (PanelAction.SetFieldText(PanelField.SessionQuery, "original"))
                         |> fst
 
                     let originalId = state.activePanel.Value
@@ -464,15 +469,15 @@ let tests =
                         ClientAction.FromPage(
                             settings.settingsView,
                             [ ClientAction.UpdatePanel(
-                                  settings.selected,
-                                  TerminalPanelAction.SetFieldText(PanelField.Model, "candidate")
+                                  PanelOwner.Conversation(settings.selected),
+                                  PanelAction.SetFieldText(PanelField.Model, "candidate")
                               ) ]
                         )
 
                     let accepted = settings |> act edit |> fst
 
                     Expect.equal
-                        (ClientState.panelModel accepted).fields[PanelField.Model].Text
+                        (ClientState.panelEditor (PanelField.Model) "" accepted).Text
                         "candidate"
                         "active Settings accept edits"
 
@@ -483,7 +488,7 @@ let tests =
                     let returned = covered |> act ClientAction.ClosePanel |> fst |> act edit |> fst
 
                     Expect.equal
-                        (ClientState.panelModel returned).fields[PanelField.Model].Text
+                        (ClientState.panelEditor (PanelField.Model) "" returned).Text
                         "candidate"
                         "return restores the Settings action owner"
 
@@ -574,7 +579,7 @@ let tests =
 
                     let original =
                         original
-                        |> updatePage (PageAction.SetFieldText(PageField.SessionQuery, "keep"))
+                        |> updatePage (PanelAction.SetFieldText(PanelField.SessionQuery, "keep"))
                         |> fst
 
                     let originalId = original.activePanel.Value
@@ -583,17 +588,30 @@ let tests =
 
                     let stale id state =
                         state
-                        |> act (ClientAction.UpdatePage(id, PageAction.SetFieldText(PageField.SessionQuery, "stale")))
+                        |> act (
+                            ClientAction.UpdatePanel(
+                                PanelOwner.Page(id),
+                                PanelAction.SetFieldText(PanelField.SessionQuery, "stale")
+                            )
+                        )
                         |> fst
 
                     let covered = stale originalId attention
 
-                    Expect.equal covered.panels[originalId].view.sessionQuery "keep" "covered filter is unchanged"
-                    Expect.equal (ClientState.pageState covered).sessionQuery "" "attention has independent fields"
+                    Expect.equal
+                        (ClientEditors.pageText covered.panels[originalId] PanelField.SessionQuery "" covered)
+                        "keep"
+                        "covered filter is unchanged"
+
+                    Expect.equal
+                        (ClientState.pageText PanelField.SessionQuery "" covered)
+                        ""
+                        "attention has independent fields"
+
                     let returned = covered |> act ClientAction.ClosePanel |> fst |> stale attentionId
 
                     Expect.equal
-                        (ClientState.pageState returned).sessionQuery
+                        (ClientState.pageText PanelField.SessionQuery "" returned)
                         "keep"
                         "dismissed callback cannot modify the returning page"
 
@@ -608,7 +626,7 @@ let tests =
                     Expect.notEqual reopened.activePanel (Some originalId) "reopening allocates a new event owner"
 
                     Expect.equal
-                        (ClientState.pageState reopened).sessionQuery
+                        (ClientState.pageText PanelField.SessionQuery "" reopened)
                         "keep"
                         "saved fields survive but old callbacks do not"
 
@@ -621,12 +639,17 @@ let tests =
 
                     let original =
                         original
-                        |> updatePage (PageAction.SetFieldText(PageField.SessionQuery, "original"))
+                        |> updatePage (PanelAction.SetFieldText(PanelField.SessionQuery, "original"))
                         |> fst
 
+                    let original =
+                        ClientEditors.setText
+                            (EditorKey.Page(original.panel.Value.viewIdentity, PanelField.DirectoryFilter))
+                            (absolutePath "/project")
+                            original
+
                     let previousModel =
-                        { (ClientState.pageState original
-                           |> PanelViewState.setText PageField.DirectoryFilter (absolutePath "/project")) with
+                        { (ClientState.pageState original) with
                             stateFilter = Some SessionRunState.Idle
                             focusedSessionId = Some "session-a"
                             listSelections =
@@ -675,11 +698,15 @@ let tests =
                         (Some PanelKind.Sessions)
                         "original browser remains open"
 
-                    Expect.equal (ClientState.pageState restored).sessionQuery "original" "original query returns"
+                    Expect.equal
+                        (ClientState.pageText PanelField.SessionQuery "" restored)
+                        "original"
+                        "original query returns"
+
                     Expect.isFalse (ClientState.pageState restored).attentionOnly "original filter returns"
 
                     Expect.equal
-                        (ClientState.pageState restored).directoryFilter
+                        (ClientState.pageText PanelField.DirectoryFilter "" restored)
                         (absolutePath "/project")
                         "directory returns"
 
@@ -775,11 +802,11 @@ let tests =
 
                     let filtered =
                         opened
-                        |> updatePage (PageAction.SetFieldText(PageField.SessionQuery, "hello"))
+                        |> updatePage (PanelAction.SetFieldText(PanelField.SessionQuery, "hello"))
                         |> fst
-                        |> updatePage (PageAction.SetFieldText(PageField.DirectoryFilter, absolutePath "/project"))
+                        |> updatePage (PanelAction.SetFieldText(PanelField.DirectoryFilter, absolutePath "/project"))
                         |> fst
-                        |> updatePage (PageAction.SetStateFilter(Some SessionRunState.Idle))
+                        |> updatePage (PanelAction.SetStateFilter(Some SessionRunState.Idle))
                         |> fst
                         |> act ClientAction.ClosePanel
                         |> fst
@@ -816,11 +843,8 @@ let tests =
                                         view = PanelViewState.Empty
                                         viewIdentity = 0L
                                         owner = state.selected
-                                        tree = DirectoryTree.empty
-                                        searchSource = None
-                                        name = PanelKind.References
+                                        state = PanelState.create PanelKind.References |> PanelState.withData (None)
                                         request = None
-                                        data = None
                                         notice = None } ] }
 
                     let actions =
@@ -926,7 +950,7 @@ let tests =
 
                     let selected, _ =
                         updatePage
-                            (PageAction.SelectList(
+                            (PanelAction.SelectList(
                                 { panel = PanelKind.Files
                                   slot = PanelListSlot.Main },
                                 "src/One.fs"
@@ -1034,7 +1058,7 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "first"
                     let opened, _ = act (ClientAction.OpenPanel PanelKind.Files) initial
 
-                    let searching, _ = updatePage (PageAction.SetFileSearch("needle", "src")) opened
+                    let searching, _ = updatePage (PanelAction.SetFileSearch("needle", "src")) opened
 
                     let search =
                         WorkspaceResponseFixtures.query
@@ -1067,7 +1091,7 @@ let tests =
 
                     let selected, _ =
                         updatePage
-                            (PageAction.SelectList(
+                            (PanelAction.SelectList(
                                 { panel = PanelKind.Files
                                   slot = PanelListSlot.Main },
                                 hitId
@@ -1359,7 +1383,7 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "first"
                     let opened, _ = act (ClientAction.OpenPanel PanelKind.Files) initial
 
-                    let searching, _ = updatePage (PageAction.SetFileSearch("alpha", "src")) opened
+                    let searching, _ = updatePage (PanelAction.SetFileSearch("alpha", "src")) opened
 
                     let alpha =
                         WorkspaceResponseFixtures.query
@@ -1388,7 +1412,7 @@ let tests =
                                    continuation = "" |})
                             loading
 
-                    let betaReady, _ = updatePage (PageAction.SetFileSearch("beta", "src")) found
+                    let betaReady, _ = updatePage (PanelAction.SetFileSearch("beta", "src")) found
 
                     let beta =
                         WorkspaceResponseFixtures.query
@@ -1515,7 +1539,7 @@ let tests =
 
                     let selected, _ =
                         updatePage
-                            (PageAction.SelectList(
+                            (PanelAction.SelectList(
                                 { panel = PanelKind.Changes
                                   slot = PanelListSlot.Main },
                                 "src/One.fs"

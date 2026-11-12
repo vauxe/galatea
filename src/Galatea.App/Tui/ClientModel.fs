@@ -452,32 +452,9 @@ type DirectoryAction =
     | Clear
     | SetRoot of string
 
-[<RequireQualifiedAccess>]
-type PanelField =
-    | QuestionAnswer of question: string
-    | Default of SettingField
-    | Session of SettingField
-    | Model
-    | ReasoningEffort
-    | GoalObjective
-    | CapabilityQuery
-    | SessionTitle
-    | TokenBudget
-    | ByteOffset of path: string
-    | ReferenceQuery
-    | Line
-
-[<RequireQualifiedAccess>]
-type PageField =
-    | Query
-    | SessionQuery
-    | DirectoryFilter
-    | Path
-
 /// Interaction values belong to a navigation page, including when another page covers it.
 type PanelViewState =
-    { fields: Map<PageField, TextEditor>
-      listSelections: Map<PanelListKey, string>
+    { listSelections: Map<PanelListKey, string>
       expandedSessions: Set<string>
       focusedSessionId: string option
       attentionOnly: bool
@@ -489,8 +466,7 @@ type PanelViewState =
       staged: bool }
 
     static member Empty =
-        { fields = Map.empty
-          listSelections = Map.empty
+        { listSelections = Map.empty
           expandedSessions = Set.empty
           focusedSessionId = None
           attentionOnly = false
@@ -501,31 +477,192 @@ type PanelViewState =
           workspaceOptions = false
           staged = false }
 
-    member this.editor field fallback =
-        this.fields.TryFind field |> Option.defaultWith (fun () -> TextEditor fallback)
+/// Workspace browser data cannot contain settings or conversation-history replies.
+type WorkspacePanelState =
+    { data: WorkspaceReply option
+      tree: DirectoryTree
+      searchSource: (string * string) option }
 
-    member this.text field fallback = (this.editor field fallback).Text
-    member this.queryText = this.text PageField.Query ""
-    member this.sessionQuery = this.text PageField.SessionQuery ""
-    member this.directoryFilter = this.text PageField.DirectoryFilter ""
-    member this.path = this.text PageField.Path "."
+    static member Empty =
+        { data = None
+          tree = DirectoryTree.empty
+          searchSource = None }
 
+[<RequireQualifiedAccess>]
+type PanelState =
+    | Settings of SettingsSnapshot option
+    | Model of SettingsSnapshot option
+    | Setup of SettingsSnapshot option
+    | Files of WorkspacePanelState
+    | Changes of WorkspacePanelState
+    | Reference of WorkspacePanelState
+    | Search of HistoryPage option
+    | Rewind of HistoryPage option
+    | Question of QuestionSnapshot option
+    | Reader of WorkspaceReply option
+    | ReaderActions of WorkspaceReply option
+    | References
+    | Sessions of SessionPage option
+    | Status
+    | Goal
+    | Budget
+    | Tools
+    | Call
+    | Item
+    | Diagnostics
+    | Help
+    | Notice
+    | Preferences
+    | Rename
+    | Close
+
+    member this.kind =
+        match this with
+        | PanelState.Settings _ -> PanelKind.Settings
+        | PanelState.Model _ -> PanelKind.Model
+        | PanelState.Setup _ -> PanelKind.Setup
+        | PanelState.Files _ -> PanelKind.Files
+        | PanelState.Changes _ -> PanelKind.Changes
+        | PanelState.Reference _ -> PanelKind.Reference
+        | PanelState.Search _ -> PanelKind.Search
+        | PanelState.Rewind _ -> PanelKind.Rewind
+        | PanelState.Question _ -> PanelKind.Question
+        | PanelState.Reader _ -> PanelKind.Reader
+        | PanelState.ReaderActions _ -> PanelKind.ReaderActions
+        | PanelState.References -> PanelKind.References
+        | PanelState.Sessions _ -> PanelKind.Sessions
+        | PanelState.Status -> PanelKind.Status
+        | PanelState.Goal -> PanelKind.Goal
+        | PanelState.Budget -> PanelKind.Budget
+        | PanelState.Tools -> PanelKind.Tools
+        | PanelState.Call -> PanelKind.Call
+        | PanelState.Item -> PanelKind.Item
+        | PanelState.Diagnostics -> PanelKind.Diagnostics
+        | PanelState.Help -> PanelKind.Help
+        | PanelState.Notice -> PanelKind.Notice
+        | PanelState.Preferences -> PanelKind.Preferences
+        | PanelState.Rename -> PanelKind.Rename
+        | PanelState.Close -> PanelKind.Close
+
+module PanelState =
+    let create =
+        function
+        | PanelKind.Settings -> PanelState.Settings None
+        | PanelKind.Model -> PanelState.Model None
+        | PanelKind.Setup -> PanelState.Setup None
+        | PanelKind.Files -> PanelState.Files WorkspacePanelState.Empty
+        | PanelKind.Changes -> PanelState.Changes WorkspacePanelState.Empty
+        | PanelKind.Reference -> PanelState.Reference WorkspacePanelState.Empty
+        | PanelKind.Search -> PanelState.Search None
+        | PanelKind.Rewind -> PanelState.Rewind None
+        | PanelKind.Question -> PanelState.Question None
+        | PanelKind.Reader -> PanelState.Reader None
+        | PanelKind.ReaderActions -> PanelState.ReaderActions None
+        | PanelKind.References -> PanelState.References
+        | PanelKind.Sessions -> PanelState.Sessions None
+        | PanelKind.Status -> PanelState.Status
+        | PanelKind.Goal -> PanelState.Goal
+        | PanelKind.Budget -> PanelState.Budget
+        | PanelKind.Tools -> PanelState.Tools
+        | PanelKind.Call -> PanelState.Call
+        | PanelKind.Item -> PanelState.Item
+        | PanelKind.Diagnostics -> PanelState.Diagnostics
+        | PanelKind.Help -> PanelState.Help
+        | PanelKind.Notice -> PanelState.Notice
+        | PanelKind.Preferences -> PanelState.Preferences
+        | PanelKind.Rename -> PanelState.Rename
+        | PanelKind.Close -> PanelState.Close
+
+    let data =
+        function
+        | PanelState.Settings value
+        | PanelState.Model value
+        | PanelState.Setup value -> value |> Option.map ClientPanelData.Settings
+        | PanelState.Files value
+        | PanelState.Changes value
+        | PanelState.Reference value -> value.data |> Option.map ClientPanelData.Workspace
+        | PanelState.Search value
+        | PanelState.Rewind value -> value |> Option.map ClientPanelData.History
+        | PanelState.Question value -> value |> Option.map ClientPanelData.Question
+        | PanelState.Sessions value -> value |> Option.map ClientPanelData.Sessions
+        | PanelState.Reader value
+        | PanelState.ReaderActions value -> value |> Option.map ClientPanelData.Workspace
+        | _ -> None
+
+    let withData value state =
+        let settings = value |> Option.bind ClientPanelData.settings
+        let workspace = value |> Option.bind ClientPanelData.workspace
+
+        let history =
+            value
+            |> Option.bind (function
+                | ClientPanelData.History page -> Some page
+                | _ -> None)
+
+        match state with
+        | PanelState.Settings _ -> PanelState.Settings settings
+        | PanelState.Model _ -> PanelState.Model settings
+        | PanelState.Setup _ -> PanelState.Setup settings
+        | PanelState.Files current -> PanelState.Files { current with data = workspace }
+        | PanelState.Changes current -> PanelState.Changes { current with data = workspace }
+        | PanelState.Reference current -> PanelState.Reference { current with data = workspace }
+        | PanelState.Search _ -> PanelState.Search history
+        | PanelState.Rewind _ -> PanelState.Rewind history
+        | PanelState.Question _ ->
+            PanelState.Question(
+                value
+                |> Option.bind (function
+                    | ClientPanelData.Question question -> Some question
+                    | _ -> None)
+            )
+        | PanelState.Sessions _ -> PanelState.Sessions(value |> Option.bind ClientPanelData.sessions)
+        | PanelState.Reader _ -> PanelState.Reader workspace
+        | PanelState.ReaderActions _ -> PanelState.ReaderActions workspace
+        | _ -> state
+
+    let workspace =
+        function
+        | PanelState.Files value
+        | PanelState.Changes value
+        | PanelState.Reference value -> Some value
+        | _ -> None
+
+    let mapWorkspace change =
+        function
+        | PanelState.Files value -> PanelState.Files(change value)
+        | PanelState.Changes value -> PanelState.Changes(change value)
+        | PanelState.Reference value -> PanelState.Reference(change value)
+        | state -> state
+
+/// Navigation metadata is shared; each panel variant owns its accepted data.
 type ClientPanel =
     { saveOnClose: bool
       view: PanelViewState
       viewIdentity: int64
       owner: string
-      name: PanelKind
+      state: PanelState
       request: string option
-      data: ClientPanelData option
-      tree: DirectoryTree
-      searchSource: (string * string) option
       notice: string option }
+
+    member this.name = this.state.kind
+    member this.data = PanelState.data this.state
+
+    member this.tree =
+        this.state
+        |> PanelState.workspace
+        |> Option.map _.tree
+        |> Option.defaultValue DirectoryTree.empty
+
+    member this.searchSource =
+        this.state |> PanelState.workspace |> Option.bind _.searchSource
 
     member this.viewPrefix = "page:" + string (this.viewIdentity: int64) + ":"
     member this.listViewKey(slot: PanelListSlot) = this.viewPrefix + slot.key
 
-    member this.sessionPage = this.data |> Option.bind ClientPanelData.sessions
+    member this.sessionPage =
+        match this.state with
+        | PanelState.Sessions page -> page
+        | _ -> None
 
     member this.sessionRows =
         this.sessionPage
@@ -536,8 +673,9 @@ type ClientPanel =
         |> Option.defaultValue Map.empty
 
     member this.gitStatus =
-        this.data
-        |> Option.bind ClientPanelData.workspace
+        this.state
+        |> PanelState.workspace
+        |> Option.bind _.data
         |> Option.bind (function
             | WorkspaceReply.GitStatus page -> Some page
             | _ -> None)
@@ -548,16 +686,25 @@ type ClientPanel =
         |> Option.defaultValue Map.empty
 
 module ClientPanel =
+    let withData data (panel: ClientPanel) =
+        { panel with
+            state = PanelState.withData data panel.state }
+
+    let withTree tree (panel: ClientPanel) =
+        { panel with
+            state = PanelState.mapWorkspace (fun value -> { value with tree = tree }) panel.state }
+
+    let withSearchSource source (panel: ClientPanel) =
+        { panel with
+            state = PanelState.mapWorkspace (fun value -> { value with searchSource = source }) panel.state }
+
     let create owner name data =
         { saveOnClose = true
           view = PanelViewState.Empty
           viewIdentity = 0L
           owner = owner
-          name = name
+          state = PanelState.create name |> PanelState.withData data
           request = None
-          data = data
-          tree = DirectoryTree.empty
-          searchSource = None
           notice = None }
 
     /// The page owns both accumulated entries and their continuation cursor.
@@ -576,8 +723,8 @@ module ClientPanel =
                 |> List.distinctBy _.snapshot.session
                 |> List.rev
 
-            { panel with
-                data = Some(ClientPanelData.Sessions { page with entries = entries }) }
+            panel
+            |> withData (Some(ClientPanelData.Sessions { page with entries = entries }))
         | Request.Workspace(_, { action = WorkspaceAction.List(_, cursor, _, _) }),
           ClientPanelData.Workspace(WorkspaceReply.List page) ->
             let previous =
@@ -592,13 +739,13 @@ module ClientPanel =
                 { page with
                     items = previous @ page.items |> List.distinctBy _.path }
 
-            { panel with
-                data = None
-                searchSource = None
-                tree =
-                    { panel.tree with
-                        root = if panel.tree.root = "" then page.path else panel.tree.root
-                        pages = panel.tree.pages.Add(page.path, page) } }
+            panel
+            |> withData None
+            |> withSearchSource None
+            |> withTree
+                { panel.tree with
+                    root = if panel.tree.root = "" then page.path else panel.tree.root
+                    pages = panel.tree.pages.Add(page.path, page) }
         | Request.Workspace(_, { action = WorkspaceAction.GitStatus(_, cursor, _) }),
           ClientPanelData.Workspace(WorkspaceReply.GitStatus page) ->
             let previous =
@@ -607,21 +754,20 @@ module ClientPanel =
                 else
                     []
 
-            { panel with
-                data =
-                    Some(
-                        ClientPanelData.Workspace(
-                            WorkspaceReply.GitStatus
-                                { page with
-                                    entries = previous @ page.entries }
-                        )
-                    ) }
+            panel
+            |> withData (
+                Some(
+                    ClientPanelData.Workspace(
+                        WorkspaceReply.GitStatus
+                            { page with
+                                entries = previous @ page.entries }
+                    )
+                )
+            )
         | Request.Workspace(_, { action = WorkspaceAction.Search(path, query, _, _, _) }),
           ClientPanelData.Workspace(WorkspaceReply.Search _) ->
-            { panel with
-                data = Some data
-                searchSource = Some(query, path) }
-        | _ -> { panel with data = Some data }
+            panel |> withData (Some data) |> withSearchSource (Some(query, path))
+        | _ -> panel |> withData (Some data)
 
 [<RequireQualifiedAccess>]
 type GoalEdit =
@@ -738,7 +884,6 @@ module ConfigurationDraft =
 /// Local panel interaction state. The keyed model belongs to the client, not to a rendered widget.
 type TerminalPanelModel =
     { defaultsDraft: ConfigurationDraft option
-      fields: Map<PanelField, TextEditor>
       savedBrowsers: Map<PanelKind, ClientPanel>
       workspaceOwner: (string * string) option
       contextText: string
@@ -751,25 +896,8 @@ type TerminalPanelModel =
       settingsScope: SettingsScope
       goalEdit: GoalEdit }
 
-    member this.editor field fallback =
-        this.fields.TryFind field |> Option.defaultWith (fun () -> TextEditor fallback)
-
-    member this.text field fallback =
-        this.fields.TryFind field |> Option.map _.Text |> Option.defaultValue fallback
-
-    member this.defaultValues =
-        this.defaultsDraft
-        |> Option.map (fun draft ->
-            draft.fields
-            |> Seq.map (fun name -> name, this.text (PanelField.Default name) "")
-            |> Map.ofSeq)
-        |> Option.defaultValue Map.empty
-
-    member this.referenceQuery = this.text PanelField.ReferenceQuery ""
-    member this.lineValue = this.text PanelField.Line ""
-
 [<RequireQualifiedAccess>]
-type TerminalPanelAction =
+type PanelAction =
     | SetField of PanelField * TextEditor
     | SetFieldText of PanelField * string
     | EditDefault of field: SettingField * editor: TextEditor * version: string
@@ -783,12 +911,6 @@ type TerminalPanelAction =
     | SetSettingsScope of SettingsScope
     | SelectSessionField of SettingField * string
     | CancelGoalEdit
-
-
-[<RequireQualifiedAccess>]
-type PageAction =
-    | SetField of PageField * TextEditor
-    | SetFieldText of PageField * string
     | SelectList of PanelListKey * string
     | SetAttentionOnly of bool
     | SetStateFilter of SessionRunState option
@@ -799,52 +921,42 @@ type PageAction =
     | ToggleExpandedSession of string
     | SetFileSearch of query: string * directory: string
 
+
 module PanelViewState =
-    let setText field value (model: PanelViewState) =
-        let editor = model.editor field value
-
-        { model with
-            fields = model.fields.Add(field, if editor.Text = value then editor else editor.Replace value) }
-
     let update action (model: PanelViewState) =
         match action with
-        | PageAction.SetFieldText(field, value) -> setText field value model
-        | PageAction.SetField(field, editor) ->
-            { model with
-                fields = model.fields.Add(field, editor) }
-        | PageAction.SelectList(key, value) ->
+        | PanelAction.SelectList(key, value) ->
             { model with
                 listSelections = model.listSelections.Add(key, value) }
-        | PageAction.SetAttentionOnly value -> { model with attentionOnly = value }
-        | PageAction.SetStateFilter value -> { model with stateFilter = value }
-        | PageAction.SetStaged value -> { model with staged = value }
-        | PageAction.SetWorkspaceOptions value -> { model with workspaceOptions = value }
-        | PageAction.SetShowIgnored value -> { model with showIgnored = value }
-        | PageAction.SetFocusedSession id -> { model with focusedSessionId = id }
-        | PageAction.ToggleExpandedSession id ->
+        | PanelAction.SetAttentionOnly value -> { model with attentionOnly = value }
+        | PanelAction.SetStateFilter value -> { model with stateFilter = value }
+        | PanelAction.SetStaged value -> { model with staged = value }
+        | PanelAction.SetWorkspaceOptions value -> { model with workspaceOptions = value }
+        | PanelAction.SetShowIgnored value -> { model with showIgnored = value }
+        | PanelAction.SetFocusedSession id -> { model with focusedSessionId = id }
+        | PanelAction.ToggleExpandedSession id ->
             { model with
                 expandedSessions =
                     if model.expandedSessions.Contains id then
                         model.expandedSessions.Remove id
                     else
                         model.expandedSessions.Add id }
-        | PageAction.SetFileSearch(query, directory) ->
+        | PanelAction.SetFileSearch(query, directory) ->
             { model with
                 fileSearch = query
                 fileSearchDirectory = directory }
+        | _ -> model
 
 
     let resetWorkspace (model: PanelViewState) =
         { model with
             listSelections = Map.empty
-            fields = model.fields.Remove PageField.Path
             fileSearch = ""
             fileSearchDirectory = "." }
 
 module TerminalPanelModel =
     let empty =
         { defaultsDraft = None
-          fields = Map.empty
           savedBrowsers = Map.empty
           workspaceOwner = None
           contextText = ""
@@ -856,85 +968,6 @@ module TerminalPanelModel =
           selectedCall = ""
           settingsScope = SettingsScope.Session
           goalEdit = GoalEdit.Viewing }
-
-    let setText field value (model: TerminalPanelModel) =
-        let editor = model.editor field value
-
-        { model with
-            fields = model.fields.Add(field, if editor.Text = value then editor else editor.Replace value) }
-
-    let refreshDefaults settings (model: TerminalPanelModel) =
-        { model with
-            fields =
-                model.fields
-                |> Map.map (fun field editor ->
-                    match field with
-                    | PanelField.Default name when
-                        model.defaultsDraft
-                        |> Option.forall (fun draft -> not (draft.fields.Contains name))
-                        ->
-                        let value = SettingFields.savedField name (Some settings)
-                        if editor.Text = value then editor else editor.Replace value
-                    | _ -> editor) }
-
-    let discardDefaults model =
-        { model with
-            defaultsDraft = None
-            fields =
-                model.fields
-                |> Map.filter (fun field _ ->
-                    match field with
-                    | PanelField.Default _ -> false
-                    | _ -> true) }
-
-    let update action (model: TerminalPanelModel) =
-        match action with
-        | TerminalPanelAction.SetFieldText(key, value) -> setText key value model
-        | TerminalPanelAction.SetField(key, editor) ->
-            { model with
-                fields = model.fields.Add(key, editor) }
-        | TerminalPanelAction.EditDefault(name, editor, version) ->
-            { model with
-                fields = model.fields.Add(PanelField.Default name, editor)
-                defaultsDraft = Some(ConfigurationDraft.set version name model.defaultsDraft) }
-        | TerminalPanelAction.SelectDefaultField(name, value, version) ->
-            let model =
-                if model.fields.ContainsKey(PanelField.Default name) then
-                    model
-                else
-                    setText (PanelField.Default name) value model
-
-            let draft = ConfigurationDraft.set version name model.defaultsDraft
-
-            { model with
-                defaultsDraft = Some { draft with selectedField = Some name } }
-        | TerminalPanelAction.ReviewDefaults version ->
-            { model with
-                defaultsDraft =
-                    model.defaultsDraft
-                    |> Option.map (fun draft -> { draft with version = version }) }
-        | TerminalPanelAction.DiscardDefaults -> discardDefaults model
-        | TerminalPanelAction.SetContext(id, text, selected) ->
-            { model with
-                contextId = id
-                contextText = text
-                contextSelected = selected
-                contextCode = None
-                selectedPartIndex =
-                    if id = model.contextId then
-                        model.selectedPartIndex
-                    else
-                        None }
-        | TerminalPanelAction.SetCodeBlock value -> { model with contextCode = value }
-        | TerminalPanelAction.SetPart index -> { model with selectedPartIndex = index }
-        | TerminalPanelAction.SetCall value -> { model with selectedCall = value }
-        | TerminalPanelAction.SetSettingsScope value -> { model with settingsScope = value }
-        | TerminalPanelAction.SelectSessionField(name, value) ->
-            { setText (PanelField.Session name) value model with
-                selectedSessionField = Some name }
-        | TerminalPanelAction.CancelGoalEdit ->
-            { model with
-                goalEdit = GoalEdit.Viewing }
 
     let private resetWorkspace owner model =
         { model with
@@ -1200,8 +1233,7 @@ type ClientAction =
     | RevealSearchResult of HistoryTarget
     | ReturnToSearch
     | InsertComposerText of string
-    | UpdatePage of page: int64 * action: PageAction
-    | UpdatePanel of target: string * TerminalPanelAction
+    | UpdatePanel of owner: PanelOwner * PanelAction
     | ClosePanel
     | RestorePanel of int64
     | OpenWorkspace

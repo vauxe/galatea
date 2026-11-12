@@ -110,11 +110,8 @@ let tests =
                                         view = PanelViewState.Empty
                                         viewIdentity = 0L
                                         owner = ready.selected
-                                        tree = DirectoryTree.empty
-                                        searchSource = None
-                                        name = PanelKind.Status
+                                        state = PanelState.create PanelKind.Status |> PanelState.withData (None)
                                         request = None
-                                        data = None
                                         notice = Some "existing panel note" } ] }
 
                     let receive session text state =

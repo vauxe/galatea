@@ -456,7 +456,7 @@ module ClientPresentation =
             ->
             let query =
                 state.panels.TryFind panel
-                |> Option.map (fun page -> page.view.queryText)
+                |> Option.map (fun page -> ClientEditors.pageText page PanelField.Query "" state)
                 |> Option.filter (String.IsNullOrEmpty >> not)
 
             match

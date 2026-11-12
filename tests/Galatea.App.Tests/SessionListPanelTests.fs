@@ -76,11 +76,10 @@ let private withSessionPanel entries check =
                   view = PanelViewState.Empty
                   viewIdentity = 0L
                   owner = "draft"
-                  tree = DirectoryTree.empty
-                  searchSource = None
-                  name = PanelKind.Sessions
+                  state =
+                    PanelState.create PanelKind.Sessions
+                    |> PanelState.withData (Some(ClientPanelData.Sessions(panelResponse entries)))
                   request = None
-                  data = Some(ClientPanelData.Sessions(panelResponse entries))
                   notice = None }
 
             { initial with
@@ -135,9 +134,10 @@ let private withSessionPanel entries check =
                             |> Map.change
                                 state.activePanel.Value
                                 (Option.map (fun panel ->
-                                    { panel with
-                                        request = None
-                                        data = Some(ClientPanelData.Sessions(panelResponse nextEntries)) })) }
+                                    { ClientPanel.withData
+                                          (Some(ClientPanelData.Sessions(panelResponse nextEntries)))
+                                          panel with
+                                        request = None })) }
 
                 app.Invalidate()
                 return! Task.Delay(50, cancellation.Token)
@@ -322,11 +322,8 @@ let tests =
                                             view = PanelViewState.Empty
                                             viewIdentity = 0L
                                             owner = initial.selected
-                                            tree = DirectoryTree.empty
-                                            searchSource = None
-                                            name = name
+                                            state = PanelState.create name |> PanelState.withData (None)
                                             request = None
-                                            data = None
                                             notice = None } ] }
 
                         panels.Render(snapshot, width = 80, height = 20) |> ignore
@@ -753,11 +750,12 @@ let tests =
                                             view = PanelViewState.Empty
                                             viewIdentity = 0L
                                             owner = initial.selected
-                                            tree = DirectoryTree.empty
-                                            searchSource = None
-                                            name = PanelKind.Model
+                                            state =
+                                              PanelState.create PanelKind.Model
+                                              |> PanelState.withData (
+                                                  Some(ClientPanelData.Settings(SettingsFixtures.snapshot data))
+                                              )
                                             request = None
-                                            data = Some(ClientPanelData.Settings(SettingsFixtures.snapshot data))
                                             notice = None } ] }
 
                         let mutable invalidate = ignore

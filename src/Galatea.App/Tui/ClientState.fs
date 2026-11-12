@@ -100,6 +100,20 @@ module ClientState =
     let pageState (state: ClientSnapshot) =
         state.panel |> Option.map _.view |> Option.defaultValue PanelViewState.Empty
 
+    let panelEditor field fallback (state: ClientSnapshot) =
+        ClientEditors.panelEditor state.selected field fallback state
+
+    let panelText field fallback (state: ClientSnapshot) =
+        ClientEditors.panelText state.selected field fallback state
+
+    let pageText field fallback (state: ClientSnapshot) =
+        state.panel
+        |> Option.map (fun panel -> ClientEditors.pageText panel field fallback state)
+        |> Option.defaultValue fallback
+
+    let panelDefaultValues (state: ClientSnapshot) =
+        ClientEditors.defaultValues state.selected (panelModel state) state
+
     let internal refreshGitBranch state =
         let view = state.conversations[state.selected]
 
@@ -312,12 +326,14 @@ module ClientState =
                    |> Option.exists (fun view -> view.session.IsNone && view.workdir = directory))
            | _ -> false
 
-    let sessionQuery (model: PanelViewState) =
+    let sessionQuery (panel: ClientPanel) (state: ClientSnapshot) =
+        let model = panel.view
+
         { SessionsQuery.empty with
             include_ended = true
             attention_only = model.attentionOnly
-            query = Some model.sessionQuery
-            directory = nonempty model.directoryFilter
+            query = Some(ClientEditors.pageText panel PanelField.SessionQuery "" state)
+            directory = nonempty (ClientEditors.pageText panel PanelField.DirectoryFilter "" state)
             state = model.stateFilter }
 
     let private controlRequest create state =
@@ -1194,14 +1210,7 @@ module ClientState =
         | ClientAction.ReturnToSearch -> actReturnToSearch state
         | ClientAction.InsertComposerText part -> actInsertComposerText part state
         | ClientAction.UpdateDirectory(id, action) -> actUpdateDirectory id action state
-        | ClientAction.UpdatePage(id, action) -> actUpdatePage id action state
-        | ClientAction.UpdatePanel(target, action) ->
-            let model =
-                state.panelModels.TryFind target |> Option.defaultValue TerminalPanelModel.empty
-
-            { state with
-                panelModels = state.panelModels.Add(target, TerminalPanelModel.update action model) },
-            []
+        | ClientAction.UpdatePanel(owner, action) -> ClientPanelUpdate.update owner action state, []
         | ClientAction.FromPage _ -> invalidOp "ClientTransition must validate page actions before reduction."
         | ClientAction.ClosePanel -> actClosePanel state
         | ClientAction.RestorePanel saved -> actRestorePanel saved state
@@ -1367,7 +1376,7 @@ module ClientState =
             match state.panel with
             | Some panel when panel.name = name && panel.owner = state.selected ->
                 if name = PanelKind.Question then
-                    ClientPanels.update state.activePanel.Value (fun panel -> { panel with data = data }) state
+                    ClientPanels.update state.activePanel.Value (ClientPanel.withData data) state
                 else
                     state
             | _ -> ClientPanels.openPanel name data state
@@ -1377,7 +1386,7 @@ module ClientState =
 
         let requested =
             match name with
-            | PanelKind.Sessions -> Some(ClientAction.QuerySessions(sessionQuery model))
+            | PanelKind.Sessions -> Some(ClientAction.QuerySessions(sessionQuery panel next))
             | PanelKind.Model
             | PanelKind.Setup -> Some(ClientAction.QuerySettings(SettingsRequest.Get None))
             | PanelKind.Files ->
@@ -1575,17 +1584,11 @@ module ClientState =
                                 referenceOrigin = None } }
             else
                 let query = editor.Text.Substring(start + 1, editor.Cursor - start - 1)
-                let model = panelModel next
 
-                if model.referenceQuery = query then
+                if panelText PanelField.ReferenceQuery "" next = query then
                     next, []
                 else
-                    { next with
-                        panelModels =
-                            next.panelModels.Add(
-                                target,
-                                TerminalPanelModel.setText PanelField.ReferenceQuery query model
-                            ) },
+                    ClientEditors.setPanelText target PanelField.ReferenceQuery query next,
                     [ ClientEffect.DelayReferenceSearch(target, key, editor.Version, query) ]
         | _ -> next, []
 
@@ -1593,13 +1596,11 @@ module ClientState =
         if target <> state.selected then
             state, []
         else
-            let model = panelModel state
-
             let queryText =
                 if state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference) then
-                    model.referenceQuery
+                    panelText PanelField.ReferenceQuery "" state
                 else
-                    (pageState state).path
+                    pageText PanelField.Path "." state
 
             let directory =
                 state.panel
@@ -1615,7 +1616,7 @@ module ClientState =
                         (fun panel ->
                             { panel with
                                 view =
-                                    PanelViewState.update (PageAction.SetFileSearch(queryText, directory)) panel.view })
+                                    PanelViewState.update (PanelAction.SetFileSearch(queryText, directory)) panel.view })
                         state
                 | None -> state
 
@@ -1764,18 +1765,14 @@ module ClientState =
                 applyAction (ClientAction.SetEditor(key, inserted)) (actSetEditor key inserted) state
 
             if part = "@" && canComplete then
-                let model = panelModel next
+                let next =
+                    ClientEditors.setPanelText next.selected PanelField.ReferenceQuery "" next
 
                 let next =
                     { next with
                         interaction =
                             { next.interaction with
-                                referenceOrigin = Some(next.selected, position) }
-                        panelModels =
-                            next.panelModels.Add(
-                                next.selected,
-                                TerminalPanelModel.setText PanelField.ReferenceQuery "" model
-                            ) }
+                                referenceOrigin = Some(next.selected, position) } }
 
                 let next, opening =
                     applyAction (ClientAction.OpenPanel PanelKind.Reference) (actOpenPanel PanelKind.Reference) next
@@ -1802,21 +1799,9 @@ module ClientState =
                     | DirectoryAction.Clear -> { tree with pages = Map.empty }
                     | DirectoryAction.SetRoot root -> { tree with root = root }
 
-                { panel with tree = tree })
+                ClientPanel.withTree tree panel)
             state,
         []
-
-    and private actUpdatePage id action (state: ClientSnapshot) =
-        if ClientPanels.isActive id state then
-            ClientPanels.update
-                id
-                (fun panel ->
-                    { panel with
-                        view = PanelViewState.update action panel.view })
-                state,
-            []
-        else
-            state, []
 
     and private actClosePanel (state: ClientSnapshot) =
         let closed = { state with activePanel = None }
@@ -2152,11 +2137,15 @@ module ClientState =
             let goal = session.goal
 
             let model =
-                { TerminalPanelModel.setText
-                      (PanelField.GoalObjective)
-                      (goal |> Option.map _.objective |> Option.defaultValue "")
-                      model with
+                { model with
                     goalEdit = GoalEdit.Editing(goal |> Option.map _.revision) }
+
+            let state =
+                ClientEditors.setPanelText
+                    state.selected
+                    PanelField.GoalObjective
+                    (goal |> Option.map _.objective |> Option.defaultValue "")
+                    state
 
             { state with
                 panelModels = state.panelModels.Add(state.selected, model) },
@@ -2212,7 +2201,7 @@ module ClientState =
                             state },
                 []
             else
-                let objective = (model.text PanelField.GoalObjective "").Trim()
+                let objective = (panelText PanelField.GoalObjective "" state).Trim()
 
 
                 if objective = "" then
@@ -2241,7 +2230,7 @@ module ClientState =
     and private actApplyDefaults (state: ClientSnapshot) =
         let request =
             (panelModel state).defaultsDraft
-            |> Option.map (ConfigurationDraft.request (panelModel state).defaultValues)
+            |> Option.map (ConfigurationDraft.request (panelDefaultValues state))
             |> Option.defaultValue (Error "No settings were supplied.")
 
         match request with
@@ -2325,12 +2314,7 @@ module ClientState =
             state, []
         else
             let state =
-                { state with
-                    panelModels =
-                        state.panelModels.Add(
-                            state.selected,
-                            TerminalPanelModel.setText (PanelField.QuestionAnswer question) text (panelModel state)
-                        ) }
+                ClientEditors.setPanelText state.selected (PanelField.QuestionAnswer question) text state
 
             let id, next = requestId state
             sendRequest RequestContext.Default (Request.Answer(id, session, question, text)) next
@@ -3283,44 +3267,35 @@ module ClientState =
                 let next =
                     ClientPanels.mapConfiguration
                         (fun _ panel ->
-                            { panel with
+                            { ClientPanel.withData (Some(ClientPanelData.Settings settings)) panel with
                                 request = panel.request |> Option.filter (fun id -> not (retired.ContainsKey id))
-                                data = Some(ClientPanelData.Settings settings)
                                 notice = Some "Defaults saved. Restart the backend to apply them." })
                         next
 
-                { next with
-                    pending = remaining
-                    feedback = feedback
-                    panelModels =
-                        next.panelModels
-                        |> Map.map (fun _ model -> TerminalPanelModel.refreshDefaults settings model)
-                        |> Map.change pending.target (fun model ->
-                            model
-                            |> Option.map (fun model ->
-                                match pending.request, model.defaultsDraft with
-                                | Request.Settings(_, (SettingsRequest.SetDefaults _ as submitted)), Some draft when
-                                    ConfigurationDraft.request model.defaultValues draft = Ok submitted
-                                    ->
-                                    TerminalPanelModel.refreshDefaults settings { model with defaultsDraft = None }
-                                | _ -> model)) },
+                let confirmed =
+                    { next with
+                        pending = remaining
+                        feedback = feedback }
+
+                let submitted =
+                    match pending.request with
+                    | Request.Settings(_, request) -> request
+                    | _ -> invalidOp "Defaults confirmation requires a settings request."
+
+                ClientEditors.confirmDefaults pending.target submitted settings confirmed,
+
                 []
             elif ClientPanels.pending pending.target id state |> Option.isNone then
                 next, []
             else
-                let next =
-                    { next with
-                        panelModels =
-                            next.panelModels
-                            |> Map.change pending.target (Option.map (TerminalPanelModel.refreshDefaults settings)) }
+                let next = ClientEditors.refreshDefaults pending.target settings next
 
                 ClientPanels.reply
                     pending
                     id
                     (fun panel ->
-                        { panel with
+                        { ClientPanel.withData (Some(ClientPanelData.Settings settings)) panel with
                             request = None
-                            data = Some(ClientPanelData.Settings settings)
                             notice = None })
                     next,
                 []
@@ -3400,9 +3375,8 @@ module ClientState =
                         pending
                         id
                         (fun panel ->
-                            { panel with
+                            { ClientPanel.withData (Some panelData) panel with
                                 request = None
-                                data = Some panelData
                                 notice = None })
                         next,
                     []
@@ -3616,9 +3590,8 @@ module ClientState =
                         pending
                         id
                         (fun panel ->
-                            { panel with
+                            { ClientPanel.withData (Some(ClientPanelData.History data)) panel with
                                 request = None
-                                data = Some(ClientPanelData.History data)
                                 notice = None })
                         next,
                     []
@@ -3983,7 +3956,6 @@ module ClientState =
                 next, []
 
     and private onReferenceSearchDue target key version queryText (state: ClientSnapshot) =
-        let model = panelModel state
 
         if
             target = state.selected
@@ -3992,7 +3964,7 @@ module ClientState =
                |> Option.exists (fun (owner, _) -> owner = target)
             && state.interaction.editors.TryFind key
                |> Option.exists (fun editor -> editor.Version = version)
-            && model.referenceQuery = queryText
+            && panelText PanelField.ReferenceQuery "" state = queryText
             && not (
                 (pageState state).fileSearch = queryText
                 && (state.panel |> Option.exists (fun panel -> panel.request.IsSome)

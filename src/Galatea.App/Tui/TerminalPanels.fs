@@ -445,13 +445,15 @@ type TerminalPanels(actions: TerminalPanelActions) =
     let savedReader key =
         (current ()).interaction.readers.TryFind key
 
-    let model () =
-        (current ()).panelModels.TryFind actions.target
-        |> Option.defaultValue TerminalPanelModel.empty
+    let fieldEditor field fallback =
+        ClientEditors.panelEditor actions.target field fallback (current ())
+
+    let fieldText field fallback =
+        ClientEditors.panelText actions.target field fallback (current ())
 
     let change action =
         if (current ()).selected = actions.target then
-            dispatch (ClientAction.UpdatePanel(actions.target, action))
+            dispatch (ClientAction.UpdatePanel(PanelOwner.Conversation(actions.target), action))
 
     let safeDisplay (value: string) =
         let output = StringBuilder(value.Length)
@@ -523,18 +525,27 @@ type TerminalPanels(actions: TerminalPanelActions) =
         |> Option.map _.view
         |> Option.defaultValue panel.view
 
+    let renderLivePage (frame: PanelRenderFrame) () =
+        frame.pageId
+        |> Option.bind (fun id -> (current ()).panels.TryFind id)
+        |> Option.defaultValue frame.panel
+
+    let renderSessionQuery frame () =
+        ClientState.sessionQuery (renderLivePage frame ()) (current ())
+
     let renderChangePage (frame: PanelRenderFrame) action =
         let pageId = frame.pageId
         let dispatch = renderDispatch frame
 
-        pageId |> Option.iter (fun id -> dispatch (ClientAction.UpdatePage(id, action)))
+        pageId
+        |> Option.iter (fun id -> dispatch (ClientAction.UpdatePanel(PanelOwner.Page(id), action)))
 
     let renderChange (frame: PanelRenderFrame) action =
         let dispatch = renderDispatch frame
         let actions = renderActions frame
 
         if (current ()).selected = actions.target then
-            dispatch (ClientAction.UpdatePanel(actions.target, action))
+            dispatch (ClientAction.UpdatePanel(PanelOwner.Conversation(actions.target), action))
 
     let renderEditDefault (frame: PanelRenderFrame) name value =
         let panel = frame.panel
@@ -543,7 +554,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         let settingsVersion = settings |> Option.map _.version |> Option.defaultValue ""
 
-        let existing = (model ()).editor (PanelField.Default name) value
+        let existing = fieldEditor (PanelField.Default name) value
 
         let editor =
             if existing.Text = value then
@@ -551,13 +562,13 @@ type TerminalPanels(actions: TerminalPanelActions) =
             else
                 existing.Replace value
 
-        change (TerminalPanelAction.EditDefault(name, editor, settingsVersion))
+        change (PanelAction.EditDefault(name, editor, settingsVersion))
 
     let renderDefaultValue (frame: PanelRenderFrame) name fallback =
         let state = frame.state
         let panelState = ClientState.panelModel state
 
-        let defaultValues = panelState.defaultValues
+        let defaultValues = ClientEditors.defaultValues actions.target panelState state
 
         defaultValues.TryFind name |> Option.defaultValue fallback
 
@@ -571,7 +582,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
     let renderDraftFor (frame: PanelRenderFrame) field =
         let state = frame.state
-        let panelState = ClientState.panelModel state
 
 
         let fallback =
@@ -587,7 +597,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 |> Option.defaultValue ""
             | _ -> ""
 
-        panelState.text field fallback
+        ClientEditors.panelText actions.target field fallback state
 
     let renderSetDraft (frame: PanelRenderFrame) field value =
         let change = renderChange frame
@@ -596,8 +606,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
         match field with
         | PanelField.Default name -> editDefault name value
         | key ->
-            let editor = (model ()).editor key value
-            change (TerminalPanelAction.SetField(key, if editor.Text = value then editor else editor.Replace value))
+            let editor = fieldEditor key value
+            change (PanelAction.SetField(key, if editor.Text = value then editor else editor.Replace value))
 
     let renderLiveDraft (frame: PanelRenderFrame) () =
         let state = frame.state
@@ -631,7 +641,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
 
         fieldKey
-        |> Option.map (fun key -> (model ()).text key (draftFor key))
+        |> Option.map (fun key -> fieldText key (draftFor key))
         |> Option.defaultValue ""
 
     let renderSetFieldValue (frame: PanelRenderFrame) value =
@@ -704,30 +714,29 @@ type TerminalPanels(actions: TerminalPanelActions) =
         |> Ui.fixedHeight 1
 
     let renderEntry (frame: PanelRenderFrame) label key value =
-        let state = frame.state
         let panel = frame.panel
         let change = renderChange frame
-        let panelState = ClientState.panelModel state
 
         let settings = panel.data |> Option.bind ClientPanelData.settings
 
         let settingsVersion = settings |> Option.map _.version |> Option.defaultValue ""
         let editorRow = renderEditorRow frame
 
-        let editor = panelState.editor key value
+        let editor = ClientEditors.panelEditor actions.target key value frame.state
 
         editorRow label editor (fun next ->
             match key with
             | PanelField.Default name when next.Text <> editor.Text ->
-                change (TerminalPanelAction.EditDefault(name, next, settingsVersion))
-            | _ -> change (TerminalPanelAction.SetField(key, next)))
+                change (PanelAction.EditDefault(name, next, settingsVersion))
+            | _ -> change (PanelAction.SetField(key, next)))
 
     let renderPageEntry (frame: PanelRenderFrame) label key value =
         let panel = frame.panel
         let changePage = renderChangePage frame
         let editorRow = renderEditorRow frame
 
-        editorRow label (panel.view.editor key value) (fun next -> changePage (PageAction.SetField(key, next)))
+        editorRow label (ClientEditors.pageEditor panel key value frame.state) (fun next ->
+            changePage (PanelAction.SetField(key, next)))
 
     let renderListNamed (frame: PanelRenderFrame) slot (values: (string * string * (unit -> unit)) list) =
         let panel = frame.panel
@@ -773,7 +782,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         fun index ->
                             if index >= 0 && index < values.Length then
                                 let id, _, _ = values[index]
-                                changePage (PageAction.SelectList(key, id))
+                                changePage (PanelAction.SelectList(key, id))
                       OnActivate =
                         fun index ->
                             if index >= 0 && index < values.Length then
@@ -850,7 +859,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         let settingsVersion = settings |> Option.map _.version |> Option.defaultValue ""
         let defaultsDraft = panelState.defaultsDraft
-        let defaultValues = panelState.defaultValues
+        let defaultValues = ClientEditors.defaultValues actions.target panelState state
         let savingDefaults = ClientRequests.savingDefaults state
 
         let button = renderButton frame
@@ -878,10 +887,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                 rows.Add(
                     button "Keep edits against current version" (fun () ->
-                        change (TerminalPanelAction.ReviewDefaults settingsVersion))
+                        change (PanelAction.ReviewDefaults settingsVersion))
                 )
 
-            rows.Add(button "Discard default edits" (fun () -> change TerminalPanelAction.DiscardDefaults))
+            rows.Add(button "Discard default edits" (fun () -> change PanelAction.DiscardDefaults))
 
     let renderSettingsChoices (frame: PanelRenderFrame) select =
         let panel = frame.panel
@@ -915,7 +924,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let actions = renderActions frame
         let directoryRoot = panel.tree.root
 
-        let path = panel.view.path
+        let path = ClientEditors.pageText panel PanelField.Path "." frame.state
         let showIgnored = panel.view.showIgnored
         let workspace = renderWorkspace frame
         let readerActions = panel.name = PanelKind.ReaderActions
@@ -1230,7 +1239,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         |> List.tryItem index
                         |> Option.iter (fun item ->
                             changePage (
-                                PageAction.SelectList(
+                                PanelAction.SelectList(
                                     { panel = PanelKind.Reference
                                       slot = PanelListSlot.Completion },
                                     item.path
@@ -1338,7 +1347,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     )
 
                 let field = PanelField.QuestionAnswer question.id
-                frame.enterAction <- (fun () -> submit ((model ()).text field ""))
+                frame.enterAction <- (fun () -> submit (fieldText field ""))
                 rows.Add(entry "Your answer" field (draftFor field))
                 rows.Add(button "Submit answer" frame.enterAction)
         | _ when pending.IsEmpty -> rows.Add(text "There is no unanswered question in this Session.")
@@ -1836,7 +1845,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                  else
                                      sprintf "%d · %s · %s · %d bytes" (index + 1) kind.key media size
 
-                             string index, label, fun () -> change (TerminalPanelAction.SetPart(Some index)))))
+                             string index, label, fun () -> change (PanelAction.SetPart(Some index)))))
                         .FixedHeight(min 6 (max 2 item.parts.Length))
                 )
 
@@ -2367,7 +2376,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                       OnFocus =
                         fun index ->
                             if index >= 0 && index < rowsArray.Length && rowsArray[index].id <> "" then
-                                changePage (PageAction.SetFocusedSession(Some rowsArray[index].id))
+                                changePage (PanelAction.SetFocusedSession(Some rowsArray[index].id))
                       OnActivate =
                         fun index ->
                             if index >= 0 && index < rowsArray.Length then
@@ -2422,7 +2431,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                          "Hide children"
                      else
                          "Show children")
-                    (fun () -> changePage (PageAction.ToggleExpandedSession selected.id))
+                    (fun () -> changePage (PanelAction.ToggleExpandedSession selected.id))
             )
         | _ -> ()
 
@@ -2502,8 +2511,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
             panel.sessionPage |> Option.map _.entries |> Option.defaultValue []
 
         let expandedSessions = panel.view.expandedSessions
-        let sessionQuery = panel.view.sessionQuery
-        let directoryFilter = panel.view.directoryFilter
+        let sessionQuery = ClientEditors.pageText panel PanelField.SessionQuery "" state
+
+        let directoryFilter =
+            ClientEditors.pageText panel PanelField.DirectoryFilter "" state
+
         let stateFilter = panel.view.stateFilter
         let metricName = renderMetricName frame
         let button = renderButton frame
@@ -2512,7 +2524,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
 
 
-        rows.Add(pageEntry "Search" PageField.SessionQuery sessionQuery)
+        rows.Add(pageEntry "Search" PanelField.SessionQuery sessionQuery)
 
         rows.Add(
             button
@@ -2521,12 +2533,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
                  else
                      "Attention only: off")
                 (fun () ->
-                    changePage (PageAction.SetAttentionOnly(not (pageModel ()).attentionOnly))
-                    let latest = pageModel ()
-                    dispatch (ClientAction.QuerySessions(ClientState.sessionQuery latest)))
+                    changePage (PanelAction.SetAttentionOnly(not (pageModel ()).attentionOnly))
+                    dispatch (ClientAction.QuerySessions(renderSessionQuery frame ())))
         )
 
-        rows.Add(pageEntry "Directory (exact)" PageField.DirectoryFilter directoryFilter)
+        rows.Add(pageEntry "Directory (exact)" PanelField.DirectoryFilter directoryFilter)
 
         rows.Add(
             button ("State: " + (stateFilter |> Option.map _.key |> Option.defaultValue "all")) (fun () ->
@@ -2542,15 +2553,14 @@ type TerminalPanels(actions: TerminalPanelActions) =
                       Some SessionRunState.Ended ]
 
                 let index = choices |> List.findIndex ((=) (pageModel ()).stateFilter)
-                changePage (PageAction.SetStateFilter choices[(index + 1) % choices.Length]))
+                changePage (PanelAction.SetStateFilter choices[(index + 1) % choices.Length]))
         )
 
         let fetch (cursor: string option) =
-            let latest = pageModel ()
 
             dispatch (
                 ClientAction.QuerySessions
-                    { ClientState.sessionQuery latest with
+                    { renderSessionQuery frame () with
                         cursor = cursor }
             )
 
@@ -2658,8 +2668,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let rows = frame.rows
         let dispatch = renderDispatch frame
         let actions = renderActions frame
-        let pageModel = renderPageModel frame
-        let queryText = panel.view.queryText
+        let queryText = ClientEditors.pageText panel PanelField.Query "" frame.state
         let button = renderButton frame
         let pageEntry = renderPageEntry frame
         let list = renderList frame
@@ -2669,12 +2678,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
             query (
                 ClientState.queryHistory
                     { ConversationQuery.empty with
-                        query = Some (pageModel ()).queryText
+                        query = Some(ClientEditors.pageText (renderLivePage frame ()) PanelField.Query "" (current ()))
                         cursor = cursor }
             )
 
         frame.enterAction <- (fun () -> search None)
-        rows.Add(pageEntry "Find in conversation" PageField.Query queryText)
+        rows.Add(pageEntry "Find in conversation" PanelField.Query queryText)
         rows.Add(button "Search" (fun () -> search None))
 
         let page =
@@ -2837,7 +2846,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let changePage = renderChangePage frame
         let directoryRoot = panel.tree.root
 
-        let path = panel.view.path
+        let path = ClientEditors.pageText panel PanelField.Path "." frame.state
         let fileSearch = panel.view.fileSearch
         let fileSearchDirectory = panel.view.fileSearchDirectory
         let fileSearchResult = panel.searchSource
@@ -2869,7 +2878,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let openDirectory = renderOpenDirectory frame
 
         if panel.name = PanelKind.Files then
-            rows.Add(pageEntry "Path or name" PageField.Path path)
+            rows.Add(pageEntry "Path or name" PanelField.Path path)
 
         if not reading && not readerActions then
             frame.enterAction <- (fun () -> dispatch (ClientAction.SearchReferences actions.target))
@@ -2913,11 +2922,11 @@ type TerminalPanels(actions: TerminalPanelActions) =
                                   openDirectory (if directoryRoot = "" then "." else directoryRoot))
 
                           button "Changes" (fun () ->
-                              changePage (PageAction.SetWorkspaceOptions false)
+                              changePage (PanelAction.SetWorkspaceOptions false)
                               dispatch (ClientAction.OpenPanel PanelKind.Changes))
 
                           button (if workspaceOptions then "Hide options" else "Options") (fun () ->
-                              changePage (PageAction.SetWorkspaceOptions(not (pageModel ()).workspaceOptions))) ]
+                              changePage (PanelAction.SetWorkspaceOptions(not (pageModel ()).workspaceOptions))) ]
             )
 
             if workspaceOptions && panel.name <> PanelKind.Changes then
@@ -2925,7 +2934,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                     buttons
                         [ button "Refresh" refresh
                           button (if showIgnored then "Hide ignored" else "Show ignored") (fun () ->
-                              changePage (PageAction.SetShowIgnored(not (pageModel ()).showIgnored))
+                              changePage (PanelAction.SetShowIgnored(not (pageModel ()).showIgnored))
                               changeDirectory DirectoryAction.Clear
                               openDirectory (if directoryRoot = "" then "." else directoryRoot))
 
@@ -2944,15 +2953,14 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let state = frame.state
         let rows = frame.rows
         let dispatch = renderDispatch frame
-        let panelState = ClientState.panelModel state
 
-        let lineValue = panelState.lineValue
+        let lineValue = ClientEditors.panelText actions.target PanelField.Line "" state
         let button = renderButton frame
         let entry = renderEntry frame
         let workspace = renderWorkspace frame
 
         let offsetField = PanelField.ByteOffset file
-        let offsetDraft () = (model ()).text offsetField ""
+        let offsetDraft () = fieldText offsetField ""
         rows.Add(entry "Go to byte" offsetField (offsetDraft ()))
 
         rows.Add(
@@ -2973,7 +2981,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         rows.Add(
             button "Go to line" (fun () ->
-                match Int32.TryParse (model ()).lineValue with
+                match Int32.TryParse(fieldText PanelField.Line "") with
                 | true, position when position > 0 ->
                     workspace (WorkspaceAction.Preview(file, PreviewPosition.Line position, 8192))
                 | _ ->
@@ -3176,7 +3184,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         let label = prefix + item.name + (if marks = "" then "" else " [" + marks + "]")
 
                         let action () =
-                            changePage (PageAction.SetFieldText(PageField.Path, file))
+                            changePage (PanelAction.SetFieldText(PanelField.Path, file))
 
                             if isDirectory then
                                 if
@@ -3259,7 +3267,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                         file,
                         item.index + item.worktree + " " + file,
                         fun () ->
-                            changePage (PageAction.SetFieldText(PageField.Path, file))
+                            changePage (PanelAction.SetFieldText(PanelField.Path, file))
                             loadDiff file 0L)
                 elif searchPage.IsSome then
                     (searchPage |> Option.map _.hits |> Option.defaultValue [])
@@ -3274,7 +3282,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                               string (defaultArg item.column 0L) ]),
                         file + " " + defaultArg item.preview "",
                         fun () ->
-                            changePage (PageAction.SetFieldText(PageField.Path, file))
+                            changePage (PanelAction.SetFieldText(PanelField.Path, file))
 
                             workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset 0L, 8192)))
                 elif directoryRoot = "" then
@@ -3289,7 +3297,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                              "Diff: HEAD → index"
                          else
                              "Diff: index → working tree")
-                        (fun () -> changePage (PageAction.SetStaged(not (pageModel ()).staged)))
+                        (fun () -> changePage (PanelAction.SetStaged(not (pageModel ()).staged)))
                 )
 
             if fileBrowser then
@@ -3349,7 +3357,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
         let currentEffort = view.effort |> Option.defaultValue ""
         let saved = settings |> Option.map _.saved
 
-        let candidate field fallback = (model ()).text field fallback
+        let candidate field fallback = fieldText field fallback
 
         let chosenModel = candidate PanelField.Model currentModel
         let chosenEffort = candidate PanelField.ReasoningEffort currentEffort
@@ -3503,10 +3511,8 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         rows.Add(
             buttons
-                [ button "Current Session" (fun () ->
-                      change (TerminalPanelAction.SetSettingsScope SettingsScope.Session))
-                  button "New Session defaults" (fun () ->
-                      change (TerminalPanelAction.SetSettingsScope SettingsScope.Defaults))
+                [ button "Current Session" (fun () -> change (PanelAction.SetSettingsScope SettingsScope.Session))
+                  button "New Session defaults" (fun () -> change (PanelAction.SetSettingsScope SettingsScope.Defaults))
                   button "Tools and access" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Tools))
                   button "Interface" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Preferences)) ]
         )
@@ -3611,9 +3617,9 @@ type TerminalPanels(actions: TerminalPanelActions) =
                      fun () ->
                          change (
                              if settingsScope = SettingsScope.Defaults then
-                                 TerminalPanelAction.SelectDefaultField(name, value, settingsVersion)
+                                 PanelAction.SelectDefaultField(name, value, settingsVersion)
                              else
-                                 TerminalPanelAction.SelectSessionField(name, value)
+                                 PanelAction.SelectSessionField(name, value)
                          )))
         )
 
@@ -3874,7 +3880,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
                 else
                     rows.Add(button "Apply goal" (fun () -> dispatch ClientAction.ApplyGoalEdit))
 
-                rows.Add(button "Keep current goal" (fun () -> change (TerminalPanelAction.CancelGoalEdit)))
+                rows.Add(button "Keep current goal" (fun () -> change (PanelAction.CancelGoalEdit)))
             else
                 rows.Add(
                     button (if goal.IsSome then "Edit goal" else "Set goal") (fun () ->
@@ -3986,8 +3992,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
                 rows.Add(
                     button "Apply new total" (fun () ->
-                        let proposed =
-                            (model ()).text PanelField.TokenBudget (draftFor PanelField.TokenBudget)
+                        let proposed = fieldText PanelField.TokenBudget (draftFor PanelField.TokenBudget)
 
                         match Int64.TryParse proposed with
                         | true, value when value >= 0L ->
@@ -4056,7 +4061,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         rows.Add(
             button "Edit access" (fun () ->
-                change (TerminalPanelAction.SetSettingsScope SettingsScope.Session)
+                change (PanelAction.SetSettingsScope SettingsScope.Session)
                 dispatch ClientAction.OpenSettings)
         )
 
@@ -4173,7 +4178,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
         | _ -> false
 
     member _.SetContext(id, text, selected) =
-        change (TerminalPanelAction.SetContext(id, text, selected))
+        change (PanelAction.SetContext(id, text, selected))
 
     member _.Render
         (

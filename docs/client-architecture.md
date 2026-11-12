@@ -101,16 +101,19 @@ The transition rejects stale delay events before sending a search.
 Editors and readers expose immutable values from the client snapshot.
 Each form field owns one editor containing its text, cursor, selection, and undo history.
 Each conversation owns its drafts and configuration editors.
-Each browser page owns its filter and path editors. Typed field keys identify their scope and purpose.
-Page actions and field keys are separate types from conversation actions and field keys.
-Each update function accepts only its owner's actions.
+Each browser page owns its filter and path editors.
+The snapshot stores every editor once, under a typed key that identifies a message draft, shell draft,
+conversation field, or page field. Page keys use the retained view identity, so covered and saved pages keep their drafts.
+Discarding a page releases its editors when no retained browser owns that identity.
+One `PanelAction` route carries a typed page or conversation owner; inactive pages cannot apply actions.
+Panel variants retain accepted reply data in a discriminated union, separate from navigation metadata.
 
 Page kinds, settings scopes, and setting fields use closed types.
 Labels and terminal control keys are produced at presentation boundaries.
 Fields such as goal objectives and token budgets have dedicated keys, without string-based page and scope combinations.
 
 Reader keys store their conversation, page kind, and content slot.
-Editor keys distinguish message drafts and shell drafts.
+Editor keys retain each draft or field's concrete owner.
 Focus regions and key actions retain their identities until presentation or preference serialization.
 
 Protocol decoding converts known state and content values to explicit cases.

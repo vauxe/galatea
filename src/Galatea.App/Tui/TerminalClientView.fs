@@ -101,7 +101,10 @@ module internal TerminalClientView =
             (host.Panels()).SetContext(id, text, reader.SelectedText <> "")
 
             host.Act(
-                ClientAction.UpdatePanel(host.State.selected, TerminalPanelAction.SetCodeBlock reader.CodeBlockAtCursor)
+                ClientAction.UpdatePanel(
+                    PanelOwner.Conversation(host.State.selected),
+                    PanelAction.SetCodeBlock reader.CodeBlockAtCursor
+                )
             )
 
             host.Act(ClientAction.OpenPanel PanelKind.Item)
@@ -356,9 +359,9 @@ module internal TerminalClientView =
                                 let next = (index - direction + candidates.Length) % candidates.Length
 
                                 actReference (fun page ->
-                                    ClientAction.UpdatePage(
-                                        page,
-                                        PageAction.SelectList(
+                                    ClientAction.UpdatePanel(
+                                        PanelOwner.Page(page),
+                                        PanelAction.SelectList(
                                             { panel = PanelKind.Reference
                                               slot = PanelListSlot.Completion },
                                             candidates[next].path
@@ -736,7 +739,10 @@ module internal TerminalClientView =
             else
                 match ClientState.readerPanel snapshot with
                 | Some saved when conversation.readerVisible ->
-                    let readerPanel = { saved with name = PanelKind.Reader }
+                    let readerPanel =
+                        { saved with
+                            state = PanelState.Reader(saved.data |> Option.bind ClientPanelData.workspace) }
+
                     let readerView = renderPanel "reader" false None readerPanel
                     let separator = TerminalTheme.foreground host.Palette.Outline
 

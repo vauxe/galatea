@@ -60,15 +60,13 @@ module ClientComposer =
         && (state.interaction.readers.TryFind(ReaderKey.Conversation state.selected)
             |> Option.exists (fun reader -> not reader.Follow))
 
-    let referenceCandidates state =
-        let model = ClientState.panelModel state
-
+    let referenceCandidates (state: ClientSnapshot) =
         state.panel
         |> Option.filter (fun panel ->
             panel.name = PanelKind.Reference
             && panel.request.IsNone
             && (panel.searchSource
-                |> Option.exists (fun (query, _) -> query = model.referenceQuery)))
+                |> Option.exists (fun (query, _) -> query = ClientState.panelText PanelField.ReferenceQuery "" state)))
         |> Option.bind _.data
         |> Option.bind ClientPanelData.workspace
         |> Option.bind (function

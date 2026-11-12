@@ -84,6 +84,7 @@
     <Compile Include="BoundedIO.fs" />
     <Compile Include="Tui/ClientGit.fs" />
     <Compile Include="Tui/ClientModel.fs" />
+    <Compile Include="Tui/ClientEditors.fs" />
     <Compile Include="Tui/ClientConversations.fs" />
     <Compile Include="Tui/ClientShell.fs" />
     <Compile Include="Tui/ClientRequests.fs" />

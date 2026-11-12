@@ -177,7 +177,7 @@ let tests =
                     Expect.isEmpty staleEffects "old timer cannot start a request"
 
                     Expect.equal
-                        (ClientState.panelModel unchanged).referenceQuery
+                        (ClientState.panelText PanelField.ReferenceQuery "" unchanged)
                         "new"
                         "old query cannot replace new input"
 

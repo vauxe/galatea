@@ -2247,11 +2247,23 @@ let tests =
                           view = PanelViewState.Empty
                           viewIdentity = 0L
                           owner = initial.selected
-                          tree = DirectoryTree.empty
-                          searchSource = None
-                          name = PanelKind.Files
+                          state =
+                            PanelState.Files
+                                { WorkspacePanelState.Empty with
+                                    data =
+                                        Some(
+                                            WorkspaceReply.Preview
+                                                { path = TestPaths.absolutePath "/tmp/a"
+                                                  version = "v1"
+                                                  text = Some "content"
+                                                  rangeStart = 0L
+                                                  rangeEnd = 7L
+                                                  totalBytes = 7L
+                                                  comparison = None
+                                                  mediaType = Some "text/plain"
+                                                  lineStart = Some 1L }
+                                        ) }
                           request = Some id
-                          data = Some(ClientPanelData.Sessions { entries = []; cursor = None })
                           notice = None }
 
                     let pending, _ =
@@ -2280,6 +2292,7 @@ let tests =
 
                     Expect.isNone received.panel.Value.request "matching capture clears Loading"
                     Expect.isSome received.panel.Value.data "preview remains available"
+                    Expect.equal received.panel.Value.data panel.data "capture preserves the exact preview"
                     Expect.equal (ClientState.conversation received).references.Length 1 "reference is captured" ]
           testList
               "integration"

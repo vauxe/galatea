@@ -84,11 +84,8 @@ let private initial panelName =
                   view = PanelViewState.Empty
                   viewIdentity = 0L
                   owner = created.selected
-                  tree = DirectoryTree.empty
-                  searchSource = None
-                  name = panelName
+                  state = PanelState.create panelName |> PanelState.withData (None)
                   request = None
-                  data = None
                   notice = None }
             ) }
 
@@ -134,7 +131,9 @@ let private inspectSized columns lines state verify =
                     let reader =
                         if displayed.panel.IsNone && displayed.workView = ClientWorkView.Conversation then
                             ClientState.readerPanel displayed
-                            |> Option.map (fun panel -> { panel with name = PanelKind.Reader })
+                            |> Option.map (fun panel ->
+                                { panel with
+                                    state = PanelState.Reader(panel.data |> Option.bind ClientPanelData.workspace) })
                         else
                             None
 
@@ -338,10 +337,8 @@ let tests =
                             (ClientEvent.Act ClientAction.BeginGoalEdit)
                             (initial PanelKind.Goal)
 
-                    let model = ClientState.panelModel editing
-
                     Expect.equal
-                        model.fields[PanelField.GoalObjective].Text
+                        (ClientState.panelEditor PanelField.GoalObjective "" editing).Text
                         goal.objective
                         "the edit begins with the current objective"
 
@@ -506,9 +503,9 @@ let tests =
                     task {
                         let state =
                             initial PanelKind.Setup
-                            |> ClientPanels.update 1L (fun panel ->
-                                { panel with
-                                    data = Some(ClientPanelData.Settings SettingsFixtures.defaults) })
+                            |> ClientPanels.update
+                                1L
+                                (ClientPanel.withData (Some(ClientPanelData.Settings SettingsFixtures.defaults)))
 
                         do!
                             inspectSized 110 50 state (fun presentation token act _ snapshot ->
@@ -522,8 +519,12 @@ let tests =
                                             let focused () =
                                                 let state, _ = snapshot ()
 
-                                                (ClientState.panelModel state)
-                                                    .fields.TryFind(PanelField.Default SettingField.Model)
+                                                state.interaction.editors.TryFind(
+                                                    EditorKey.Panel(
+                                                        state.selected,
+                                                        PanelField.Default SettingField.Model
+                                                    )
+                                                )
 
                                             let! awaited3 =
                                                 Galatea.TestSupport.TestWait.Until(
@@ -544,11 +545,13 @@ let tests =
                                             let edited, _ = snapshot ()
 
                                             let field =
-                                                (ClientState.panelModel edited).fields[PanelField.Default
-                                                                                           SettingField.Model]
+                                                (ClientState.panelEditor
+                                                    (PanelField.Default SettingField.Model)
+                                                    ""
+                                                    edited)
 
                                             Expect.equal
-                                                (ClientState.panelModel edited).defaultValues
+                                                (ClientState.panelDefaultValues edited)
                                                 (Map.ofList [ SettingField.Model, "next-echo" ])
                                                 "only edited text is submitted"
 
@@ -556,15 +559,15 @@ let tests =
 
                                             act (
                                                 ClientAction.UpdatePanel(
-                                                    "draft",
-                                                    TerminalPanelAction.SetSettingsScope SettingsScope.Defaults
+                                                    PanelOwner.Conversation("draft"),
+                                                    PanelAction.SetSettingsScope SettingsScope.Defaults
                                                 )
                                             )
 
                                             act (
                                                 ClientAction.UpdatePanel(
-                                                    "draft",
-                                                    TerminalPanelAction.SelectDefaultField(
+                                                    PanelOwner.Conversation("draft"),
+                                                    PanelAction.SelectDefaultField(
                                                         SettingField.Model,
                                                         "server",
                                                         "later"
@@ -576,8 +579,10 @@ let tests =
                                             let selected, _ = snapshot ()
 
                                             let returned =
-                                                (ClientState.panelModel selected).fields[PanelField.Default
-                                                                                             SettingField.Model]
+                                                (ClientState.panelEditor
+                                                    (PanelField.Default SettingField.Model)
+                                                    ""
+                                                    selected)
 
                                             Expect.equal
                                                 returned.Cursor
@@ -676,12 +681,12 @@ let tests =
                                   data = Some((WorkspaceReply.Preview >> ClientPanelData.Workspace) page)
                                   notice = None }
 
-                            let model =
-                                { TerminalPanelModel.empty with
-                                    fields =
-                                        Map.ofList
-                                            [ PanelField.ByteOffset "/report/a.txt", TextEditor "2"
-                                              PanelField.ByteOffset "/report/b.txt", TextEditor "5" ] }
+                            let model = TerminalPanelModel.empty
+
+                            let state =
+                                state
+                                |> ClientEditors.setPanelText "draft" (PanelField.ByteOffset "/report/a.txt") "2"
+                                |> ClientEditors.setPanelText "draft" (PanelField.ByteOffset "/report/b.txt") "5"
 
                             let view =
                                 { state.conversations["draft"] with
@@ -740,9 +745,7 @@ let tests =
                             let model =
                                 { TerminalPanelModel.empty with
                                     settingsScope = SettingsScope.Defaults }
-                                |> TerminalPanelModel.update (
-                                    TerminalPanelAction.SelectDefaultField(SettingField.Model, "my-edit", "v1")
-                                )
+
 
                             let state =
                                 { state with
@@ -750,10 +753,11 @@ let tests =
                                         state.panels
                                         |> Map.change
                                             state.activePanel.Value
-                                            (Option.map (fun panel ->
-                                                { panel with
-                                                    data = Some(ClientPanelData.Settings settings) }))
+                                            (Option.map (ClientPanel.withData (Some(ClientPanelData.Settings settings))))
                                     panelModels = Map.ofList [ "draft", model ] }
+                                |> ClientPanelUpdate.update
+                                    (PanelOwner.Conversation "draft")
+                                    (PanelAction.SelectDefaultField(SettingField.Model, "my-edit", "v1"))
 
                             do!
                                 inspectSized 110 50 state (fun presentation token _ _ snapshot ->
@@ -851,11 +855,8 @@ let tests =
 
                                             act (
                                                 ClientAction.UpdatePanel(
-                                                    "draft",
-                                                    TerminalPanelAction.SelectSessionField(
-                                                        SettingField.Tools,
-                                                        "shell\nopen"
-                                                    )
+                                                    PanelOwner.Conversation("draft"),
+                                                    PanelAction.SelectSessionField(SettingField.Tools, "shell\nopen")
                                                 )
                                             )
 
@@ -1053,9 +1054,9 @@ let tests =
                                             view =
                                                 { state.panel.Value.view with
                                                     focusedSessionId = Some "root" }
-                                            data =
-                                                Some(
-                                                    ClientPanelData.Sessions
+                                            state =
+                                                PanelState.Sessions(
+                                                    Some
                                                         { entries = [ QueryResponseFixtures.entry row ]
                                                           cursor = None }
                                                 ) }

@@ -680,11 +680,8 @@ let tests =
                                         view = PanelViewState.Empty
                                         viewIdentity = 0L
                                         owner = current.selected
-                                        tree = DirectoryTree.empty
-                                        searchSource = None
-                                        name = PanelKind.Notice
+                                        state = PanelState.create PanelKind.Notice |> PanelState.withData (None)
                                         request = None
-                                        data = None
                                         notice = None } ] }
 
                     let panels =

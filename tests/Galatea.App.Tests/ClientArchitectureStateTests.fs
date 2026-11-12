@@ -2023,9 +2023,11 @@ let tests =
                             (ClientState.create (absolutePath "/project") "main")
 
                     let editing, _ = apply ClientAction.BeginGoalEdit initial
-                    let model = ClientState.panelModel editing
 
-                    Expect.equal model.fields[PanelField.GoalObjective].Text "original" "objective prefilled"
+                    Expect.equal
+                        (ClientState.panelEditor PanelField.GoalObjective "" editing).Text
+                        "original"
+                        "objective prefilled"
 
                     let revised =
                         { goal with
@@ -2089,7 +2091,7 @@ let tests =
                         "server conflict preserves edit mode"
 
                     Expect.equal
-                        (ClientState.panelModel rejected).fields[PanelField.GoalObjective].Text
+                        (ClientState.panelEditor (PanelField.GoalObjective) "" rejected).Text
                         "original"
                         "server conflict preserves the draft"
 
@@ -2103,12 +2105,18 @@ let tests =
                     let initial = ClientState.create (absolutePath "/project") "main"
 
                     let model =
-                        { (PanelViewState.Empty
-                           |> PanelViewState.setText PageField.SessionQuery "keep"
-                           |> PanelViewState.setText PageField.DirectoryFilter (absolutePath "/project")) with
+                        { PanelViewState.Empty with
                             stateFilter = Some SessionRunState.Running }
 
                     let initial, _ = apply (ClientAction.OpenPanel PanelKind.Sessions) initial
+                    let page = initial.panel.Value.viewIdentity
+
+                    let initial =
+                        initial
+                        |> ClientEditors.setText (EditorKey.Page(page, PanelField.SessionQuery)) "keep"
+                        |> ClientEditors.setText
+                            (EditorKey.Page(page, PanelField.DirectoryFilter))
+                            (absolutePath "/project")
 
                     let initial =
                         ClientPanels.update initial.activePanel.Value (fun panel -> { panel with view = model }) initial
@@ -2127,8 +2135,17 @@ let tests =
                     let closed, _ = apply ClientAction.ClosePanel opened
                     let reopened, _ = apply (ClientAction.OpenPanel PanelKind.Sessions) closed
                     let restored = ClientState.pageState reopened
-                    Expect.equal restored.sessionQuery "keep" "prior search is restored"
-                    Expect.equal restored.directoryFilter (absolutePath "/project") "prior directory is restored"
+
+                    Expect.equal
+                        (ClientState.pageText PanelField.SessionQuery "" reopened)
+                        "keep"
+                        "prior search is restored"
+
+                    Expect.equal
+                        (ClientState.pageText PanelField.DirectoryFilter "" reopened)
+                        (absolutePath "/project")
+                        "prior directory is restored"
+
                     Expect.equal restored.stateFilter (Some SessionRunState.Running) "prior state filter is restored"
 
                 testCase "archived selection hydrates exact metadata before local shell use"
@@ -2356,11 +2373,17 @@ let tests =
                     let editor = TextEditor("unsent guidance").SetCursor(5)
                     let initial = withEditor (EditorKey.Message "main") editor initial
                     let sessions = step (ClientAction.OpenPanel PanelKind.Sessions) initial
+                    let page = sessions.panel.Value.viewIdentity
+
+                    let sessions =
+                        sessions
+                        |> ClientEditors.setText (EditorKey.Page(page, PanelField.SessionQuery)) "child"
+                        |> ClientEditors.setText
+                            (EditorKey.Page(page, PanelField.DirectoryFilter))
+                            (absolutePath "/project")
 
                     let model =
-                        { (ClientState.pageState sessions
-                           |> PanelViewState.setText PageField.SessionQuery "child"
-                           |> PanelViewState.setText PageField.DirectoryFilter (absolutePath "/project")) with
+                        { (ClientState.pageState sessions) with
                             focusedSessionId = Some "child" }
 
                     let sessions =
@@ -2390,10 +2413,10 @@ let tests =
                         (Some PanelKind.Sessions)
                         "Sessions overview returns"
 
-                    Expect.equal (ClientState.pageState returned).sessionQuery "child" "search remains"
+                    Expect.equal (ClientState.pageText PanelField.SessionQuery "" returned) "child" "search remains"
 
                     Expect.equal
-                        (ClientState.pageState returned).directoryFilter
+                        (ClientState.pageText PanelField.DirectoryFilter "" returned)
                         (absolutePath "/project")
                         "filter remains"
 

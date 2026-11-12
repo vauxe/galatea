@@ -59,8 +59,8 @@ The App test harness injects interface operations.
 
 When tests inspect control geometry, wait for committed bounds.
 Visible screen text does not prove that the corresponding layout is committed.
-The shared test runner isolates synchronous test bodies on dedicated threads.
-Asynchronous fixtures must yield while waiting for UI continuations.
+Task-returning fixtures use native asynchronous test bodies and await UI continuations.
+The shared runner does not isolate synchronous cases on dedicated threads.
 CI also checks terminal lifecycle with one shared thread-pool worker.
 
 Test host liveness between a recorded invocation and worker registration.

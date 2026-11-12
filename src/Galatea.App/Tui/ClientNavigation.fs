@@ -259,7 +259,10 @@ module ClientNavigation =
             else
                 next
 
-        ClientRequests.retainPages (ClientPanels.retain result)
+        result
+        |> ClientPanels.retain
+        |> ClientEditors.retainPages
+        |> ClientRequests.retainPages
 
     /// Resolve an unavailable key within its region, then return to the composer.
     let fallback (state: ClientSnapshot) region (targets: FocusTarget list) =

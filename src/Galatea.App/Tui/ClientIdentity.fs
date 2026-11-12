@@ -158,11 +158,38 @@ type AdmissionState =
         | AdmissionState.Accepted -> "accepted"
         | AdmissionState.Refused -> "refused"
 
+[<RequireQualifiedAccess>]
+type PanelField =
+    | QuestionAnswer of question: string
+    | Default of SettingField
+    | Session of SettingField
+    | Model
+    | ReasoningEffort
+    | GoalObjective
+    | CapabilityQuery
+    | SessionTitle
+    | TokenBudget
+    | ByteOffset of path: string
+    | ReferenceQuery
+    | Line
+
+    | Query
+    | SessionQuery
+    | DirectoryFilter
+    | Path
+
+[<RequireQualifiedAccess>]
+type PanelOwner =
+    | Page of int64
+    | Conversation of string
+
 /// Composer state is scoped by conversation and input mode.
 [<RequireQualifiedAccess>]
 type EditorKey =
     | Message of conversation: string
     | Shell of conversation: string
+    | Panel of conversation: string * field: PanelField
+    | Page of viewIdentity: int64 * field: PanelField
 
     static member composer conversation shell =
         if shell then

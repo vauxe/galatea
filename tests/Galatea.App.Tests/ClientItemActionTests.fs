@@ -73,17 +73,16 @@ let private withItemMenu source selected contextText code check =
               view = PanelViewState.Empty
               viewIdentity = 0L
               owner = "draft"
-              tree = DirectoryTree.empty
-              searchSource = None
-              name = PanelKind.Item
+              state = PanelState.create PanelKind.Item |> PanelState.withData (None)
               request = None
-              data = None
               notice = None }
 
         let model =
-            TerminalPanelModel.empty
-            |> TerminalPanelModel.update (TerminalPanelAction.SetContext(source.id, contextText, selected))
-            |> TerminalPanelModel.update (TerminalPanelAction.SetCodeBlock code)
+            { TerminalPanelModel.empty with
+                contextId = source.id
+                contextText = contextText
+                contextSelected = selected
+                contextCode = code }
 
         let mutable state =
             { initial with
