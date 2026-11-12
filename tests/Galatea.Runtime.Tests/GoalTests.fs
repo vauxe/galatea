@@ -700,4 +700,70 @@ let tests =
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state
                             GoalState.Active
-                            "reopening does not interpret pass or fail text") ] ]
+                            "reopening does not interpret pass or fail text")
+                testCase "an objective that cannot be presented is rejected and a maximal one is presented"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let session = prepare store root
+
+                        let large size =
+                            ExactText.tryCreate 65536L (String.replicate size "x") |> ok
+
+                        let set id objective =
+                            store.ApplyControl(
+                                limits,
+                                session,
+                                id,
+                                owner,
+                                SessionControl.Goal(0L, Some objective),
+                                Instant 1L
+                            )
+
+                        Expect.isError
+                            (set "full" (large 65536))
+                            "an objective at the content limit leaves no room for the heading"
+
+                        Expect.isError (set "near" (large 65500)) "the heading is counted"
+                        Expect.isNone (store.Goal session |> ok) "rejection leaves no goal"
+                        set "maximal" (large 65300) |> ok |> ignore
+                        Expect.isSome (store.Goal session |> ok) "a presentable objective is accepted"
+
+                        match store.PresentationEpoch session |> ok with
+                        | Some epoch -> store.RecordPresentation(limits, session, epoch) |> ok
+                        | None -> ()
+
+                        store.Conversation(session, limits) |> ok |> ignore)
+                testCase "notices keep fitting text and shorten oversized text on character boundaries"
+                <| fun () ->
+                    let small =
+                        { limits with
+                            maxInlineUtf8Bytes = 256L }
+
+                    let textOf content = Content.preview content
+
+                    Expect.equal
+                        (textOf (
+                            StoreRecords.notice
+                                { small with
+                                    maxPreviewUtf8Bytes = 1024L }
+                                "short"
+                        ))
+                        "short"
+                        "fitting text is unchanged"
+
+                    for unit in [ "x"; "\u00e9"; "\u754c"; "\U0001F600" ] do
+                        for size in [ 100; 257; 5000 ] do
+                            let notice =
+                                StoreRecords.notice
+                                    { small with
+                                        maxPreviewUtf8Bytes = 1024L }
+                                    (String.replicate size unit)
+                                |> textOf
+
+                            Expect.isLessThanOrEqual (Utf8.byteCount notice) 256 "bounded"
+                            Expect.isFalse (notice.Contains "\uFFFD") "no split character"
+
+                            if Utf8.byteCount (String.replicate size unit) > 256 then
+                                Expect.stringContains notice "bytes]" "omission is stated"
+                                Expect.stringContains notice "[omitted " "omission is stated" ] ]

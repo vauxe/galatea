@@ -586,6 +586,7 @@ The final notification references retained output; ordinary commentary stays in 
 
 A follow-up can include `goal_change` with `action` and `expected_revision`.
 Actions are `set`, `clear`, and `reactivate`; `set` also requires `objective`.
+An objective must fit the inline content limit together with its presentation heading; otherwise Runtime rejects the request.
 A never-assigned Goal has revision zero; clearing preserves a revision marker.
 A conflict rejects both the message and Goal change.
 

@@ -53,7 +53,41 @@ let tests =
         "message admission"
         [ testList
               "integration"
-              [ testCase "message receipts survive restart and reject changed identity meaning"
+              [ testCase "over-long selectors and request identities are rejected without store failure"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+                        let long = String.replicate 2000 "r"
+
+                        Expect.isError
+                            (store.AdmitMessage(
+                                limits,
+                                { admission directory "ok" "hello" with
+                                    selector = long }
+                            ))
+                            "over-long selector is refused"
+
+                        Expect.isError
+                            (store.AdmitMessage(limits, admission directory long "hello"))
+                            "over-long request ID is refused"
+
+                        let session = store.AdmitMessage(limits, admission directory "first" "hello") |> ok
+
+                        Expect.isError
+                            (store.ApplyControl(
+                                limits,
+                                session.session,
+                                long,
+                                InputSource.User,
+                                SessionControl.Pause,
+                                Instant 1L
+                            ))
+                            "over-long control request ID is refused"
+
+                        Expect.isOk
+                            (store.AdmitMessage(limits, admission directory "after" "still usable"))
+                            "the store remains usable")
+                testCase "message receipts survive restart and reject changed identity meaning"
                 <| fun () ->
                     temporary (fun directory ->
                         let store = Store.openDirectory directory |> ok

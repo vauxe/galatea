@@ -856,7 +856,7 @@ module SessionStore =
                         compactRequested = false }
 
                 let position = nextPosition transaction
-                let body = content limits detail
+                let body = notice limits detail
 
                 let input =
                     { id =

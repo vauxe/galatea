@@ -248,7 +248,7 @@ module CompactionStore =
                         call.id
                         "compaction-failed"
                         InputKind.Notice
-                        (content limits ("Compaction failed. Previous context remains selected. " + reason))
+                        (notice limits ("Compaction failed. Previous context remains selected. " + reason))
                     |> ignore
 
                     None, Some reason

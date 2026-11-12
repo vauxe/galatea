@@ -117,14 +117,10 @@ module PresentationStore =
                                        + Goal.stateName goal.state
                                        + ". It does not authorize automatic continuation.")
                           | Some goal ->
-                              let header =
-                                  "Authorized goal revision "
-                                  + string goal.revision
-                                  + " from entry "
-                                  + EntryId.toText goal.source
-                                  + "\nObjective:\n"
-
-                              yield "goal", content limits (header + ExactText.value goal.definition)
+                              yield
+                                  "goal",
+                                  GoalRecords.presentation limits goal.revision goal.source goal.definition
+                                  |> Stored.corruptOnError
                           | None -> ()
                           let stoppedAt = (dispatchControlsIn transaction session).cancelPosition
 

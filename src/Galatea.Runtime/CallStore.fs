@@ -200,7 +200,7 @@ module CallStore =
                                         call.id
                                         ("refusal:" + tool.providerCallId)
                                         (InputKind.ToolResult tool.providerCallId)
-                                        (content limits reason)
+                                        (notice limits reason)
                                     |> ignore
 
                                     None
@@ -211,7 +211,7 @@ module CallStore =
                                     call.id
                                     ("refusal:" + tool.providerCallId)
                                     (InputKind.ToolResult tool.providerCallId)
-                                    (content limits reason)
+                                    (notice limits reason)
                                 |> ignore
 
                                 None
@@ -222,7 +222,7 @@ module CallStore =
                                     call.id
                                     ("diagnostic:" + string (ordinal: int))
                                     InputKind.Continuation
-                                    (content limits reason)
+                                    (notice limits reason)
                                 |> ignore
 
                                 None)

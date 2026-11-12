@@ -79,6 +79,18 @@ module internal GoalRecords =
             save transaction session ended
         | _ -> ()
 
+    /// The heading that precedes an open goal's objective in the Session presentation.
+    let presentationHeader revision source =
+        "Authorized goal revision "
+        + string revision
+        + " from entry "
+        + EntryId.toText source
+        + "\nObjective:\n"
+
+    /// Presentation of an open goal. Admission refuses an objective for which this cannot fit.
+    let presentation limits revision source definition =
+        tryContent limits (presentationHeader revision source + ExactText.value definition)
+
     let start transaction limits session source definition =
         Goal.validateObjective definition |> Dispatch.rejectOnError
 
@@ -90,6 +102,11 @@ module internal GoalRecords =
                 (fun reader -> reader.GetInt64 0)
             |> List.tryHead
             |> Option.defaultValue 0L
+
+        presentation limits (previousRevision + 1L) source definition
+        |> Result.mapError (fun reason -> "Goal objective is too large to present: " + reason)
+        |> Dispatch.rejectOnError
+        |> ignore
 
         retireContinuation transaction session
 

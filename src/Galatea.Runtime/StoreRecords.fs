@@ -1051,6 +1051,24 @@ module internal StoreRecords =
     let content limits text =
         tryContent limits text |> Stored.corruptOnError
 
+    /// Diagnostic text that may include external text. Text over the inline limit keeps its start
+    /// and states how many bytes were omitted, so the notice always satisfies the content limits.
+    let notice limits text =
+        match tryContent limits text with
+        | Ok content -> content
+        | Error _ ->
+            let bytes = Utf8.encode text
+            let marker (omitted: int) = $"\n[omitted %d{omitted} bytes]"
+            let reserved = (Utf8.encode (marker bytes.Length)).Length
+            let budget = int (min limits.maxInlineUtf8Bytes (int64 Int32.MaxValue)) - reserved
+            let mutable cut = max 0 (min budget bytes.Length)
+
+            while cut > 0 && cut < bytes.Length && bytes[cut] &&& 0xC0uy = 0x80uy do
+                cut <- cut - 1
+
+            let kept = Utf8.decode bytes[.. cut - 1]
+            tryContent limits (kept + marker (bytes.Length - cut)) |> Stored.corruptOnError
+
     let boundedModelOutcomeIn transaction limits observationId outcome =
         match outcome with
         | CallOutcome.Returned response ->

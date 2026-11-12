@@ -199,7 +199,27 @@ let tests =
         "delegation"
         [ testList
               "integration"
-              [ testCase "child working directories preserve the user-selected root directory"
+              [ testCase "oversized delegation objectives are rejected and a large one is presented"
+                <| fun () ->
+                    temporary (fun root ->
+                        use store = Store.openDirectory root |> ok
+                        let _, calls = prepare store root 2
+                        let call = calls.Head
+                        let _ = store.StartTool(call.id, Instant 3L) |> ok
+
+                        let brief goal size : DelegationBrief =
+                            { definition = exact (String.replicate size "x")
+                              inputs = body "Evidence"
+                              binding = call.binding
+                              goal = goal }
+
+                        Expect.isError (store.StartChild(limits, call.id, brief true 65536)) "goal brief at the limit"
+                        Expect.isError (store.StartChild(limits, call.id, brief true 65500)) "goal heading is counted"
+                        Expect.isError (store.StartChild(limits, call.id, brief false 65536)) "assignment at the limit"
+
+                        let child = store.StartChild(limits, call.id, brief true 65000) |> ok
+                        request store child |> ignore)
+                testCase "child working directories preserve the user-selected root directory"
                 <| fun () ->
                     temporary (fun root ->
                         use store = Store.openDirectory root |> ok

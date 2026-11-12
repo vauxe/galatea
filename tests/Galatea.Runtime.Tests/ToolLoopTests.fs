@@ -54,6 +54,13 @@ let private declaration =
       inputSchema = exact "{}"
       contractKey = "sum-v1" }
 
+let private textOf content =
+    AgentContent.parts content
+    |> List.choose (function
+        | ContentPart.Text text -> Some(ExactText.value text)
+        | _ -> None)
+    |> String.concat ""
+
 let private response items =
     { items = items
       envelope = None
@@ -176,4 +183,68 @@ let tests =
 
                         Expect.isTrue
                             (store.Calls() |> ok |> List.forall (fun (_, state) -> state = CallState.Settled))
-                            "all work settles") ] ]
+                            "all work settles")
+
+                testCase "an oversized tool refusal reason becomes a bounded notice"
+                <| fun () ->
+                    temporary (fun directory ->
+                        use store = Store.openDirectory directory |> ok
+                        let first = store.AdmitMessage(limits, admission directory "first" "go") |> ok
+                        let requests = ResizeArray<TurnRequest>()
+                        let huge = String.replicate 5000 "\u00e9"
+
+                        let model =
+                            { imageDetailPolicy = ImageDetailPolicy.PerImage
+                              turn =
+                                fun _ request _ ->
+                                    requests.Add request
+
+                                    if requests.Count = 1 then
+                                        Task.FromResult(
+                                            CallOutcome.Returned(
+                                                response
+                                                    [ ModelItem.ToolCall
+                                                          { providerCallId = "native-call"
+                                                            name = "sum"
+                                                            arguments = exact "{}" } ]
+                                            )
+                                        )
+                                    else
+                                        Task.FromResult(CallOutcome.Returned(response [ ModelItem.Text(body "done") ])) }
+
+                        let tool =
+                            { declaration = declaration
+                              resources = (fun _ _ -> Error huge)
+                              execute = fun _ _ _ -> Task.FromResult(CallOutcome.Returned(Some(body "unused"))) }
+
+                        let execution =
+                            Execution(
+                                store,
+                                { context = ContextPolicy.defaults
+                                  contentLimits = limits
+                                  model = fun _ -> model
+                                  tools = [ tool ]
+                                  prefix = fun _ -> body "instruction"
+                                  notify = ignore
+                                  clock = (fun () -> Instant 10L)
+                                  operationTimeout = TimeSpan.FromSeconds 10.0
+                                  inlineResultBytes = 2048L
+                                  limits = ExecutionLimits.defaults }
+                            )
+
+                        execution.RunUntilIdle(first.session, CancellationToken.None).GetAwaiter().GetResult()
+                        Expect.equal requests.Count 2 "the turn commits and the next turn runs"
+
+                        let notices =
+                            requests[1].conversation
+                            |> List.choose (function
+                                | TranscriptItem.ToolResult(_, result) -> Some(textOf result)
+                                | TranscriptItem.Input(_, result) -> Some(textOf result)
+                                | _ -> None)
+
+                        let omitted = notices |> List.filter _.Contains("bytes]")
+                        Expect.isNonEmpty omitted "the reason is shortened with a marker"
+
+                        Expect.isTrue
+                            (omitted |> List.forall (fun text -> Utf8.encode text |> Array.length <= 4096))
+                            "bounded") ] ]
