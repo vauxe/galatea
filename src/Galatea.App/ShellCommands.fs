@@ -211,10 +211,15 @@ type internal ShellCommand
 
             notify ()
 
+    // A pipe reader holds its reservation while its read waits. On Linux the process owner keeps the
+    // stderr pipe open while the command writes nothing to it, so a reader may hold at most half the
+    // buffer and the other pipe always keeps room to make progress.
+    let share = max 1L (limits.bufferedOutputBytes / 2L)
+
     let reserve (maximum: int) =
         lock gate (fun () ->
             let available = limits.bufferedOutputBytes - int64 length - reserved
-            let granted = int (min (int64 maximum) (max 0L available))
+            let granted = int (min (min (int64 maximum) share) (max 0L available))
             reserved <- reserved + int64 granted
             granted)
 
