@@ -2,9 +2,96 @@ namespace Galatea.App
 
 open System
 open System.IO
+open System.Text
 open System.Text.Json
 open Galatea.Core
 open Galatea.Runtime
+
+/// Shape of `capabilities` in config.json. Field names are the JSON member names.
+type CapabilitiesDto =
+    { image_input: bool option
+      image_detail_original: bool option
+      unified_image_budget: bool option
+      websockets: bool option
+      adaptive_thinking: bool option
+      parallel_tool_calls: bool option
+      strict_schema: bool option
+      reasoning_replay: string option
+      reasoning_field: string option
+      reasoning_summary: string option }
+
+/// Shape of `model` in config.json.
+type ModelDto =
+    { kind: string
+      model: string option
+      base_url: string option
+      key_env: string option
+      auth_file: string option
+      max_tokens: int64 option
+      context_window: int64 option
+      reasoning_effort: string option
+      capabilities: CapabilitiesDto option }
+
+/// Shape of `limits` in config.json.
+type LimitsDto =
+    { max_history_bytes: int64 option
+      max_content_bytes: int64 option }
+
+/// Shape of `tools.local` in config.json.
+type LocalDto =
+    { enabled: bool option
+      root: string option
+      excluded: string list option
+      notes: string option }
+
+/// Shape of `tools` in config.json.
+type ToolsDto =
+    { local: LocalDto option
+      host_execution: bool option
+      approval: string option
+      authorization: Map<string, string> option }
+
+/// Shape of `sandbox` in config.json.
+type SandboxDto =
+    { cli: string
+      name: string
+      workspace: string }
+
+/// Shape of `mcp[].auth` in config.json.
+type McpAuthDto =
+    { env: string option
+      file: string option }
+
+/// Shape of one `mcp` mount in config.json.
+type McpMountDto =
+    { prefix: string
+      required: bool option
+      auth: McpAuthDto option
+      command: string option
+      args: string list option
+      url: string option }
+
+/// Shape of one `presets` entry in config.json.
+type PresetDto =
+    { model: string option
+      reasoning_effort: string option
+      tools: string list option
+      workdir: string option }
+
+/// Shape of config.json.
+type ConfigDto =
+    { model: ModelDto
+      limits: LimitsDto option
+      tools: ToolsDto option
+      mcp: McpMountDto list option
+      sandbox: SandboxDto option
+      plugins: string list option
+      presets: Map<string, PresetDto> option }
+
+/// Shape of a project `.galatea/config.json`.
+type ProjectConfigDto =
+    { model: string option
+      reasoning_effort: string option }
 
 type DelegationPreset =
     { model: string option
@@ -46,514 +133,593 @@ module HostLimits =
     let mcpCallTimeout = TimeSpan.FromMinutes 2.
 
 module Config =
+    open ResultWorkflow
 
-    let private fields names (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.Object then
-            invalidOp "Configuration section must be an object."
+    let private fail (path: string) (requirement: string) = Error(path + " " + requirement)
 
-        for field in value.EnumerateObject() do
-            if not (List.contains field.Name names) then
-                invalidOp ("Unknown configuration field: " + field.Name)
+    let private require path requirement condition =
+        if condition then Ok() else fail path requirement
 
-    let private optional root name = JsonValue.field root name
-    let private text root name = JsonValue.optionalString root name
+    let private isName (value: string) =
+        value <> ""
+        && Seq.forall (fun character -> Char.IsAsciiLetterOrDigit character || character = '_') value
 
-    let private number root name fallback =
-        match optional root name with
-        | None -> fallback
-        | Some value ->
-            match value.TryGetInt64() with
-            | true, number when number > 0L -> number
-            | _ -> invalidOp (name + " must be a positive integer.")
+    let private absolute path (value: string) =
+        require path "must be absolute." (Path.IsPathFullyQualified value)
 
-    let private flag root name fallback =
-        optional root name |> Option.map _.GetBoolean() |> Option.defaultValue fallback
+    let private nonBlank path (value: string) =
+        require path "must not be blank." (not (String.IsNullOrWhiteSpace value))
 
-    let private required root name =
-        text root name
-        |> Option.filter (String.IsNullOrWhiteSpace >> not)
-        |> Option.defaultWith (fun () -> invalidOp (name + " is required."))
+    let private httpUri (value: string) =
+        match Uri.TryCreate(value, UriKind.Absolute) with
+        | true, NonNull uri when uri.Scheme = "http" || uri.Scheme = "https" -> Some uri
+        | _ -> None
 
-    let parse raw =
-        try
-            let root =
-                MachineJson.parseObject "configuration" raw |> Result.defaultWith invalidOp
+    let private positive path (value: int64 option) fallback =
+        match value with
+        | None -> Ok fallback
+        | Some amount when amount > 0L -> Ok amount
+        | Some _ -> fail path "must be a positive integer."
 
-            fields [ "model"; "limits"; "tools"; "mcp"; "sandbox"; "plugins"; "presets" ] root
+    // Model: credentials, endpoint, and capabilities
 
-            let model = root.GetProperty("model")
+    let private validateCredentials (kind: ProviderKind) (model: ModelDto) =
+        result {
+            let keyless = kind = ProviderKind.Stub || ProviderKind.isSubscription kind
 
-            fields
-                [ "kind"
-                  "model"
-                  "base_url"
-                  "key_env"
-                  "auth_file"
-                  "max_tokens"
-                  "context_window"
-                  "reasoning_effort"
-                  "capabilities" ]
-                model
+            let! key =
+                match model.key_env with
+                | Some _ when keyless -> fail "$.model.key_env" "is not used by this model."
+                | Some name ->
+                    require "$.model.key_env" "must name an environment variable." (isName name)
+                    |> Result.map (fun () -> Some name)
+                | None when keyless -> Ok None
+                | None -> fail "$.model.key_env" "is required."
 
-            let kind = required model "kind" |> ProviderKind.ofKey
+            let! auth =
+                match model.auth_file, ProviderKind.isSubscription kind with
+                | Some _, false -> fail "$.model.auth_file" "is not used by this model."
+                | None, false -> Ok None
+                | file, true ->
+                    let path = file |> Option.defaultWith ChatGptCredentials.defaultAuthPath
+                    absolute "$.model.auth_file" path |> Result.map (fun () -> Some path)
 
-            let stub = kind = ProviderKind.Stub
-            let subscription = ProviderKind.isSubscription kind
+            return key, auth
+        }
 
-            let key =
-                if stub || subscription then
-                    None
-                else
-                    Some(required model "key_env")
-
-            key
-            |> Option.iter (fun name ->
-                if
-                    name
-                    |> Seq.exists (fun character -> not (Char.IsAsciiLetterOrDigit character || character = '_'))
-                then
-                    invalidOp "key_env must name an environment variable.")
-
-            let auth =
-                if subscription then
-                    Some(text model "auth_file" |> Option.defaultWith ChatGptCredentials.defaultAuthPath)
-                else
-                    None
-
-            auth
-            |> Option.iter (fun path ->
-                if not (Path.IsPathFullyQualified path) then
-                    invalidOp "auth_file must be absolute.")
-
-            if (stub || subscription) && (optional model "key_env").IsSome then
-                invalidOp "This model does not use key_env."
-
-            if not subscription && (optional model "auth_file").IsSome then
-                invalidOp "This model does not use auth_file."
-
+    let private validateBaseUrl (kind: ProviderKind) (model: ModelDto) =
+        result {
             let baseUrl =
-                text model "base_url" |> Option.defaultValue (ProviderKind.defaultBaseUrl kind)
+                model.base_url |> Option.defaultValue (ProviderKind.defaultBaseUrl kind)
 
-            let uri = Uri(baseUrl, UriKind.Absolute)
+            match httpUri baseUrl with
+            | Some uri when uri.UserInfo = "" && uri.Query = "" && uri.Fragment = "" -> ()
+            | _ ->
+                return! fail "$.model.base_url" "must be an HTTP(S) endpoint without credentials, query, or fragment."
 
-            if
-                (uri.Scheme <> "http" && uri.Scheme <> "https")
-                || uri.UserInfo <> ""
-                || uri.Query <> ""
-                || uri.Fragment <> ""
-            then
-                invalidOp "base_url must be an HTTP(S) endpoint without credentials, query, or fragment."
+            do!
+                require
+                    "$.model.base_url"
+                    "must be https://api.openai.com/v1 for openai-chatgpt; private Codex and custom endpoints are not supported."
+                    (not (ProviderKind.isSubscription kind)
+                     || baseUrl.TrimEnd('/') = ChatGptOAuth.resource)
 
-            if subscription && baseUrl.TrimEnd('/') <> ChatGptOAuth.resource then
-                invalidOp
-                    "openai-chatgpt requires https://api.openai.com/v1; private Codex and custom endpoints are not supported."
+            return baseUrl.TrimEnd('/')
+        }
 
-            let chat = ProviderKind.dialect kind = "chat"
+    let private validateReplay (defaults: ProviderCapabilities) (value: string option) =
+        match value with
+        | None -> Ok defaults.reasoningReplay
+        | Some "none" -> Ok ReasoningReplay.None
+        | Some "same_model" -> Ok ReasoningReplay.SameModel
+        | Some "always" -> Ok ReasoningReplay.Always
+        | Some _ -> fail "$.model.capabilities.reasoning_replay" "must be none, same_model, or always."
+
+    let private validateSummary (kind: ProviderKind) (defaults: ProviderCapabilities) (value: string option) =
+        let path = "$.model.capabilities.reasoning_summary"
+
+        match value with
+        | None -> Ok defaults.reasoningSummary
+        | Some "none" -> Ok ReasoningSummary.Disabled
+        | Some name when ProviderKind.dialect kind = "chat" && not (String.IsNullOrWhiteSpace name) ->
+            Ok(ReasoningSummary.ChatField name)
+        | Some("summary" | "summarized") when kind = ProviderKind.Anthropic -> Ok ReasoningSummary.Summarized
+        | Some name when kind = ProviderKind.Responses || kind = ProviderKind.ChatGpt ->
+            match name with
+            | "summary"
+            | "auto" -> Ok ReasoningSummary.Auto
+            | "concise" -> Ok ReasoningSummary.Concise
+            | "detailed" -> Ok ReasoningSummary.Detailed
+            | _ -> fail path "must be auto, concise, detailed, or none for Responses providers."
+        | _ -> fail path "is not supported by this provider."
+
+    let private validateReasoningField (kind: ProviderKind) (defaults: ProviderCapabilities) (value: string option) =
+        let path = "$.model.capabilities.reasoning_field"
+
+        match value |> Option.orElse defaults.reasoningField with
+        | Some name when not (List.contains name [ "reasoning"; "reasoning_content" ]) ->
+            fail path "must be reasoning or reasoning_content."
+        | Some _ when ProviderKind.dialect kind <> "chat" -> fail path "is only supported by Chat providers."
+        | field -> Ok field
+
+    let private validateProviderSpecific (kind: ProviderKind) (dto: CapabilitiesDto) =
+        let path name = "$.model.capabilities." + name
+
+        result {
+            do!
+                require
+                    (path "websockets")
+                    "is only supported by Responses providers."
+                    (dto.websockets.IsNone || ProviderKind.dialect kind = "responses")
+
+            do!
+                require
+                    (path "adaptive_thinking")
+                    "is only supported by Messages."
+                    (dto.adaptive_thinking.IsNone || kind = ProviderKind.Anthropic)
+
+            do!
+                require
+                    (path "image_detail_original")
+                    "is only supported by Responses providers."
+                    (dto.image_detail_original <> Some true
+                     || ProviderKind.dialect kind = "responses")
+
+            do!
+                require
+                    (path "image_detail_original")
+                    "requires image_input."
+                    (dto.image_detail_original <> Some true || dto.image_input <> Some false)
+        }
+
+    let private validateDeepSeek (kind: ProviderKind) (capabilities: ProviderCapabilities) =
+        let path name = "$.model.capabilities." + name
+
+        if not (ProviderKind.isDeepSeek kind) then
+            Ok()
+        else
+            result {
+                do!
+                    require
+                        (path "websockets")
+                        "is not supported; DeepSeek providers use HTTP streaming."
+                        (not capabilities.websockets)
+
+                do!
+                    require
+                        (path "strict_schema")
+                        "is not supported; DeepSeek beta strict schemas are not supported by these adapters."
+                        (not capabilities.strictSchema)
+
+                do!
+                    require
+                        (path "parallel_tool_calls")
+                        "must be true; DeepSeek does not support disabling parallel tool calls."
+                        capabilities.parallelTools
+
+                do!
+                    require
+                        (path "reasoning_field")
+                        "must be reasoning_content for deepseek-chat."
+                        (kind <> ProviderKind.DeepSeekChat
+                         || capabilities.reasoningField = Some "reasoning_content")
+            }
+
+    let private noCapabilities =
+        { image_input = None
+          image_detail_original = None
+          unified_image_budget = None
+          websockets = None
+          adaptive_thinking = None
+          parallel_tool_calls = None
+          strict_schema = None
+          reasoning_replay = None
+          reasoning_field = None
+          reasoning_summary = None }
+
+    let private validateCapabilities (kind: ProviderKind) (value: CapabilitiesDto option) =
+        result {
+            let dto = value |> Option.defaultValue noCapabilities
             let defaults = ProviderKind.defaultCapabilities kind
+            do! validateProviderSpecific kind dto
+            let! replay = validateReplay defaults dto.reasoning_replay
+            let! summary = validateSummary kind defaults dto.reasoning_summary
+            let! field = validateReasoningField kind defaults dto.reasoning_field
 
-            let capabilities =
-                match optional model "capabilities" with
-                | None -> defaults
-                | Some value ->
-                    fields
-                        [ "image_input"
-                          "image_detail_original"
-                          "unified_image_budget"
-                          "websockets"
-                          "adaptive_thinking"
-                          "parallel_tool_calls"
-                          "strict_schema"
-                          "reasoning_replay"
-                          "reasoning_field"
-                          "reasoning_summary" ]
-                        value
+            do!
+                require
+                    "$.model.capabilities.reasoning_replay"
+                    "requires reasoning_field for Chat providers."
+                    (ProviderKind.dialect kind <> "chat"
+                     || replay = ReasoningReplay.None
+                     || field.IsSome)
 
-                    let replay =
-                        match text value "reasoning_replay" with
-                        | None -> defaults.reasoningReplay
-                        | Some "none" -> ReasoningReplay.None
-                        | Some "same_model" -> ReasoningReplay.SameModel
-                        | Some "always" -> ReasoningReplay.Always
-                        | _ -> invalidOp "Unknown reasoning replay rule."
+            let capabilities: ProviderCapabilities =
+                { imageInput = dto.image_input
+                  imageDetailOriginal = dto.image_detail_original
+                  unifiedImageBudget = dto.unified_image_budget |> Option.defaultValue defaults.unifiedImageBudget
+                  websockets = dto.websockets |> Option.defaultValue defaults.websockets
+                  adaptiveThinking = dto.adaptive_thinking |> Option.defaultValue defaults.adaptiveThinking
+                  parallelTools = dto.parallel_tool_calls |> Option.defaultValue defaults.parallelTools
+                  strictSchema = dto.strict_schema |> Option.defaultValue defaults.strictSchema
+                  reasoningReplay = replay
+                  reasoningField = field
+                  reasoningSummary = summary }
 
-                    let summary =
-                        match text value "reasoning_summary" with
-                        | None -> defaults.reasoningSummary
-                        | Some "none" -> ReasoningSummary.Disabled
-                        | Some name when chat && not (String.IsNullOrWhiteSpace name) -> ReasoningSummary.ChatField name
-                        | Some("summary" | "summarized") when kind = ProviderKind.Anthropic ->
-                            ReasoningSummary.Summarized
-                        | Some name when kind = ProviderKind.Responses || kind = ProviderKind.ChatGpt ->
-                            match name with
-                            | "summary"
-                            | "auto" -> ReasoningSummary.Auto
-                            | "concise" -> ReasoningSummary.Concise
-                            | "detailed" -> ReasoningSummary.Detailed
-                            | _ -> invalidOp "Responses reasoning_summary must be auto, concise, detailed, or none."
-                        | _ -> invalidOp "Unsupported reasoning_summary for this provider."
+            do! validateDeepSeek kind capabilities
+            return capabilities
+        }
 
-                    let field = text value "reasoning_field" |> Option.orElse defaults.reasoningField
+    let private validateModelName (kind: ProviderKind) (model: ModelDto) =
+        match kind, model.model with
+        | ProviderKind.Stub, _ -> Ok "stub"
+        | _, Some name when not (String.IsNullOrWhiteSpace name) -> Ok name
+        | _ -> fail "$.model.model" "is required."
 
-                    field
-                    |> Option.iter (fun value ->
-                        if not (List.contains value [ "reasoning"; "reasoning_content" ]) then
-                            invalidOp "Unsupported Chat reasoning field.")
+    let private validateModel (model: ModelDto) =
+        result {
+            let! kind =
+                ProviderKind.tryParse model.kind
+                |> Result.mapError (fun _ -> "$.model.kind must be a known model dialect.")
 
-                    if not chat && field.IsSome then
-                        invalidOp "reasoning_field is only supported by Chat providers."
+            let! key, auth = validateCredentials kind model
+            let! baseUrl = validateBaseUrl kind model
+            let! capabilities = validateCapabilities kind model.capabilities
+            let! name = validateModelName kind model
 
-                    if chat && replay <> ReasoningReplay.None && field.IsNone then
-                        invalidOp "Chat reasoning replay requires its field name."
+            let! maxTokens = positive "$.model.max_tokens" model.max_tokens 8192L
+            let! contextWindow = positive "$.model.context_window" model.context_window 128_000L
 
-                    if (optional value "websockets").IsSome && ProviderKind.dialect kind <> "responses" then
-                        invalidOp "websockets is only supported by Responses providers."
+            do!
+                require
+                    "$.model.max_tokens"
+                    "must leave room for input within context_window."
+                    (maxTokens < contextWindow)
 
-                    if (optional value "adaptive_thinking").IsSome && kind <> ProviderKind.Anthropic then
-                        invalidOp "adaptive_thinking is only supported by Messages."
+            return
+                ({ kind = kind
+                   model = name
+                   baseUrl = baseUrl
+                   keyEnvironment = key
+                   authFile = auth
+                   maxOutputTokens = maxTokens
+                   contextWindow = contextWindow
+                   reasoningEffort = model.reasoning_effort
+                   capabilities = capabilities
+                   maxResponseBytes = HostLimits.providerResponseBytes
+                   maxEnvelopeBytes = HostLimits.modelEnvelopeBytes }
+                : ProviderConfiguration)
+        }
 
-                    { imageInput = optional value "image_input" |> Option.map _.GetBoolean()
-                      imageDetailOriginal = optional value "image_detail_original" |> Option.map _.GetBoolean()
-                      unifiedImageBudget = flag value "unified_image_budget" defaults.unifiedImageBudget
-                      websockets = flag value "websockets" defaults.websockets
-                      adaptiveThinking = flag value "adaptive_thinking" defaults.adaptiveThinking
-                      parallelTools = flag value "parallel_tool_calls" defaults.parallelTools
-                      strictSchema = flag value "strict_schema" defaults.strictSchema
-                      reasoningReplay = replay
-                      reasoningField = field
-                      reasoningSummary = summary }
+    // Limits, tools, sandbox, and plugins
 
-            if ProviderKind.isDeepSeek kind then
-                if capabilities.websockets then
-                    invalidOp "DeepSeek providers use HTTP streaming; websockets is not supported."
+    let private validateLimits (limits: LimitsDto option) =
+        let amount path (value: int64 option) =
+            match value with
+            | Some bytes when bytes < 0L -> fail path "must be nonnegative."
+            | other -> Ok other
 
-                if capabilities.strictSchema then
-                    invalidOp "DeepSeek beta strict schemas are not supported by these adapters."
+        let limits =
+            limits
+            |> Option.defaultValue
+                { max_history_bytes = None
+                  max_content_bytes = None }
 
-                if not capabilities.parallelTools then
-                    invalidOp "DeepSeek does not support disabling parallel tool calls."
+        result {
+            let! history = amount "$.limits.max_history_bytes" limits.max_history_bytes
+            let! content = amount "$.limits.max_content_bytes" limits.max_content_bytes
+            return history, content
+        }
 
-                if
-                    kind = ProviderKind.DeepSeekChat
-                    && capabilities.reasoningField <> Some "reasoning_content"
-                then
-                    invalidOp "deepseek-chat requires reasoning_field reasoning_content."
+    let private validateAuthorization (entries: Map<string, string> option) =
+        entries
+        |> Option.defaultValue Map.empty
+        |> Map.toList
+        |> traverse (fun (name, value) ->
+            let path = "$.tools.authorization." + name
 
-            if
-                capabilities.imageDetailOriginal = Some true
-                && capabilities.imageInput = Some false
-            then
-                invalidOp "image_detail_original requires image_input."
+            result {
+                do! nonBlank "$.tools.authorization" name
 
-            if
-                capabilities.imageDetailOriginal = Some true
-                && ProviderKind.dialect kind <> "responses"
-            then
-                invalidOp "image_detail_original is only supported by Responses providers."
+                let! mode =
+                    match value with
+                    | "allow" -> Ok ToolAccess.Allow
+                    | "deny" -> Ok ToolAccess.Deny
+                    | "call" -> Ok ToolAccess.ReviewCall
+                    | "task" -> Ok ToolAccess.ReviewTask
+                    | _ -> fail path "must be allow, deny, call, or task."
 
-            use emptyDocument = JsonDocument.Parse "{}"
-            let limits = optional root "limits" |> Option.defaultValue emptyDocument.RootElement
+                do!
+                    require
+                        path
+                        "must be allow or deny; shell and user questions use their own control contracts."
+                        (not (List.contains name [ "shell"; UserQuestions.toolName ])
+                         || mode = ToolAccess.Allow
+                         || mode = ToolAccess.Deny)
 
-            fields [ "max_history_bytes"; "max_content_bytes" ] limits
+                return name, mode
+            })
+        |> Result.map Map.ofList
 
-            let byteLimit name =
-                optional limits name
-                |> Option.map (fun value ->
-                    let amount = value.GetInt64()
+    let private validateApproval (value: string option) =
+        match value with
+        | None
+        | Some "model" -> Ok ApprovalMode.Model
+        | Some "user" -> Ok ApprovalMode.User
+        | Some _ -> fail "$.tools.approval" "must be model or user."
 
-                    if amount < 0L then
-                        invalidOp (name + " must be nonnegative.")
+    let private validateLocal (local: LocalDto option) =
+        let local =
+            local
+            |> Option.defaultValue
+                { enabled = None
+                  root = None
+                  excluded = None
+                  notes = None }
 
-                    amount)
+        result {
+            do!
+                local.notes
+                |> Option.map (absolute "$.tools.local.notes")
+                |> Option.defaultValue (Ok())
 
-            let outputTokens = number model "max_tokens" 8192L
+            do!
+                local.root
+                |> Option.map (absolute "$.tools.local.root")
+                |> Option.defaultValue (Ok())
 
-            let execution =
-                { ExecutionLimits.defaults with
-                    maxOutputTokens = outputTokens }
+            let excluded = local.excluded |> Option.defaultValue []
 
-            let tools = optional root "tools" |> Option.defaultValue emptyDocument.RootElement
+            for index, path in List.indexed excluded do
+                do! absolute (sprintf "$.tools.local.excluded[%d]" index) path
 
-            fields [ "local"; "host_execution"; "approval"; "authorization" ] tools
+            return local, excluded
+        }
 
-            let access =
-                optional tools "authorization"
-                |> Option.map (fun value ->
-                    value.EnumerateObject()
-                    |> Seq.map (fun entry ->
-                        let mode =
-                            match entry.Value.GetString() with
-                            | "allow" -> ToolAccess.Allow
-                            | "deny" -> ToolAccess.Deny
-                            | "call" -> ToolAccess.ReviewCall
-                            | "task" -> ToolAccess.ReviewTask
-                            | _ -> invalidOp "Tool authorization must be allow, deny, call, or task."
+    let private validateSandbox (sandbox: SandboxDto option) =
+        sandbox
+        |> traverseOption (fun value ->
+            result {
+                do! nonBlank "$.sandbox.cli" value.cli
+                do! nonBlank "$.sandbox.name" value.name
+                do! nonBlank "$.sandbox.workspace" value.workspace
+                do! absolute "$.sandbox.cli" value.cli
+                do! absolute "$.sandbox.workspace" value.workspace
 
-                        if String.IsNullOrWhiteSpace entry.Name then
-                            invalidOp "Tool authorization needs a tool name."
+                return
+                    ({ cli = value.cli
+                       name = value.name
+                       workspace = value.workspace }
+                    : DockerSandboxConfig)
+            })
 
-                        if
-                            List.contains entry.Name [ "shell"; UserQuestions.toolName ]
-                            && mode <> ToolAccess.Allow
-                            && mode <> ToolAccess.Deny
-                        then
-                            invalidOp
-                                "Shell and user questions use their own control contracts; configure allow or deny."
+    let private validatePlugins (plugins: string list option) =
+        let plugins = plugins |> Option.defaultValue []
 
-                        entry.Name, mode)
-                    |> Map.ofSeq)
-                |> Option.defaultValue Map.empty
+        require "$.plugins" "must select at most 64 plugins." (plugins.Length <= 64)
+        |> Result.map (fun () -> plugins)
 
-            let local = optional tools "local" |> Option.defaultValue emptyDocument.RootElement
-            fields [ "enabled"; "root"; "excluded"; "notes" ] local
-            let localRoot = text local "root"
-            let notesRoot = text local "notes"
+    // MCP mounts
 
-            notesRoot
-            |> Option.iter (fun path ->
-                if not (Path.IsPathFullyQualified path) then
-                    invalidOp "tools.local.notes must be absolute.")
+    let private validateTransport (path: string) (mount: McpMountDto) =
+        let maximum = HostLimits.mcpMessageBytes
 
-            localRoot
-            |> Option.iter (fun path ->
-                if not (Path.IsPathFullyQualified path) then
-                    invalidOp "tools.local.root must be absolute.")
+        match mount.command, mount.url with
+        | Some command, None -> Ok(McpMountTransport.Stdio(maximum, command, mount.args |> Option.defaultValue []))
+        | None, Some url ->
+            result {
+                do! require (path + ".args") "is not accepted by HTTP MCP." mount.args.IsNone
 
-            let localExcluded =
-                optional local "excluded"
-                |> Option.map (fun value ->
-                    value.EnumerateArray()
-                    |> Seq.map (fun item ->
-                        item.GetString()
-                        |> Option.ofObj
-                        |> Option.defaultWith (fun () -> invalidOp "Excluded paths must be strings."))
-                    |> Seq.toList)
-                |> Option.defaultValue []
+                match httpUri url with
+                | Some uri when uri.UserInfo = "" && uri.Fragment = "" -> ()
+                | _ -> return! fail (path + ".url") "must be HTTP(S) without embedded credentials or a fragment."
 
-            localExcluded
-            |> List.iter (fun path ->
-                if not (Path.IsPathFullyQualified path) then
-                    invalidOp "Excluded paths must be absolute.")
+                return McpMountTransport.Http(maximum, url)
+            }
+        | _ -> fail path "needs exactly one of command or url."
 
-            let plugins =
-                optional root "plugins"
-                |> Option.map (fun value ->
-                    value.EnumerateArray()
-                    |> Seq.map (fun item ->
-                        item.GetString()
-                        |> Option.ofObj
-                        |> Option.defaultWith (fun () -> invalidOp "Plugin selections must be strings."))
-                    |> Seq.toList)
-                |> Option.defaultValue []
+    let private validateMcpAuth (path: string) (transport: McpMountTransport) (auth: McpAuthDto option) =
+        auth
+        |> traverseOption (fun value ->
+            let path = path + ".auth"
 
-            if plugins.Length > 64 then
-                invalidOp "At most 64 plugins can be selected."
+            result {
+                do!
+                    require
+                        path
+                        "is only supported for HTTP MCP."
+                        (match transport with
+                         | McpMountTransport.Stdio _ -> false
+                         | McpMountTransport.Http _ -> true)
 
-            let sandbox =
-                optional root "sandbox"
-                |> Option.map (fun value ->
-                    fields [ "cli"; "name"; "workspace" ] value
-                    let cli = required value "cli"
-                    let workspace = required value "workspace"
+                match value.env, value.file with
+                | Some name, None when not (String.IsNullOrWhiteSpace name) -> return McpAuth.Environment name
+                | None, Some file when Path.IsPathFullyQualified file -> return McpAuth.File file
+                | _ -> return! fail path "needs one environment name or absolute token-file path."
+            })
 
-                    if not (Path.IsPathFullyQualified cli && Path.IsPathFullyQualified workspace) then
-                        invalidOp "Sandbox CLI and workspace must be absolute."
+    let private validateMount (index: int) (mount: McpMountDto) =
+        let path = sprintf "$.mcp[%d]" index
 
-                    { cli = cli
-                      name = required value "name"
-                      workspace = workspace })
+        result {
+            do!
+                require
+                    (path + ".prefix")
+                    "must use 1 to 32 ASCII letters, digits, or underscores."
+                    (isName mount.prefix && mount.prefix.Length <= 32)
 
-            let mounts =
-                optional root "mcp"
-                |> Option.map (fun value -> value.EnumerateArray() |> Seq.toList)
-                |> Option.defaultValue []
+            let! transport = validateTransport path mount
+            let! auth = validateMcpAuth path transport mount.auth
 
-            if mounts.Length > 32 then
-                invalidOp "At most 32 MCP mounts can be activated."
+            return
+                ({ prefix = mount.prefix
+                   required = mount.required |> Option.defaultValue false
+                   auth = auth
+                   transport = transport
+                   discoveryTimeout = HostLimits.mcpDiscoveryTimeout
+                   callTimeout = HostLimits.mcpCallTimeout }
+                : McpMountOptions)
+        }
 
-            let mounts =
+    let private validateMcp (mounts: McpMountDto list option) =
+        result {
+            let mounts = mounts |> Option.defaultValue []
+            do! require "$.mcp" "must activate at most 32 MCP mounts." (mounts.Length <= 32)
+
+            let! validated =
                 mounts
-                |> List.map (fun mount ->
-                    fields [ "prefix"; "required"; "auth"; "command"; "args"; "url" ] mount
+                |> List.indexed
+                |> traverse (fun (index, mount) -> validateMount index mount)
 
-                    let prefix = required mount "prefix"
+            do!
+                require
+                    "$.mcp"
+                    "must use unique prefixes."
+                    ((validated |> List.map _.prefix |> Set.ofList |> Set.count) = validated.Length)
 
-                    if
-                        prefix.Length > 32
-                        || prefix
-                           |> Seq.exists (fun value -> not (Char.IsAsciiLetterOrDigit value || value = '_'))
-                    then
-                        invalidOp "MCP prefix must use 1 to 32 ASCII letters, digits, or underscores."
+            return validated
+        }
 
-                    let maximum = HostLimits.mcpMessageBytes
+    // Presets
 
-                    let transport =
-                        match text mount "command", text mount "url" with
-                        | Some command, None ->
-                            let args =
-                                optional mount "args"
-                                |> Option.map (fun value ->
-                                    value.EnumerateArray()
-                                    |> Seq.map (fun item ->
-                                        item.GetString()
-                                        |> Option.ofObj
-                                        |> Option.defaultWith (fun () -> invalidOp "MCP args must be strings."))
-                                    |> Seq.toList)
-                                |> Option.defaultValue []
+    let private validatePreset (provider: ProviderConfiguration) (name: string, preset: PresetDto) =
+        let path = "$.presets." + name
 
-                            McpMountTransport.Stdio(maximum, command, args)
-                        | None, Some url ->
-                            if (optional mount "args").IsSome then
-                                invalidOp "HTTP MCP does not accept args."
+        result {
+            do! nonBlank "$.presets" name
 
-                            let uri = Uri(url, UriKind.Absolute)
+            do!
+                require
+                    (path + ".model")
+                    "must select a model on the configured provider."
+                    (match preset.model with
+                     | None -> true
+                     | Some model ->
+                         not (String.IsNullOrWhiteSpace model)
+                         && (provider.kind <> ProviderKind.Stub || model = "stub"))
 
-                            if
-                                (uri.Scheme <> "http" && uri.Scheme <> "https")
-                                || uri.UserInfo <> ""
-                                || uri.Fragment <> ""
-                            then
-                                invalidOp "MCP URL must be HTTP(S) without embedded credentials or a fragment."
+            do!
+                preset.workdir
+                |> Option.map (absolute (path + ".workdir"))
+                |> Option.defaultValue (Ok())
 
-                            McpMountTransport.Http(maximum, url)
-                        | _ -> invalidOp "Each MCP mount needs exactly one of command or url."
+            return
+                name,
+                ({ model = preset.model
+                   reasoningEffort = preset.reasoning_effort
+                   tools = preset.tools
+                   workingDirectory = preset.workdir }
+                : DelegationPreset)
+        }
 
-                    let auth =
-                        optional mount "auth"
-                        |> Option.map (fun value ->
-                            fields [ "env"; "file" ] value
+    let private validatePresets (provider: ProviderConfiguration) (presets: Map<string, PresetDto> option) =
+        presets
+        |> Option.defaultValue Map.empty
+        |> Map.toList
+        |> traverse (validatePreset provider)
+        |> Result.map Map.ofList
 
-                            match text value "env", text value "file" with
-                            | Some name, None when not (String.IsNullOrWhiteSpace name) -> McpAuth.Environment name
-                            | None, Some path when Path.IsPathFullyQualified path -> McpAuth.File path
-                            | _ -> invalidOp "MCP auth needs one environment name or absolute token-file path.")
+    // Whole configuration
 
-                    match transport, auth with
-                    | McpMountTransport.Stdio _, Some _ -> invalidOp "MCP bearer auth is only supported for HTTP."
-                    | _ -> ()
+    let private validate (dto: ConfigDto) : Result<HostConfiguration, string> =
+        result {
+            let! provider = validateModel dto.model
+            let! historyBytes, contentBytes = validateLimits dto.limits
 
-                    { prefix = prefix
-                      required = flag mount "required" false
-                      auth = auth
-                      transport = transport
-                      discoveryTimeout = HostLimits.mcpDiscoveryTimeout
-                      callTimeout = HostLimits.mcpCallTimeout })
+            let tools =
+                dto.tools
+                |> Option.defaultValue
+                    { local = None
+                      host_execution = None
+                      approval = None
+                      authorization = None }
 
-            if (mounts |> List.map _.prefix |> Set.ofList |> Set.count) <> mounts.Length then
-                invalidOp "MCP mount prefixes must be unique."
+            let! access = validateAuthorization tools.authorization
+            let! approval = validateApproval tools.approval
+            let! local, excluded = validateLocal tools.local
+            let! sandbox = validateSandbox dto.sandbox
+            let! mounts = validateMcp dto.mcp
+            let! plugins = validatePlugins dto.plugins
+            let! presets = validatePresets provider dto.presets
 
-            let provider =
-                { kind = kind
-                  model = if stub then "stub" else required model "model"
-                  baseUrl = baseUrl.TrimEnd('/')
-                  keyEnvironment = key
-                  authFile = auth
-                  maxOutputTokens = outputTokens
-                  contextWindow = number model "context_window" 128_000L
-                  reasoningEffort = text model "reasoning_effort"
-                  capabilities = capabilities
-                  maxResponseBytes = HostLimits.providerResponseBytes
-                  maxEnvelopeBytes = HostLimits.modelEnvelopeBytes }
-
-            if provider.maxOutputTokens >= provider.contextWindow then
-                invalidOp "max_tokens must leave room for input within context_window."
-
-            let presets =
-                optional root "presets"
-                |> Option.map (fun value ->
-                    if value.ValueKind <> JsonValueKind.Object then
-                        invalidOp "presets must be an object of named defaults."
-
-                    value.EnumerateObject()
-                    |> Seq.map (fun entry ->
-                        if String.IsNullOrWhiteSpace entry.Name then
-                            invalidOp "Preset names cannot be empty."
-
-                        fields [ "model"; "reasoning_effort"; "tools"; "workdir" ] entry.Value
-
-                        let model = text entry.Value "model"
-
-                        model
-                        |> Option.iter (fun name ->
-                            if String.IsNullOrWhiteSpace name || (stub && name <> "stub") then
-                                invalidOp "A preset must select a model on the configured provider.")
-
-                        let strings name =
-                            optional entry.Value name
-                            |> Option.map (fun values -> JsonValue.items values |> List.map JsonValue.asString)
-
-                        let workdir = text entry.Value "workdir"
-
-                        workdir
-                        |> Option.iter (fun path ->
-                            if not (Path.IsPathFullyQualified path) then
-                                invalidOp "Preset workdir must be absolute.")
-
-                        entry.Name,
-                        { model = model
-                          reasoningEffort = text entry.Value "reasoning_effort"
-                          tools = strings "tools"
-                          workingDirectory = workdir })
-                    |> Map.ofSeq)
-                |> Option.defaultValue Map.empty
-
-            let context =
+            let context: ContextPolicy =
                 { windowTokens = provider.contextWindow
                   thresholdTokens =
                     min
                         (provider.contextWindow / 4L * 3L + provider.contextWindow % 4L * 3L / 4L)
-                        (provider.contextWindow - outputTokens) }
+                        (provider.contextWindow - provider.maxOutputTokens) }
 
-            Ok
-                { context = context
-                  model = provider
-                  presets = presets
-                  maxClients = HostLimits.maxClients
-                  limits = execution
-                  plugins = plugins
-                  sandbox = sandbox
-                  toolAccess = access
-                  hostExecution = flag tools "host_execution" false
-                  reviewLimits = ApprovalLimits.defaults
-                  approvalMode =
-                    match
-                        optional tools "approval"
-                        |> Option.map _.GetString()
-                        |> Option.defaultValue "model"
-                    with
-                    | "model" -> ApprovalMode.Model
-                    | "user" -> ApprovalMode.User
-                    | _ -> invalidOp "tools.approval must be model or user."
-                  mcp = mounts
-                  notesRoot = notesRoot
-                  localRoot = localRoot
-                  localEnabled = flag local "enabled" true
-                  localExcluded = localExcluded
-                  historyBytes = byteLimit "max_history_bytes"
-                  contentBytes = byteLimit "max_content_bytes"
-                  operationTimeout = HostLimits.operationTimeout
-                  inlineResultBytes = HostLimits.inlineResultBytes }
+            return
+                ({ context = context
+                   model = provider
+                   presets = presets
+                   maxClients = HostLimits.maxClients
+                   limits =
+                     { ExecutionLimits.defaults with
+                         maxOutputTokens = provider.maxOutputTokens }
+                   plugins = plugins
+                   sandbox = sandbox
+                   toolAccess = access
+                   hostExecution = tools.host_execution |> Option.defaultValue false
+                   reviewLimits = ApprovalLimits.defaults
+                   approvalMode = approval
+                   mcp = mounts
+                   notesRoot = local.notes
+                   localRoot = local.root
+                   localEnabled = local.enabled |> Option.defaultValue true
+                   localExcluded = excluded
+                   historyBytes = historyBytes
+                   contentBytes = contentBytes
+                   operationTimeout = HostLimits.operationTimeout
+                   inlineResultBytes = HostLimits.inlineResultBytes }
+                : HostConfiguration)
+        }
 
-        with failure ->
-            Error failure.Message
+    let parse (raw: string) : Result<HostConfiguration, string> =
+        StrictJson.decode<ConfigDto> raw |> Result.bind validate
+
+    /// Reads a bounded file as strict UTF-8. Only file-system and decoding failures become messages.
+    let private readText (read: unit -> byte[]) =
+        try
+            Ok(read () |> Utf8.decode)
+        with
+        | :? IOException
+        | :? InvalidDataException
+        | :? UnauthorizedAccessException
+        | :? DecoderFallbackException
+        | :? NotSupportedException as failure -> Error failure.Message
 
     let load directory =
         let path = Path.Combine(directory, "config.json")
 
-        let result =
-            try
-                BoundedIO.readFile 1_048_576 "configuration" path |> Utf8.decode |> parse
-            with failure ->
-                Error failure.Message
-
-        result
+        readText (fun () -> BoundedIO.readFile 1_048_576 "configuration" path)
+        |> Result.bind parse
         |> Result.mapError (fun detail ->
             sprintf "Cannot load configuration at %s: %s Fix this file, then restart Galatea." path detail)
 
-    let projectModel (applicationDirectory: string) (workingDirectory: string) (fallback: ProviderConfiguration) =
-        try
-            if not (Path.IsPathFullyQualified workingDirectory && Directory.Exists workingDirectory) then
-                invalidOp "Project workdir must be an existing absolute directory."
+    // Project configuration
 
+    let private validateSetting name (value: string option) =
+        match value with
+        | Some text when String.IsNullOrWhiteSpace text || Utf8.byteCount text > 256 ->
+            fail ("$." + name) "must be nonempty and at most 256 UTF-8 bytes."
+        | other -> Ok other
+
+    let private applyProject (fallback: ProviderConfiguration) (dto: ProjectConfigDto) =
+        result {
+            let! model = validateSetting "model" dto.model
+            let! effort = validateSetting "reasoning_effort" dto.reasoning_effort
+
+            return
+                { fallback with
+                    model = model |> Option.defaultValue fallback.model
+                    reasoningEffort = effort |> Option.orElse fallback.reasoningEffort }
+        }
+
+    let projectModel (applicationDirectory: string) (workingDirectory: string) (fallback: ProviderConfiguration) =
+        if not (Path.IsPathFullyQualified workingDirectory && Directory.Exists workingDirectory) then
+            Error "Project workdir must be an existing absolute directory."
+        else
             let workingDirectory = Path.GetFullPath workingDirectory
             let projectDirectory = Path.Combine(workingDirectory, ".galatea")
             let path = Path.Combine(projectDirectory, "config.json")
@@ -579,30 +745,6 @@ module Config =
                 | Some attributes when attributes.HasFlag FileAttributes.Directory ->
                     Error "Project configuration must be a regular file."
                 | Some _ ->
-                    let root =
-                        BoundedIO.readDirectFile 65_536 "project configuration" path
-                        |> Utf8.decode
-                        |> MachineJson.parseObject "project configuration"
-                        |> Result.defaultWith invalidOp
-
-                    fields [ "model"; "reasoning_effort" ] root
-
-                    let setting name =
-                        optional root name
-                        |> Option.map (fun value ->
-                            if value.ValueKind <> JsonValueKind.String then
-                                invalidOp (name + " must be text.")
-
-                            let value = value.GetString() |> Option.ofObj |> Option.defaultValue ""
-
-                            if String.IsNullOrWhiteSpace value || Utf8.byteCount value > 256 then
-                                invalidOp (name + " must be nonempty and at most 256 UTF-8 bytes.")
-
-                            value)
-
-                    Ok
-                        { fallback with
-                            model = setting "model" |> Option.defaultValue fallback.model
-                            reasoningEffort = setting "reasoning_effort" |> Option.orElse fallback.reasoningEffort }
-        with failure ->
-            Error failure.Message
+                    readText (fun () -> BoundedIO.readDirectFile 65_536 "project configuration" path)
+                    |> Result.bind StrictJson.decode<ProjectConfigDto>
+                    |> Result.bind (applyProject fallback)

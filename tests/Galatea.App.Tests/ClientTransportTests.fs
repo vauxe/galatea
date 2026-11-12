@@ -1194,8 +1194,8 @@ let tests =
                         Expect.equal
                             (Config.parse (JsonSerializer.Serialize {| model = {| kind = value |} |})
                              |> Result.map ignore)
-                            (Error error)
-                            "configuration retains the diagnostic"
+                            (Error "$.model.kind must be a known model dialect.")
+                            "configuration names the member and the requirement"
 
                         Expect.equal
                             (ConfigurationDraft.request (Map.ofList [ SettingField.Kind, value ]) draft)

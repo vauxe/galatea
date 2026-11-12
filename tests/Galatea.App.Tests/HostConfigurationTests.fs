@@ -41,7 +41,7 @@ let tests =
                         | Error reason ->
                             Expect.stringContains
                                 reason
-                                ("Unknown configuration field: " + field)
+                                (sprintf "$.%s.%s is not a known field" section field)
                                 "removed fields are unknown"
                         | Ok _ -> failtestf "Removed field %s.%s was accepted." section field
 
@@ -50,7 +50,7 @@ let tests =
                         | Error reason ->
                             Expect.stringContains
                                 reason
-                                ("Unknown configuration field: " + field)
+                                (sprintf "$.%s is not a known field" field)
                                 "removed sections are unknown"
                         | Ok _ -> failtestf "Removed section %s was accepted." field
                 testCase "content capacity is independent from history capacity"
@@ -98,4 +98,49 @@ let tests =
                           """{"isolated":false}""" ] do
                         Expect.isError
                             (Config.parse ("{\"model\":{\"kind\":\"stub\"},\"presets\":{\"review\":" + preset + "}}"))
-                            "bad preset refused" ] ]
+                            "bad preset refused"
+                testCase "structural failures name the JSON path"
+                <| fun () ->
+                    let failsWith expected raw =
+                        Expect.equal (Config.parse raw |> Result.map ignore) (Error expected) raw
+
+                    failsWith "$.model is required" "{}"
+                    failsWith "$.model.kind is required" """{"model":{}}"""
+
+                    failsWith
+                        "$.model.max_tokens has the wrong value type"
+                        """{"model":{"kind":"stub","max_tokens":"8"}}"""
+
+                    failsWith
+                        "$.tools.local.enabled has the wrong value type"
+                        """{"model":{"kind":"stub"},"tools":{"local":{"enabled":"yes"}}}"""
+
+                    failsWith
+                        "$.mcp[1].prefix is required"
+                        """{"model":{"kind":"stub"},"mcp":[{"prefix":"a","command":"c"},{}]}"""
+
+                    failsWith "$.plugins[0] has the wrong value type" """{"model":{"kind":"stub"},"plugins":[1]}"""
+                testCase "semantic failures name the JSON path and the requirement"
+                <| fun () ->
+                    let failsWith expected raw =
+                        Expect.equal (Config.parse raw |> Result.map ignore) (Error expected) raw
+
+                    failsWith
+                        "$.model.key_env must name an environment variable."
+                        """{"model":{"kind":"openai-chat","model":"m","key_env":"A-B"}}"""
+
+                    failsWith
+                        "$.mcp[1].prefix must use 1 to 32 ASCII letters, digits, or underscores."
+                        """{"model":{"kind":"stub"},"mcp":[{"prefix":"a","command":"c"},{"prefix":"bad-name","command":"c"}]}"""
+
+                    failsWith
+                        "$.model.max_tokens must leave room for input within context_window."
+                        """{"model":{"kind":"stub","max_tokens":10,"context_window":10}}"""
+
+                    failsWith
+                        "$.tools.authorization.shell must be allow or deny; shell and user questions use their own control contracts."
+                        """{"model":{"kind":"stub"},"tools":{"authorization":{"shell":"call"}}}"""
+
+                    failsWith
+                        "$.presets.review.workdir must be absolute."
+                        """{"model":{"kind":"stub"},"presets":{"review":{"workdir":"relative"}}}""" ] ]
