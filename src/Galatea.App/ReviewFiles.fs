@@ -26,6 +26,21 @@ module private ReviewWorkspace =
         [<DllImport("libc")>]
         extern void free(nativeint pointer)
 
+    /// Linux open(2) flags. Most values are shared across architectures, but arm, arm64, and ppc64le
+    /// redefine O_DIRECTORY; their generic value would mean O_DIRECT and make openat2 fail with EINVAL.
+    module private OpenFlags =
+        let path = 0x200000UL // O_PATH
+        let closeOnExec = 0x80000UL // O_CLOEXEC
+        let nonBlocking = 0x800UL // O_NONBLOCK
+        let readOnly = 0UL // O_RDONLY
+
+        let directory =
+            match RuntimeInformation.ProcessArchitecture with
+            | Architecture.Arm
+            | Architecture.Arm64
+            | Architecture.Ppc64le -> 0x4000UL
+            | _ -> 0x10000UL
+
     let canonical (path: string) =
         Path.GetFullPath(path).TrimEnd('/')
         |> fun value -> if value = "" then "/" else value
@@ -80,9 +95,17 @@ module private ReviewWorkspace =
             let path = canonical path
             do! check (within workspace path) "Inspection is limited to the session workspace."
 
-            use! root = openHandle -100 workspace 0x290000UL 0x06UL // O_PATH | O_DIRECTORY | O_CLOEXEC
+            use! root =
+                openHandle -100 workspace (OpenFlags.path ||| OpenFlags.directory ||| OpenFlags.closeOnExec) 0x06UL
+
             let relative = Path.GetRelativePath(workspace, path)
-            let flags = 0x80800UL ||| (if directory then 0x10000UL else 0UL) // RDONLY | CLOEXEC | NONBLOCK
+
+            let flags =
+                OpenFlags.readOnly
+                ||| OpenFlags.closeOnExec
+                ||| OpenFlags.nonBlocking
+                ||| (if directory then OpenFlags.directory else 0UL)
+
             let! handle = openHandle (int (root.DangerousGetHandle())) relative flags 0x0eUL
 
             match kind handle with
