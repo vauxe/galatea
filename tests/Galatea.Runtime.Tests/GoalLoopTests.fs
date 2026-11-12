@@ -737,7 +737,7 @@ let tests =
 
                         Expect.equal
                             attention.sessions.Head.state
-                            "paused"
+                            SessionState.Paused
                             "restart suspension is distinct from waiting for input"
 
                         Expect.equal attention.sessions.Head.priority 0 "waiting receives priority"
@@ -761,8 +761,11 @@ let tests =
                         Expect.equal (store.Goal session |> ok |> Option.get).state GoalState.Waiting "goal waits"
 
                         let snapshot = store.SessionStatus session |> ok |> Option.get
-                        let waiting = store.ListSessions(false, None, None, Some "waiting", None, 10) |> ok
-                        Expect.equal snapshot.state "waiting" "Session state includes Goal waiting"
+
+                        let waiting =
+                            store.ListSessions(false, None, None, Some SessionState.Waiting, None, 10) |> ok
+
+                        Expect.equal snapshot.state SessionState.Waiting "Session state includes Goal waiting"
 
                         Expect.equal
                             (waiting.sessions |> List.map _.session.id)

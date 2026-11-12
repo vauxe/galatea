@@ -22,7 +22,7 @@ module internal GoalRecords =
         | Some _ ->
             if
                 (dispatchControlsIn transaction session.id).ended
-                || (dispatchControlsIn transaction session.id).cancelPosition = System.Int64.MaxValue
+                || ControlState.cancelsEverything (dispatchControlsIn transaction session.id)
             then
                 Dispatch.reject "This child Session has closed."
 

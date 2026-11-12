@@ -90,7 +90,7 @@ let tests =
                         let retained = read true
                         Expect.equal retained.sessions.Length 1 "exact query returns the ended Session"
                         Expect.isNone retained.continuation "exact query has no next page"
-                        Expect.equal retained.sessions.Head.state "ended" "state remains ended"
+                        Expect.equal retained.sessions.Head.state SessionState.Ended "state remains ended"
 
                         Expect.equal
                             retained.sessions.Head.session.binding.workingDirectory

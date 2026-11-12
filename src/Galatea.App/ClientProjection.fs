@@ -494,7 +494,7 @@ module ClientProjection =
           parent =
             session.assignment
             |> Option.map (fun assignment -> SessionId.toText assignment.parent)
-          state = SessionRunState.ofKey status.state
+          state = SessionRunState.ofRuntime status.state
           goal = status.goal |> Option.map GoalPresentation.snapshot
           question =
             status.question

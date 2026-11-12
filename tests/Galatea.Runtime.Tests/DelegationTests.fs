@@ -381,7 +381,7 @@ let tests =
                             )
                             |> ok
 
-                        Expect.equal (store.SessionState child |> ok) "idle" "send does not start the model"
+                        Expect.equal (store.SessionState child |> ok) SessionState.Idle "send does not start the model"
 
                         Expect.isError
                             (store.BeginModelStep(request store child, Instant 9L))
@@ -1028,7 +1028,7 @@ let tests =
                             |> List.filter (fun input -> input.kind = InputKind.Observation)
 
                         Expect.equal reports.Length 2 "new task has a separate final notification"
-                        Expect.equal (store.SessionState child |> ok) "idle" "no task runs after withdrawal")
+                        Expect.equal (store.SessionState child |> ok) SessionState.Idle "no task runs after withdrawal")
                 testCase "unknown child cleanup pauses without a success report and Resume rechecks resources"
                 <| fun () ->
                     temporary (fun root ->
@@ -1451,7 +1451,7 @@ let tests =
 
                         Expect.equal
                             (reopened.SessionState child |> ok)
-                            "idle"
+                            SessionState.Idle
                             "child completion committed with report"
 
                         Expect.equal
@@ -1578,7 +1578,10 @@ let tests =
                             "completed"
                             "report carries structured outcome"
 
-                        Expect.equal (store.SessionState child |> ok) "idle" "child awaits an authorized follow-up")
+                        Expect.equal
+                            (store.SessionState child |> ok)
+                            SessionState.Idle
+                            "child awaits an authorized follow-up")
                 testCase "child model failures retain the assignment and require explicit resume"
                 <| fun () ->
                     for failure in [ CallOutcome.Failed; CallOutcome.Refused ] do
@@ -1699,7 +1702,11 @@ let tests =
                         finish children.Head
                         Expect.equal (advance ()) 1 "new children cannot postpone revisiting earlier work"
                         Expect.equal (advance ()) 0 "completed reports are not delivered again"
-                        Expect.equal (store.SessionState later |> ok) "runnable" "newer work remains available"
+
+                        Expect.equal
+                            (store.SessionState later |> ok)
+                            SessionState.Runnable
+                            "newer work remains available"
 
                         Expect.equal
                             (store.PendingInputs parent
@@ -1784,7 +1791,7 @@ let tests =
                             (reopened.HasPendingChildReport() |> ok)
                             "delivered child report no longer keeps the host alive"
 
-                        Expect.equal (reopened.SessionState child |> ok) "idle" "child execution finished"
+                        Expect.equal (reopened.SessionState child |> ok) SessionState.Idle "child execution finished"
 
                         let report =
                             reopened.PendingInputs parent
@@ -2008,7 +2015,10 @@ let tests =
                             (restored.Controls pending |> ok).paused
                             "root resume lifts the inherited restore pause"
 
-                        Expect.equal (restored.SessionState completed |> ok) "idle" "completed child stays idle")
+                        Expect.equal
+                            (restored.SessionState completed |> ok)
+                            SessionState.Idle
+                            "completed child stays idle")
                 testCase "a brief narrows execution authority while retained content is shared"
                 <| fun () ->
                     temporary (fun root ->

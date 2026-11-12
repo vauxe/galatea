@@ -43,7 +43,7 @@ module internal AgentHost =
 
         statuses
         |> List.exists (fun status ->
-            let state = SessionRunState.ofKey status.state
+            let state = SessionRunState.ofRuntime status.state
 
             belongs status.session
             && (status.question.IsSome

@@ -283,6 +283,31 @@ type SessionRunState =
         | SessionRunState.Closed -> "closed"
         | SessionRunState.Other value -> value
 
+    /// The one mapping between Runtime Session states and wire states.
+    static member ofRuntime(state: Galatea.Core.SessionState) =
+        match state with
+        | Galatea.Core.SessionState.Ended -> SessionRunState.Ended
+        | Galatea.Core.SessionState.Blocked -> SessionRunState.Blocked
+        | Galatea.Core.SessionState.Paused -> SessionRunState.Paused
+        | Galatea.Core.SessionState.Stopped -> SessionRunState.Stopped
+        | Galatea.Core.SessionState.Running -> SessionRunState.Running
+        | Galatea.Core.SessionState.Runnable -> SessionRunState.Runnable
+        | Galatea.Core.SessionState.Waiting -> SessionRunState.Waiting
+        | Galatea.Core.SessionState.Idle -> SessionRunState.Idle
+
+    /// Wire states without a Runtime counterpart have no Runtime state.
+    member this.toRuntime =
+        match this with
+        | SessionRunState.Ended -> Some Galatea.Core.SessionState.Ended
+        | SessionRunState.Blocked -> Some Galatea.Core.SessionState.Blocked
+        | SessionRunState.Paused -> Some Galatea.Core.SessionState.Paused
+        | SessionRunState.Stopped -> Some Galatea.Core.SessionState.Stopped
+        | SessionRunState.Running -> Some Galatea.Core.SessionState.Running
+        | SessionRunState.Runnable -> Some Galatea.Core.SessionState.Runnable
+        | SessionRunState.Waiting -> Some Galatea.Core.SessionState.Waiting
+        | SessionRunState.Idle -> Some Galatea.Core.SessionState.Idle
+        | _ -> None
+
     static member ofKey value =
         match value with
         | "idle" -> SessionRunState.Idle

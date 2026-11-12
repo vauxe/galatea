@@ -255,7 +255,7 @@ let tests =
                             for child in children do
                                 Expect.equal
                                     (store.SessionState child |> ok)
-                                    "idle"
+                                    SessionState.Idle
                                     "natural final response leaves a reusable child"
 
                             Expect.isEmpty

@@ -186,7 +186,7 @@ module internal StoreRecords =
                 ended = own.ended || parent.ended
                 cancelPosition =
                     if cancelled || admitted < parent.cancelPosition then
-                        Int64.MaxValue
+                        ControlState.cancelAll
                     else
                         max own.cancelPosition parent.cancelPosition }
 
@@ -538,7 +538,7 @@ module internal StoreRecords =
               "@stopped",
               box (
                   if controls.ended then
-                      Int64.MaxValue
+                      ControlState.cancelAll
                   else
                       controls.cancelPosition
               ) ]
@@ -793,7 +793,7 @@ module internal StoreRecords =
 
         let controls = dispatchControlsIn transaction call.session
 
-        if controls.ended || controls.paused || controls.stopped || controls.budgetPaused then
+        if not (ControlState.permitsDispatch controls) then
             Dispatch.reject "Session does not permit model execution."
 
         if modelInFlightIn transaction call.session then

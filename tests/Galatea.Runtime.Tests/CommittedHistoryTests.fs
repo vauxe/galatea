@@ -258,7 +258,10 @@ let tests =
                             (store.HasUsefulInput contextual.session |> ok)
                             "context-only text does not wake the model"
 
-                        Expect.equal (store.SessionState contextual.session |> ok) "idle" "new Session stays idle"
+                        Expect.equal
+                            (store.SessionState contextual.session |> ok)
+                            SessionState.Idle
+                            "new Session stays idle"
 
                         let guidance =
                             store.AdmitMessage(limits, admission directory "next" "continue") |> ok

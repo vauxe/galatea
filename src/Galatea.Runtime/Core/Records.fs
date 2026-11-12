@@ -580,6 +580,30 @@ type ControlRecord =
       source: InputSource
       operation: SessionControl }
 
+/// The observable run state of a Session, derived from committed facts.
+[<RequireQualifiedAccess>]
+type SessionState =
+    | Ended
+    | Blocked
+    | Paused
+    | Stopped
+    | Running
+    | Runnable
+    | Waiting
+    | Idle
+
+    /// Text used by stored list cursors and the wire.
+    member this.key =
+        match this with
+        | Ended -> "ended"
+        | Blocked -> "blocked"
+        | Paused -> "paused"
+        | Stopped -> "stopped"
+        | Running -> "running"
+        | Runnable -> "runnable"
+        | Waiting -> "waiting"
+        | Idle -> "idle"
+
 type ControlState =
     { compactRequested: bool
       budgetPaused: bool
@@ -591,6 +615,11 @@ type ControlState =
       outputRepairs: int }
 
 module ControlState =
+    /// A `cancelPosition` that cancels every call of the Session.
+    let cancelAll = System.Int64.MaxValue
+
+    let cancelsEverything controls = controls.cancelPosition = cancelAll
+
     let permitsDispatch controls =
         not (controls.ended || controls.paused || controls.stopped || controls.budgetPaused)
 

@@ -310,10 +310,7 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
                     let controls = store.Controls session.id |> Stored.corruptOnError
 
                     if
-                        controls.ended
-                        || controls.paused
-                        || controls.stopped
-                        || controls.budgetPaused
+                        not (ControlState.permitsDispatch controls)
                         || preparationKey session <> pair.Value.key
                         || (not controls.compactRequested
                             && not (store.HasUsefulInput session.id |> Stored.corruptOnError))

@@ -444,7 +444,7 @@ let tests =
 
                         while not writer.IsCompleted do
                             let status = store.SessionStatus first.session |> ok |> Option.get
-                            mixed <- mixed || ((status.state = "running") <> (status.runningCalls = 1))
+                            mixed <- mixed || ((status.state = SessionState.Running) <> (status.runningCalls = 1))
                             samples <- samples + 1
                             Thread.Sleep 1
 
@@ -707,7 +707,7 @@ let tests =
                                     | RuntimeEvent.SessionChanged session ->
                                         Interlocked.Increment(&notifications) |> ignore
 
-                                        if store.SessionState session |> ok = "idle" then
+                                        if store.SessionState session |> ok = SessionState.Idle then
                                             idle.TrySetResult() |> ignore
                                     | _ -> () }
 
@@ -2721,7 +2721,7 @@ let tests =
 
                         Expect.equal
                             (store.SessionState receipt.session |> ok)
-                            "stopped"
+                            SessionState.Stopped
                             "cancellation retains a visible stop without starting new work"
 
                         let history, _ = store.Conversation(receipt.session, contentLimits) |> ok
@@ -2733,7 +2733,7 @@ let tests =
 
                         Expect.equal
                             (store.SessionState receipt.session |> ok)
-                            "runnable"
+                            SessionState.Runnable
                             "a later message can start fresh work")
                 testCase "budget reservations are atomic and missing usage remains charged"
                 <| fun () ->

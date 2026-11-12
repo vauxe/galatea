@@ -272,8 +272,8 @@ let tests =
                                     |> List.exists (fun child ->
                                         let state = store.SessionState child |> ok
 
-                                        state = "runnable"
-                                        || state = "running"
+                                        state = SessionState.Runnable
+                                        || state = SessionState.Running
                                         || (store.ActiveCalls(session = child)
                                             |> ok
                                             |> List.exists (fun (_, state) ->
@@ -445,7 +445,7 @@ let tests =
                             "the abandoned CallObservation remains evidence"
 
                         for child in children do
-                            Expect.equal (store.SessionState child |> ok) "idle" "children are not restarted"
+                            Expect.equal (store.SessionState child |> ok) SessionState.Idle "children are not restarted"
 
                         Expect.isEmpty (store.PendingChildren parent |> ok) "reports are delivered once"
                         execution.Recover()

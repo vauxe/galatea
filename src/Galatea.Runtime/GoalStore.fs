@@ -353,13 +353,7 @@ module GoalStore =
 
                     Some input
 
-                if
-                    controls.ended
-                    || controls.paused
-                    || controls.stopped
-                    || controls.budgetPaused
-                    || busy <> 0L
-                then
+                if not (ControlState.permitsDispatch controls) || busy <> 0L then
                     None
                 else
                     match GoalRecords.read transaction session with

@@ -806,7 +806,7 @@ let tests =
 
                             Expect.equal
                                 (store.SessionState first.session |> ok)
-                                "idle"
+                                SessionState.Idle
                                 "control finishes pending work"
 
                             let second = admit store root "second" []
@@ -1165,15 +1165,17 @@ let tests =
 
                         Expect.equal
                             (store.SessionState first.session |> ok)
-                            "runnable"
+                            SessionState.Runnable
                             "admitted tools await dispatch"
 
                         let _, observation = store.StartTool(queued[0].id, now ()) |> ok
                         let snapshot = store.SessionStatus first.session |> ok |> Option.get
                         Expect.equal snapshot.activeCalls.Length 2 "queued and running operations are present"
                         Expect.equal snapshot.runningCalls 1 "count and operation details agree"
-                        Expect.equal snapshot.state "running" "tool execution is running Session work"
-                        let listed = store.ListSessions(false, None, None, Some "running", None, 10) |> ok
+                        Expect.equal snapshot.state SessionState.Running "tool execution is running Session work"
+
+                        let listed =
+                            store.ListSessions(false, None, None, Some SessionState.Running, None, 10) |> ok
 
                         Expect.equal
                             (listed.sessions |> List.map _.session.id)
@@ -1184,7 +1186,12 @@ let tests =
 
                         control store first.session "pause-running" SessionControl.Pause
                         let paused = store.SessionStatus first.session |> ok |> Option.get
-                        Expect.equal paused.state "paused" "pause takes precedence over an already started tool"
+
+                        Expect.equal
+                            paused.state
+                            SessionState.Paused
+                            "pause takes precedence over an already started tool"
+
                         Expect.equal paused.runningCalls 1 "pause does not erase physical work"
                         control store first.session "resume-running" SessionControl.Resume
 
@@ -1207,7 +1214,7 @@ let tests =
                         |> ignore
 
                         let finished = store.SessionStatus first.session |> ok |> Option.get
-                        Expect.equal finished.state "runnable" "remaining admitted work is not idle"
+                        Expect.equal finished.state SessionState.Runnable "remaining admitted work is not idle"
 
                         Expect.equal
                             (finished.activeCalls |> List.map (fun (call, _, _) -> call.id))
@@ -1231,7 +1238,15 @@ let tests =
                         |> ignore
 
                         let attention =
-                            store.ListSessions(false, None, None, Some "runnable", None, 10, attentionOnly = true)
+                            store.ListSessions(
+                                false,
+                                None,
+                                None,
+                                Some SessionState.Runnable,
+                                None,
+                                10,
+                                attentionOnly = true
+                            )
                             |> ok
 
                         Expect.equal
@@ -2644,7 +2659,7 @@ let tests =
 
                         Expect.equal
                             (store.SessionState receipt.session |> ok)
-                            "paused"
+                            SessionState.Paused
                             "the second natural stop pauses pursuit"
 
                         let continuations =

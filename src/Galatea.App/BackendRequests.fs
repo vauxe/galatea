@@ -143,12 +143,18 @@ module internal BackendRequests =
         result {
             let! selected = traverseOption session request.session_id
 
+            let! stateFilter =
+                match request.state |> Option.map (fun state -> state.toRuntime) with
+                | Some None -> Error "Unknown Session state filter."
+                | Some(Some state) -> Ok(Some state)
+                | None -> Ok None
+
             let! page =
                 backend.store.ListSessions(
                     request.include_ended,
                     request.query,
                     request.directory,
-                    (request.state |> Option.map _.key),
+                    stateFilter,
                     request.cursor,
                     defaultArg request.page_size 30,
                     attentionOnly = request.attention_only,

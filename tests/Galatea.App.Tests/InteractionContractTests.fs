@@ -505,7 +505,7 @@ let tests =
                             store.SessionStatus receipt.session |> ok |> Option.get
 
                         let accepted = Set.singleton (SessionId.toText receipt.session)
-                        Expect.equal (status ()).state "idle" "model ended without a Goal"
+                        Expect.equal (status ()).state SessionState.Idle "model ended without a Goal"
                         Expect.isNone (status ()).goal "question alone requires user input"
 
                         Expect.isTrue

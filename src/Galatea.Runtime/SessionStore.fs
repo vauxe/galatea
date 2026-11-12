@@ -13,7 +13,7 @@ type SessionStatus =
       preview: string
       historyPosition: int64
       pathPosition: int64
-      state: string
+      state: SessionState
       goal: Goal option
       question: UserQuestion option
       budgetOwner: SessionId
@@ -26,7 +26,7 @@ type SessionStatus =
 
 type SessionListEntry =
     { session: Session
-      state: string
+      state: SessionState
       activity: string
       lastActivity: int64
       priority: int }
@@ -134,14 +134,14 @@ module SessionStore =
 
         member this.describe =
             match this with
-            | Ended -> "ended", 2, "Ended"
-            | Blocked target -> "blocked", 0, "Needs resolution: " + target
-            | Paused -> "paused", 0, "Paused"
-            | Stopped -> "stopped", 0, "Stopped; pending guidance is retained"
-            | Running target -> "running", 1, "Running " + target
-            | Runnable -> "runnable", 1, "Ready to respond"
-            | Waiting reason -> "waiting", 0, "Waiting: " + reason
-            | Idle -> "idle", 2, "Idle"
+            | Ended -> SessionState.Ended, 2, "Ended"
+            | Blocked target -> SessionState.Blocked, 0, "Needs resolution: " + target
+            | Paused -> SessionState.Paused, 0, "Paused"
+            | Stopped -> SessionState.Stopped, 0, "Stopped; pending guidance is retained"
+            | Running target -> SessionState.Running, 1, "Running " + target
+            | Runnable -> SessionState.Runnable, 1, "Ready to respond"
+            | Waiting reason -> SessionState.Waiting, 0, "Waiting: " + reason
+            | Idle -> SessionState.Idle, 2, "Idle"
 
     let private sessionActivityIn transaction session =
         let controls = dispatchControlsIn transaction session
@@ -646,7 +646,7 @@ module SessionStore =
                 includeEnded: bool,
                 search: string option,
                 directoryFilter: string option,
-                stateFilter: string option,
+                stateFilter: SessionState option,
                 cursorText: string option,
                 pageSize: int,
                 ?attentionOnly: bool,
@@ -660,24 +660,6 @@ module SessionStore =
                     Dispatch.reject "Session search is too long."
 
                 if
-                    stateFilter
-                    |> Option.exists (fun value ->
-                        not (
-                            List.contains
-                                value
-                                [ "ended"
-                                  "blocked"
-                                  "paused"
-                                  "stopped"
-                                  "waiting"
-                                  "running"
-                                  "runnable"
-                                  "idle" ]
-                        ))
-                then
-                    Dispatch.reject "Unknown Session state filter."
-
-                if
                     directoryFilter
                     |> Option.exists (fun value ->
                         value.Length > 4096 || not (System.IO.Path.IsPathFullyQualified value))
@@ -687,7 +669,14 @@ module SessionStore =
                 let attentionOnly = defaultArg attentionOnly false
 
                 let filter =
-                    Serialization.encode (includeEnded, attentionOnly, search, directoryFilter, stateFilter, sessionId)
+                    Serialization.encode (
+                        includeEnded,
+                        attentionOnly,
+                        search,
+                        directoryFilter,
+                        (stateFilter |> Option.map _.key),
+                        sessionId
+                    )
                     |> ContentDigest.compute
                     |> ContentDigest.toText
 
@@ -766,7 +755,7 @@ module SessionStore =
 
                             if
                                 (attentionOnly && priority <> 0)
-                                || (not includeEnded && state = "ended")
+                                || (not includeEnded && state = SessionState.Ended)
                                 || (directoryFilter
                                     |> Option.exists (fun value -> session.binding.workingDirectory <> value))
                                 || (stateFilter |> Option.exists ((<>) state))
@@ -796,7 +785,7 @@ module SessionStore =
                     |> List.map (fun (row, entry) ->
                         row,
                         SessionId.toText entry.session.id,
-                        entry.state,
+                        entry.state.key,
                         entry.activity,
                         entry.priority,
                         entry.lastActivity,
