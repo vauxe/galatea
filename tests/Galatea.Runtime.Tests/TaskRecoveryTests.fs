@@ -2,107 +2,41 @@ module Galatea.Runtime.TaskRecoveryTests
 
 open System
 open System.IO
-open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Expecto
 open Galatea.Core
+open Galatea.Runtime
+open Galatea.RuntimeFixture
 
-let private ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%A" error
+let private turnResponse items =
+    let hasTool =
+        items
+        |> List.exists (function
+            | ModelItem.ToolCall _ -> true
+            | _ -> false)
 
-let private limits =
-    { maxParts = 32
-      maxInlineUtf8Bytes = 65536L
-      maxReferencedBytes = 1048576L
-      maxPreviewUtf8Bytes = 1024L }
-
-let private body value = Content.text limits value |> ok
-let private exact value = ExactText.tryCreate 65536L value |> ok
-
-let private now () =
-    Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
-
-let private owner = InputSource.User
-
-let private declaration name =
-    { name = name
-      description = name
-      inputSchema = exact "{}"
-      contractKey = name }
-
-let private response items =
-    { items = items
-      envelope = None
-      visibleReasoning = None
-      stopReason =
-        if
-            items
-            |> List.exists (function
-                | ModelItem.ToolCall _ -> true
-                | _ -> false)
-        then
-            StopReason.ToolUse
-        else
-            StopReason.Natural
-      usage =
-        { ModelUsage.unknown with
-            inputTokens = Some 10L
-            outputTokens = Some 10L } }
-
-let private native name id =
-    ModelItem.ToolCall
-        { name = name
-          providerCallId = id
-          arguments = exact "{}" }
+    { billedResponse 10L 10L items with
+        stopReason = if hasTool then StopReason.ToolUse else StopReason.Natural }
 
 let private request (store: Store) session =
     match store.PresentationEpoch session |> ok with
     | Some epoch -> store.RecordPresentation(limits, session, epoch) |> ok
     | None -> ()
 
-    let history, envelopes = store.Conversation(session, limits) |> ok
-    let pending = store.PendingInputs session |> ok
-
-    { facts =
-        { session = session
-          purpose = ModelPurpose.Respond
-          imageDetailPolicy = ImageDetailPolicy.PerImage
-          binding = (store.Session session |> ok |> Option.get).binding
-          prefix = body "instructions"
-          prefixDigest = "instructions"
-          tools =
-            [ declaration "scan"
-              declaration "delegate"
-              declaration "write"
-              declaration "merge" ]
-          inputs = pending |> List.map _.id }
-      conversation = Transcript.appendInputs history pending
-      envelopes = envelopes }
+    sessionRequest store session ([ "scan"; "delegate"; "write"; "merge" ] |> List.map declaration)
+    |> withFacts (fun f -> { f with prefixDigest = "instructions" })
 
 let private commit (store: Store) session items =
     let _, observation = store.BeginModelStep(request store session, now ()) |> ok
 
-    store.CommitTurn(limits, observation.id, response items, (fun _ _ -> Ok(CallResources.execution None)), now ())
+    store.CommitTurn(limits, observation.id, turnResponse items, allowExec, now ())
     |> ok
-    |> (fun (_, calls, _) -> calls)
+    |> fun (_, calls, _) -> calls
 
 let private settings model tools =
-    { context = ContextPolicy.defaults
-      contentLimits = limits
-      model = fun _ -> model
-
-      tools = tools
-      prefix = fun _ -> body "instructions"
-
-      notify = ignore
-      clock = now
-      operationTimeout = TimeSpan.FromSeconds 10.
-      inlineResultBytes = 4096L
-
-      limits = ExecutionLimits.defaults }
+    { execSettings tools model with
+        operationTimeout = TimeSpan.FromSeconds 10. }
 
 let tests =
     testList
@@ -112,48 +46,31 @@ let tests =
               [ testCaseTask
                     "parallel artifacts and retained input survive interrupted compaction before verified completion"
                 <| fun () ->
-                    task {
-                        let root =
-                            Path.Combine(Path.GetTempPath(), "galatea-integrated-" + Guid.NewGuid().ToString("N"))
-
-                        try
+                    temporary (fun root ->
+                        task {
                             let! parent, children, reference, compactCall, interruptedObservation =
                                 task {
                                     use store = Store.openDirectory root |> ok
 
                                     let receipt =
-                                        store.AdmitMessage(
-                                            limits,
-                                            { requestId = "start"
-                                              selector = "main"
-                                              requestedWorkdir = None
-                                              binding =
-                                                { model = "test"
-                                                  dialect = "test"
-                                                  reasoningEffort = None
-                                                  workingDirectory = root
-                                                  tools = set [ "scan"; "delegate"; "write"; "merge"; "check" ] }
-                                              content =
-                                                body
-                                                    "Combine independent artifacts with the retained input and verify the total." }
-                                        )
-                                        |> ok
+                                        admitAt
+                                            store
+                                            root
+                                            [ "scan"; "delegate"; "write"; "merge"; "check" ]
+                                            "main"
+                                            "start"
+                                            "Combine independent artifacts with the retained input and verify the total."
 
-                                    store.ApplyControl(
-                                        limits,
-                                        receipt.session,
-                                        "goal",
-                                        owner,
-                                        SessionControl.Goal(
+                                    control
+                                        store
+                                        receipt.session
+                                        "goal"
+                                        (SessionControl.Goal(
                                             0L,
                                             Some(exact "Produce total.txt with the verified total.")
-                                        ),
-                                        now ()
-                                    )
-                                    |> ok
-                                    |> ignore
+                                        ))
 
-                                    let scan = commit store receipt.session [ native "scan" "scan" ] |> List.exactlyOne
+                                    let scan = commit store receipt.session [ toolCall "scan" ] |> List.exactlyOne
                                     let _, observation = store.StartTool(scan.id, now ()) |> ok
                                     let bytes = Utf8.encode (String.replicate 20000 "0\n" + "12\n")
 
@@ -166,14 +83,13 @@ let tests =
                                         )
                                         |> ok
 
+                                    let refContent =
+                                        AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok
+
                                     store.CompleteTool(
                                         limits,
                                         observation.id,
-                                        CallOutcome.Returned(
-                                            Some(
-                                                AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok
-                                            )
-                                        ),
+                                        CallOutcome.Returned(Some refContent),
                                         now ()
                                     )
                                     |> ok
@@ -183,18 +99,19 @@ let tests =
                                         commit
                                             store
                                             receipt.session
-                                            [ native "delegate" "left"; native "delegate" "right" ]
+                                            [ toolCallArgs "left" "delegate" "{}"
+                                              toolCallArgs "right" "delegate" "{}" ]
 
                                     let children =
                                         calls
                                         |> List.mapi (fun index call ->
-                                            let _, observation = store.StartTool(call.id, now ()) |> ok
+                                            let _, obs = store.StartTool(call.id, now ()) |> ok
 
                                             let child =
                                                 store.StartChild(
                                                     limits,
                                                     call.id,
-                                                    { definition = (exact (string ((index + 1) * 10)))
+                                                    { definition = exact (string ((index + 1) * 10))
                                                       inputs = body "Write your integer to a private artifact."
                                                       binding =
                                                         { call.binding with
@@ -205,7 +122,7 @@ let tests =
 
                                             store.CompleteTool(
                                                 limits,
-                                                observation.id,
+                                                obs.id,
                                                 CallOutcome.Returned(Some(body "Child is pending.")),
                                                 now ()
                                             )
@@ -221,65 +138,45 @@ let tests =
                                     let mutable started = 0
 
                                     let writer =
-                                        { declaration = declaration "write"
-                                          summarize = CallSummary.generic
-                                          prepare =
-                                            fun _ _ ->
-                                                Ok
-                                                    { resources = CallResources.execution None
-                                                      run =
-                                                        fun context cancellation ->
-                                                            task {
-                                                                lock gate (fun () ->
-                                                                    started <- started + 1
+                                        simpleTool "write" (fun context _ cancellation ->
+                                            task {
+                                                lock gate (fun () ->
+                                                    started <- started + 1
 
-                                                                    if started = 2 then
-                                                                        barrier.TrySetResult() |> ignore)
+                                                    if started = 2 then
+                                                        barrier.TrySetResult() |> ignore)
 
-                                                                do! barrier.Task.WaitAsync(cancellation)
+                                                do! barrier.Task.WaitAsync(cancellation)
+                                                let child = store.Session context.session |> ok |> Option.get
+                                                let value = child.assignment.Value.definition |> ExactText.value
 
-                                                                let child =
-                                                                    store.Session context.session |> ok |> Option.get
+                                                File.WriteAllText(
+                                                    Path.Combine(root, SessionId.toText child.id + ".txt"),
+                                                    value
+                                                )
 
-                                                                let value =
-                                                                    child.assignment.Value.definition |> ExactText.value
-
-                                                                File.WriteAllText(
-                                                                    Path.Combine(
-                                                                        root,
-                                                                        SessionId.toText child.id + ".txt"
-                                                                    ),
-                                                                    value
-                                                                )
-
-                                                                return
-                                                                    CallOutcome.Returned(Some(body "Artifact written."))
-                                                            } } }
+                                                return CallOutcome.Returned(Some(body "Artifact written."))
+                                            })
 
                                     let childModel =
-                                        { imageDetailPolicy = ImageDetailPolicy.PerImage
-                                          turn =
-                                            fun context req _ ->
-                                                Expect.equal
-                                                    req.purpose
-                                                    ModelPurpose.Respond
-                                                    "ordinary children need no goal policy"
+                                        modelTurn (fun context req _ ->
+                                            Expect.equal
+                                                req.purpose
+                                                ModelPurpose.Respond
+                                                "ordinary children need no goal policy"
 
-                                                let exists =
-                                                    File.Exists(
-                                                        Path.Combine(root, SessionId.toText context.session + ".txt")
-                                                    )
+                                            let exists =
+                                                File.Exists(
+                                                    Path.Combine(root, SessionId.toText context.session + ".txt")
+                                                )
 
-                                                Task.FromResult(
-                                                    CallOutcome.Returned(
-                                                        response (
-                                                            if exists then
-                                                                [ ModelItem.Text(body "Artifact ready.") ]
-                                                            else
-                                                                [ native "write" "write" ]
-                                                        )
-                                                    )
-                                                ) }
+                                            let items =
+                                                if exists then
+                                                    [ ModelItem.Text(body "Artifact ready.") ]
+                                                else
+                                                    [ toolCall "write" ]
+
+                                            Task.FromResult(CallOutcome.Returned(turnResponse items)))
 
                                     let execution = Execution(store, settings childModel [ writer ])
                                     use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
@@ -287,8 +184,8 @@ let tests =
 
                                     while active do
                                         for child in children do
-                                            let! awaited1 = execution.Step(child, timeout.Token)
-                                            awaited1 |> ignore
+                                            let! _ = execution.Step(child, timeout.Token)
+                                            ()
 
                                         active <-
                                             children
@@ -299,8 +196,8 @@ let tests =
                                                 || state = SessionState.Running
                                                 || (store.ActiveCalls(session = child)
                                                     |> ok
-                                                    |> List.exists (fun (_, state) ->
-                                                        state = CallState.Admitted || state = CallState.Running)))
+                                                    |> List.exists (fun (_, s) ->
+                                                        s = CallState.Admitted || s = CallState.Running)))
 
                                         if active then
                                             do! Task.Delay(5, timeout.Token)
@@ -320,111 +217,76 @@ let tests =
                                         |> ok
                                         |> Option.get
 
-                                    let call, observation = store.BeginCompaction(compact, now ()) |> ok
-                                    return receipt.session, children, reference, call.id, observation.id
+                                    let call, obs = store.BeginCompaction(compact, now ()) |> ok
+                                    return receipt.session, children, reference, call.id, obs.id
                                 }
 
                             use store = Store.openDirectory root |> ok
                             let totalPath = Path.Combine(root, "total.txt")
 
                             let merge =
-                                { declaration = declaration "merge"
-                                  summarize = CallSummary.generic
-                                  prepare =
-                                    fun _ _ ->
-                                        Ok
-                                            { resources = CallResources.execution None
-                                              run =
-                                                fun context _ ->
-                                                    Expect.equal context.session parent "only the parent integrates"
+                                simpleTool "merge" (fun context _ _ ->
+                                    Expect.equal context.session parent "only the parent integrates"
 
-                                                    let source =
-                                                        store.ReadContent(reference, 0L, 50000, 65536)
-                                                        |> ok
-                                                        |> Utf8.decode
+                                    let original =
+                                        (store.ReadContent(reference, 0L, 50000, 65536) |> ok |> Utf8.decode)
+                                            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+                                        |> Array.sumBy int
 
-                                                    let original =
-                                                        source.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-                                                        |> Array.sumBy int
+                                    let parts =
+                                        children
+                                        |> List.sumBy (fun child ->
+                                            File.ReadAllText(Path.Combine(root, SessionId.toText child + ".txt"))
+                                            |> int)
 
-                                                    let parts =
-                                                        children
-                                                        |> List.sumBy (fun child ->
-                                                            File.ReadAllText(
-                                                                Path.Combine(root, SessionId.toText child + ".txt")
-                                                            )
-                                                            |> int)
-
-                                                    File.WriteAllText(totalPath, string (original + parts))
-
-                                                    Task.FromResult(
-                                                        CallOutcome.Returned(Some(body "Combined artifact written."))
-                                                    ) } }
+                                    File.WriteAllText(totalPath, string (original + parts))
+                                    Task.FromResult(CallOutcome.Returned(Some(body "Combined artifact written."))))
 
                             let check =
-                                { declaration = declaration "check"
-                                  summarize = CallSummary.generic
-                                  prepare =
-                                    fun _ _ ->
-                                        Ok
-                                            { resources = CallResources.execution None
-                                              run =
-                                                fun _ _ ->
-                                                    let verdict =
-                                                        if File.ReadAllText totalPath = "42" then "pass" else "fail"
+                                simpleTool "check" (fun _ _ _ ->
+                                    let verdict = if File.ReadAllText totalPath = "42" then "pass" else "fail"
 
-                                                    Task.FromResult(
-                                                        CallOutcome.Returned(
-                                                            Some(body ("{\"verdict\":\"" + verdict + "\"}"))
-                                                        )
-                                                    ) } }
+                                    Task.FromResult(
+                                        CallOutcome.Returned(Some(body ("{\"verdict\":\"" + verdict + "\"}")))
+                                    ))
 
                             let mutable summaries = 0
 
                             let model =
-                                { imageDetailPolicy = ImageDetailPolicy.PerImage
-                                  turn =
-                                    fun _ req _ ->
-                                        let items =
-                                            match req.purpose with
-                                            | ModelPurpose.Compact _ ->
-                                                summaries <- summaries + 1
+                                modelTurn (fun _ req _ ->
+                                    let items =
+                                        match req.purpose with
+                                        | ModelPurpose.Compact _ ->
+                                            summaries <- summaries + 1
 
-                                                [ ModelItem.Text(
-                                                      body
-                                                          "The scan retained the original numeric input. Two children wrote independent artifacts; combine them and run the total check."
-                                                  ) ]
-                                            | ModelPurpose.Respond ->
-                                                Expect.isGreaterThan
-                                                    summaries
-                                                    0
-                                                    "explicitly resumed compaction finishes before task work"
+                                            [ ModelItem.Text(
+                                                  body
+                                                      "The scan retained the original numeric input. Two children wrote independent artifacts; combine them and run the total check."
+                                              ) ]
+                                        | ModelPurpose.Respond ->
+                                            Expect.isGreaterThan
+                                                summaries
+                                                0
+                                                "explicitly resumed compaction finishes before task work"
 
-                                                if not (File.Exists totalPath) then
-                                                    [ native "merge" "merge" ]
-                                                elif
-                                                    not (
-                                                        req.conversation
-                                                        |> List.exists (function
-                                                            | TranscriptItem.ToolResult(_, result) ->
-                                                                Content.preview result = "{\"verdict\":\"pass\"}"
-                                                            | _ -> false)
-                                                    )
-                                                then
-                                                    [ ModelItem.ToolCall
-                                                          { name = "check"
-                                                            providerCallId = "check-total"
-                                                            arguments = exact "{\"name\":\"total\"}" } ]
-                                                else
-                                                    // The model inspects the ordinary check result before deciding.
-                                                    [ ModelItem.ToolCall
-                                                          { name = "goal_decide"
-                                                            providerCallId = "complete"
-                                                            arguments =
-                                                              exact
-                                                                  """{"action":"complete","reason":"The final artifact is ready."}""" } ]
+                                            let checkedPass =
+                                                req.conversation
+                                                |> List.exists (function
+                                                    | TranscriptItem.ToolResult(_, r) ->
+                                                        Content.preview r = "{\"verdict\":\"pass\"}"
+                                                    | _ -> false)
 
-                                        Task.FromResult(CallOutcome.Returned(response items)) }
+                                            if not (File.Exists totalPath) then
+                                                [ toolCall "merge" ]
+                                            elif not checkedPass then
+                                                [ toolCallArgs "check-total" "check" "{\"name\":\"total\"}" ]
+                                            else
+                                                [ toolCallArgs
+                                                      "complete"
+                                                      "goal_decide"
+                                                      """{"action":"complete","reason":"The final artifact is ready."}""" ]
+
+                                    Task.FromResult(CallOutcome.Returned(turnResponse items)))
 
                             let execution = Execution(store, settings model [ merge; check ])
                             execution.Recover()
@@ -433,28 +295,8 @@ let tests =
                                 (store.Controls parent |> ok).paused
                                 "interrupted compaction requires explicit resume"
 
-                            store.ApplyControl(
-                                limits,
-                                parent,
-                                "resume-after-restart",
-                                InputSource.User,
-                                SessionControl.Resume,
-                                now ()
-                            )
-                            |> ok
-                            |> ignore
-
-                            store.ApplyControl(
-                                limits,
-                                parent,
-                                "compact-after-restart",
-                                InputSource.User,
-                                SessionControl.Compact,
-                                now ()
-                            )
-                            |> ok
-                            |> ignore
-
+                            control store parent "resume-after-restart" SessionControl.Resume
+                            control store parent "compact-after-restart" SessionControl.Compact
                             use timeout = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
                             do! execution.RunUntilIdle(parent, timeout.Token)
 
@@ -471,9 +313,7 @@ let tests =
                             Expect.equal summaries 1 "one successful summary after interruption"
 
                             let observations =
-                                store.Observations()
-                                |> ok
-                                |> List.filter (fun observation -> observation.id = compactCall)
+                                store.Observations() |> ok |> List.filter (fun o -> o.id = compactCall)
 
                             Expect.equal observations.Length 1 "the interrupted summary request is never replayed"
 
@@ -492,7 +332,4 @@ let tests =
                             execution.Recover()
                             do! execution.RunUntilIdle(parent, timeout.Token)
                             Expect.equal summaries 1 "repeated recovery cannot duplicate completed work"
-                        finally
-                            if Directory.Exists root then
-                                Directory.Delete(root, true)
-                    } ] ]
+                        }) ] ]

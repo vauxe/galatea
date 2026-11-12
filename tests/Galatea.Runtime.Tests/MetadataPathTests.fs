@@ -24,9 +24,9 @@ let private sourceRoot =
     let rec find (directory: DirectoryInfo | null) =
         match directory with
         | null -> failwith "Repository root not found."
-        | directory when File.Exists(Path.Combine(directory.FullName, "galatea.slnx")) ->
-            Path.Combine(directory.FullName, "src", "Galatea.Runtime")
-        | directory -> find directory.Parent
+        | d when File.Exists(Path.Combine(d.FullName, "galatea.slnx")) ->
+            Path.Combine(d.FullName, "src", "Galatea.Runtime")
+        | d -> find d.Parent
 
     find (DirectoryInfo AppContext.BaseDirectory)
 
@@ -58,13 +58,14 @@ let private aliasesIn (statement: string) =
     Regex.Matches(statement, @"(?:FROM|JOIN|UPDATE)\s+(entries|calls|observations)(?:\s+(?:AS\s+)?(\w+))?")
     |> Seq.collect (fun found ->
         let table = tableOf found.Groups[1].Value |> Option.get
+        let aliasGroup = found.Groups[2]
 
         let alias =
             if
-                found.Groups[2].Success
-                && not (reserved.Contains(found.Groups[2].Value.ToUpperInvariant()))
+                aliasGroup.Success
+                && not (reserved.Contains(aliasGroup.Value.ToUpperInvariant()))
             then
-                [ found.Groups[2].Value, table ]
+                [ aliasGroup.Value, table ]
             else
                 []
 
@@ -76,9 +77,10 @@ let private depths (statement: string) =
     statement
     |> Seq.scan
         (fun depth c ->
-            if c = '(' then depth + 1
-            elif c = ')' then depth - 1
-            else depth)
+            depth
+            + (if c = '(' then 1
+               elif c = ')' then -1
+               else 0))
         0
     |> Array.ofSeq
 
@@ -90,12 +92,6 @@ let private bareTable (statement: string) (position: int) =
         found.Index < position
         && depth[found.Index .. position] |> Array.min >= depth[found.Index]
 
-    let selectStart =
-        Regex.Matches(statement, @"\bSELECT\b")
-        |> Seq.filter encloses
-        |> Seq.tryLast
-        |> Option.map _.Index
-
     let fromTable start =
         Regex.Matches(statement.Substring start, @"\bFROM\s+(\w+)")
         |> Seq.tryFind (fun found -> depth[start + found.Index] = depth[start])
@@ -106,7 +102,10 @@ let private bareTable (statement: string) (position: int) =
     if updated.Success then
         tableOf updated.Groups[1].Value
     else
-        selectStart |> Option.bind fromTable
+        Regex.Matches(statement, @"\bSELECT\b")
+        |> Seq.filter encloses
+        |> Seq.tryLast
+        |> Option.bind (fun found -> fromTable found.Index)
 
 let private targetOf statement position (column: string) aliases =
     match column.Split '.' with
@@ -119,26 +118,18 @@ let private targetOf statement position (column: string) aliases =
 let private columnPattern =
     @"json_(?:extract|set|type|remove)\(\s*((?:\w+\.)?(?:metadata|controls))\s*((?:,\s*'\$[^']*')+)"
 
-let private pathsIn (arguments: string) =
-    Regex.Matches(arguments, @"'(\$[^']*)'")
-    |> Seq.map _.Groups[1].Value
-    |> List.ofSeq
-
 let private referencesIn (file: string) (text: string) =
-    text.Split ';'
-    |> Array.toList
-    |> List.collect (fun statement ->
-        let aliases = aliasesIn statement
+    [ for statement in text.Split ';' do
+          let aliases = aliasesIn statement
 
-        [ for found in Regex.Matches(statement, columnPattern) do
+          for found in Regex.Matches(statement, columnPattern) do
               match targetOf statement found.Index found.Groups[1].Value aliases with
               | Some target ->
-                  for path in pathsIn found.Groups[2].Value do
-                      yield
-                          { file = file
-                            target = target
-                            path = path }
-              | None -> () ])
+                  for path in Regex.Matches(found.Groups[2].Value, @"'(\$[^']*)'") do
+                      { file = file
+                        target = target
+                        path = path.Groups[1].Value }
+              | None -> () ]
 
 let private runtimeReferences () =
     Directory.EnumerateFiles(sourceRoot, "*.fs", SearchOption.AllDirectories)
@@ -146,8 +137,8 @@ let private runtimeReferences () =
     |> Seq.collect (fun file -> referencesIn (Path.GetFileName file |> nonNull) (File.ReadAllText file))
     |> List.ofSeq
 
-let private recordType target =
-    match target with
+let private recordType =
+    function
     | Entries -> typeof<EntryMetadata>
     | Calls -> typeof<CallMetadata>
     | Observations -> typeof<ObservationMetadata>
@@ -160,16 +151,15 @@ let private underlying (t: Type) =
         t
 
 /// A path is declared when each segment names a field of the typed record that stores it.
-let rec private declares (t: Type) segments =
-    match segments with
+let rec private declares (t: Type) =
+    function
     | [] -> true
     | segment :: rest ->
         let t = underlying t
 
         FSharpType.IsRecord(t, true)
         && FSharpType.GetRecordFields(t, true)
-           |> Array.tryFind (fun field -> field.Name = segment)
-           |> Option.exists (fun field -> declares field.PropertyType rest)
+           |> Array.exists (fun field -> field.Name = segment && declares field.PropertyType rest)
 
 let private isDeclared target (path: string) =
     path.TrimStart('$').Split('.', StringSplitOptions.RemoveEmptyEntries)
@@ -185,14 +175,13 @@ let tests =
 
               let undeclared =
                   references
-                  |> List.filter (fun reference -> not (isDeclared reference.target reference.path))
-                  |> List.map (fun reference -> $"%s{reference.file} %A{reference.target} %s{reference.path}")
+                  |> List.filter (fun r -> not (isDeclared r.target r.path))
+                  |> List.map (fun r -> $"%s{r.file} %A{r.target} %s{r.path}")
 
               Expect.equal undeclared [] "every SQL path is a record member")
 
           testCase "the scan covers each metadata column and the control state" (fun () ->
               let targets = runtimeReferences () |> List.map _.target |> Set.ofList
-
               Expect.equal targets (set [ Entries; Calls; Observations; Controls ]) "every column is scanned")
 
           testCase "an undeclared member or nested member is rejected" (fun () ->

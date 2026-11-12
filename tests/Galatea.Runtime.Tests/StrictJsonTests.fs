@@ -2,6 +2,7 @@ module Galatea.Runtime.StrictJsonTests
 
 open System.Text.Json
 open Expecto
+open Galatea.RuntimeFixture
 
 type Entry = { name: string; note: string option }
 
@@ -12,11 +13,8 @@ type Settings =
       named: Map<string, Entry> option }
 
 type Document = { settings: Settings }
-
 type Reply = { retained: JsonElement }
-
 type Run = { operation: string; command: string }
-
 type Stop = { operation: string; session: string }
 
 type Operation =
@@ -31,29 +29,24 @@ type Counted =
 let private decode text = StrictJson.decode<Document> text
 
 let private failsWith (expected: string) text =
-    match decode text with
-    | Error reason -> Expect.equal reason expected text
-    | Ok value -> failtestf "Expected %s, decoded %A" expected value
+    Expect.equal (decode text) (Error expected) text
 
 let tests =
     testList
         "strict JSON/unit"
         [ testCase "absent option members decode as None"
           <| fun () ->
-              match decode """{"settings":{"kind":"a"}}""" with
-              | Ok document ->
-                  Expect.equal document.settings.kind "a" "required member"
-                  Expect.isNone document.settings.count "absent option"
-              | Error reason -> failtest reason
+              let document = decode """{"settings":{"kind":"a"}}""" |> ok
+              Expect.equal document.settings.kind "a" "required member"
+              Expect.isNone document.settings.count "absent option"
           testCase "lists and maps decode with nested records"
           <| fun () ->
-              match
+              let document =
                   decode """{"settings":{"kind":"a","entries":[{"name":"x"}],"named":{"k":{"name":"y","note":"n"}}}}"""
-              with
-              | Ok document ->
-                  Expect.equal document.settings.entries (Some [ { name = "x"; note = None } ]) "list"
-                  Expect.equal document.settings.named.Value["k"].note (Some "n") "map value"
-              | Error reason -> failtest reason
+                  |> ok
+
+              Expect.equal document.settings.entries (Some [ { name = "x"; note = None } ]) "list"
+              Expect.equal document.settings.named.Value["k"].note (Some "n") "map value"
           testCase "errors name the JSON path and the reason"
           <| fun () ->
               failsWith "$.settings.extra is not a known field" """{"settings":{"kind":"a","extra":1}}"""
@@ -102,32 +95,32 @@ let tests =
                   "element path"
           testCase "tagged objects select their case decoder"
           <| fun () ->
-              let decode =
+              let decodeOp =
                   StrictJson.decodeTagged
                       "operation"
                       [ "run", StrictJson.decodeElement<Run> >> Result.map Run
                         "stop", StrictJson.decodeElement<Stop> >> Result.map Stop ]
 
               Expect.equal
-                  (decode """{"operation":"run","command":"ls"}""")
+                  (decodeOp """{"operation":"run","command":"ls"}""")
                   (Ok(Run { operation = "run"; command = "ls" }))
                   "run case"
 
               Expect.equal
-                  (decode """{"operation":"stop","command":"ls"}""")
+                  (decodeOp """{"operation":"stop","command":"ls"}""")
                   (Error "$.command is not a known field")
                   "fields belong to their case"
 
-              Expect.equal (decode """{"command":"ls"}""") (Error "$.operation is required") "missing tag"
+              Expect.equal (decodeOp """{"command":"ls"}""") (Error "$.operation is required") "missing tag"
 
               Expect.equal
-                  (decode """{"operation":"jump"}""")
+                  (decodeOp """{"operation":"jump"}""")
                   (Error "$.operation must be one of: run, stop")
                   "unknown tag"
 
-              Expect.equal (decode """{"operation":1}""") (Error "$.operation has the wrong value type") "tag type"
-              Expect.equal (decode "[]") (Error "$ must be an object") "not an object"
-              Expect.isError (decode """{"operation":"run","operation":"stop"}""") "repeated tag"
+              Expect.equal (decodeOp """{"operation":1}""") (Error "$.operation has the wrong value type") "tag type"
+              Expect.equal (decodeOp "[]") (Error "$ must be an object") "not an object"
+              Expect.isError (decodeOp """{"operation":"run","operation":"stop"}""") "repeated tag"
           testCase "members decode under their path"
           <| fun () ->
               let retained text =

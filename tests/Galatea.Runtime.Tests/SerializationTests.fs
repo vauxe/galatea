@@ -7,11 +7,8 @@ open System.Text.Json.Nodes
 open Microsoft.Data.Sqlite
 open Expecto
 open Galatea.Core
-
-let private ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%A" error
+open Galatea.Runtime
+open Galatea.RuntimeFixture
 
 let private decode<'a> text =
     Utf8.encode text |> Serialization.decode<'a>
@@ -25,15 +22,21 @@ let private limits =
       maxReferencedBytes = 1024L
       maxPreviewUtf8Bytes = 64L }
 
-let private temporary action =
-    let directory =
-        Path.Combine(Path.GetTempPath(), "galatea-serialization-" + Guid.NewGuid().ToString("N"))
+let private execDatabase database sql =
+    use connection =
+        new SqliteConnection(SqliteConnectionStringBuilder(DataSource = database, Pooling = false).ToString())
 
-    try
-        action directory
-    finally
-        if Directory.Exists directory then
-            Directory.Delete(directory, true)
+    connection.Open()
+    use command = connection.CreateCommand()
+    command.CommandText <- sql
+    command.ExecuteNonQuery() |> ignore
+
+let private initDatabase directory =
+    do
+        use _store = Store.openDirectory directory |> ok
+        ()
+
+    Path.Combine(directory, "agent.sqlite")
 
 let tests =
     testList
@@ -90,7 +93,6 @@ let tests =
                     let reference = ExactContentRef.tryCreate digest "text/plain" 2L None |> ok
                     let body = AgentContent.tryCreate limits [ ContentPart.Reference reference ] |> ok
                     Expect.equal (roundTrip body) body "nested validated values"
-
                 testCase "malformed domain values cannot enter through stored JSON"
                 <| fun () ->
                     for json in [ "null"; "\"invalid\""; "\"\"" ] do
@@ -128,7 +130,6 @@ let tests =
                         Expect.throwsT<JsonException>
                             (fun () -> decode<ExactContentRef> json |> ignore)
                             "reference metadata is checked"
-
                 testCase "tool results preserve the existing stored JSON without a content wrapper"
                 <| fun () ->
                     let content =
@@ -145,7 +146,6 @@ let tests =
                             (Serialization.encode value |> Utf8.decode)
                             json
                             "stored representation stays identical"
-
                 testCase "completion time and outcome share one persisted value"
                 <| fun () ->
                     let pending: CallObservation =
@@ -177,25 +177,13 @@ let tests =
               "integration"
               [ testCase "occupied and incompatible stores are not reset"
                 <| fun () ->
-                    temporary (fun directory ->
+                    temporarySync (fun directory ->
                         do
-                            use store = Store.openDirectory directory |> ok
+                            use _store = Store.openDirectory directory |> ok
                             Expect.isError (Store.openDirectory directory) "store ownership is exclusive"
 
                         let database = Path.Combine(directory, "agent.sqlite")
-
-                        let updateDatabase sql =
-                            use connection =
-                                new SqliteConnection(
-                                    SqliteConnectionStringBuilder(DataSource = database, Pooling = false).ToString()
-                                )
-
-                            connection.Open()
-                            use command = connection.CreateCommand()
-                            command.CommandText <- sql
-                            command.ExecuteNonQuery() |> ignore
-
-                        updateDatabase "PRAGMA user_version = 11;"
+                        execDatabase database "PRAGMA user_version = 11;"
 
                         do
                             use reopened = Store.openDirectory directory |> ok
@@ -205,7 +193,8 @@ let tests =
                                 (File.Exists(Path.Combine(reopened.Directory, "agent.sqlite")))
                                 "matching structure opens regardless of unused version metadata"
 
-                        updateDatabase
+                        execDatabase
+                            database
                             "ALTER TABLE metadata DROP COLUMN format_version; ALTER TABLE metadata ADD COLUMN format_version INTEGER NOT NULL DEFAULT 1 CHECK (format_version = 1); PRAGMA wal_checkpoint(TRUNCATE);"
 
                         let before = File.ReadAllBytes database
@@ -220,22 +209,12 @@ let tests =
                             "opening never migrates or resets incompatible data")
                 testCase "store format mismatch with unchanged SQL is rejected before any store mutation"
                 <| fun () ->
-                    temporary (fun directory ->
-                        do
-                            use store = Store.openDirectory directory |> ok
-                            ()
+                    temporarySync (fun directory ->
+                        let database = initDatabase directory
 
-                        let database = Path.Combine(directory, "agent.sqlite")
-
-                        do
-                            use connection = new SqliteConnection($"Data Source={database};Pooling=False")
-                            connection.Open()
-                            use command = connection.CreateCommand()
-
-                            command.CommandText <-
-                                "PRAGMA ignore_check_constraints = ON; UPDATE metadata SET format_version = 9; PRAGMA wal_checkpoint(TRUNCATE);"
-
-                            command.ExecuteNonQuery() |> ignore
+                        execDatabase
+                            database
+                            "PRAGMA ignore_check_constraints = ON; UPDATE metadata SET format_version = 9; PRAGMA wal_checkpoint(TRUNCATE);"
 
                         let before = File.ReadAllBytes database
 
@@ -248,22 +227,12 @@ let tests =
                         Expect.equal (File.ReadAllBytes database) before "incompatible store remains unchanged")
                 testCase "format 11 stores are refused without migration"
                 <| fun () ->
-                    temporary (fun directory ->
-                        do
-                            use store = Store.openDirectory directory |> ok
-                            ()
+                    temporarySync (fun directory ->
+                        let database = initDatabase directory
 
-                        let database = Path.Combine(directory, "agent.sqlite")
-
-                        do
-                            use connection = new SqliteConnection($"Data Source={database};Pooling=False")
-                            connection.Open()
-                            use command = connection.CreateCommand()
-
-                            command.CommandText <-
-                                "PRAGMA ignore_check_constraints = ON; UPDATE metadata SET format_version = 11; PRAGMA wal_checkpoint(TRUNCATE);"
-
-                            command.ExecuteNonQuery() |> ignore
+                        execDatabase
+                            database
+                            "PRAGMA ignore_check_constraints = ON; UPDATE metadata SET format_version = 11; PRAGMA wal_checkpoint(TRUNCATE);"
 
                         Expect.equal Schema.formatVersion 12 "current format"
                         Expect.isError (Store.openDirectory directory) "format 11 is not readable")
