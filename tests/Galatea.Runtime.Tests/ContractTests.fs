@@ -1338,7 +1338,9 @@ let tests =
                             store.ConversationPage(original.session, None, None, None, None, 32) |> ok
 
                         Expect.equal
-                            (page.entries |> List.filter (fun entry -> entry.kind = "control") |> List.length)
+                            (page.entries
+                             |> List.filter (fun entry -> entry.kind = ConversationKind.Control)
+                             |> List.length)
                             1
                             "controls retain their own history kind"
 

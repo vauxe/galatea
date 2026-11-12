@@ -5,83 +5,27 @@ open System.IO
 open System.Text.Json
 open Galatea.Core
 
-/// Retained permission profiles include historical native requests; new execution requires explicit account access.
-type HostPermissions =
-    { read: string list
-      write: string list
-      network: bool
-      unrestricted: bool }
+/// Shape of the `permissions` argument. The field name is the JSON member name.
+/// Host execution always has unrestricted backend account access, so the only valid value is true.
+type HostAccessArguments = { unrestricted: bool }
 
-module HostPermissions =
-    let restricted =
-        { read = []
-          write = []
-          network = false
-          unrestricted = false }
+module HostAccess =
+    /// The only access host execution can have.
+    let granted = { unrestricted = true }
 
-    /// Shape of the `permissions` argument. Field names are the JSON member names.
-    /// The restricted members `read`, `write`, and `network` remain readable for retained requests.
-    type HostPermissionsArguments =
-        { read: string list option
-          write: string list option
-          network: bool option
-          unrestricted: bool option }
+    let describe = "Unrestricted backend account access and inherited environment."
 
-
-    let private validatePaths path (paths: string list option) =
-        match paths with
-        | None -> Ok []
-        | Some paths when paths.Length > 32 -> Error(path + " must contain at most 32 paths.")
-        | Some paths ->
-            let invalid =
-                paths
-                |> List.tryFindIndex (fun item ->
-                    String.IsNullOrWhiteSpace item
-                    || item.Contains '\000'
-                    || not (Path.IsPathFullyQualified item))
-
-            match invalid with
-            | Some index -> Error(sprintf "%s[%d] must be an absolute, nonempty path without NUL." path index)
-            | None -> paths |> List.map Path.GetFullPath |> List.distinct |> List.sort |> Ok
-
-    let internal validate path (dto: HostPermissionsArguments) =
-        validatePaths (path + ".read") dto.read
-        |> Result.bind (fun read ->
-            validatePaths (path + ".write") dto.write
-            |> Result.bind (fun write ->
-                let permissions: HostPermissions =
-                    { read = read
-                      write = write
-                      network = Option.defaultValue false dto.network
-                      unrestricted = Option.defaultValue false dto.unrestricted }
-
-                if
-                    permissions.unrestricted
-                    && (not read.IsEmpty || not write.IsEmpty || permissions.network)
-                then
-                    Error(path + ".unrestricted cannot be combined with resource grants.")
-                else
-                    Ok permissions))
-
-    let decode (root: JsonElement) =
-        StrictJson.decodeElement<HostPermissionsArguments> root
-        |> Result.bind (validate "$")
-
-    let describe (permissions: HostPermissions) =
-        if permissions.unrestricted then
-            "Unrestricted backend account access and inherited environment."
-        else
-            sprintf
-                "Native sandbox; network %s. Extra read: %s. Extra write: %s. Backend credentials are not inherited."
-                (if permissions.network then "enabled" else "disabled")
-                (String.concat ", " permissions.read)
-                (String.concat ", " permissions.write)
+    let validate (access: HostAccessArguments option) =
+        match access with
+        | Some { unrestricted = true } -> Ok()
+        | _ ->
+            Error
+                "Host execution requires explicit permissions.unrestricted:true and approval. Per-command resource grants are not supported. Use the task's configured Docker Sandbox."
 
 type HostExecutionRequest =
     { command: string
       workingDirectory: string
-      reason: string
-      permissions: HostPermissions }
+      reason: string }
 
 type HostInput =
     { session: string
@@ -124,7 +68,7 @@ module HostExecutionRequest =
           command: string
           cwd: string
           reason: string
-          permissions: HostPermissions.HostPermissionsArguments option
+          permissions: HostAccessArguments option
           wait_ms: int option }
 
     /// Shape of a host `interact` request. Field names are the JSON member names.
@@ -136,14 +80,6 @@ module HostExecutionRequest =
           reason: string
           wait_ms: int option }
 
-
-    // Retained arguments keep their original meaning. Never widen an old restricted request.
-    let requireAccountAccess (request: HostExecutionRequest) =
-        if request.permissions.unrestricted then
-            Ok request
-        else
-            Error
-                "Per-command resource grants are no longer supported. Use the task's configured Docker Sandbox. Host execution requires explicit permissions.unrestricted:true and approval."
 
     let private text path (value: string) =
         if String.IsNullOrWhiteSpace value || value.Contains '\000' then
@@ -167,9 +103,8 @@ module HostExecutionRequest =
                 |> Result.bind (fun cwd ->
                     text "$.reason" dto.reason |> Result.map (fun reason -> command, cwd, reason))))
         |> Result.bind (fun (command, cwd, reason) ->
-            match dto.permissions |> Option.map (HostPermissions.validate "$.permissions") with
-            | Some(Error error) -> Error error
-            | permissions ->
+            HostAccess.validate dto.permissions
+            |> Result.bind (fun () ->
                 if not (Path.IsPathFullyQualified cwd) then
                     Error "$.cwd must be absolute."
                 elif Utf8.byteCount raw > 8192 then
@@ -178,20 +113,13 @@ module HostExecutionRequest =
                     let request: HostExecutionRequest =
                         { command = command
                           workingDirectory = cwd
-                          reason = reason
-                          permissions =
-                            match permissions with
-                            | Some(Ok value) -> value
-                            | _ -> HostPermissions.restricted }
+                          reason = reason }
 
-                    Ok request)
+                    Ok request))
 
     let decode (arguments: ExactText) =
         let raw = ExactText.value arguments
         StrictJson.decode<HostRunArguments> raw |> Result.bind (validateRun raw)
-
-    let decodeForExecution arguments =
-        decode arguments |> Result.bind requireAccountAccess
 
     let private validateInput (dto: HostInteractArguments) =
         if dto.operation <> "interact" then
@@ -233,7 +161,7 @@ module HostExecutionAction =
                 "%s on the backend host (%s)?\n%s\nWorkspace: %s\nDirectory: %s\nReason: %s\nCommand:\n%s"
                 effect
                 Environment.MachineName
-                (HostPermissions.describe request.permissions)
+                HostAccess.describe
                 action.workspace
                 request.workingDirectory
                 request.reason

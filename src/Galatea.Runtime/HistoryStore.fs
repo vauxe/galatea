@@ -12,8 +12,32 @@ type ConversationPayload =
     | CallObservation of CallObservation
     | Unavailable
 
+/// The record family of one history row. Its key prefixes record identities.
+[<RequireQualifiedAccess>]
+type ConversationKind =
+    | Input
+    | Control
+    | Call
+    | Observation
+
+module ConversationKind =
+    let key =
+        function
+        | ConversationKind.Input -> "input"
+        | ConversationKind.Control -> "control"
+        | ConversationKind.Call -> "call"
+        | ConversationKind.Observation -> "observation"
+
+    let tryOfKey =
+        function
+        | "input" -> Some ConversationKind.Input
+        | "control" -> Some ConversationKind.Control
+        | "call" -> Some ConversationKind.Call
+        | "observation" -> Some ConversationKind.Observation
+        | _ -> None
+
 type ConversationRecord =
-    { kind: string
+    { kind: ConversationKind
       id: string
       position: int64
       recordedAt: int64
@@ -21,7 +45,7 @@ type ConversationRecord =
       inputState: string option
       includedInputs: EntryId list
       call: Call option
-      purpose: string option
+      purpose: CallPurpose option
       approval: ToolApproval option
       payload: ConversationPayload }
 
@@ -74,7 +98,9 @@ type ConversationPage
 [<AutoOpen>]
 module HistoryStore =
     let private readRecord (reader: Microsoft.Data.Sqlite.SqliteDataReader) =
-        let kind = reader.GetString 0
+        let kind =
+            ConversationKind.tryOfKey (reader.GetString 0)
+            |> Option.defaultWith (fun () -> Stored.corrupt "Unknown conversation record kind.")
 
         let payload =
             if reader.IsDBNull 4 then
@@ -83,16 +109,22 @@ module HistoryStore =
                 let bytes = reader.GetFieldValue<byte[]> 4
 
                 match kind with
-                | "input" -> ConversationPayload.Input(Serialization.decode<Input> bytes)
-                | "control" -> ConversationPayload.Control(Serialization.decode<ControlRecord> bytes)
-                | "call" -> ConversationPayload.Call(Serialization.decode<Call> bytes, reader.GetString 5)
-                | _ -> ConversationPayload.CallObservation(Serialization.decode<CallObservation> bytes)
+                | ConversationKind.Input -> ConversationPayload.Input(Serialization.decode<Input> bytes)
+                | ConversationKind.Control -> ConversationPayload.Control(Serialization.decode<ControlRecord> bytes)
+                | ConversationKind.Call ->
+                    ConversationPayload.Call(Serialization.decode<Call> bytes, reader.GetString 5)
+                | ConversationKind.Observation ->
+                    ConversationPayload.CallObservation(Serialization.decode<CallObservation> bytes)
 
         { kind = kind
           id = reader.GetString 1
           position = reader.GetInt64 2
           recordedAt = reader.GetInt64 3
-          inputState = if kind = "input" then Some(reader.GetString 5) else None
+          inputState =
+            if kind = ConversationKind.Input then
+                Some(reader.GetString 5)
+            else
+                None
           startsTurn = reader.GetInt64(9) <> 0L
           includedInputs = []
           call =
@@ -100,7 +132,13 @@ module HistoryStore =
             | ConversationPayload.Call(call, _) -> Some call
             | _ when reader.IsDBNull 6 -> None
             | _ -> Some(Serialization.decode<Call> (reader.GetFieldValue<byte[]> 6))
-          purpose = if reader.IsDBNull 7 then None else Some(reader.GetString 7)
+          purpose =
+            if reader.IsDBNull 7 then
+                None
+            else
+                CallPurpose.tryOfKey (reader.GetString 7)
+                |> Option.orElseWith (fun () -> Stored.corrupt "Unknown Call purpose.")
+
           approval =
             if reader.IsDBNull 8 then
                 None
@@ -110,7 +148,9 @@ module HistoryStore =
 
     let private withInputs transaction records =
         let calls =
-            records |> List.filter (fun record -> record.kind = "call") |> List.map _.id
+            records
+            |> List.filter (fun record -> record.kind = ConversationKind.Call)
+            |> List.map _.id
 
         if calls.IsEmpty then
             records
@@ -131,7 +171,7 @@ module HistoryStore =
 
             records
             |> List.map (fun record ->
-                if record.kind = "call" then
+                if record.kind = ConversationKind.Call then
                     { record with
                         includedInputs = inputs.TryFind record.id |> Option.defaultValue [] }
                 else
@@ -173,7 +213,7 @@ module HistoryStore =
 
                 let kind, identity =
                     match identity.Split(':', 2) with
-                    | [| kind; id |] when List.contains kind [ "input"; "control"; "call"; "observation" ] -> kind, id
+                    | [| kind; id |] when (ConversationKind.tryOfKey kind).IsSome -> kind, id
                     | _ -> "", identity
 
                 query
@@ -460,7 +500,7 @@ module HistoryStore =
                                  |> Result.mapError _.Message
                                  |> Stored.corruptOnError),
                                 reader.GetInt64 1,
-                                reader.GetInt64 2 <> CallCancellation.Active)
+                                CallCancellation.ofCode (reader.GetInt64 2) <> CallCancellation.Active)
                         |> List.tryHead
                         |> Option.defaultWith (fun () -> invalidOp "Call owner is unavailable: Call not found.")
 

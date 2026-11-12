@@ -4,6 +4,7 @@ open System
 open System.Collections.Generic
 open System.Globalization
 open System.Text.Json
+open Galatea.Core
 open Galatea.Protocol
 open Galatea.Terminal
 open Markdig
@@ -201,21 +202,21 @@ module TranscriptPresentation =
                 None)
 
     let approvalLabel (approval: ApprovalSnapshot) =
-        match approval.status with
-        | "reviewing" -> "Reviewing"
-        | "awaiting_user" -> "Awaiting approval"
-        | "approved" -> "Approved"
-        | "denied" -> "Approval denied"
-        | "failed" -> "Review failed"
-        | "cancelled" -> "Review cancelled"
-        | _ -> approval.status
+        match ApprovalStatus.tryOfKey approval.status with
+        | Some ApprovalStatus.Reviewing -> "Reviewing"
+        | Some ApprovalStatus.AwaitingUser -> "Awaiting approval"
+        | Some ApprovalStatus.Approved -> "Approved"
+        | Some ApprovalStatus.Denied -> "Approval denied"
+        | Some ApprovalStatus.Failed -> "Review failed"
+        | Some ApprovalStatus.Cancelled -> "Review cancelled"
+        | None -> approval.status
 
     let withApproval (approval: ApprovalSnapshot option) (summary: TranscriptSummary) =
         match approval with
         | None -> summary
         | Some approval ->
             let parts =
-                if approval.status = "reviewing" || approval.status = "awaiting_user" then
+                if ApprovalStatus.tryOfKey approval.status |> Option.exists ApprovalStatus.isOpen then
                     summary.parts |> List.filter (fun (role, _) -> role <> StatusPart)
                 else
                     summary.parts

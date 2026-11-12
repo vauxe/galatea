@@ -113,7 +113,7 @@ module internal Delegation =
                 transaction
                 "SELECT COUNT(*) FROM sessions s JOIN calls c ON c.id = s.execution_call WHERE c.session_id = @session AND c.cancelled <> @revoked AND s.report_input IS NULL;"
                 [ "@session", box (SessionId.toText child.id)
-                  "@revoked", box CallCancellation.AuthorityRevoked ]
+                  "@revoked", box (CallCancellation.code CallCancellation.AuthorityRevoked) ]
             |> unbox<int64>
 
         let latest =
@@ -400,7 +400,7 @@ module DelegationStore =
                                     goal
                                     |> Option.map (fun goal ->
                                         {| revision = goal.revision
-                                           state = GoalRecords.state goal.state
+                                           state = Goal.stateName goal.state
                                            reason = ExactText.value goal.reason
                                            evidence = goal.observations |> List.map CallId.toText |})
                                    reason = reason
@@ -749,7 +749,7 @@ module DelegationStore =
                    goal_revision = GoalRecords.revision transaction target
                    goal =
                     GoalRecords.read transaction target
-                    |> Option.map (fun goal -> GoalRecords.state goal.state)
+                    |> Option.map (fun goal -> Goal.stateName goal.state)
                    active = List.truncate 32 active
                    active_more = active.Length > 32 |})
 

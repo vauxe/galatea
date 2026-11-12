@@ -151,12 +151,20 @@ let tests =
 
                         Expect.equal
                             (page.entries |> List.map _.kind |> Set.ofList)
-                            (set [ "input"; "control"; "call"; "observation" ])
+                            (set
+                                [ ConversationKind.Input
+                                  ConversationKind.Control
+                                  ConversationKind.Call
+                                  ConversationKind.Observation ])
                             "all record kinds survive"
 
                         for record in page.entries do
                             Expect.equal
-                                (store.ConversationRecord(record.kind + ":" + record.id, session = session) |> ok)
+                                (store.ConversationRecord(
+                                    ConversationKind.key record.kind + ":" + record.id,
+                                    session = session
+                                 )
+                                 |> ok)
                                 (Some record)
                                 "page agrees with exact read"
 
@@ -168,14 +176,15 @@ let tests =
 
                         let model =
                             page.entries
-                            |> List.find (fun row -> row.kind = "call" && row.id = CallId.toText parent)
+                            |> List.find (fun row -> row.kind = ConversationKind.Call && row.id = CallId.toText parent)
 
                         Expect.equal model.includedInputs.Length 2 "model call owns both dispatched inputs"
                         Expect.equal model.includedInputs.Head earlier.entry "input association retains arrival order"
 
                         let child =
                             page.entries
-                            |> List.find (fun row -> row.kind = "call" && row.id = CallId.toText tool.id)
+                            |> List.find (fun row ->
+                                row.kind = ConversationKind.Call && row.id = CallId.toText tool.id)
 
                         Expect.isEmpty child.includedInputs "tool does not inherit model inputs"
 
@@ -186,9 +195,9 @@ let tests =
                         Expect.equal
                             (related.entries |> List.map (fun row -> row.kind, row.id) |> Set.ofList)
                             (set
-                                [ "call", CallId.toText parent
-                                  "observation", CallId.toText parent
-                                  "call", CallId.toText tool.id ])
+                                [ ConversationKind.Call, CallId.toText parent
+                                  ConversationKind.Observation, CallId.toText parent
+                                  ConversationKind.Call, CallId.toText tool.id ])
                             "parent filter retains call observation and child"
 
                         store.Transact(fun tx ->
@@ -201,7 +210,8 @@ let tests =
 
                         let retained =
                             (read ()).entries
-                            |> List.find (fun row -> row.kind = "observation" && row.id = CallId.toText tool.id)
+                            |> List.find (fun row ->
+                                row.kind = ConversationKind.Observation && row.id = CallId.toText tool.id)
 
                         Expect.equal
                             retained.payload

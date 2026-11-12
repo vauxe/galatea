@@ -130,9 +130,8 @@ The command's `cwd` and Session workspace do not restrict its filesystem or netw
 Docker policy, local browsing roots, and local exclusions do not restrict host commands.
 The reviewer sees this account scope before deciding.
 
-Per-command `read`, `write`, and `network` grants are no longer executable.
-Requests without explicit unrestricted access are refused before review; they never fall back to account-level execution.
-Retained historical requests remain readable with their original scopes. The store format remains unchanged.
+Per-command `read`, `write`, and `network` grants are not supported.
+Requests without explicit unrestricted access fail decoding before review; they never fall back to account-level execution.
 For bounded resource access, use the task's configured Docker mounts and network policy.
 [Task resource scope](layout-and-config.md#task-resource-scope) defines configuration and change procedures.
 

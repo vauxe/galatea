@@ -23,7 +23,18 @@ type HostFileLimitsError =
 
     member this.Message =
         match this with
-        | HostFileLimitsError.Invalid limit -> sprintf "The local file limit %A is invalid." limit
+        | HostFileLimitsError.Invalid limit ->
+            let name =
+                match limit with
+                | HostFileLimit.PathBytes -> "PathBytes"
+                | HostFileLimit.OpenBytes -> "OpenBytes"
+                | HostFileLimit.SearchEntries -> "SearchEntries"
+                | HostFileLimit.SearchBytes -> "SearchBytes"
+                | HostFileLimit.SearchHits -> "SearchHits"
+                | HostFileLimit.SearchPageSize -> "SearchPageSize"
+                | HostFileLimit.PreviewBytes -> "PreviewBytes"
+
+            sprintf "The local file limit %s is invalid." name
 
 type HostFileLimits =
     private

@@ -11,16 +11,27 @@ type internal ToolReadiness =
     | Blocked of string
     | Settled
 
-/// Persisted cancellation codes. Interruption fences an invocation but preserves its child task's authority.
+/// Why a Call stopped. Interruption fences an invocation but preserves its child task's authority.
+[<RequireQualifiedAccess>]
+type internal CallCancellation =
+    | Active
+    | AuthorityRevoked
+    | Interrupted
+
+/// Codes stored in the `calls.cancelled` column. SQL predicates compare these codes.
 module internal CallCancellation =
-    [<Literal>]
-    let Active = 0L
+    let code =
+        function
+        | CallCancellation.Active -> 0L
+        | CallCancellation.AuthorityRevoked -> 1L
+        | CallCancellation.Interrupted -> 2L
 
-    [<Literal>]
-    let AuthorityRevoked = 1L
-
-    [<Literal>]
-    let Interrupted = 2L
+    let ofCode =
+        function
+        | 0L -> CallCancellation.Active
+        | 1L -> CallCancellation.AuthorityRevoked
+        | 2L -> CallCancellation.Interrupted
+        | value -> Stored.corrupt (sprintf "Unknown Call cancellation code %d." value)
 
 module internal Database =
     let command (connection: SqliteConnection) (transaction: SqliteTransaction | null) sql parameters =
@@ -158,7 +169,9 @@ module internal StoreRecords =
                     transaction
                     "SELECT c.position, c.cancelled FROM calls c JOIN sessions s ON s.execution_call = c.id WHERE s.id = @id;"
                     [ "@id", box (SessionId.toText id) ]
-                    (fun reader -> reader.GetInt64 0, reader.GetInt64 1 = CallCancellation.AuthorityRevoked)
+                    (fun reader ->
+                        reader.GetInt64 0,
+                        CallCancellation.ofCode (reader.GetInt64 1) = CallCancellation.AuthorityRevoked)
                 |> List.exactlyOne
 
             { own with
@@ -194,6 +207,7 @@ module internal StoreRecords =
     let private cancellationIn transaction (call: Call) =
         scalar transaction "SELECT cancelled FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
         |> unbox<int64>
+        |> CallCancellation.ofCode
 
     let callAuthorityCancelled transaction call =
         outsideCancellationBoundary transaction call
@@ -274,7 +288,7 @@ module internal StoreRecords =
             transaction
             input.session
             input
-            (sprintf "%A" input.kind)
+            (InputKind.key input.kind)
             (Some input.source)
             parent
             None
@@ -369,19 +383,7 @@ module internal StoreRecords =
             [ "@id", box (EntryId.toText input.id)
               "@session", box (SessionId.toText input.session)
               "@position", box input.position
-              "@kind",
-              box (
-                  match input.kind with
-                  | InputKind.Summary _ -> "summary"
-                  | InputKind.Presentation -> "presentation"
-                  | InputKind.Notice -> "notice"
-                  | InputKind.Message -> "message"
-                  | InputKind.ContextOnly _ -> "context_only"
-                  | InputKind.ToolResult _ -> "result"
-
-                  | InputKind.Observation -> "observation"
-                  | InputKind.Continuation -> "continuation"
-              )
+              "@kind", box (InputKind.key input.kind)
               "@meaning", box meaning
               "@useful",
               box (
@@ -483,7 +485,7 @@ module internal StoreRecords =
               "@approval", box (Serialization.encode approval |> Utf8.decode) ]
         |> ignore
 
-    /// Reconstruct authority from retained arguments; legacy metadata is readable but never written again.
+    /// Reconstruct authority from retained arguments and the recorded workspace and launch references.
     let private hostReferencesIn transaction id =
         let workspace, launch =
             query
@@ -494,17 +496,10 @@ module internal StoreRecords =
                     use document = System.Text.Json.JsonDocument.Parse(reader.GetFieldValue<byte[]> 0)
                     let root = document.RootElement
 
-                    let legacy =
-                        match root.TryGetProperty "host_action" with
-                        | true, value -> Some value
-                        | _ -> None
-
                     let workspace =
                         match root.TryGetProperty "host_workspace" with
                         | true, value -> Some(value.GetString() |> nonNull)
-                        | _ ->
-                            legacy
-                            |> Option.map (fun value -> value.GetProperty("workspace").GetString() |> nonNull)
+                        | _ -> None
 
                     let launch =
                         match root.TryGetProperty "host_launch" with
@@ -514,15 +509,7 @@ module internal StoreRecords =
                                 |> Result.mapError _.Message
                                 |> Dispatch.rejectOnError
                             )
-                        | _ ->
-                            legacy
-                            |> Option.bind (fun value ->
-                                let launch = value.GetProperty("launch")
-
-                                if launch.ValueKind = System.Text.Json.JsonValueKind.Null then
-                                    None
-                                else
-                                    Serialization.decode<CallId option> (Utf8.encode (launch.GetRawText())))
+                        | _ -> None
 
                     workspace, launch)
             |> List.tryHead
@@ -1022,16 +1009,16 @@ module internal StoreRecords =
         |> ignore
 
         match toolApprovalIn transaction call.id with
-        | Some approval when approval.status = "reviewing" || approval.status = "awaiting_user" ->
+        | Some approval when ApprovalStatus.isOpen approval.status ->
             setToolApprovalIn
                 transaction
                 call.id
                 { approval with
                     status =
                         if callCancelled transaction call then
-                            "cancelled"
+                            ApprovalStatus.Cancelled
                         else
-                            "failed"
+                            ApprovalStatus.Failed
                     rationale = "The invocation ended before approval completed."
                     position = completed.position }
         | _ -> ()
@@ -1208,7 +1195,7 @@ module internal StoreRecords =
             transaction
             "UPDATE entries SET useful = 0, retired = CASE WHEN kind IN ('result', 'presentation') THEN retired ELSE 1 END WHERE session_id = @session AND consumed_by IS NULL AND json_extract(metadata, '$.parent') IN (SELECT id FROM calls WHERE cancelled = @revoked);"
             [ "@session", box (SessionId.toText sessionId)
-              "@revoked", box CallCancellation.AuthorityRevoked ]
+              "@revoked", box (CallCancellation.code CallCancellation.AuthorityRevoked) ]
         |> ignore
 
         let unstarted =
@@ -1216,7 +1203,7 @@ module internal StoreRecords =
                 transaction
                 "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled <> @active AND state IN ('admitted', 'blocked');"
                 [ "@session", box (SessionId.toText sessionId)
-                  "@active", box CallCancellation.Active ]
+                  "@active", box (CallCancellation.code CallCancellation.Active) ]
                 (fun reader ->
                     Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
                     (CallState.parse (reader.GetString 1) |> Stored.corruptOnError))
@@ -1264,7 +1251,7 @@ module internal StoreRecords =
                 transaction
                 "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled <> @active AND kind = 'tool' AND initial_result = 0;"
                 [ "@session", box (SessionId.toText sessionId)
-                  "@active", box CallCancellation.Active ]
+                  "@active", box (CallCancellation.code CallCancellation.Active) ]
                 (fun reader ->
                     Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
                     (CallState.parse (reader.GetString 1) |> Stored.corruptOnError))
@@ -1300,7 +1287,7 @@ module internal StoreRecords =
             transaction
             "UPDATE calls SET cancelled = @revoked WHERE session_id = @session AND (@revision IS NULL OR goal_revision = @revision);"
             [ "@session", box (SessionId.toText sessionId)
-              "@revoked", box CallCancellation.AuthorityRevoked
+              "@revoked", box (CallCancellation.code CallCancellation.AuthorityRevoked)
               "@revision", revision |> Option.map box |> Option.defaultValue (box DBNull.Value) ]
         |> ignore
 

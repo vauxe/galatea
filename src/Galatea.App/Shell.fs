@@ -32,7 +32,7 @@ module ShellArguments =
           wait_ms: int option
           target: string option
           reason: string option
-          permissions: HostPermissions.HostPermissionsArguments option }
+          permissions: HostAccessArguments option }
 
     type Interact =
         { operation: string
@@ -117,7 +117,7 @@ module Shell =
 
                 match dto.target with
                 | Some "host" ->
-                    let! request = HostExecutionRequest.decodeForExecution input
+                    let! request = HostExecutionRequest.decode input
                     return RunHost(request, wait)
                 | None
                 | Some "sandbox" ->
@@ -184,7 +184,7 @@ module Shell =
             root["approval"] <-
                 JsonSerializer.SerializeToNode
                     {| reviewer = review.reviewer
-                       status = review.status
+                       status = ApprovalStatus.key review.status
                        rationale = review.rationale |})
 
         scope
@@ -192,7 +192,7 @@ module Shell =
             root["execution_scope"] <-
                 JsonSerializer.SerializeToNode
                     {| workspace = action.workspace
-                       permissions = action.request.permissions |})
+                       permissions = HostAccess.granted |})
 
         root["command_state"] <- JsonValue.Create(commandState state)
 

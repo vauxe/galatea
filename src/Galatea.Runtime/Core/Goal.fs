@@ -75,6 +75,16 @@ module Goal =
         | GoalState.Failed -> "failed"
         | GoalState.Cancelled -> "cancelled"
 
+    /// The inverse of `stateName`.
+    let tryStateOfName =
+        function
+        | "active" -> Some GoalState.Active
+        | "waiting" -> Some GoalState.Waiting
+        | "completed" -> Some GoalState.Completed
+        | "failed" -> Some GoalState.Failed
+        | "cancelled" -> Some GoalState.Cancelled
+        | _ -> None
+
     let resume reason (goal: Goal) =
         if goal.state = GoalState.Waiting then
             { goal with

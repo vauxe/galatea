@@ -5,6 +5,7 @@ open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Text.Json.Serialization
+open Galatea.Core
 open Galatea.App.ResultWorkflow
 
 [<RequireQualifiedAccess>]
@@ -189,9 +190,7 @@ and CallSnapshotDecoder private () =
 
                 do!
                     check
-                        (List.contains
-                            approval.status
-                            [ "reviewing"; "awaiting_user"; "approved"; "denied"; "failed"; "cancelled" ])
+                        (ApprovalStatus.tryOfKey approval.status |> Option.isSome)
                         (at "status" + " is not a known review status.")
 
                 return

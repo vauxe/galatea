@@ -36,7 +36,11 @@ module AuthorizationAction =
         function
         | AuthorizationAction.Host action ->
             JsonSerializer.SerializeToElement(
-                {| request = action.request
+                {| request =
+                    {| command = action.request.command
+                       workingDirectory = action.request.workingDirectory
+                       reason = action.request.reason
+                       permissions = HostAccess.granted |}
                    workspace = action.workspace
                    launch = action.launch
                    input = action.input |},

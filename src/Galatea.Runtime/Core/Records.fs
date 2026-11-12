@@ -103,6 +103,19 @@ type InputKind =
     | Summary of coveredThrough: int64
     | Presentation
 
+module InputKind =
+    /// Stable name stored in the entry `kind` column and record metadata.
+    let key =
+        function
+        | InputKind.Message -> "message"
+        | InputKind.ContextOnly _ -> "context_only"
+        | InputKind.ToolResult _ -> "result"
+        | InputKind.Observation -> "observation"
+        | InputKind.Notice -> "notice"
+        | InputKind.Continuation -> "continuation"
+        | InputKind.Summary _ -> "summary"
+        | InputKind.Presentation -> "presentation"
+
 /// A Session inbox record, including external messages and Runtime-produced context.
 type Input =
     { id: EntryId
@@ -440,6 +453,60 @@ module CallState =
         | "settled" -> Ok CallState.Settled
         | "blocked" -> Ok CallState.Blocked
         | _ -> Error "Invalid stored Call state."
+
+/// The state of one command review. Only `Reviewing` and `AwaitingUser` are open.
+[<RequireQualifiedAccess>]
+type ApprovalStatus =
+    | Reviewing
+    | AwaitingUser
+    | Approved
+    | Denied
+    | Failed
+    | Cancelled
+
+module ApprovalStatus =
+    /// Stable name stored in call metadata and sent on the client wire.
+    let key =
+        function
+        | ApprovalStatus.Reviewing -> "reviewing"
+        | ApprovalStatus.AwaitingUser -> "awaiting_user"
+        | ApprovalStatus.Approved -> "approved"
+        | ApprovalStatus.Denied -> "denied"
+        | ApprovalStatus.Failed -> "failed"
+        | ApprovalStatus.Cancelled -> "cancelled"
+
+    let tryOfKey =
+        function
+        | "reviewing" -> Some ApprovalStatus.Reviewing
+        | "awaiting_user" -> Some ApprovalStatus.AwaitingUser
+        | "approved" -> Some ApprovalStatus.Approved
+        | "denied" -> Some ApprovalStatus.Denied
+        | "failed" -> Some ApprovalStatus.Failed
+        | "cancelled" -> Some ApprovalStatus.Cancelled
+        | _ -> None
+
+    let ofKey text =
+        match tryOfKey text with
+        | Some status -> status
+        | None -> invalidArg (nameof text) ("Unknown approval status: " + text)
+
+    /// True while the review still awaits a decision.
+    let isOpen status =
+        status = ApprovalStatus.Reviewing || status = ApprovalStatus.AwaitingUser
+
+/// Why a Call was made, beyond what its target says. Host review turns stay out of task replies.
+[<RequireQualifiedAccess>]
+type CallPurpose = | HostReview
+
+module CallPurpose =
+    let key =
+        function
+        | CallPurpose.HostReview -> "host_review"
+
+    let tryOfKey =
+        function
+        | "host_review" -> Some CallPurpose.HostReview
+        | _ -> None
 
 type TextDelta =
     { session: SessionId

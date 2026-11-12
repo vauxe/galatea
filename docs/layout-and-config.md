@@ -779,7 +779,7 @@ At store open, Runtime checks SQL structure and the store format version before 
 Runtime validates serialized records when reading them. Malformed records cause a store failure.
 Validated identities and content values pass through their constructors during decoding. Text lengths are recomputed from the saved text.
 
-Store format 11 covers SQL structure, stored records, and their codecs.
+Store format 12 covers SQL structure, stored records, and their codecs.
 [Store compatibility](../AGENTS.md#store-compatibility) defines when development changes require a new version.
 Runtime does not migrate records or supply missing field defaults.
 

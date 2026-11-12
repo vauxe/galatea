@@ -723,7 +723,8 @@ let tests =
 
                         let item =
                             page.entries
-                            |> List.find (fun record -> record.kind = "call" && record.id = CallId.toText model.id)
+                            |> List.find (fun record ->
+                                record.kind = ConversationKind.Call && record.id = CallId.toText model.id)
                             |> ClientProjection.conversation first.session
 
                         let included =
@@ -898,7 +899,7 @@ let tests =
                     let item =
                         ClientProjection.conversation
                             session
-                            { kind = "control"
+                            { kind = ConversationKind.Control
                               id = EntryId.toText identity
                               position = 4L
                               recordedAt = 4L
@@ -990,7 +991,7 @@ let tests =
                     let retained =
                         ClientProjection.conversation
                             session
-                            { kind = "input"
+                            { kind = ConversationKind.Input
                               id = EntryId.toText notice.id
                               position = notice.position
                               recordedAt = 1L
@@ -1138,7 +1139,7 @@ let tests =
                           usage = ModelUsage.unknown }
 
                     let record =
-                        { kind = "observation"
+                        { kind = ConversationKind.Observation
                           id = CallId.toText observation.id
                           position = 2L
                           recordedAt = 1L

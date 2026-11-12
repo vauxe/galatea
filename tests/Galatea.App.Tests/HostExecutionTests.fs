@@ -612,7 +612,10 @@ let tests =
                                     "x"
                                     "executed once"
 
-                                Expect.equal (approval fixture call).status "approved" "decision retained"
+                                Expect.equal
+                                    (approval fixture call).status
+                                    ApprovalStatus.Approved
+                                    "decision retained"
 
                                 Expect.isEmpty
                                     (fixture.store.PendingQuestions fixture.session |> ok)
@@ -636,7 +639,7 @@ let tests =
                                     |> ok
                                     |> Option.get
 
-                                Expect.equal record.purpose (Some "host_review") "explicit purpose persisted"
+                                Expect.equal record.purpose (Some CallPurpose.HostReview) "explicit purpose persisted"
 
                                 Expect.isEmpty
                                     (ClientProjection.conversationEntries fixture.session false record)
@@ -659,8 +662,8 @@ let tests =
                 testCase "denial and malformed review are different states and never execute"
                 <| fun () ->
                     for text, expected in
-                        [ """{"outcome":"deny","rationale":"Not authorized."}""", "denied"
-                          "not-json", "failed" ] do
+                        [ """{"outcome":"deny","rationale":"Not authorized."}""", ApprovalStatus.Denied
+                          "not-json", ApprovalStatus.Failed ] do
                         withFixture true (fun fixture ->
                             withModelReview fixture (fun _ _ _ -> Task.FromResult(reviewResponse text)) (fun fixture ->
                                 let call, result = request fixture "touch marker"
@@ -673,7 +676,7 @@ let tests =
                         withModelReview fixture (fun _ _ _ -> failwith "provider unavailable") (fun fixture ->
                             let call, result = request fixture "touch marker"
                             refused result
-                            Expect.equal (approval fixture call).status "failed" "failure is not denial"
+                            Expect.equal (approval fixture call).status ApprovalStatus.Failed "failure is not denial"
                             Expect.isFalse (File.Exists(Path.Combine(fixture.root, "marker"))) "no process"))
                 testCase "continuous guidance changes exhaust the separate attempt limit without execution"
                 <| fun () ->
@@ -690,7 +693,11 @@ let tests =
                                 let call, result = request fixture "touch marker"
                                 refused result
                                 Expect.equal reviews 3 "three evidence attempts including the first"
-                                Expect.equal (approval fixture call).status "failed" "no stale verdict accepted"
+
+                                Expect.equal
+                                    (approval fixture call).status
+                                    ApprovalStatus.Failed
+                                    "no stale verdict accepted"
 
                                 Expect.stringContains
                                     (approval fixture call).rationale
@@ -974,7 +981,7 @@ let tests =
 
                         Expect.equal
                             (approval fixture call.id).status
-                            "approved"
+                            ApprovalStatus.Approved
                             "consumed authorization remains historical evidence"
 
                         Expect.isFalse
@@ -1000,7 +1007,12 @@ let tests =
                         |> ignore
 
                         wait work |> refused
-                        Expect.equal (approval fixture call.id).status "cancelled" "stop invalidates review"
+
+                        Expect.equal
+                            (approval fixture call.id).status
+                            ApprovalStatus.Cancelled
+                            "stop invalidates review"
+
                         Expect.isEmpty (fixture.store.PendingQuestions fixture.session |> ok) "no stale question"
 
                         Expect.isError
@@ -1012,14 +1024,16 @@ let tests =
                 <| fun () ->
                     withFixture true (fun fixture ->
                         let states = ResizeArray<string>()
-                        fixture.mount.approvalChanged.Add(fun id -> states.Add((approval fixture id).status))
+
+                        fixture.mount.approvalChanged.Add(fun id ->
+                            states.Add(ApprovalStatus.key (approval fixture id).status))
 
                         let call =
                             prepare fixture fixture.mount fixture.session (hostCommand fixture "printf x > marker")
 
                         let work = start fixture call CancellationToken.None
                         Expect.isFalse work.IsCompleted "suspended at approval"
-                        Expect.equal (approval fixture call.id).status "awaiting_user" "waiting state"
+                        Expect.equal (approval fixture call.id).status ApprovalStatus.AwaitingUser "waiting state"
 
                         let snapshot =
                             fixture.store.SessionStatus fixture.session
@@ -1039,7 +1053,7 @@ let tests =
                         answer fixture call.id HostExecutionRequest.approvalAnswer
                         wait work |> completed fixture |> ignore
                         Expect.equal (File.ReadAllText(Path.Combine(fixture.root, "marker"))) "x" "same call executed"
-                        Expect.equal (approval fixture call.id).status "approved" "decision retained"
+                        Expect.equal (approval fixture call.id).status ApprovalStatus.Approved "decision retained"
                         Expect.isTrue (states.Contains "approved") "approval notification"
                         Expect.isEmpty (fixture.store.PendingQuestions fixture.session |> ok) "no stale question")
                 testCase "manual denial and ambiguous text never execute"
@@ -1052,7 +1066,7 @@ let tests =
                             let work = start fixture call CancellationToken.None
                             answer fixture call.id text
                             wait work |> refused
-                            Expect.equal (approval fixture call.id).status "denied" "user refusal"
+                            Expect.equal (approval fixture call.id).status ApprovalStatus.Denied "user refusal"
                             Expect.isFalse (File.Exists(Path.Combine(fixture.root, "marker"))) "no process")
                 testCase "manual approval remains bound to its operation across messages and Goal edits"
                 <| fun () ->
@@ -1066,12 +1080,17 @@ let tests =
 
                         Expect.equal
                             (approval fixture call.id).status
-                            "awaiting_user"
+                            ApprovalStatus.AwaitingUser
                             "explicit approval still required"
 
                         answer fixture call.id HostExecutionRequest.approvalAnswer
                         wait work |> completed fixture |> ignore
-                        Expect.equal (approval fixture call.id).status "approved" "user approved the exact operation"
+
+                        Expect.equal
+                            (approval fixture call.id).status
+                            ApprovalStatus.Approved
+                            "user approved the exact operation"
+
                         Expect.isEmpty (fixture.store.PendingQuestions fixture.session |> ok) "question closed"
                         Expect.isTrue (File.Exists(Path.Combine(fixture.root, "marker"))) "approved process executed")
                 testCase "manual answers during pause wait for resume or cancellation"
@@ -1119,7 +1138,7 @@ let tests =
                         let work = start fixture call cancellation.Token
                         cancellation.Cancel()
                         Expect.throwsT<OperationCanceledException> (fun () -> wait work |> ignore) "cancelled wait"
-                        Expect.equal (approval fixture call.id).status "cancelled" "cancelled review"
+                        Expect.equal (approval fixture call.id).status ApprovalStatus.Cancelled "cancelled review"
                         Expect.isEmpty (fixture.store.PendingQuestions fixture.session |> ok) "no stale question"
                         Expect.isFalse (File.Exists(Path.Combine(fixture.root, "marker"))) "no process")
                 testCase "host opt-in and explicit target are required"
@@ -1140,7 +1159,7 @@ let tests =
                         |> refused
 
                         Expect.isFalse (File.Exists(Path.Combine(fixture.root, "marker"))) "no fallback")
-                testCase "retired resource requests remain readable but never execute or enter review"
+                testCase "restricted resource requests are rejected and never execute or enter review"
                 <| fun () ->
                     withFixture true (fun fixture ->
                         let mutable reviews = 0
@@ -1156,7 +1175,8 @@ let tests =
                                       Some "{}"
                                       Some "{\"read\":[\"/tmp\"]}"
                                       Some "{\"write\":[\"/tmp\"]}"
-                                      Some "{\"network\":true}" ] do
+                                      Some "{\"network\":true}"
+                                      Some "{\"unrestricted\":false}" ] do
                                     let node =
                                         System.Text.Json.Nodes.JsonNode.Parse(hostCommand fixture "touch marker")
                                         |> nonNull
@@ -1167,19 +1187,15 @@ let tests =
 
                                     let arguments = node.ToJsonString()
 
-                                    Expect.isOk
-                                        (HostExecutionRequest.decode (exact arguments))
-                                        "historical scope remains readable"
-
                                     Expect.isError
-                                        (HostExecutionRequest.decodeForExecution (exact arguments))
-                                        "no authority widening"
+                                        (HostExecutionRequest.decode (exact arguments))
+                                        "only explicit unrestricted access decodes"
 
                                     Expect.isEmpty
                                         (prepareMany fixture fixture.mount fixture.session [ arguments ])
-                                        "retired requests are refused during admission"
+                                        "restricted requests are refused during admission"
 
-                                    // Simulate an old invocation admitted before resource execution was removed.
+                                    // Simulate a request that bypassed admission.
                                     let legacyMount =
                                         { fixture.mount with
                                             adapter =
@@ -1381,85 +1397,7 @@ let tests =
                         Expect.equal cleaned.retainedBytes 0L "no retained payload bytes"
                         let retained = approval fixture call.id
                         Expect.equal retained.rationale "" "body removed from metadata"
-                        Expect.equal retained.status "denied" "decision identity retained")
-                testCase "legacy host metadata is readable counted and reclaimed even after payload removal"
-                <| fun () ->
-                    withFixture true (fun fixture ->
-                        withModelReview fixture (fun _ _ _ -> allowed ()) (fun fixture ->
-                            let first, result = request fixture "cat > marker"
-                            let session = (returned result).GetProperty("session").GetString()
-
-                            let second, result =
-                                invoke
-                                    fixture
-                                    fixture.mount
-                                    fixture.session
-                                    (json
-                                        {| operation = "interact"
-                                           session = session
-                                           input = "legacy-input"
-                                           eof = true
-                                           reason = "Complete"
-                                           wait_ms = 1000 |})
-
-                            returned result |> ignore
-                            let before = (fixture.store.CleanHistory(Int64.MaxValue, 1024) |> ok).retainedBytes
-
-                            for id in [ first; second ] do
-                                let action = fixture.store.HostAction id |> ok
-
-                                let legacy =
-                                    Serialization.encode
-                                        {| request = action.request
-                                           workspace = action.workspace
-                                           launch = action.launch
-                                           input = action.input |}
-                                    |> Utf8.decode
-
-                                withDatabase fixture (fun command ->
-                                    command.CommandText <-
-                                        "UPDATE calls SET metadata = CAST(json_set(json_remove(metadata, '$.host_workspace', '$.host_launch'), '$.host_action', json(@legacy)) AS BLOB) WHERE id = @id;"
-
-                                    command.Parameters.AddWithValue("@id", CallId.toText id) |> ignore
-                                    command.Parameters.AddWithValue("@legacy", legacy) |> ignore
-                                    command.ExecuteNonQuery() |> ignore)
-
-                                Expect.equal
-                                    (fixture.store.HostAction id |> ok)
-                                    action
-                                    "legacy metadata is compatible"
-
-                            let measured = fixture.store.CleanHistory(Int64.MaxValue, 1024) |> ok
-
-                            Expect.isGreaterThan
-                                measured.retainedBytes
-                                before
-                                "legacy duplicate bytes count toward retention"
-
-                            fixture.store.ApplyControl(
-                                limits,
-                                fixture.session,
-                                "close",
-                                InputSource.User,
-                                SessionControl.Close,
-                                now ()
-                            )
-                            |> ok
-                            |> ignore
-
-                            withDatabase fixture (fun command ->
-                                command.CommandText <- "UPDATE calls SET payload = NULL WHERE id = @id;"
-                                command.Parameters.AddWithValue("@id", CallId.toText second) |> ignore
-                                command.ExecuteNonQuery() |> ignore)
-
-                            Expect.isTrue
-                                (fixture.store.CleanHistory(0L, 1024) |> ok).budgetMet
-                                "old duplicate bodies reclaimed"
-
-                            for id in [ first; second ] do
-                                Expect.isFalse
-                                    ((metadata fixture id).TryGetProperty("host_action") |> fst)
-                                    "metadata cannot retain discarded body"))
+                        Expect.equal retained.status ApprovalStatus.Denied "decision identity retained")
                 testCase "stdin is reviewed independently and keeps the launch scope"
                 <| fun () ->
                     withFixture true (fun fixture ->
@@ -1505,7 +1443,11 @@ let tests =
 
                                 let denied, result = send "denied-input\n"
                                 refused result
-                                Expect.equal (approval fixture denied).status "denied" "independent refusal"
+
+                                Expect.equal
+                                    (approval fixture denied).status
+                                    ApprovalStatus.Denied
+                                    "independent refusal"
 
                                 Expect.isFalse
                                     (File.Exists(Path.Combine(fixture.root, "marker")))
@@ -1520,9 +1462,9 @@ let tests =
                                     "exactly approved bytes delivered"
 
                                 Expect.equal
-                                    (fixture.store.HostAction accepted |> ok).request.permissions
-                                    (fixture.store.HostAction launch |> ok).request.permissions
-                                    "launch permissions retained"
+                                    (fixture.store.HostAction accepted |> ok).request.workingDirectory
+                                    (fixture.store.HostAction launch |> ok).request.workingDirectory
+                                    "launch request retained"
 
                                 Expect.equal reviews 3 "launch and each input reviewed"))
                 testCase "EOF requires review and rejected EOF leaves stdin open"
@@ -1656,7 +1598,7 @@ let tests =
                                         |> ok
                                         |> Option.get
 
-                                    if record.purpose = Some "host_review" then
+                                    if record.purpose = Some CallPurpose.HostReview then
                                         Expect.isEmpty
                                             (ClientProjection.conversationEntries fixture.session false record)
                                             "private review records hidden"
@@ -1666,7 +1608,11 @@ let tests =
                                     "inspected"
                                     "reviewed script ran"
 
-                                Expect.equal (approval fixture call).status "approved" "final verdict retained"
+                                Expect.equal
+                                    (approval fixture call).status
+                                    ApprovalStatus.Approved
+                                    "final verdict retained"
+
                                 let transcript, _ = fixture.store.Conversation(fixture.session, limits) |> ok
 
                                 Expect.isFalse
@@ -1676,7 +1622,7 @@ let tests =
                                          | TranscriptItem.ToolResult(id, _) -> id = "inspect-script"
                                          | _ -> false))
                                     "private inspections stay out of task history"))
-                testCase "reviewer cannot inspect extra requested grants or escape through workspace links"
+                testCase "reviewer cannot inspect outside the workspace or escape through workspace links"
                 <| fun () ->
                     withFixture true (fun fixture ->
                         let outside =
@@ -1691,14 +1637,7 @@ let tests =
                         try
                             let request = HostExecutionRequest.decode (exact (hostCommand fixture "true")) |> ok
 
-                            let action =
-                                HostExecutionAction.Run(
-                                    { request with
-                                        permissions =
-                                            { HostPermissions.restricted with
-                                                read = [ outside ] } },
-                                    fixture.root
-                                )
+                            let action = HostExecutionAction.Run(request, fixture.root)
 
                             for path in [ outside; "escape"; "runtime-link"; "state/store/store.db" ] do
                                 ReviewFiles.execute
@@ -1946,7 +1885,11 @@ let tests =
 
                                 Expect.equal deadlines.Count 2 "review retried once"
                                 Expect.equal deadlines[0] deadlines[1] "deadline never resets"
-                                Expect.equal (approval fixture call.id).status "failed" "timeout is not a denial"
+
+                                Expect.equal
+                                    (approval fixture call.id).status
+                                    ApprovalStatus.Failed
+                                    "timeout is not a denial"
 
                                 Expect.stringContains
                                     (approval fixture call.id).rationale
@@ -1985,14 +1928,18 @@ let tests =
                                 use subscription =
                                     fixture.store.Changed.Subscribe(fun () ->
                                         match fixture.store.ToolApproval(call.id) |> ok with
-                                        | Some approval when approval.status = "approved" && not expired ->
+                                        | Some approval when approval.status = ApprovalStatus.Approved && not expired ->
                                             expired <- true
                                             current <- deadline |> Option.get
                                         | _ -> ())
 
                                 start fixture call CancellationToken.None |> wait |> refused
                                 Expect.isTrue expired "deadline reached after recording approval"
-                                Expect.equal (approval fixture call.id).status "failed" "unconsumed approval revoked"
+
+                                Expect.equal
+                                    (approval fixture call.id).status
+                                    ApprovalStatus.Failed
+                                    "unconsumed approval revoked"
 
                                 Expect.stringContains
                                     (approval fixture call.id).rationale
@@ -2029,7 +1976,11 @@ let tests =
                                     (fun () -> wait work |> ignore)
                                     "caller cancellation propagated"
 
-                                Expect.equal (approval fixture call.id).status "cancelled" "not a budget failure"
+                                Expect.equal
+                                    (approval fixture call.id).status
+                                    ApprovalStatus.Cancelled
+                                    "not a budget failure"
+
                                 Expect.isFalse (File.Exists(Path.Combine(fixture.root, "marker"))) "no execution"))
                 testCase "token reservations bound repeated inspections and unknown tools fail closed"
                 <| fun () ->
@@ -2080,7 +2031,10 @@ let tests =
                                     else
                                         Expect.equal turns 1 "unknown tool rejected immediately"
 
-                                    Expect.equal (approval fixture call).status "failed" "no final verdict"
+                                    Expect.equal
+                                        (approval fixture call).status
+                                        ApprovalStatus.Failed
+                                        "no final verdict"
 
                                     let reviews =
                                         fixture.store.Observations()
@@ -2206,7 +2160,10 @@ let tests =
                                         value
                                         "original output"
 
-                                    Expect.equal (approval fixture id).status "approved" "generic approval persisted"
+                                    Expect.equal
+                                        (approval fixture id).status
+                                        ApprovalStatus.Approved
+                                        "generic approval persisted"
 
                                 Expect.equal (executions ()) 2 "both calls executed"
                                 Expect.equal reviews 2 "call approvals are not reusable"))
@@ -2384,7 +2341,11 @@ let tests =
                                 ()
 
                             Expect.equal (executions ()) 0 "cancelled approval never dispatched"
-                            Expect.equal (approval fixture call.id).status "cancelled" "recorded cancellation"))
+
+                            Expect.equal
+                                (approval fixture call.id).status
+                                ApprovalStatus.Cancelled
+                                "recorded cancellation"))
                 testCase "host process rejects stdin without a reason but permits polling and termination"
                 <| fun () ->
                     withFixture true (fun fixture ->

@@ -53,6 +53,14 @@ module internal AgentHost =
                 || (status.goal |> Option.exists Goal.isOpen)
                 || (status.session.assignment.IsSome && state <> SessionRunState.Ended)))
 
+    /// Stable text of a tool declaration, so printing format changes cannot alter a stored identity.
+    let private declarationIdentity (declaration: ToolDeclaration) =
+        Canonical.encodeFields
+            [ declaration.name
+              declaration.description
+              ExactText.value declaration.inputSchema
+              declaration.contractKey ]
+
     let private historyLimit (report: RetentionReport option) =
         Notification.HistoryLimit(report |> Option.map _.retainedBytes)
 
@@ -478,7 +486,7 @@ module internal AgentHost =
                                             + command
                                             + " with the backend account permissions."
 
-                                    adapter.declaration.name, (boundary, sprintf "%A" options)))
+                                    adapter.declaration.name, (boundary, McpMountOptions.identityText options)))
                             |> Map.ofSeq
 
                         for KeyValue(name, _) in config.toolAccess do
@@ -517,7 +525,7 @@ module internal AgentHost =
                                         + " Task authorization covers all valid arguments to this tool, not a narrower path or object inferred from arguments."
                                       identity =
                                         ContentDigest.compute (
-                                            Utf8.encode (binding + "\n" + sprintf "%A" adapter.declaration)
+                                            Utf8.encode (binding + "\n" + declarationIdentity adapter.declaration)
                                         )
                                         |> ContentDigest.toText }
 

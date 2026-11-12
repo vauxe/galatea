@@ -223,7 +223,7 @@ module SessionStore =
                              WHERE source.session_id = s.id AND source.cancelled <> @revoked AND child.report_input IS NULL)
                ))
             ORDER BY s.id;
-            """ [ "@revoked", box CallCancellation.AuthorityRevoked ] (fun reader ->
+            """ [ "@revoked", box (CallCancellation.code CallCancellation.AuthorityRevoked) ] (fun reader ->
             SessionId.tryParse (reader.GetString 0)
             |> Result.mapError _.Message
             |> Stored.corruptOnError)
@@ -362,7 +362,7 @@ module SessionStore =
                         | CallTarget.Tool _, _ when
                             state = CallState.Running
                             && (toolApprovalIn transaction id
-                                |> Option.exists (fun approval -> approval.status = "awaiting_user"))
+                                |> Option.exists (fun approval -> approval.status = ApprovalStatus.AwaitingUser))
                             ->
                             ()
                         | _ -> Dispatch.reject "The selected invocation is not awaiting a user answer."

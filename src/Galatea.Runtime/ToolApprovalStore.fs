@@ -141,9 +141,9 @@ module ToolApprovalStore =
             { reviewer = if mode = ApprovalMode.Model then "model" else "user"
               status =
                 if mode = ApprovalMode.Model then
-                    "reviewing"
+                    ApprovalStatus.Reviewing
                 else
-                    "awaiting_user"
+                    ApprovalStatus.AwaitingUser
               rationale = ""
               position = nextPosition transaction }
 
@@ -187,8 +187,7 @@ module ToolApprovalStore =
                 let action =
                     match call.target, launch with
                     | CallTarget.Tool(tool, _), None when tool.name = "shell" ->
-                        let command =
-                            HostExecutionRequest.decodeForExecution tool.arguments |> Dispatch.rejectOnError
+                        let command = HostExecutionRequest.decode tool.arguments |> Dispatch.rejectOnError
 
                         let root =
                             rootSessionIn transaction session
@@ -215,11 +214,6 @@ module ToolApprovalStore =
                             Dispatch.reject "Host process approval belongs to a different backend."
 
                         let origin = hostActionIn transaction launch
-
-                        origin.request
-                        |> HostExecutionRequest.requireAccountAccess
-                        |> Dispatch.rejectOnError
-                        |> ignore
 
                         if origin.input.IsSome then
                             Dispatch.reject "Expected a process launch."
@@ -460,8 +454,9 @@ module ToolApprovalStore =
 
                     execute
                         transaction
-                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.purpose', 'host_review') AS BLOB) WHERE id = @id;"
-                        [ "@id", box (CallId.toText call.id) ]
+                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.purpose', @purpose) AS BLOB) WHERE id = @id;"
+                        [ "@id", box (CallId.toText call.id)
+                          "@purpose", box (CallPurpose.key CallPurpose.HostReview) ]
                     |> ignore
 
                     execute
@@ -533,7 +528,8 @@ module ToolApprovalStore =
                     | CallOutcome.Returned response when
                         defaultArg continueReview false && response.stopReason = StopReason.ToolUse
                         ->
-                        { status = "reviewing"; rationale = "" }
+                        { status = ApprovalStatus.Reviewing
+                          rationale = "" }
                     | CallOutcome.Returned response -> ApprovalDecision.parse response
                     | CallOutcome.Failed problem ->
                         match AgentContent.parts problem.detail with
@@ -555,7 +551,10 @@ module ToolApprovalStore =
                         decision
 
                 let progress =
-                    if decision.status = "cancelled" || decision.status = "failed" then
+                    if
+                        decision.status = ApprovalStatus.Cancelled
+                        || decision.status = ApprovalStatus.Failed
+                    then
                         ApprovalProgress.Finished decision
                     else
                         let unchanged =
@@ -575,7 +574,7 @@ module ToolApprovalStore =
                         match unchanged with
                         | None -> ApprovalProgress.Finished(ApprovalDecision.failed "Review evidence is unavailable.")
                         | Some false -> ApprovalProgress.Refresh
-                        | Some true when decision.status = "reviewing" -> ApprovalProgress.Continue
+                        | Some true when decision.status = ApprovalStatus.Reviewing -> ApprovalProgress.Continue
                         | Some true -> ApprovalProgress.Finished decision
 
                 completeIn transaction review (CallOutcome.map InvocationOutput.Model outcome) CallState.Settled now
@@ -585,7 +584,9 @@ module ToolApprovalStore =
                     match progress with
                     | ApprovalProgress.Finished decision -> decision
                     | ApprovalProgress.Continue
-                    | ApprovalProgress.Refresh -> { status = "reviewing"; rationale = "" }
+                    | ApprovalProgress.Refresh ->
+                        { status = ApprovalStatus.Reviewing
+                          rationale = "" }
 
                 setToolApprovalIn
                     transaction
@@ -653,8 +654,9 @@ module ToolApprovalStore =
 
                 execute
                     tx
-                    "UPDATE calls SET metadata = CAST(json_set(metadata, '$.purpose', 'host_review') AS BLOB) WHERE id = @id;"
-                    [ "@id", box (CallId.toText call.id) ]
+                    "UPDATE calls SET metadata = CAST(json_set(metadata, '$.purpose', @purpose) AS BLOB) WHERE id = @id;"
+                    [ "@id", box (CallId.toText call.id)
+                      "@purpose", box (CallPurpose.key CallPurpose.HostReview) ]
                 |> ignore
 
                 call, observation)
@@ -689,9 +691,8 @@ module ToolApprovalStore =
 
                 match toolApprovalIn tx call with
                 | Some approval when
-                    approval.status = "reviewing"
-                    || approval.status = "awaiting_user"
-                    || (approval.status = "approved" && not decision.allowed && unconsumed)
+                    ApprovalStatus.isOpen approval.status
+                    || (approval.status = ApprovalStatus.Approved && not decision.allowed && unconsumed)
                     ->
                     setToolApprovalIn
                         tx
@@ -784,7 +785,7 @@ module ToolApprovalStore =
                 match inherited, command with
                 | (:? string as source), AuthorizationAction.Tool(scope, _) ->
                     if
-                        approval.status <> "approved"
+                        approval.status <> ApprovalStatus.Approved
                         || (taskGrant transaction session hostInstance scope.authority
                             |> Option.map CallId.toText)
                            <> Some source
@@ -793,12 +794,12 @@ module ToolApprovalStore =
                 | (:? string), _ -> Dispatch.reject "Task authorization cannot authorize host execution."
                 | _ ->
                     match approval.reviewer, approval.status with
-                    | "model", "approved" ->
+                    | "model", ApprovalStatus.Approved ->
                         let current, _ = evidence transaction session action
 
                         if current <> revision then
                             Dispatch.reject "User guidance or Session authority changed after review."
-                    | "user", "awaiting_user" ->
+                    | "user", ApprovalStatus.AwaitingUser ->
                         let answer =
                             answer
                             |> Option.defaultWith (fun () -> Dispatch.reject "An explicit user answer is required.")
@@ -836,7 +837,7 @@ module ToolApprovalStore =
                             transaction
                             action
                             { approval with
-                                status = "approved"
+                                status = ApprovalStatus.Approved
                                 rationale = "The user approved this action and its stated scope."
                                 position = nextPosition transaction }
 

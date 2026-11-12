@@ -11,15 +11,22 @@ type ApprovalMode =
 /// A review decision; reusable authority also requires an explicit backend-owned task scope.
 type ToolApproval =
     { reviewer: string
-      status: string
+      status: ApprovalStatus
       rationale: string
       position: int64 }
 
 type ApprovalDecision =
-    { status: string
+    { status: ApprovalStatus
       rationale: string }
 
-    member this.allowed = this.status = "approved"
+    member this.allowed =
+        match this.status with
+        | ApprovalStatus.Approved -> true
+        | ApprovalStatus.Reviewing
+        | ApprovalStatus.AwaitingUser
+        | ApprovalStatus.Denied
+        | ApprovalStatus.Failed
+        | ApprovalStatus.Cancelled -> false
 
 /// Transient reviewer progress; only existing approval states are persisted.
 [<RequireQualifiedAccess>]
@@ -40,15 +47,15 @@ module ApprovalDecision =
     type ReviewerResponse = { outcome: string; rationale: string }
 
     let deny reason =
-        { status = "denied"
+        { status = ApprovalStatus.Denied
           rationale = reason }
 
     let failed reason =
-        { status = "failed"
+        { status = ApprovalStatus.Failed
           rationale = reason }
 
     let cancelled reason =
-        { status = "cancelled"
+        { status = ApprovalStatus.Cancelled
           rationale = reason }
 
     let private reviewText (response: TurnResponse) =
@@ -75,7 +82,7 @@ module ApprovalDecision =
             match dto.outcome with
             | "allow" ->
                 Ok
-                    { status = "approved"
+                    { status = ApprovalStatus.Approved
                       rationale = dto.rationale }
             | "deny" -> Ok(deny dto.rationale)
             | _ -> Error "$.outcome must be allow or deny."

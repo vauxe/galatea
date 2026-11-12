@@ -35,8 +35,6 @@ module internal GoalRecords =
         |> List.tryHead
         |> Option.defaultValue 0L
 
-    let state = Goal.stateName
-
     let save transaction session (goal: Goal) =
         execute
             transaction
@@ -44,7 +42,7 @@ module internal GoalRecords =
             [ "@session", box (SessionId.toText session)
               "@revision", box goal.revision
               "@source", box (EntryId.toText goal.source)
-              "@state", box (state goal.state)
+              "@state", box (Goal.stateName goal.state)
               "@decision", goal.lastDecision |> Option.map CallId.toText |> Database.optionalText
               "@payload", Database.blob goal ]
         |> ignore

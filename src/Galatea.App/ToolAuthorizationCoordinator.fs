@@ -41,7 +41,7 @@ type internal ToolAuthorizationCoordinator(store: Store, reviewer: ToolApprovalR
                             if not needsReview then
                                 return
                                     Ok
-                                        { status = "approved"
+                                        { status = ApprovalStatus.Approved
                                           rationale = "Existing task authorization." }
                             else
                                 match reviewer with
@@ -54,7 +54,7 @@ type internal ToolAuthorizationCoordinator(store: Store, reviewer: ToolApprovalR
                                     return
                                         answered
                                         |> Result.map (fun () ->
-                                            { status = "approved"
+                                            { status = ApprovalStatus.Approved
                                               rationale = "User answer received." })
                         }
 
@@ -78,7 +78,13 @@ type internal ToolAuthorizationCoordinator(store: Store, reviewer: ToolApprovalR
                         match recorded with
                         | Error reason -> return Error reason
                         | Ok() when not decision.allowed ->
-                            return Error("Authorization " + decision.status + ": " + decision.rationale)
+                            return
+                                Error(
+                                    "Authorization "
+                                    + ApprovalStatus.key decision.status
+                                    + ": "
+                                    + decision.rationale
+                                )
                         | Ok() ->
                             let! result = store.WaitForToolExecution(context.session, action, instance, cancellation)
 

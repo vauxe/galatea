@@ -7,7 +7,7 @@ Update this page when a gap or qualification boundary changes.
 
 ## Design transition
 
-The store uses format 11. The host protocol uses version 5.
+The store uses format 12. The host protocol uses version 5.
 Clients reject missing or incompatible host versions.
 Stores require the exact current schema and store format version.
 
@@ -68,10 +68,10 @@ Use `openai-chatgpt` for subscription access. `openai-chat` endpoints must accep
   Generic task grants cover the configured tool's complete service boundary, not inferred per-file or per-recipient restrictions.
   Service-specific narrower grants and automatic Docker resource reconfiguration remain unimplemented.
   Review and manual approval share the existing cancellation, provider-budget, presentation, and atomic-consumption lifecycle.
-  Durable review metadata remains readable without changing the storage or wire version.
+  Durable review metadata stores each approval state under a stable key; the wire version is unchanged.
 - Optional `tools.host_execution` adds review and backend execution within one Session-bound shell invocation.
   Host commands require explicit unrestricted account access; native resource sandboxing has been removed.
-  Retired restricted requests remain readable but cannot enter approval or execution.
+  Requests without `permissions: {"unrestricted": true}` fail decoding and cannot enter approval or execution.
   Docker Sandbox mounts and network policy define the fixed resource scope.
   Galatea binds a pre-created sandbox; automatic provisioning and per-Session sandbox selection remain unimplemented.
   `tools.approval` defaults to isolated model review; `user` retains manual approval.
@@ -86,7 +86,7 @@ Use `openai-chatgpt` for subscription access. `openai-chat` endpoints must accep
   Manual questions support complete bounded stdin and launch text through wire protocol version 5.
   Host bodies and approval reasons use payload retention; issued launch arguments remain protected until Session closure.
   Docker manages destination-based network policy; Galatea does not mutate those rules. PTY interaction remains unimplemented.
-  Local fixtures exercise retired-request refusal, stdin approval, reviewer inspection, denial, cancellation, Session boundaries, and host command control.
+  Local fixtures exercise restricted-request refusal, stdin approval, reviewer inspection, denial, cancellation, Session boundaries, and host command control.
   Host execution fixtures run on Linux x64; other platforms, arm64, and live-model review behavior remain unqualified.
 
 

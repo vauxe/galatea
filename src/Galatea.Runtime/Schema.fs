@@ -4,7 +4,7 @@ open Microsoft.Data.Sqlite
 
 module internal Schema =
     // See AGENTS.md#store-compatibility for versioning against compatibility baselines.
-    let formatVersion = 11
+    let formatVersion = 12
 
     let statements =
         [ $"""

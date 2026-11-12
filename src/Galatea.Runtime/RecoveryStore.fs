@@ -39,8 +39,8 @@ module RecoveryStore =
                                 transaction
                                 "UPDATE calls SET cancelled = @interrupted WHERE session_id = @session AND cancelled = @active AND state IN ('running', 'admitted');"
                                 [ "@session", box (SessionId.toText session)
-                                  "@interrupted", box CallCancellation.Interrupted
-                                  "@active", box CallCancellation.Active ]
+                                  "@interrupted", box (CallCancellation.code CallCancellation.Interrupted)
+                                  "@active", box (CallCancellation.code CallCancellation.Active) ]
                             |> ignore
 
                             settleCancelledCalls transaction contentLimits session now

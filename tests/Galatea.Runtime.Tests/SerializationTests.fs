@@ -245,4 +245,53 @@ let tests =
                             failtest "incompatible store format was accepted"
                         | Error detail -> Expect.stringContains detail "Store format" "explicit compatibility failure"
 
-                        Expect.equal (File.ReadAllBytes database) before "incompatible store remains unchanged") ] ]
+                        Expect.equal (File.ReadAllBytes database) before "incompatible store remains unchanged")
+                testCase "format 11 stores are refused without migration"
+                <| fun () ->
+                    temporary (fun directory ->
+                        do
+                            use store = Store.openDirectory directory |> ok
+                            ()
+
+                        let database = Path.Combine(directory, "agent.sqlite")
+
+                        do
+                            use connection = new SqliteConnection($"Data Source={database};Pooling=False")
+                            connection.Open()
+                            use command = connection.CreateCommand()
+
+                            command.CommandText <-
+                                "PRAGMA ignore_check_constraints = ON; UPDATE metadata SET format_version = 11; PRAGMA wal_checkpoint(TRUNCATE);"
+
+                            command.ExecuteNonQuery() |> ignore
+
+                        Expect.equal Schema.formatVersion 12 "current format"
+                        Expect.isError (Store.openDirectory directory) "format 11 is not readable")
+                testCase "approval statuses persist as their keys and round trip"
+                <| fun () ->
+                    for status in
+                        [ ApprovalStatus.Reviewing
+                          ApprovalStatus.AwaitingUser
+                          ApprovalStatus.Approved
+                          ApprovalStatus.Denied
+                          ApprovalStatus.Failed
+                          ApprovalStatus.Cancelled ] do
+                        let approval =
+                            { reviewer = "model"
+                              status = status
+                              rationale = "r"
+                              position = 1L }
+
+                        let text = Serialization.encode approval |> Utf8.decode
+                        Expect.stringContains text $"\"status\":\"{ApprovalStatus.key status}\"" "stored key"
+                        Expect.equal (roundTrip approval) approval "round trip"
+                        Expect.equal (ApprovalStatus.ofKey (ApprovalStatus.key status)) status "key round trip"
+
+                    Expect.isNone (ApprovalStatus.tryOfKey "trust-me") "unknown key rejected"
+
+                    Expect.throws
+                        (fun () ->
+                            decode<ToolApproval>
+                                """{"reviewer":"model","status":"trust-me","rationale":"","position":1}"""
+                            |> ignore)
+                        "unknown stored status rejected" ] ]

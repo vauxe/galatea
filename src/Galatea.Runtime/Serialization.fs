@@ -60,6 +60,11 @@ module internal Serialization =
                 ExactContentRef.tryCreate stored.digest stored.mediaType stored.byteLength stored.preview
                 |> content)
 
+        add ApprovalStatus.key (fun key ->
+            ApprovalStatus.tryOfKey key
+            |> Option.map Ok
+            |> Option.defaultValue (Error("Unknown approval status: " + key)))
+
         add
             AgentContent.parts
             (AgentContent.tryCreate

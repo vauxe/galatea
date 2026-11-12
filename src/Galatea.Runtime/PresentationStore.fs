@@ -22,7 +22,7 @@ module private Presentation =
                 transaction
                 "SELECT s.execution_call, s.id FROM sessions s JOIN calls c ON c.id = s.execution_call WHERE c.session_id = @session AND c.cancelled <> @revoked AND s.report_input IS NULL ORDER BY c.position LIMIT 33;"
                 [ "@session", box (SessionId.toText session)
-                  "@revoked", box CallCancellation.AuthorityRevoked ]
+                  "@revoked", box (CallCancellation.code CallCancellation.AuthorityRevoked) ]
                 (fun reader ->
                     {| handle = reader.GetString 0
                        child = reader.GetString 1 |})

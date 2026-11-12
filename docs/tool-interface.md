@@ -251,7 +251,7 @@ Its output is a strict JSON decision with `outcome` and `rationale`.
 Approval starts execution; denial, malformed output, cancellation, provider failure, or insufficient evidence prevents execution.
 There is no automatic fallback to user approval.
 
-Each review turn and inspection is recorded beneath the tool action, with the retained `host_review` purpose metadata for store compatibility.
+Each review turn and inspection is recorded beneath the tool action, with `host_review` purpose metadata, which keeps review turns out of task replies.
 It uses the existing provider concurrency limit, budget reservation, and reported token accounting.
 Concurrent actions wait for model capacity within their invocation deadlines.
 Original guidance remains complete across at most 32 ancestor Sessions.

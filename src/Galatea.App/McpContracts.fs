@@ -38,3 +38,26 @@ type McpMountOptions =
       discoveryTimeout: TimeSpan
       callTimeout: TimeSpan
       transport: McpMountTransport }
+
+module McpMountOptions =
+    let private transportFields transport =
+        match transport with
+        | McpMountTransport.Stdio(maximum, command, arguments) ->
+            [ "stdio"; string maximum; command; string arguments.Length ] @ arguments
+        | McpMountTransport.Http(maximum, url) -> [ "http"; string maximum; url ]
+
+    let private authFields auth =
+        match auth with
+        | None -> [ "none" ]
+        | Some(McpAuth.Environment name) -> [ "environment"; name ]
+        | Some(McpAuth.File path) -> [ "file"; path ]
+
+    /// Stable text of every option that can change a mount's authority, for task-authorization identity.
+    let identityText (options: McpMountOptions) =
+        [ options.prefix
+          (if options.required then "required" else "optional")
+          string options.discoveryTimeout.Ticks
+          string options.callTimeout.Ticks ]
+        @ authFields options.auth
+        @ transportFields options.transport
+        |> Galatea.Core.Canonical.encodeFields

@@ -57,8 +57,30 @@ module ClientProjection =
 
     let private approvalSnapshot (approval: ToolApproval) : ApprovalSnapshot =
         { reviewer = approval.reviewer
-          status = approval.status
+          status = ApprovalStatus.key approval.status
           rationale = approval.rationale }
+
+    let private goalControlText revision definition =
+        match definition with
+        | Some definition -> sprintf "Set goal (revision %d): %s" revision (ExactText.value definition)
+        | None -> sprintf "Clear goal (revision %d)" revision
+
+    /// Readable text for a committed Session control.
+    let private controlText operation =
+        match operation with
+        | SessionControl.Pause -> "Pause"
+        | SessionControl.Compact -> "Compact"
+        | SessionControl.WithdrawInput input -> "Withdraw input " + EntryId.toText input
+        | SessionControl.Rewind before -> "Rewind before input " + EntryId.toText before
+        | SessionControl.Fork(selector, None) -> "Fork " + selector
+        | SessionControl.Fork(selector, Some before) ->
+            sprintf "Fork %s before input %s" selector (EntryId.toText before)
+        | SessionControl.Resume -> "Resume"
+        | SessionControl.Cancel -> "Cancel"
+        | SessionControl.Close -> "Close"
+        | SessionControl.Budget tokens -> sprintf "Set budget to %d tokens" tokens
+        | SessionControl.Bind _ -> "Change binding"
+        | SessionControl.Goal(revision, definition) -> goalControlText revision definition
 
     let conversation (session: SessionId) (record: ConversationRecord) =
         let baseItem kind label body =
@@ -94,12 +116,14 @@ module ClientProjection =
                     ContentAvailability.Unavailable }
 
         match record.payload with
-        | ConversationPayload.Unavailable -> baseItem (ItemKind.ofKey record.kind) record.kind None
+        | ConversationPayload.Unavailable ->
+            let key = ConversationKind.key record.kind
+            baseItem (ItemKind.ofKey key) key None
         | ConversationPayload.Control control ->
             { baseItem ItemKind.Control "Control" None with
                 id = "input:" + record.id
                 source = Some(InputSource.key control.source)
-                text = Some(sprintf "%A" control.operation)
+                text = Some(controlText control.operation)
                 metadata =
                     match control.operation with
                     | SessionControl.WithdrawInput input ->
@@ -279,7 +303,7 @@ module ClientProjection =
         | _ -> [ entry ]
 
     let conversationEntries session detail (record: ConversationRecord) =
-        if not detail && (record.purpose = Some "host_review") then
+        if not detail && (record.purpose = Some CallPurpose.HostReview) then
             []
         else
             conversation session record |> projectEntries detail record
