@@ -1,73 +1,25 @@
 module Galatea.Runtime.GoalTests
 
 open System
-open System.IO
-open System.Threading
-open System.Threading.Tasks
 open Expecto
 open Galatea.Core
+open Galatea.Runtime
+open Galatea.RuntimeFixture
 
-let private ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%A" error
-
-let private limits =
-    { maxParts = 32
-      maxInlineUtf8Bytes = 65536L
-      maxReferencedBytes = 1048576L
-      maxPreviewUtf8Bytes = 1024L }
-
-let private text value = ExactText.tryCreate 4096L value |> ok
-let private body value = Content.text limits value |> ok
-
-let private owner = InputSource.User
-
-let private definition objective = (text objective)
-
-let private checkBinding = (fun _ _ -> Ok(CallResources.execution None))
+let private setGoal (store: Store) session id revision objective instant =
+    controlAt store session id instant (SessionControl.Goal(revision, objective))
 
 let private goalForChecks (store: Store) session instant =
-    store.ApplyControl(
-        limits,
-        session,
-        "completion-goal",
-        owner,
-        SessionControl.Goal(0L, Some(definition "Finish checked output")),
-        instant
-    )
-    |> ok
+    setGoal store session "completion-goal" 0L (Some(exact "Finish checked output")) instant
     |> ignore
 
     store.Goal session |> ok |> Option.get
 
-let private temporary action =
-    let root =
-        Path.Combine(Path.GetTempPath(), "galatea-goals-" + Guid.NewGuid().ToString("N"))
-
-    try
-        action root
-    finally
-        if Directory.Exists root then
-            Directory.Delete(root, true)
-
 let private prepare (store: Store) root =
+    (admit store root "message" "Goal on this task.").session
 
-    store.AdmitMessage(
-        limits,
-        { requestId = "message"
-          selector = "main"
-          requestedWorkdir = None
-          binding =
-            { model = "test"
-              dialect = "test"
-              reasoningEffort = None
-              workingDirectory = root
-              tools = Set.empty }
-          content = body "Goal on this task." }
-    )
-    |> ok
-    |> _.session
+let private goalCase name run =
+    storeCase name (fun store root -> run store root (prepare store root))
 
 let private ready (store: Store) session =
     store.PendingInputs session
@@ -76,49 +28,21 @@ let private ready (store: Store) session =
 
 let private checkCalls (store: Store) root names =
     let session = prepare store root
-    let current = store.Session session |> ok |> Option.get
-    let inputs = store.PendingInputs session |> ok
+    let declarations = names |> List.distinct |> List.map declaration
 
-    let declarations =
-        names
-        |> List.distinct
-        |> List.map (fun name ->
-            { name = name
-              description = name
-              inputSchema = text "{}"
-              contractKey = name })
+    let _, observation =
+        store.BeginModelStep(sessionRequest store session declarations, Instant 1L)
+        |> ok
 
-    let request: TurnRequest =
-        { facts =
-            { session = session
-              purpose = ModelPurpose.Respond
-              imageDetailPolicy = ImageDetailPolicy.PerImage
-              binding = current.binding
-              prefix = body "instructions"
-              prefixDigest = "prefix"
-              tools = declarations
-              inputs = inputs |> List.map _.id }
-          conversation = Transcript.appendInputs [] inputs
-          envelopes = [] }
-
-    let _, observation = store.BeginModelStep(request, Instant 1L) |> ok
-
-    let response: TurnResponse =
-        { items =
-            names
-            |> List.mapi (fun index name ->
-                ModelItem.ToolCall
-                    { name = name
-                      providerCallId = string index
-                      arguments = text """{"name":"tests"}""" })
-          envelope = None
-          visibleReasoning = None
-          stopReason = StopReason.ToolUse
-          usage = ModelUsage.unknown }
+    let turnReply =
+        { response (
+              names
+              |> List.mapi (fun i name -> toolCallArgs (string i) name """{"name":"tests"}""")
+          ) with
+            stopReason = StopReason.ToolUse }
 
     let _, calls, _ =
-        store.CommitTurn(limits, observation.id, response, checkBinding, Instant 2L)
-        |> ok
+        store.CommitTurn(limits, observation.id, turnReply, allowExec, Instant 2L) |> ok
 
     session, calls
 
@@ -127,140 +51,98 @@ let tests =
         "goals"
         [ testList
               "integration"
-              [ testCase "goal updates reject stale revisions and preserve duplicate receipts"
-                <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        let session = prepare store root
+              [ goalCase "goal updates reject stale revisions and preserve duplicate receipts" (fun store _ session ->
+                    let change id revision value =
+                        store.ApplyControl(
+                            limits,
+                            session,
+                            id,
+                            owner,
+                            SessionControl.Goal(revision, value),
+                            Instant 1L
+                        )
 
-                        let change id revision value =
-                            store.ApplyControl(
-                                limits,
-                                session,
-                                id,
-                                owner,
-                                SessionControl.Goal(revision, value),
-                                Instant 1L
-                            )
+                    let first = change "create" 0L (Some(exact "original")) |> ok
+                    change "other" 1L (Some(exact "newer")) |> ok |> ignore
+                    let before = store.PendingInputs session |> ok
 
-                        let first = change "create" 0L (Some(definition "original")) |> ok
-                        change "other" 1L (Some(definition "newer")) |> ok |> ignore
-                        let before = store.PendingInputs session |> ok
+                    Expect.isError (change "stale" 1L (Some(exact "stale draft"))) "unseen concurrent edit is rejected"
+                    Expect.equal (store.PendingInputs session |> ok) before "conflict admits no input or continuation"
 
-                        Expect.isError
-                            (change "stale" 1L (Some(definition "stale draft")))
-                            "unseen concurrent edit is rejected"
+                    Expect.equal
+                        (store.Goal session |> ok |> Option.get).definition
+                        (exact "newer")
+                        "newer definition survives"
 
-                        Expect.equal
-                            (store.PendingInputs session |> ok)
-                            before
-                            "conflict admits no input or continuation"
+                    let duplicate = change "create" 0L (Some(exact "original")) |> ok
+                    Expect.equal duplicate.entry first.entry "redelivery keeps its receipt after revision changes"
+                    Expect.isTrue duplicate.duplicate "revision guard runs after deduplication"
 
-                        Expect.equal
-                            (store.Goal session |> ok |> Option.get).definition
-                            (text "newer")
-                            "newer definition survives"
+                    Expect.isError
+                        (change "create" 1L (Some(exact "original")))
+                        "precondition belongs to request identity"
 
-                        let duplicate = change "create" 0L (Some(definition "original")) |> ok
-                        Expect.equal duplicate.entry first.entry "redelivery keeps its receipt after revision changes"
-                        Expect.isTrue duplicate.duplicate "revision guard runs after deduplication"
+                    Expect.isError (change "clear-stale" 1L None) "stale clear cannot cancel newer work"
+                    change "clear" 2L None |> ok |> ignore
+                    Expect.equal (store.Goal session |> ok |> Option.get).revision 3L "clearing invalidates old drafts"
 
-                        Expect.isError
-                            (change "create" 1L (Some(definition "original")))
-                            "precondition belongs to request identity"
+                    Expect.isError
+                        (change "after-clear" 2L (Some(exact "stale")))
+                        "cleared goal cannot be revived by old draft"
 
-                        Expect.isError (change "clear-stale" 1L None) "stale clear cannot cancel newer work"
-                        change "clear" 2L None |> ok |> ignore
+                    change "fresh" 3L (Some(exact "fresh")) |> ok |> ignore
+                    controlAt store session "cancel" (Instant 2L) SessionControl.Cancel |> ignore
 
-                        Expect.equal
-                            (store.Goal session |> ok |> Option.get).revision
-                            3L
-                            "clearing invalidates old drafts"
-
-                        Expect.isError
-                            (change "after-clear" 2L (Some(definition "stale")))
-                            "cleared goal cannot be revived by an old draft"
-
-                        change "fresh" 3L (Some(definition "fresh")) |> ok |> ignore
-
-                        store.ApplyControl(limits, session, "cancel", owner, SessionControl.Cancel, Instant 2L)
-                        |> ok
-                        |> ignore
-
-                        Expect.isError
-                            (change "after-cancel" 4L (Some(definition "stale")))
-                            "cancelled goal cannot be revived by an old draft")
-                testCase "cancelling a goal revision stops only its work and retains late outcomes"
-                <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        let session = prepare store root
-                        let binding = (store.Session session |> ok |> Option.get).binding
+                    Expect.isError
+                        (change "after-cancel" 4L (Some(exact "stale")))
+                        "cancelled goal cannot be revived by old draft")
+                goalCase
+                    "cancelling a goal revision stops only its work and retains late outcomes"
+                    (fun store _ session ->
+                        let sessionBinding = (store.Session session |> ok |> Option.get).binding
 
                         let tool identity =
-                            store.Transact(fun transaction ->
+                            store.Transact(fun tx ->
                                 let call =
                                     { id = CallId.derive [ identity ] |> ok
                                       session = session
-                                      position = StoreRecords.nextPosition transaction
+                                      position = StoreRecords.nextPosition tx
                                       parent = None
-                                      target = CallTarget.Tool({ name = "work"; arguments = text "{}" }, None)
-                                      binding = binding
+                                      target =
+                                        CallTarget.Tool(
+                                            { name = "work"
+                                              arguments = exact "{}" },
+                                            None
+                                        )
+                                      binding = sessionBinding
                                       resources = CallResources.execution None }
 
-                                StoreRecords.enqueueTool transaction call
+                                StoreRecords.enqueueTool tx call
                                 call)
                             |> ok
 
                         let unrelated = tool "ordinary"
 
-                        store.ApplyControl(
-                            limits,
-                            session,
-                            "goal1",
-                            owner,
-                            SessionControl.Goal(0L, Some(definition "First objective")),
-                            Instant 1L
-                        )
-                        |> ok
+                        setGoal store session "goal1" 0L (Some(exact "First objective")) (Instant 1L)
                         |> ignore
 
                         let queued = tool "queued"
                         let active = tool "running"
                         let _, effect = store.StartTool(active.id, Instant 2L) |> ok
-                        let inputs = store.PendingInputs session |> ok
 
-                        let request: TurnRequest =
-                            { facts =
-                                { session = session
-                                  purpose = ModelPurpose.Respond
-                                  imageDetailPolicy = ImageDetailPolicy.PerImage
-                                  binding = binding
-                                  prefix = body "instructions"
-                                  prefixDigest = "instructions"
-                                  tools = []
-                                  inputs = inputs |> List.map _.id }
-                              conversation = Transcript.appendInputs [] inputs
-                              envelopes = [] }
+                        let req =
+                            sessionRequest store session []
+                            |> withFacts (fun f -> { f with prefixDigest = "instructions" })
 
-                        let model, observation = store.BeginModelStep(request, Instant 3L) |> ok
+                        let model, observation = store.BeginModelStep(req, Instant 3L) |> ok
 
-                        store.ApplyControl(
-                            limits,
-                            session,
-                            "goal2",
-                            owner,
-                            SessionControl.Goal(1L, Some(definition "New objective")),
-                            Instant 4L
-                        )
-                        |> ok
+                        setGoal store session "goal2" 1L (Some(exact "New objective")) (Instant 4L)
                         |> ignore
 
                         let newer = tool "new-goal"
-                        let ready = store.PendingInputs session |> ok |> List.map _.id
+                        let readyIds = store.PendingInputs session |> ok |> List.map _.id
 
-                        store.Transact(fun transaction ->
-                            StoreRecords.cancelCalls transaction limits session (Instant 5L) (Some 1L))
+                        store.Transact(fun tx -> StoreRecords.cancelCalls tx limits session (Instant 5L) (Some 1L))
                         |> ok
                         |> ignore
 
@@ -274,24 +156,16 @@ let tests =
 
                         Expect.equal
                             (store.PendingInputs session |> ok |> List.map _.id)
-                            ready
+                            readyIds
                             "new guidance and continuation survive"
 
-                        let response =
-                            { items = [ ModelItem.Text(body "Late old reply") ]
-                              envelope = None
-                              visibleReasoning = None
-                              stopReason = StopReason.Natural
-                              usage =
-                                { ModelUsage.unknown with
-                                    inputTokens = Some 5L
-                                    outputTokens = Some 6L } }
+                        let lateReply = billedResponse 5L 6L [ ModelItem.Text(body "Late old reply") ]
 
                         let completed, actions, replies =
                             store.CommitTurn(
                                 limits,
                                 observation.id,
-                                response,
+                                lateReply,
                                 (fun _ _ -> failtest "cancelled model admitted an action"),
                                 Instant 6L
                             )
@@ -331,16 +205,16 @@ let tests =
                             "unstarted work is conclusively refused"
 
                         Expect.equal
-                            (store.ReadyTools(session) |> ok |> List.map _.id |> Set.ofList)
+                            (store.ReadyTools session |> ok |> List.map _.id |> Set.ofList)
                             (set [ unrelated.id; newer.id ])
                             "only unaffected work remains eligible"
 
                         let pending = store.PendingInputs session |> ok
 
                         let next =
-                            { request with
+                            { req with
                                 facts =
-                                    { request.facts with
+                                    { req.facts with
                                         inputs = pending |> List.map _.id }
                                 conversation = Transcript.appendInputs [] pending }
 
@@ -349,35 +223,18 @@ let tests =
                         Expect.notEqual
                             replacement.id
                             model.id
-                            "new goal continuation gives the replacement request a new identity")
-                testCase "goal creation revision and redelivery commit one ready continuation"
-                <| fun () ->
-                    temporary (fun root ->
+                            "new goal continuation gives replacement request a new identity")
+                testCase "goal creation revision and redelivery commit one ready continuation" (fun () ->
+                    temporarySync (fun root ->
                         let session, source =
                             use store = Store.openDirectory root |> ok
                             let session = prepare store root
 
                             let first =
-                                store.ApplyControl(
-                                    limits,
-                                    session,
-                                    "goal1",
-                                    owner,
-                                    SessionControl.Goal(0L, Some(definition "Original task")),
-                                    Instant 1L
-                                )
-                                |> ok
+                                setGoal store session "goal1" 0L (Some(exact "Original task")) (Instant 1L)
 
                             let repeated =
-                                store.ApplyControl(
-                                    limits,
-                                    session,
-                                    "goal1",
-                                    owner,
-                                    SessionControl.Goal(0L, Some(definition "Original task")),
-                                    Instant 2L
-                                )
-                                |> ok
+                                setGoal store session "goal1" 0L (Some(exact "Original task")) (Instant 2L)
 
                             Expect.isTrue repeated.duplicate "redelivery acknowledged"
                             Expect.equal repeated.entry first.entry "same authorization"
@@ -396,21 +253,13 @@ let tests =
                                     session,
                                     "goal1",
                                     owner,
-                                    SessionControl.Goal(0L, Some(definition "Changed meaning")),
+                                    SessionControl.Goal(0L, Some(exact "Changed meaning")),
                                     Instant 3L
                                 ))
                                 "request identity cannot change its goal"
 
                             let revised =
-                                store.ApplyControl(
-                                    limits,
-                                    session,
-                                    "goal2",
-                                    owner,
-                                    SessionControl.Goal(1L, Some(definition "Revised task")),
-                                    Instant 4L
-                                )
-                                |> ok
+                                setGoal store session "goal2" 1L (Some(exact "Revised task")) (Instant 4L)
 
                             let current = store.Goal session |> ok |> Option.get
                             Expect.equal current.revision 2L "revision advances once"
@@ -438,7 +287,7 @@ let tests =
 
                             Expect.isFalse
                                 (presented.Contains("Original task", StringComparison.Ordinal))
-                                "revision retires the old unconsumed presentation"
+                                "old presentation retired"
 
                             session, revised.entry
 
@@ -446,112 +295,56 @@ let tests =
                         let current = restored.Goal session |> ok |> Option.get
                         Expect.equal current.source source "authorization survives restart"
                         Expect.equal current.state GoalState.Active "restart preserves the goal"
-                        Expect.equal (ready restored session).Length 1 "restart creates no duplicate continuation")
-                testCase "actions from an in-flight turn retain their admitted goal revision"
-                <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        let session = prepare store root
+                        Expect.equal (ready restored session).Length 1 "restart creates no duplicate continuation"))
+                goalCase "actions from an in-flight turn retain their admitted goal revision" (fun store _ session ->
+                    setGoal store session "goal1" 0L (Some(exact "First task")) (Instant 1L)
+                    |> ignore
 
-                        store.ApplyControl(
-                            limits,
-                            session,
-                            "goal1",
-                            owner,
-                            SessionControl.Goal(0L, Some(definition "First task")),
-                            Instant 1L
-                        )
-                        |> ok
-                        |> ignore
+                    let decl =
+                        { declaration "check" with
+                            contractKey = "check-v1" }
 
-                        let inputs = store.PendingInputs session |> ok
+                    let call, observation =
+                        store.BeginModelStep(sessionRequest store session [ decl ], Instant 2L) |> ok
 
-                        let declaration: ToolDeclaration =
-                            { name = "check"
-                              description = "check"
-                              inputSchema = text "{}"
-                              contractKey = "check-v1" }
+                    setGoal store session "goal2" 1L (Some(exact "Revised task")) (Instant 3L)
+                    |> ignore
 
-                        let request: TurnRequest =
-                            { facts =
-                                { session = session
-                                  purpose = ModelPurpose.Respond
-                                  imageDetailPolicy = ImageDetailPolicy.PerImage
-                                  binding = (store.Session session |> ok |> Option.get).binding
-                                  prefix = body "instructions"
-                                  prefixDigest = "prefix"
-                                  tools = [ declaration ]
-                                  inputs = inputs |> List.map _.id }
-                              conversation = Transcript.appendInputs [] inputs
-                              envelopes = [] }
+                    let turnReply =
+                        { response [ toolCallArgs "check" "check" """{"name":"tests"}""" ] with
+                            stopReason = StopReason.ToolUse }
 
-                        let call, observation = store.BeginModelStep(request, Instant 2L) |> ok
+                    let _, children, _ =
+                        store.CommitTurn(limits, observation.id, turnReply, allowExec, Instant 4L) |> ok
 
-                        store.ApplyControl(
-                            limits,
-                            session,
-                            "goal2",
-                            owner,
-                            SessionControl.Goal(1L, Some(definition "Revised task")),
-                            Instant 3L
-                        )
-                        |> ok
-                        |> ignore
-
-                        let response: TurnResponse =
-                            { items =
-                                [ ModelItem.ToolCall
-                                      { name = "check"
-                                        providerCallId = "check"
-                                        arguments = text """{"name":"tests"}""" } ]
-                              envelope = None
-                              visibleReasoning = None
-                              stopReason = StopReason.ToolUse
-                              usage = ModelUsage.unknown }
-
-                        let _, children, _ =
-                            store.CommitTurn(
-                                limits,
-                                observation.id,
-                                response,
-                                (fun _ _ -> Ok(CallResources.execution None)),
-                                Instant 4L
-                            )
+                    for recorded in call :: children do
+                        let revision =
+                            store.Transact(fun tx ->
+                                StoreRecords.scalar
+                                    tx
+                                    "SELECT goal_revision FROM calls WHERE id = @id;"
+                                    [ "@id", box (CallId.toText recorded.id) ]
+                                |> unbox<int64>)
                             |> ok
 
-                        for recorded in call :: children do
-                            let revision =
-                                store.Transact(fun transaction ->
-                                    StoreRecords.scalar
-                                        transaction
-                                        "SELECT goal_revision FROM calls WHERE id = @id;"
-                                        [ "@id", box (CallId.toText recorded.id) ]
-                                    |> unbox<int64>)
-                                |> ok
+                        Expect.equal revision 1L "old work is not relabelled as the new goal revision"
 
-                            Expect.equal revision 1L "old work is not relabelled as the new goal revision"
+                    Expect.equal
+                        (store.Goal session |> ok |> Option.get).revision
+                        2L
+                        "current direction is independent"
 
-                        Expect.equal
-                            (store.Goal session |> ok |> Option.get).revision
-                            2L
-                            "current direction is independent"
-
-                        Expect.equal (ready store session).Length 1 "the new revision still has its continuation")
-                testCase "empty objectives and unauthorized goal controls have no partial effects"
-                <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        let session = prepare store root
-
-                        let unknown = definition " "
-
+                    Expect.equal (ready store session).Length 1 "the new revision still has its continuation")
+                goalCase
+                    "empty objectives and unauthorized goal controls have no partial effects"
+                    (fun store _ session ->
                         Expect.isError
                             (store.ApplyControl(
                                 limits,
                                 session,
                                 "invalid",
                                 owner,
-                                SessionControl.Goal(0L, Some unknown),
+                                SessionControl.Goal(0L, Some(exact " ")),
                                 Instant 1L
                             ))
                             "empty objective refused"
@@ -562,7 +355,7 @@ let tests =
                                 session,
                                 "foreign",
                                 InputSource.Session(SessionId.ofSelector "another" |> ok),
-                                SessionControl.Goal(0L, Some(definition "Goal")),
+                                SessionControl.Goal(0L, Some(exact "Goal")),
                                 Instant 2L
                             ))
                             "source cannot grant a goal"
@@ -570,83 +363,44 @@ let tests =
                         Expect.isNone (store.Goal session |> ok) "nothing persisted"
                         Expect.isEmpty (ready store session) "no orphan continuation"
 
-                        store.ApplyControl(
-                            limits,
-                            session,
-                            "invalid",
-                            owner,
-                            SessionControl.Goal(0L, Some(definition "Valid now")),
-                            Instant 3L
-                        )
-                        |> ok
+                        setGoal store session "invalid" 0L (Some(exact "Valid now")) (Instant 3L)
                         |> ignore
 
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).revision
                             1L
-                            "a refused request did not reserve the identity")
-                testCase "clearing a goal leaves ordinary guidance and cancel cannot revive it"
-                <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        let session = prepare store root
+                            "refused request did not reserve identity")
+                goalCase "clearing a goal leaves ordinary guidance and cancel cannot revive it" (fun store _ session ->
+                    setGoal store session "goal" 0L (Some(exact "Goal")) (Instant 1L) |> ignore
+                    setGoal store session "clear" 1L None (Instant 2L) |> ignore
 
-                        store.ApplyControl(
-                            limits,
-                            session,
-                            "goal",
-                            owner,
-                            SessionControl.Goal(0L, Some(definition "Goal")),
-                            Instant 1L
-                        )
-                        |> ok
-                        |> ignore
+                    Expect.equal
+                        (store.Goal session |> ok |> Option.get).state
+                        GoalState.Cancelled
+                        "cleared pursuit is recorded"
 
-                        store.ApplyControl(limits, session, "clear", owner, SessionControl.Goal(1L, None), Instant 2L)
-                        |> ok
-                        |> ignore
+                    Expect.isEmpty (ready store session) "queued automatic continuation retired"
 
-                        Expect.equal
-                            (store.Goal session |> ok |> Option.get).state
-                            GoalState.Cancelled
-                            "cleared pursuit is recorded"
+                    Expect.isTrue
+                        (store.PendingInputs session
+                         |> ok
+                         |> List.exists (fun input -> input.kind = InputKind.Message))
+                        "ordinary guidance remains"
 
-                        Expect.isEmpty (ready store session) "queued automatic continuation retired"
+                    setGoal store session "next" 2L (Some(exact "Another task")) (Instant 3L)
+                    |> ignore
 
-                        Expect.isTrue
-                            (store.PendingInputs session
-                             |> ok
-                             |> List.exists (fun input -> input.kind = InputKind.Message))
-                            "ordinary guidance remains"
+                    controlAt store session "cancel" (Instant 4L) SessionControl.Cancel |> ignore
+                    controlAt store session "resume" (Instant 5L) SessionControl.Resume |> ignore
 
-                        store.ApplyControl(
-                            limits,
-                            session,
-                            "next",
-                            owner,
-                            SessionControl.Goal(2L, Some(definition "Another task")),
-                            Instant 3L
-                        )
-                        |> ok
-                        |> ignore
+                    Expect.equal
+                        (store.Goal session |> ok |> Option.get).state
+                        GoalState.Cancelled
+                        "resume does not recreate cancelled goals"
 
-                        store.ApplyControl(limits, session, "cancel", owner, SessionControl.Cancel, Instant 4L)
-                        |> ok
-                        |> ignore
-
-                        store.ApplyControl(limits, session, "resume", owner, SessionControl.Resume, Instant 5L)
-                        |> ok
-                        |> ignore
-
-                        Expect.equal
-                            (store.Goal session |> ok |> Option.get).state
-                            GoalState.Cancelled
-                            "resume does not recreate cancelled goals"
-
-                        Expect.isEmpty (ready store session) "old goal stays stopped")
-                testCase "ordinary check output remains sourced evidence and cannot complete a Goal"
-                <| fun () ->
-                    temporary (fun root ->
+                    Expect.isEmpty (ready store session) "old goal stays stopped")
+                testCase "ordinary check output remains sourced evidence and cannot complete a Goal" (fun () ->
+                    temporarySync (fun root ->
                         let session, calls =
                             use store = Store.openDirectory root |> ok
                             let session, calls = checkCalls store root [ "check"; "echo" ]
@@ -658,9 +412,9 @@ let tests =
                                 let observed =
                                     body (
                                         if index = 0 then
-                                            "{\"verdict\":\"pass\"}"
+                                            """{"verdict":"pass"}"""
                                         else
-                                            "{\"verdict\":\"fail\"}"
+                                            """{"verdict":"fail"}"""
                                     )
 
                                 store.CompleteTool(
@@ -675,7 +429,7 @@ let tests =
                             Expect.equal
                                 (store.Goal session |> ok |> Option.get).state
                                 GoalState.Active
-                                "verdict text cannot end the Goal"
+                                "verdict text cannot end Goal"
 
                             let inputs =
                                 store.PendingInputs session
@@ -705,15 +459,11 @@ let tests =
                         Expect.equal
                             (store.Goal session |> ok |> Option.get).state
                             GoalState.Active
-                            "reopening does not interpret pass or fail text")
-                testCase "an objective that cannot be presented is rejected and a maximal one is presented"
-                <| fun () ->
-                    temporary (fun root ->
-                        use store = Store.openDirectory root |> ok
-                        let session = prepare store root
-
-                        let large size =
-                            ExactText.tryCreate 65536L (String.replicate size "x") |> ok
+                            "reopening keeps Goal active"))
+                goalCase
+                    "an objective that cannot be presented is rejected and a maximal one is presented"
+                    (fun store _ session ->
+                        let large size = exact (String.replicate size "x")
 
                         let set id objective =
                             store.ApplyControl(
@@ -727,7 +477,7 @@ let tests =
 
                         Expect.isError
                             (set "full" (large 65536))
-                            "an objective at the content limit leaves no room for the heading"
+                            "objective at content limit leaves no room for heading"
 
                         Expect.isError (set "near" (large 65500)) "the heading is counted"
                         Expect.isNone (store.Goal session |> ok) "rejection leaves no goal"
@@ -739,48 +489,27 @@ let tests =
                         | None -> ()
 
                         store.Conversation(session, limits) |> ok |> ignore)
-                testCase "notices keep fitting text and shorten oversized text on character boundaries"
-                <| fun () ->
+                testCase "notices keep fitting text and shorten oversized text on character boundaries" (fun () ->
                     let small =
                         { limits with
-                            maxInlineUtf8Bytes = 256L }
+                            maxInlineUtf8Bytes = 256L
+                            maxPreviewUtf8Bytes = 1024L }
 
-                    let textOf content = Content.preview content
+                    let notice text =
+                        StoreRecords.notice small text |> Content.preview
 
-                    Expect.equal
-                        (textOf (
-                            StoreRecords.notice
-                                { small with
-                                    maxPreviewUtf8Bytes = 1024L }
-                                "short"
-                        ))
-                        "short"
-                        "fitting text is unchanged"
+                    Expect.equal (notice "short") "short" "fitting text is unchanged"
 
                     for unit in [ "x"; "\u00e9"; "\u754c"; "\U0001F600" ] do
                         for size in [ 100; 257; 5000 ] do
-                            let notice =
-                                StoreRecords.notice
-                                    { small with
-                                        maxPreviewUtf8Bytes = 1024L }
-                                    (String.replicate size unit)
-                                |> textOf
-
-                            Expect.isLessThanOrEqual (Utf8.byteCount notice) 256 "bounded"
-                            Expect.isFalse (notice.Contains "\uFFFD") "no split character"
+                            let actual = notice (String.replicate size unit)
+                            Expect.isLessThanOrEqual (Utf8.byteCount actual) 256 "bounded"
+                            Expect.isFalse (actual.Contains "\uFFFD") "no split character"
 
                             if Utf8.byteCount (String.replicate size unit) > 256 then
-                                Expect.stringContains notice "bytes]" "omission is stated"
-                                Expect.stringContains notice "[omitted " "omission is stated"
+                                Expect.stringContains actual "bytes]" "omission is stated"
+                                Expect.stringContains actual "[omitted " "omission is stated"
 
                     for size in [ 3; 300 ] do
-                        let unpaired = String.replicate size "a" + "\ud800"
-
-                        let notice =
-                            StoreRecords.notice
-                                { small with
-                                    maxPreviewUtf8Bytes = 1024L }
-                                unpaired
-                            |> textOf
-
-                        Expect.isLessThanOrEqual (Utf8.byteCount notice) 256 "a lone surrogate never fails the notice" ] ]
+                        let actual = notice (String.replicate size "a" + "\ud800")
+                        Expect.isLessThanOrEqual (Utf8.byteCount actual) 256 "a lone surrogate never fails the notice") ] ]

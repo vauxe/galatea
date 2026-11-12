@@ -1,101 +1,41 @@
 module Galatea.Runtime.CommittedHistoryTests
 
-open System
-open System.IO
 open Expecto
 open Galatea.Core
 open Galatea.Runtime
-
-let private ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%A" error
-
-let private limits =
-    { maxParts = 16
-      maxInlineUtf8Bytes = 4096L
-      maxReferencedBytes = 4096L
-      maxPreviewUtf8Bytes = 256L }
-
-let private body value = Content.text limits value |> ok
-
-let private exact value = ExactText.tryCreate 4096L value |> ok
-
-let private binding directory =
-    { model = "scripted"
-      dialect = "test"
-      reasoningEffort = None
-      workingDirectory = directory
-      tools = set [ "sum" ] }
+open Galatea.RuntimeFixture
 
 let private admission directory id text =
     { requestId = id
       selector = "test"
       requestedWorkdir = None
-      binding = binding directory
+      binding =
+        { binding directory [ "sum" ] with
+            model = "scripted" }
       content = body text }
-
-let private temporary action =
-    let directory =
-        Path.Combine(Path.GetTempPath(), "galatea-native-" + Guid.NewGuid().ToString("N"))
-
-    Directory.CreateDirectory directory |> ignore
-
-    try
-        action directory
-    finally
-        Directory.Delete(directory, true)
-
-let private declaration =
-    { name = "sum"
-      description = "sum"
-      inputSchema = exact "{}"
-      contractKey = "sum-v1" }
-
-let private response items =
-    { items = items
-      envelope = None
-      visibleReasoning = None
-      stopReason = StopReason.Natural
-      usage = ModelUsage.unknown }
 
 let private admittedTool (store: Store) directory name =
     let admitted =
         { admission directory "request" "run the tool" with
             binding =
-                { binding directory with
+                { (admission directory "request" "").binding with
                     tools = set [ name ] } }
 
     let receipt = store.AdmitMessage(limits, admitted) |> ok
-    let inputs = store.PendingInputs receipt.session |> ok
 
-    let request =
-        { facts =
-            { session = receipt.session
-              binding = admitted.binding
-              prefix = body "instruction"
-              purpose = ModelPurpose.Respond
-              imageDetailPolicy = ImageDetailPolicy.PerImage
-              prefixDigest = "prefix"
-              tools = [ { declaration with name = name } ]
-              inputs = inputs |> List.map _.id }
-          conversation = Transcript.appendInputs [] inputs
-          envelopes = [] }
+    let decl =
+        { declaration name with
+            description = "sum"
+            contractKey = "sum-v1" }
 
-    let _, model = store.BeginModelStep(request, Instant 1L) |> ok
+    let _, model =
+        store.BeginModelStep(sessionRequest store receipt.session [ decl ], Instant 1L)
+        |> ok
+
+    let args = if name = "check" then """{"name":"artifact"}""" else "{}"
 
     let _, calls, _ =
-        store.CommitTurn(
-            limits,
-            model.id,
-            response
-                [ ModelItem.ToolCall
-                      { providerCallId = "native-tool"
-                        name = name
-                        arguments = exact (if name = "check" then """{"name":"artifact"}""" else "{}") } ],
-            (fun _ _ -> Ok(CallResources.execution None)),
-            Instant 2L
-        )
+        store.CommitTurn(limits, model.id, response [ toolCallArgs "native-tool" name args ], allowExec, Instant 2L)
         |> ok
 
     let call = List.exactlyOne calls
@@ -107,11 +47,9 @@ let tests =
         "committed history"
         [ testList
               "integration"
-              [ testCase "history pages preserve mixed records and input ownership after payload retention"
-                <| fun () ->
-                    temporary (fun directory ->
-                        use store = Store.openDirectory directory |> ok
-
+              [ storeCase
+                    "history pages preserve mixed records and input ownership after payload retention"
+                    (fun store directory ->
                         let earlier =
                             store.AdmitMessage(limits, admission directory "earlier" "earlier input") |> ok
 
@@ -126,16 +64,7 @@ let tests =
                         |> ok
                         |> ignore
 
-                        store.ApplyControl(
-                            limits,
-                            session,
-                            "pause",
-                            InputSource.User,
-                            SessionControl.Pause,
-                            Instant 5L
-                        )
-                        |> ok
-                        |> ignore
+                        controlAt store session "pause" (Instant 5L) SessionControl.Pause |> ignore
 
                         let foreign =
                             store.AdmitMessage(
@@ -220,32 +149,31 @@ let tests =
                             "missing outcome cannot fall back to call payload"
 
                         Expect.equal retained.call (Some tool) "call identity remains available")
-                testCase "context-only input stays idle and visible reasoning survives committed history"
-                <| fun () ->
-                    let bounded = VisibleReasoningCapture(65_536)
-                    bounded.Append(String.replicate 65_535 "x" + "😀")
+                storeCase
+                    "context-only input stays idle and visible reasoning survives committed history"
+                    (fun store directory ->
+                        let bounded = VisibleReasoningCapture(65_536)
+                        bounded.Append(String.replicate 65_535 "x" + "😀")
 
-                    Expect.equal
-                        (bounded.Snapshot())
-                        (String.replicate 65_535 "x")
-                        "the cap never cuts a surrogate pair"
+                        Expect.equal
+                            (bounded.Snapshot())
+                            (String.replicate 65_535 "x")
+                            "the cap never cuts a surrogate pair"
 
-                    let emoji = "😀"
-                    let split = VisibleReasoningCapture(6)
-                    split.Append("abc" + emoji.Substring(0, 1))
-                    split.Append(emoji.Substring(1) + "z")
-                    Expect.equal (split.Snapshot()) "abc😀z" "a scalar split across deltas is retained atomically"
-                    let splitAtCap = VisibleReasoningCapture(65_536)
-                    splitAtCap.Append(String.replicate 65_535 "x" + emoji.Substring(0, 1))
-                    splitAtCap.Append(emoji.Substring(1) + "z")
+                        let emoji = "😀"
+                        let split = VisibleReasoningCapture(6)
+                        split.Append("abc" + emoji.Substring(0, 1))
+                        split.Append(emoji.Substring(1) + "z")
+                        Expect.equal (split.Snapshot()) "abc😀z" "a scalar split across deltas is retained atomically"
 
-                    Expect.equal
-                        (splitAtCap.Snapshot())
-                        (String.replicate 65_535 "x")
-                        "a split scalar at the cap stops the prefix"
+                        let splitAtCap = VisibleReasoningCapture(65_536)
+                        splitAtCap.Append(String.replicate 65_535 "x" + emoji.Substring(0, 1))
+                        splitAtCap.Append(emoji.Substring(1) + "z")
 
-                    temporary (fun directory ->
-                        use store = Store.openDirectory directory |> ok
+                        Expect.equal
+                            (splitAtCap.Snapshot())
+                            (String.replicate 65_535 "x")
+                            "a split scalar at the cap stops the prefix"
 
                         let contextual =
                             store.AdmitMessage(
@@ -267,23 +195,13 @@ let tests =
                         let guidance =
                             store.AdmitMessage(limits, admission directory "next" "continue") |> ok
 
-                        let inputs = store.PendingInputs guidance.session |> ok
-                        Expect.equal inputs.Length 2 "context-only text is queued for the next turn"
+                        Expect.equal
+                            (store.PendingInputs guidance.session |> ok).Length
+                            2
+                            "context-only text queued for next turn"
 
-                        let request =
-                            { facts =
-                                { session = guidance.session
-                                  binding = binding directory
-                                  prefix = body "instruction"
-                                  purpose = ModelPurpose.Respond
-                                  imageDetailPolicy = ImageDetailPolicy.PerImage
-                                  prefixDigest = "prefix"
-                                  tools = []
-                                  inputs = inputs |> List.map _.id }
-                              conversation = Transcript.appendInputs [] inputs
-                              envelopes = [] }
-
-                        let _, observation = store.BeginModelStep(request, Instant 1L) |> ok
+                        let _, observation =
+                            store.BeginModelStep(sessionRequest store guidance.session [], Instant 1L) |> ok
 
                         let returned =
                             { response [ ModelItem.Text(body "one"); ModelItem.Text(body "two") ] with
