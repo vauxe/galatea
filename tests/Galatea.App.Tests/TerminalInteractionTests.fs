@@ -216,7 +216,16 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
                 steps <- steps + 1
                 focused <- current ()
 
-            return Expect.equal focused (Some expected) (sprintf "Tab reaches %s after %d steps" expected steps)
+            return
+                Expect.equal
+                    focused
+                    (Some expected)
+                    (sprintf
+                        "Tab reaches %s after %d steps; focus=%A. Screen:\n%s"
+                        expected
+                        steps
+                        this.FocusBounds
+                        this.Screen)
         }
 
     member this.TabToRegion(expected: string, cancellation: CancellationToken) =
@@ -839,6 +848,8 @@ let tests =
                                                     )
                                                 )
 
+                                            // Await the committed picker before dismissing it; a queued reply is not a frame.
+                                            let! _ = presentation.WaitForBounds("rewind:list", cancellation.Token)
                                             presentation.Push "\u001b"
 
                                             do! presentation.WaitForNoBounds("rewind:list", cancellation.Token)
@@ -850,6 +861,9 @@ let tests =
                                             Expect.isFalse
                                                 running.IsCompleted
                                                 "empty-composer exit preserves pending recovery"
+
+                                            let! _ =
+                                                presentation.WaitForBounds("notice:button:Back", cancellation.Token)
 
                                             presentation.Push "\u001b"
 

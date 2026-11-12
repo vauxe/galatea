@@ -93,7 +93,7 @@ unreviewed rather than inheriting completion claims from conversation summaries.
 | M6.6 | Split client updates by message family and call direct handlers instead of redispatching synthetic action events. Preserve feedback and request invalidation. | Unreviewed. |
 | M6.7 | Keep TerminalClient to assembly and its event loop. Split transcript Markdown classification, layout, and selection/scrolling responsibilities. | Unreviewed. |
 | M6.8 | Review functions against the original approximate 200-line size target. Decompose by decisions and data flow; mechanical relocation alone does not satisfy this criterion. | Unreviewed. |
-| M6.9 | Pass client regression and PTY journeys, then perform the required real-terminal acceptance. Record OS, terminal, build, and tested journeys. | Partial. Automated suites pass at code revision `657962b`; human real-terminal acceptance remains pending under [Verification](#verification). |
+| M6.9 | Pass client regression and PTY journeys, then perform the required real-terminal acceptance. Record OS, terminal, build, and tested journeys. | Implemented. Automated client/PTY journeys are included in the final platform gates. The history-edit fixture awaits committed picker/notice geometry before dismissal and passes five repeated runs at both viewport sizes. The user explicitly waived real-terminal manual acceptance on 2026-11-13; physical terminal qualification remains outside this completed scope. |
 
 ### M7 State and resource owners
 
