@@ -9,45 +9,6 @@ open Galatea.Runtime
 type ProviderKind = Galatea.Protocol.ProviderKind
 
 [<RequireQualifiedAccess>]
-type ReasoningReplay =
-    | None
-    | SameModel
-    | Always
-
-[<RequireQualifiedAccess>]
-type ReasoningSummary =
-    | Disabled
-    | Auto
-    | Concise
-    | Detailed
-    | Summarized
-    | ChatField of string
-
-    member this.chatField =
-        match this with
-        | ReasoningSummary.ChatField name -> Some name
-        | _ -> None
-
-    member this.responseValue =
-        match this with
-        | ReasoningSummary.Auto -> Some "auto"
-        | ReasoningSummary.Concise -> Some "concise"
-        | ReasoningSummary.Detailed -> Some "detailed"
-        | _ -> None
-
-type ProviderCapabilities =
-    { imageInput: bool option
-      imageDetailOriginal: bool option
-      unifiedImageBudget: bool
-      websockets: bool
-      adaptiveThinking: bool
-      parallelTools: bool
-      strictSchema: bool
-      reasoningReplay: ReasoningReplay
-      reasoningField: string option
-      reasoningSummary: ReasoningSummary }
-
-[<RequireQualifiedAccess>]
 type ProviderDialect =
     | Stub
     | Responses
@@ -64,16 +25,10 @@ type ProviderDialect =
 
 module internal ProviderKind =
     let name (kind: ProviderKind) = kind.key
+    let isSubscription kind = kind = ProviderKind.ChatGpt
 
-    let isSubscription =
-        function
-        | ProviderKind.ChatGpt -> true
-        | ProviderKind.Stub
-        | ProviderKind.Responses
-        | ProviderKind.Chat
-        | ProviderKind.Anthropic
-        | ProviderKind.DeepSeekChat
-        | ProviderKind.DeepSeekResponses -> false
+    let isDeepSeek kind =
+        kind = ProviderKind.DeepSeekChat || kind = ProviderKind.DeepSeekResponses
 
     let dialect =
         function
@@ -85,9 +40,6 @@ module internal ProviderKind =
         | ProviderKind.Chat
         | ProviderKind.DeepSeekChat -> ProviderDialect.Chat
 
-    let isDeepSeek kind =
-        kind = ProviderKind.DeepSeekChat || kind = ProviderKind.DeepSeekResponses
-
     let defaultBaseUrl =
         function
         | ProviderKind.Anthropic -> "https://api.anthropic.com/v1"
@@ -98,35 +50,6 @@ module internal ProviderKind =
         | ProviderKind.ChatGpt
         | ProviderKind.Chat -> "https://api.openai.com/v1"
 
-    let defaultCapabilities kind =
-        let chat = kind = ProviderKind.Chat
-        let reasoning = not chat && kind <> ProviderKind.Stub
-
-        { imageInput = None
-          imageDetailOriginal = None
-          unifiedImageBudget = true
-          websockets = kind = ProviderKind.Responses
-          adaptiveThinking = false
-          parallelTools = not chat
-          strictSchema = not chat && not (isDeepSeek kind)
-          reasoningReplay =
-            if reasoning then
-                ReasoningReplay.SameModel
-            else
-                ReasoningReplay.None
-          reasoningField =
-            if kind = ProviderKind.DeepSeekChat then
-                Some "reasoning_content"
-            else
-                None
-          reasoningSummary =
-            match kind with
-            | ProviderKind.Responses
-            | ProviderKind.ChatGpt -> ReasoningSummary.Auto
-            | ProviderKind.Anthropic -> ReasoningSummary.Summarized
-            | ProviderKind.DeepSeekChat -> ReasoningSummary.ChatField "reasoning_content"
-            | _ -> ReasoningSummary.Disabled }
-
 type ProviderConfiguration =
     { kind: ProviderKind
       model: string
@@ -136,7 +59,6 @@ type ProviderConfiguration =
       maxOutputTokens: int64
       contextWindow: int64
       reasoningEffort: string option
-      capabilities: ProviderCapabilities
       maxResponseBytes: int
       maxEnvelopeBytes: int }
 
@@ -224,57 +146,70 @@ module internal ProviderJson =
               "multipleOf"
               "maxItems" ]
 
+    let private strictFormats =
+        set
+            [ "date-time"
+              "time"
+              "date"
+              "duration"
+              "email"
+              "hostname"
+              "ipv4"
+              "ipv6"
+              "uuid" ]
+
+    let private tryString (node: JsonNode | null) =
+        match node with
+        | :? JsonValue as value ->
+            match value.TryGetValue<string>() with
+            | true, text -> Some(nonNull text)
+            | _ -> None
+        | _ -> None
+
     // Strict mode may only constrain generation when it preserves the declared contract.
     // In particular, do not invent null semantics for optional fields on external tools.
     let rec private strictNode dialect (schema: JsonNode | null) =
         match schema with
         | :? JsonObject as value ->
-            let nested (keyword: string) =
-                match value[keyword] with
-                | :? JsonArray as values -> values |> Seq.forall (strictNode dialect)
-                | null -> true
-                | _ -> false
-
             let objects =
                 match value["properties"] with
                 | :? JsonObject as properties ->
                     let required =
                         match value["required"] with
+                        | null -> Some Set.empty
                         | :? JsonArray as values ->
-                            values
-                            |> Seq.map (fun item -> if isNull item then "" else (nonNull item).ToJsonString())
-                            |> Set.ofSeq
-                        | _ -> Set.empty
+                            let names = values |> Seq.choose tryString |> Seq.toList
+
+                            if names.Length = values.Count then
+                                Some(Set.ofList names)
+                            else
+                                None
+                        | _ -> None
 
                     let closed =
                         match value["additionalProperties"] with
                         | :? JsonValue as flag -> flag.ToJsonString() = "false"
                         | _ -> false
 
-                    let names =
-                        properties
-                        |> Seq.map (fun property -> JsonSerializer.Serialize property.Key)
-                        |> Set.ofSeq
+                    let names = properties |> Seq.map _.Key |> Set.ofSeq
 
                     closed
-                    && (isNull value["required"] || value["required"] :? JsonArray)
-                    && (if dialect = ProviderDialect.Messages then
-                            Set.isSubset required names
-                        else
-                            required = names)
+                    && (match required with
+                        | Some req when dialect = ProviderDialect.Messages -> Set.isSubset req names
+                        | Some req -> req = names
+                        | None -> false)
                     && properties |> Seq.forall (fun property -> strictNode dialect property.Value)
                 | _ ->
-                    match value["type"] with
-                    | :? JsonValue as kind when kind.ToJsonString() = "\"object\"" -> false
-                    | :? JsonArray as kinds when
-                        kinds
-                        |> Seq.exists (fun kind -> not (isNull kind) && (nonNull kind).ToJsonString() = "\"object\"")
-                        ->
-                        false
-                    | _ -> true
+                    tryString value["type"] <> Some "object"
+                    && match value["type"] with
+                       | :? JsonArray as kinds -> kinds |> Seq.forall (fun kind -> tryString kind <> Some "object")
+                       | _ -> true
 
             objects
-            && nested "anyOf"
+            && (match value["anyOf"] with
+                | null -> true
+                | :? JsonArray as values -> values |> Seq.forall (strictNode dialect)
+                | _ -> false)
             && value
                |> Seq.forall (fun property ->
                    Set.contains property.Key strictKeywords
@@ -285,29 +220,16 @@ module internal ProviderJson =
                 | :? JsonArray as values -> values |> Seq.forall (fun item -> isNull item || item :? JsonValue)
                 | _ -> false)
             && (isNull value["const"] || value["const"] :? JsonValue)
-            && (match value["format"] with
-                | null -> true
-                | :? JsonValue as format ->
-                    [ "date-time"
-                      "time"
-                      "date"
-                      "duration"
-                      "email"
-                      "hostname"
-                      "ipv4"
-                      "ipv6"
-                      "uuid"
-                      if dialect = ProviderDialect.Messages then
-                          "uri" ]
-                    |> List.exists (fun supported -> format.ToJsonString() = JsonSerializer.Serialize supported)
-                | _ -> false)
+            && (isNull value["format"]
+                || match tryString value["format"] with
+                   | Some format ->
+                       Set.contains format strictFormats
+                       || (dialect = ProviderDialect.Messages && format = "uri")
+                   | None -> false)
             && (dialect <> ProviderDialect.Messages
-                || (match value["minItems"] with
-                    | null -> true
-                    | value -> value.ToJsonString() = "0" || value.ToJsonString() = "1"))
-            && (match value["items"] with
-                | null -> true
-                | item -> strictNode dialect item)
+                || isNull value["minItems"]
+                || (let raw = (nonNull value["minItems"]).ToJsonString() in raw = "0" || raw = "1"))
+            && (isNull value["items"] || strictNode dialect value["items"])
         | _ -> false
 
     // OpenAI applies aggregate limits in addition to the supported schema subset.
@@ -317,21 +239,17 @@ module internal ProviderJson =
         let mutable characters = 0
         let mutable allowed = true
 
-        let stringLength (value: JsonNode | null) =
-            match value with
-            | :? JsonValue as value ->
-                match value.TryGetValue<string>() with
-                | true, text -> (nonNull text).Length
-                | _ -> 0
-            | _ -> 0
+        let stringLength node =
+            tryString node |> Option.map _.Length |> Option.defaultValue 0
 
         let rec visit depth (schema: JsonNode | null) =
             match schema with
             | :? JsonObject as value ->
                 let objectDepth =
-                    match value["properties"] with
-                    | :? JsonObject -> depth + 1
-                    | _ -> depth
+                    if value["properties"] :? JsonObject then
+                        depth + 1
+                    else
+                        depth
 
                 allowed <- allowed && objectDepth <= 10
 
@@ -366,8 +284,7 @@ module internal ProviderJson =
     let supportsStrict dialect (schema: JsonNode | null) =
         match schema with
         | :? JsonObject as root ->
-            not (isNull root["type"])
-            && (nonNull root["type"]).ToJsonString() = "\"object\""
+            tryString root["type"] = Some "object"
             && isNull root["anyOf"]
             && strictNode dialect root
             && (dialect = ProviderDialect.Messages || withinOpenAiLimits root)
@@ -412,22 +329,9 @@ module internal ProviderJson =
                         @ [ ModelItem.Invalid
                                 "Provider continuity exceeds the retained envelope limit; native replay data was not retained." ] }
 
-    let reusable (configuration: ProviderConfiguration) (request: TurnRequest) =
-        let length = request.conversation.Length
-
-        fun (envelope: NativeEnvelope) ->
-            envelope.dialect = dialect configuration
-            && envelope.prefixDigest = request.prefixDigest
-            && not envelope.predecessorsRemoved
-            && envelope.startIndex <= length
-            && (match configuration.capabilities.reasoningReplay with
-                | ReasoningReplay.None -> false
-                | ReasoningReplay.SameModel -> envelope.model = configuration.model
-                | ReasoningReplay.Always -> true)
-
     // A client-tool loop can span several assistant messages. Its reasoning is
     // protocol state until an assistant message without tool calls ends the loop.
-    let reasoningReplay configuration (request: TurnRequest) =
+    let reasoningReplay (configuration: ProviderConfiguration) (request: TurnRequest) =
         let assistant =
             function
             | TranscriptItem.AssistantText _
@@ -435,8 +339,8 @@ module internal ProviderJson =
             | _ -> false
 
         let rec toolLoop remaining indices =
-            let remaining = remaining |> List.skipWhile (snd >> assistant >> not)
-            let group = remaining |> List.takeWhile (snd >> assistant)
+            let remaining = List.skipWhile (snd >> assistant >> not) remaining
+            let group = List.takeWhile (snd >> assistant) remaining
 
             if
                 group
@@ -450,17 +354,13 @@ module internal ProviderJson =
 
         let required = toolLoop (request.conversation |> List.indexed |> List.rev) Set.empty
         let length = request.conversation.Length
-        let optional = reusable configuration request
 
         fun (envelope: NativeEnvelope) ->
-            // DeepSeek plaintext thinking is required across completed turns when
-            // tools are present. It is not bound to an immutable signed prefix.
-            (ProviderKind.isDeepSeek configuration.kind
-             && not request.tools.IsEmpty
-             && envelope.dialect = dialect configuration
-             && envelope.model = configuration.model
-             && envelope.startIndex <= length)
-            || optional envelope
-            || (envelope.dialect = dialect configuration
-                && envelope.model = configuration.model
-                && Set.contains envelope.startIndex required)
+            configuration.kind <> ProviderKind.Chat
+            && configuration.kind <> ProviderKind.Stub
+            && envelope.dialect = dialect configuration
+            && envelope.model = configuration.model
+            && envelope.startIndex <= length
+            && ((envelope.prefixDigest = request.prefixDigest && not envelope.predecessorsRemoved)
+                || Set.contains envelope.startIndex required
+                || (ProviderKind.isDeepSeek configuration.kind && not request.tools.IsEmpty))

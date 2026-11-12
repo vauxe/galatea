@@ -273,7 +273,12 @@ type private Provider(?shellCommand: string) =
             try
                 while not stop.IsCancellationRequested do
                     let! context = listener.GetContextAsync().WaitAsync(stop.Token)
-                    handlers.Add(handle context)
+
+                    if context.Request.IsWebSocketRequest then
+                        context.Response.StatusCode <- 426
+                        context.Response.Close()
+                    else
+                        handlers.Add(handle context)
             with :? OperationCanceledException ->
                 ()
         }
@@ -331,7 +336,6 @@ let private configure data (provider: Provider) =
                 {| kind = "openai-responses"
                    model = "fixture"
                    key_env = "GALATEA_FIXTURE_KEY"
-                   capabilities = {| websockets = false |}
                    max_tokens = 1024
                    base_url = $"http://127.0.0.1:%d{provider.Port}/v1" |} |}
     )

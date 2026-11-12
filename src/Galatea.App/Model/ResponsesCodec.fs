@@ -1,6 +1,7 @@
 namespace Galatea.App
 
 open System
+open System.Collections.Generic
 open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
@@ -15,7 +16,6 @@ module internal ResponsesCodec =
         && match field item "id" with
            | None -> true
            | Some id -> id.ValueKind = JsonValueKind.String || id.ValueKind = JsonValueKind.Null
-
 
     /// Only completed responses can establish a WebSocket continuation.
     let continuation (response: JsonElement) =
@@ -37,26 +37,23 @@ module internal ResponsesCodec =
     let private renderTranscript (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let transcript = JsonArray()
         let replayReasoning = reasoningReplay configuration request
-        let replayOptional = reusable configuration request
         let length = request.conversation.Length
 
-        let envelopes =
+        let native =
             request.envelopes
             |> List.filter (fun saved ->
                 saved.dialect = dialect configuration
                 && saved.startIndex <= length
-                && (saved.model = configuration.model || replayOptional saved))
-
-        let native =
-            envelopes
+                && saved.model = configuration.model)
             |> List.collect (fun envelope ->
                 use document = JsonDocument.Parse(ExactText.value envelope.content)
 
                 document.RootElement.EnumerateArray()
                 |> Seq.filter (fun entry ->
-                    replayable (entry.GetProperty("item"))
-                    && (stringField (entry.GetProperty("item")) "type" <> "reasoning"
-                        || replayReasoning envelope))
+                    let item = entry.GetProperty("item")
+
+                    replayable item
+                    && (stringField item "type" <> "reasoning" || replayReasoning envelope))
                 |> Seq.map (fun entry ->
                     envelope.startIndex + entry.GetProperty("offset").GetInt32(),
                     (entry.GetProperty("item").Clone(), int (count entry "length" |> Option.defaultValue 0L)))
@@ -72,9 +69,7 @@ module internal ResponsesCodec =
             |> Map.tryFind index
             |> Option.defaultValue []
             |> List.sumBy (fun (saved, length) ->
-                let item = JsonSerializer.SerializeToNode saved |> nonNull
-
-                transcript.Add item
+                transcript.Add(JsonSerializer.SerializeToNode saved |> nonNull)
                 length)
 
         let mutable replacedUntil = 0
@@ -119,11 +114,11 @@ module internal ResponsesCodec =
                     transcript.Add rendered)
 
         continuity request.conversation.Length |> ignore
-
         transcript
 
     let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
         let deepSeek = configuration.kind = ProviderKind.DeepSeekResponses
+        let subscription = ProviderKind.isSubscription configuration.kind
         let transcript = renderTranscript configuration resolve request
 
         let tools =
@@ -131,23 +126,16 @@ module internal ResponsesCodec =
             |> List.map (fun tool ->
                 let schema = JsonNode.Parse(ExactText.value tool.inputSchema)
 
-                let strict =
-                    configuration.capabilities.strictSchema
-                    && supportsStrict ProviderDialect.Responses schema
-
                 node
                     [ "type", text "function"
                       "name", text tool.name
                       "description", text tool.description
                       "parameters", schema
-                      "strict", boolean strict ]
+                      "strict", boolean (not deepSeek && supportsStrict ProviderDialect.Responses schema) ]
                 :> JsonNode)
             |> array
 
-        let subscription = ProviderKind.isSubscription configuration.kind
         let session = SessionId.toText request.session
-        // The API limits cache keys to 64 characters; derived Session IDs are longer.
-        let cacheKey = digest session
 
         let root =
             node
@@ -158,8 +146,10 @@ module internal ResponsesCodec =
 
         if not deepSeek then
             root["store"] <- boolean false
-            root["parallel_tool_calls"] <- boolean configuration.capabilities.parallelTools
-            root["prompt_cache_key"] <- text cacheKey
+            root["parallel_tool_calls"] <- boolean true
+            // The API limits cache keys to 64 characters; derived Session IDs are longer.
+            root["prompt_cache_key"] <- text (digest session)
+            root["include"] <- array [ text "reasoning.encrypted_content" ]
 
         let instructions = Content.preview request.prefix
 
@@ -188,7 +178,6 @@ module internal ResponsesCodec =
                 )
 
                 prefixLength <- 1
-
         else
             root["tools"] <- tools
 
@@ -204,23 +193,16 @@ module internal ResponsesCodec =
                       "content", array [ node [ "type", text "input_text"; "text", text instructions ] ] ]
             )
 
-        if configuration.kind = ProviderKind.Responses || deepSeek then
+        if not subscription then
             root["max_output_tokens"] <- number configuration.maxOutputTokens
-
-        if
-            not deepSeek
-            && (configuration.capabilities.reasoningReplay <> ReasoningReplay.None
-                || not request.tools.IsEmpty)
-        then
-            root["include"] <- array [ text "reasoning.encrypted_content" ]
 
         let reasoning = JsonObject()
 
         configuration.reasoningEffort
         |> Option.iter (fun effort -> reasoning["effort"] <- text effort)
 
-        configuration.capabilities.reasoningSummary.responseValue
-        |> Option.iter (fun value -> reasoning["summary"] <- text value)
+        if not deepSeek then
+            reasoning["summary"] <- text "auto"
 
         if reasoning.Count > 0 then
             root["reasoning"] <- reasoning
@@ -233,14 +215,12 @@ module internal ResponsesCodec =
     let usage root =
         match optionalObject root "usage" with
         | Some value ->
+            let details = optionalObject value "input_tokens_details"
+
             { inputTokens = count value "input_tokens"
               outputTokens = count value "output_tokens"
-              cacheReadTokens =
-                optionalObject value "input_tokens_details"
-                |> Option.bind (fun details -> count details "cached_tokens")
-              cacheWriteTokens =
-                optionalObject value "input_tokens_details"
-                |> Option.bind (fun details -> count details "cache_write_tokens") }
+              cacheReadTokens = details |> Option.bind (fun d -> count d "cached_tokens")
+              cacheWriteTokens = details |> Option.bind (fun d -> count d "cache_write_tokens") }
         | None -> ModelUsage.unknown
 
     let decode limits (configuration: ProviderConfiguration) (request: TurnRequest) (root: JsonElement) =
@@ -255,6 +235,7 @@ module internal ResponsesCodec =
         let summaries = ResizeArray<string>()
         let continuity = JsonArray()
         let mutable hasTools = false
+        let deepSeek = configuration.kind = ProviderKind.DeepSeekResponses
 
         for item in output do
             let offset = result.Count
@@ -288,34 +269,26 @@ module internal ResponsesCodec =
                     let arguments = stringField item "arguments"
                     parse arguments |> ignore
 
-                    let call =
-                        { providerCallId = stringField item "call_id"
-                          name = stringField item "name"
-                          arguments =
-                            ExactText.tryCreate limits.maxInlineUtf8Bytes arguments
-                            |> Result.mapError _.Message
-                            |> require }
+                    result.Add(
+                        ModelItem.ToolCall
+                            { providerCallId = stringField item "call_id"
+                              name = stringField item "name"
+                              arguments =
+                                ExactText.tryCreate limits.maxInlineUtf8Bytes arguments
+                                |> Result.mapError _.Message
+                                |> require }
+                    )
 
-                    result.Add(ModelItem.ToolCall call)
                     hasTools <- true
                 | "reasoning" ->
-                    let summary =
-                        field
-                            item
-                            (if configuration.kind = ProviderKind.DeepSeekResponses then
-                                 "content"
-                             else
-                                 "summary")
+                    for part in
+                        field item (if deepSeek then "content" else "summary")
                         |> Option.map items
-                        |> Option.defaultValue []
-                        |> List.choose (fun part ->
-                            match stringField part "type" with
-                            | "summary_text" -> Some(stringField part "text")
-                            | "reasoning_text" when configuration.kind = ProviderKind.DeepSeekResponses ->
-                                Some(stringField part "text")
-                            | _ -> None)
-
-                    summaries.AddRange summary
+                        |> Option.defaultValue [] do
+                        match stringField part "type" with
+                        | "summary_text" -> summaries.Add(stringField part "text")
+                        | "reasoning_text" when deepSeek -> summaries.Add(stringField part "text")
+                        | _ -> ()
                 | _ -> result.Add(ModelItem.Invalid "Unsupported provider output item.")
 
                 let saved =
@@ -344,7 +317,7 @@ module internal ResponsesCodec =
             | _ -> raise (JsonValue.InvalidJson "Response is not terminal.")
 
         let response =
-            { items = result |> Seq.toList
+            { items = Seq.toList result
               envelope = None
               visibleReasoning = visibleReasoning summaries
               stopReason = stop
@@ -358,8 +331,15 @@ module internal ResponsesCodec =
     type Stream(limits, configuration: ProviderConfiguration, request, context: OperationContext) =
         let mutable terminal = None
         let mutable lastResponse = None
-        let completed = Collections.Generic.SortedDictionary<int, JsonElement>()
+        let completed = SortedDictionary<int, JsonElement>()
         let summary = StringBuilder()
+
+        let emit reasoning delta =
+            context.stream
+                { session = context.session
+                  turn = context.callId
+                  reasoning = reasoning
+                  text = delta }
 
         member _.Receive raw =
             let event = parse raw
@@ -374,28 +354,15 @@ module internal ResponsesCodec =
 
             match stringField event "type" with
             | "response.output_text.delta"
-            | "response.refusal.delta"
-            | "response.reasoning_summary_text.delta" as kind ->
-                let delta = stringField event "delta"
-
-                if kind = "response.reasoning_summary_text.delta" then
-                    summary.Append delta |> ignore
-
-                context.stream
-                    { session = context.session
-                      turn = context.callId
-
-                      reasoning = kind = "response.reasoning_summary_text.delta"
-                      text = delta }
-            | "response.reasoning_text.delta" when configuration.kind = ProviderKind.DeepSeekResponses ->
+            | "response.refusal.delta" -> emit false (stringField event "delta")
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_text.delta" as kind when
+                kind = "response.reasoning_summary_text.delta"
+                || configuration.kind = ProviderKind.DeepSeekResponses
+                ->
                 let delta = stringField event "delta"
                 summary.Append delta |> ignore
-
-                context.stream
-                    { session = context.session
-                      turn = context.callId
-                      reasoning = true
-                      text = delta }
+                emit true delta
             | "response.output_item.done" ->
                 let index = requiredField event "output_index" |> asInt32
 
@@ -418,7 +385,7 @@ module internal ResponsesCodec =
                         raise (JsonValue.InvalidJson "ChatGPT completion event has a conflicting status.")
 
                 let root = objectNode response
-                let assembled = Collections.Generic.SortedDictionary<int, JsonElement>()
+                let assembled = SortedDictionary<int, JsonElement>()
 
                 match field response "output" with
                 | Some output -> output |> items |> List.iteri (fun index item -> assembled[index] <- item)
@@ -432,10 +399,7 @@ module internal ResponsesCodec =
                 if assembled.Keys |> Seq.mapi (fun index key -> index = key) |> Seq.exists not then
                     raise (JsonValue.InvalidJson "Response output has missing items.")
 
-                root["output"] <-
-                    assembled.Values
-                    |> Seq.map (fun item -> JsonSerializer.SerializeToNode item)
-                    |> array
+                root["output"] <- assembled.Values |> Seq.map JsonSerializer.SerializeToNode |> array
 
                 if isNull root["status"] then
                     root["status"] <-
@@ -447,8 +411,7 @@ module internal ResponsesCodec =
                         )
 
                 use document = JsonDocument.Parse(root.ToJsonString())
-                let decoded = decode limits configuration request document.RootElement
-                terminal <- Some decoded
+                terminal <- Some(decode limits configuration request document.RootElement)
 
                 if terminalEvent = "response.completed" then
                     lastResponse <- continuation document.RootElement

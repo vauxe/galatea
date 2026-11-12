@@ -138,12 +138,8 @@ Unknown models and custom endpoints permit image input with `high` detail; the p
 The stub has no image capability by default.
 Capability resolution performs no network request.
 
-Optional `image_input` and `image_detail_original` values override automatic defaults for every model selected on that provider.
-Disabling image input also disables original detail.
-Explicitly enabling original detail while disabling image input is invalid.
-Original detail requires a Responses provider; other dialects use high detail.
-`unified_image_budget` defaults to true and applies the original budget whenever original-detail support is available.
-Disable it to select high or original detail per image.
+Original detail requires a Responses provider whose model metadata declares original-detail support on OpenAI's public endpoint; other models and dialects use `high` detail.
+Whenever original-detail support is available, the unified `original` budget applies to every image in the request.
 
 The shared image preparation path applies the recorded detail and current model capabilities.
 [Image preparation](tool-interface.md#image-tool) defines decoding, resizing, and metadata handling.
@@ -264,7 +260,7 @@ The envelope contains these values:
 |---|---|
 | Responses | The envelope contains original message, function-call, and reasoning items. These include assistant phase, content parts, identities, and encrypted content. |
 | Messages | The envelope contains `thinking` and `redacted_thinking` blocks with signatures. The neutral transcript retains `tool_use` identities. |
-| Chat Completions | The envelope contains the configured reasoning field and its value, when available. The neutral transcript retains `tool_calls` identities. |
+| Chat Completions | For `deepseek-chat`, the envelope contains `reasoning_content` when returned. The neutral transcript retains `tool_calls` identities. |
 
 Each envelope records its dialect, model, prefix digest, and neutral item span.
 `startIndex` and `itemCount` define that span.
@@ -300,19 +296,18 @@ Existing Sessions retain their saved settings after restart.
 Credential rotation preserves conversation continuity.
 Each request authorizes through its configured credential source.
 
-For optional reasoning in the next request, the adapter applies its declared replay rule:
+For optional reasoning in the next request, reasoning-capable adapters (`openai-responses`, `openai-chatgpt`, `anthropic`, `deepseek-chat`, and `deepseek-responses`) apply same-model replay:
 
-- The adapter never merges a piece from another dialect.
-- The adapter merges a piece from another model only under `reasoning_replay: always`.
+- The adapter never merges a piece from another dialect or another model.
 - If the prefix digest changes, the adapter drops reasoning bound to that prefix.
 - If compaction removes predecessor items, the adapter drops optional dependent reasoning.
+- `openai-chat` and `stub` do not retain reasoning envelopes.
 
 OpenAI Responses preserves reasoning throughout an unfinished client-tool loop on the same model, including after prefix changes or context removal.
 A later assistant message without tool calls ends the loop. Ordinary replay rules then apply again.
 See the [Responses reasoning guide](https://developers.openai.com/api/docs/guides/reasoning#keeping-reasoning-items-in-context).
 
-DeepSeek requests with tools retain available same-model thinking from every retained assistant turn, including completed turns without tool calls.
-This required replay overrides `reasoning_replay: none` and survives prefix changes or removed predecessors.
+DeepSeek requests with tools retain available same-model thinking from every retained assistant turn, including completed turns without tool calls, across prefix changes or removed predecessors.
 DeepSeek thinking is plaintext and does not carry Anthropic's signed-prefix dependency.
 The [DeepSeek thinking contract](https://api-docs.deepseek.com/guides/thinking_mode/) defines this requirement.
 
@@ -324,7 +319,7 @@ Envelopes without the rendered-prefix digest cannot establish signed thinking co
 New thinking can bind to the corrected history. Neutral tool calls and results remain available.
 See the [Messages prefix-binding contract](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking).
 
-For the same model, Responses message and function-call metadata can survive prefix changes or disabled reasoning replay.
+For the same model, Responses message and function-call metadata can survive prefix changes or removed predecessors.
 These changes discard optional reasoning, not assistant phase or native message boundaries.
 The same separation applies to safe metadata in retained compaction spans.
 
@@ -366,11 +361,11 @@ It does not branch on provider names.
 
 | capability | OpenAI Responses | ChatGPT plan | Messages | OpenAI Chat Completions |
 |---|---|---|---|---|
-| reasoning replay | Requests use `store=false`. They request encrypted reasoning when tools or optional replay need it. Current tool loops preserve reasoning. | The same replay rules apply. The adapter preserves replayable native item identities. | Current client-tool exchanges retain thinking while its bound prefix remains unchanged. Earlier thinking follows the optional replay rule. | Replay uses `none` or the endpoint's configured field and declared replay rule. |
-| reasoning summary | Requests select `reasoning.summary`. The adapter streams summary deltas to the sink. | The same rules apply. | Explicit adaptive thinking requests select `thinking.display: summarized`. The adapter streams returned thinking deltas. | The adapter reads the configured displayable field from complete responses or streaming deltas. The default is `none`. |
+| reasoning replay | Requests use `store=false` and request encrypted reasoning for same-model replay. Current tool loops preserve reasoning. | The same replay rules apply. The adapter preserves replayable native item identities. | Current client-tool exchanges retain thinking while its bound prefix remains unchanged. Earlier thinking uses same-model replay. | No reasoning envelope is retained. |
+| reasoning summary | Requests select `reasoning.summary: "auto"`. The adapter streams summary deltas to the sink. | The same rules apply. | The adapter streams and retains returned `thinking` text as visible reasoning. | None (`deepseek-chat` streams and retains `reasoning_content`). |
 | prompt caching | Caching is automatic. `prompt_cache_key` is a stable hash of the Session identity. | The same rules apply. | The adapter marks nonempty system content and the last cacheable conversation block. Thinking and empty text never receive cache markers. | Caching is automatic where the endpoint supports it. |
-| multiple tool calls | Requests allow multiple tool calls; Runtime controls execution order. | Requests follow the configured parallel-tool capability. | Requests allow multiple tool calls; Runtime controls execution order. | Endpoint capabilities determine support. |
-| strict tool schema | The adapter enables strict mode only when the capability is enabled and the declared schema qualifies. | The same rules apply. | The adapter enables strict mode only when the capability is enabled and the declared schema qualifies. | Endpoint capabilities determine support. The default is off. |
+| multiple tool calls | Requests send `parallel_tool_calls: true`; Runtime controls execution order. | Requests send `parallel_tool_calls: true`; Runtime controls execution order. | Requests allow multiple tool calls; Runtime controls execution order. | Requests send `parallel_tool_calls: false` when tools exist. |
+| strict tool schema | The adapter enables strict mode when the declared schema qualifies. | The same rules apply. | The adapter enables strict mode when the declared schema qualifies. | Off (best-effort schemas). |
 
 OpenAI strict eligibility also checks total properties, nesting depth, enum counts, and string budgets.
 An oversized schema keeps its declared contract and uses non-strict generation.
@@ -385,22 +380,15 @@ DeepSeek Chat uses `system` instructions, `max_tokens`, and the `reasoning_conte
 DeepSeek Responses uses top-level `instructions` because that API treats `developer` messages as user input.
 It retains plaintext reasoning content and streams `response.reasoning_text.delta`.
 It omits OpenAI storage, encrypted-content, and cache-key controls.
-Both DeepSeek adapters use HTTP streaming and automatic prompt caching.
-They reject WebSocket transport, disabled parallel tool generation, and beta strict schemas.
+Both DeepSeek adapters use HTTP streaming, best-effort tool schemas, and automatic prompt caching.
 See the [DeepSeek Responses compatibility table](https://api-docs.deepseek.com/guides/responses_api/).
-
-OpenAI Responses accepts `auto`, `concise`, and `detailed` summary selections; availability depends on the model.
-Messages accepts `summarized` for adaptive thinking display.
-Chat selects a returned field name independently of native replay.
-Configuration validates these choices before sending requests.
 
 Provider-managed state and compaction can optimize an adapter.
 History must retain the inputs, outputs, and continuity data needed for conversation continuity.
 The provider cannot hold the sole conversation copy.
 An optimization cannot silently discard source history.
 
-`model.capabilities` overrides capabilities for compatible endpoints.
-[Configuration](layout-and-config.md#model-providers) defines defaults and accepted fields.
+[Configuration](layout-and-config.md#model-providers) defines accepted model fields.
 
 The host shares one ChatGPT credential source per selected registration file.
 Response and compaction adapters use that source and the host's connection pool.
@@ -470,10 +458,7 @@ Messages additionally excludes numeric bounds and unsupported array or string co
 The [OpenAI schema subset](https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas)
 and [Messages schema subset](https://platform.claude.com/docs/en/build-with-claude/structured-outputs#json-schema-limitations) define their different constraints.
 
-Messages keeps thinking generation independent of reasoning replay.
-By default, it omits `thinking` and leaves generation policy to the selected model.
-An explicit capability enables adaptive thinking for a model that supports it.
-Older models can reject adaptive thinking; the adapter does not infer support from a model-name pattern.
+Messages omits `thinking` in requests and leaves thinking generation policy to the selected model while streaming and retaining returned `thinking` and `redacted_thinking` blocks.
 The [thinking contract](https://platform.claude.com/docs/en/build-with-claude/thinking) defines model-dependent behavior.
 Messages requests select API version `2026-10-21` and omit the removed sampling parameters.
 The [version migration guide](https://platform.claude.com/docs/en/api/migration-2026-10-21) defines this contract.
@@ -506,7 +491,6 @@ HTTP 426 selects HTTP for later requests in that Session, even after idle-cache 
 Public endpoints can also reject an upgrade with HTTP 404 or 405.
 Those rejections select HTTP before sending model input.
 The pool partitions fallback decisions using the same connection identity.
-An explicit capability setting can select HTTP directly.
 
 ### Request parts
 
@@ -585,7 +569,7 @@ It needs no credentials.
 ## Conformance
 
 Native adapter conformance tests use local fake servers.
-They cover prefix and envelope continuity, result ordering and pairing, malformed or truncated items, usage, compaction, and capability overrides.
+They cover prefix and envelope continuity, result ordering and pairing, malformed or truncated items, usage, compaction, and dialect-specific transport and schema rules.
 They also cover complete and streamed visible reasoning, interrupted streams, and exclusion of opaque data from display text.
 The stub uses deterministic tests.
 

@@ -1,6 +1,7 @@
 namespace Galatea.App
 
 open System
+open System.Collections.Generic
 open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
@@ -48,7 +49,7 @@ module internal MessagesCodec =
 
     // Rendering and continuity validation share the same wire prefix, including
     // strict decisions that can change across configuration edits and restarts.
-    let private requestPrefix (configuration: ProviderConfiguration) (request: TurnRequest) =
+    let private requestPrefix (request: TurnRequest) =
         let mutable strictTools = 0
         let mutable strictUnions = 0
         let mutable strictOptional = 0
@@ -57,11 +58,7 @@ module internal MessagesCodec =
             request.tools
             |> List.map (fun declaration ->
                 let schema = JsonNode.Parse(ExactText.value declaration.inputSchema)
-
-                let eligible =
-                    configuration.capabilities.strictSchema
-                    && supportsStrict ProviderDialect.Messages schema
-
+                let eligible = supportsStrict ProviderDialect.Messages schema
                 let optional, unions = if eligible then schemaCosts schema else 0, 0
 
                 let strict =
@@ -105,12 +102,11 @@ module internal MessagesCodec =
         let mutable chain = ""
 
         for envelope in request.envelopes |> List.sortBy _.startIndex do
-            let eligible =
+            if
                 wanted envelope
                 && envelope.prefixDigest = request.prefixDigest
                 && not envelope.predecessorsRemoved
-
-            if eligible then
+            then
                 use document = JsonDocument.Parse(ExactText.value envelope.content)
                 let entries = document.RootElement.EnumerateArray() |> Seq.toList
 
@@ -136,8 +132,7 @@ module internal MessagesCodec =
         let messages = JsonArray()
         let mutable previousRole = ""
         let mutable blocks = JsonArray()
-
-        let prefix = requestPrefix configuration request
+        let prefix = requestPrefix request
         let prefixDigest = digest (prefix.ToJsonString())
 
         let native =
@@ -147,13 +142,13 @@ module internal MessagesCodec =
             |> List.map (fun (index, entries) -> index, List.map snd entries)
             |> Map.ofList
 
-        let add role block =
+        let add role (block: JsonNode) =
             if role <> previousRole then
                 blocks <- JsonArray()
                 messages.Add(node [ "role", text role; "content", blocks ])
                 previousRole <- role
 
-            blocks.Add(block: JsonNode)
+            blocks.Add block
 
         let continuity index =
             native
@@ -216,27 +211,15 @@ module internal MessagesCodec =
         |> Seq.tryFindBack cacheable
         |> Option.iter (fun block -> block["cache_control"] <- cache ())
 
-        let root = prefix
-        root["model"] <- text configuration.model
-        root["max_tokens"] <- number configuration.maxOutputTokens
-        root["messages"] <- messages
-        root["stream"] <- boolean true
-
-        if request.tools.Length > 0 && not configuration.capabilities.parallelTools then
-            root["tool_choice"] <- node [ "type", text "auto"; "disable_parallel_tool_use", boolean true ]
-
-        if configuration.capabilities.adaptiveThinking then
-            let thinking = node [ "type", text "adaptive" ]
-
-            if configuration.capabilities.reasoningSummary = ReasoningSummary.Summarized then
-                thinking["display"] <- text "summarized"
-
-            root["thinking"] <- thinking
+        prefix["model"] <- text configuration.model
+        prefix["max_tokens"] <- number configuration.maxOutputTokens
+        prefix["messages"] <- messages
+        prefix["stream"] <- boolean true
 
         configuration.reasoningEffort
-        |> Option.iter (fun effort -> root["output_config"] <- node [ "effort", text effort ])
+        |> Option.iter (fun effort -> prefix["output_config"] <- node [ "effort", text effort ])
 
-        root.ToJsonString()
+        prefix.ToJsonString()
 
     let usage root =
         match optionalObject root "usage" with
@@ -320,7 +303,7 @@ module internal MessagesCodec =
         if continuity.Count = 0 then
             response
         else
-            let prefixDigest = requestPrefix configuration request |> _.ToJsonString() |> digest
+            let prefixDigest = requestPrefix request |> _.ToJsonString() |> digest
             let _, prior = thinkingHistory configuration request prefixDigest
             (nonNull continuity[0])["prefix"] <- text prefixDigest
             (nonNull continuity[0])["prior"] <- text prior
@@ -329,11 +312,11 @@ module internal MessagesCodec =
     type private Block =
         { value: JsonObject
           arguments: StringBuilder
-          fragments: Collections.Generic.Dictionary<string, StringBuilder>
+          fragments: Dictionary<string, StringBuilder>
           mutable closed: bool }
 
     type Stream(limits, configuration, request, context: OperationContext) =
-        let blocks = Collections.Generic.SortedDictionary<int, Block>()
+        let blocks = SortedDictionary<int, Block>()
         let mutable message: JsonObject option = None
         let mutable terminal = false
 
@@ -344,8 +327,9 @@ module internal MessagesCodec =
         member _.Receive raw =
             let event = parse raw
             ProviderErrors.checkResponseError event
+            let eventType = stringField event "type"
 
-            match stringField event "type" with
+            match eventType with
             | "message_start" ->
                 if message.IsSome then
                     raise (JsonValue.InvalidJson "Duplicate message_start.")
@@ -364,19 +348,17 @@ module internal MessagesCodec =
                 blocks[index] <-
                     { value = objectNode value
                       arguments = StringBuilder()
-                      fragments = Collections.Generic.Dictionary<string, StringBuilder>()
+                      fragments = Dictionary<string, StringBuilder>()
                       closed = false }
             | "content_block_delta" ->
-                let index = requiredField event "index" |> asInt32
-
                 let block =
-                    match blocks.TryGetValue index with
+                    match blocks.TryGetValue(requiredField event "index" |> asInt32) with
                     | true, block when not block.closed -> block
                     | _ -> raise (JsonValue.InvalidJson "Delta does not name an open content block.")
 
                 let delta = requiredField event "delta" |> asObject
 
-                let append (name: string) value =
+                let append (name: string) (value: string) =
                     let builder =
                         match block.fragments.TryGetValue name with
                         | true, builder -> builder
@@ -384,13 +366,13 @@ module internal MessagesCodec =
                             let prior =
                                 match block.value[name] with
                                 | null -> ""
-                                | value -> JsonSerializer.SerializeToElement value |> asString
+                                | nodeValue -> JsonSerializer.SerializeToElement nodeValue |> asString
 
                             let builder = StringBuilder prior
                             block.fragments[name] <- builder
                             builder
 
-                    builder.Append(value: string) |> ignore
+                    builder.Append value |> ignore
 
                 match stringField delta "type" with
                 | "text_delta" ->
@@ -400,7 +382,6 @@ module internal MessagesCodec =
                     context.stream
                         { session = context.session
                           turn = context.callId
-
                           reasoning = false
                           text = value }
                 | "thinking_delta" ->
@@ -410,17 +391,14 @@ module internal MessagesCodec =
                     context.stream
                         { session = context.session
                           turn = context.callId
-
                           reasoning = true
                           text = value }
                 | "signature_delta" -> append "signature" (stringField delta "signature")
                 | "input_json_delta" -> block.arguments.Append(stringField delta "partial_json") |> ignore
                 | _ -> ()
             | "content_block_stop" ->
-                let index = requiredField event "index" |> asInt32
-
                 let block =
-                    match blocks.TryGetValue index with
+                    match blocks.TryGetValue(requiredField event "index" |> asInt32) with
                     | true, block when not block.closed -> block
                     | _ -> raise (JsonValue.InvalidJson "Stop does not name an open content block.")
 
@@ -437,17 +415,17 @@ module internal MessagesCodec =
                     root[property.Name] <- JsonSerializer.SerializeToNode property.Value
 
                 match optionalObject event "usage" with
-                | Some usage ->
+                | Some usageValue ->
                     let saved =
                         match root["usage"] with
                         | null ->
-                            let value = JsonObject() in
+                            let value = JsonObject()
                             root["usage"] <- value
                             value
                         | :? JsonObject as value -> value
                         | _ -> raise (JsonValue.InvalidJson "Expected a usage object.")
 
-                    for property in usage.EnumerateObject() do
+                    for property in usageValue.EnumerateObject() do
                         saved[property.Name] <- JsonSerializer.SerializeToNode property.Value
                 | None -> ()
             | "message_stop" -> terminal <- true
@@ -455,11 +433,8 @@ module internal MessagesCodec =
             | _ -> ()
 
             match message with
-            | Some message when
-                (stringField event "type" = "message_start"
-                 || stringField event "type" = "message_delta")
-                ->
-                use document = JsonDocument.Parse(message.ToJsonString())
+            | Some root when eventType = "message_start" || eventType = "message_delta" ->
+                use document = JsonDocument.Parse(root.ToJsonString())
                 context.observeUsage (usage document.RootElement)
             | _ -> ()
 
@@ -476,7 +451,8 @@ module internal MessagesCodec =
                 root["stop_reason"]
                 |> Option.ofObj
                 |> Option.exists (fun reason ->
-                    List.contains (reason.ToJsonString()) [ "\"max_tokens\""; "\"model_context_window_exceeded\"" ])
+                    let raw = reason.ToJsonString()
+                    raw = "\"max_tokens\"" || raw = "\"model_context_window_exceeded\"")
 
             root["content"] <-
                 blocks.Values

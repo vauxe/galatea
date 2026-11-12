@@ -267,38 +267,14 @@ Responses uses `max_output_tokens`; OpenAI Chat uses `max_completion_tokens`; Me
 For this adapter, this setting reserves budget and context space but does not cap the response.
 Observed usage above the reservation still counts against the root budget.
 
-`capabilities` accepts the following fields:
+`model.kind` fixes transport, tool-schema strictness, parallel-tool signaling, and reasoning continuity in code without user capability overrides:
 
-| field | meaning |
-|---|---|
-| `image_input` | Optional override of [automatic image capabilities](providers.md#images). Unknown models permit image input; the stub does not. |
-| `image_detail_original` | Optional override of model metadata. Unknown models use `high`; original detail requires image input and Responses. |
-| `unified_image_budget` | Defaults to `true`. Models with original-detail support use its larger budget for all images; otherwise, high detail applies. |
-| `websockets` | `openai-responses` defaults to `true`; `openai-chatgpt` defaults to `false`. `deepseek-responses` requires `false`; non-Responses dialects reject this field. |
-| `adaptive_thinking` | Messages defaults to `false`, which omits `thinking`. Set `true` only for models supporting adaptive thinking. Other dialects reject this field. |
-| `parallel_tool_calls` | Enable parallel tool generation where supported. |
-| `strict_schema` | Enable strict tool schemas under the [provider eligibility rules](providers.md#dialects). |
-| `reasoning_replay` | Accepts `none`, `same_model`, or `always` for optional replay. Current tool loops follow the [dialect replay rules](providers.md#envelope-validity). |
-| `reasoning_field` | Chat replay field: `reasoning` or `reasoning_content`. DeepSeek Chat requires and defaults to `reasoning_content`. |
-| `reasoning_summary` | OpenAI Responses: `auto`, `concise`, `detailed`, or `none`. Messages: `summarized` or `none`. Chat: a displayable field name or `none`. |
+- `openai-responses` uses WebSockets with HTTP fallback, `parallel_tool_calls: true`, strict tool schemas where eligible, `reasoning.summary: "auto"`, and same-model encrypted reasoning replay.
+- `openai-chatgpt` uses HTTP streaming on the public Responses endpoint with the same tool-schema, parallel-tool, summary, and replay rules.
+- `anthropic` uses HTTP streaming, strict tool schemas where eligible, and same-model signed thinking replay while leaving request `thinking` generation policy to the model.
+- `openai-chat` sends developer instructions, sets `parallel_tool_calls: false` when tools exist, omits empty tool catalogs, and uses best-effort schemas without reasoning envelopes.
+- `deepseek-chat` and `deepseek-responses` use HTTP streaming, best-effort tool schemas, and same-model plaintext thinking replay; for `deepseek-chat`, `reasoning_effort: none` sends `thinking.type: disabled`.
 
-OpenAI Chat Completions sends developer instructions and explicitly sets `parallel_tool_calls` when tools exist.
-It omits empty tool catalogs.
-OpenAI Chat Completions defaults to conservative capabilities.
-Its reasoning replay requires a field name.
-Messages reasoning replay controls retained thinking, independently of `adaptive_thinking` generation.
-Responses and Messages enable parallel tools by default.
-OpenAI Responses and Messages enable strict schemas by default, with optional reasoning replay restricted to the same model.
-If strict mode preserves the tool's original schema, the adapter can use it.
-
-OpenAI Responses defaults to `auto`; Messages defaults to `summarized`.
-The legacy `summary` value remains an alias for those defaults.
-DeepSeek Responses accepts only `none` for `reasoning_summary`; returned plaintext thinking still reaches the display.
-DeepSeek Chat defaults to `reasoning_content` for display.
-
-The [DeepSeek replay rules](providers.md#envelope-validity) retain thinking required for tool use even when optional replay is disabled.
-DeepSeek kinds reject `strict_schema: true` and `parallel_tool_calls: false`.
-For DeepSeek Chat, `reasoning_effort: none` sends `thinking.type: disabled`.
 Select a DeepSeek kind explicitly when replacing an OpenAI endpoint; changing only `base_url` preserves OpenAI semantics.
 
 ## Context and compaction
@@ -346,7 +322,7 @@ Without `sandbox`, these commands remain unavailable unless explicitly approved 
 Retained content remains readable through `open`.
 An activated sandbox provides `shell` and `view_image`.
 Install `head` for the Docker filesystem reader.
-Image support follows [model metadata and optional overrides](providers.md#images).
+Image support follows [model metadata](providers.md#images).
 SkiaSharp and its native CPU libraries are restored with the application for decoding and resizing.
 The [tool interface](tool-interface.md#image-tool) defines image arguments, limits, and failure behavior.
 Use shell commands for edits, including `git apply --no-index` when Git is installed.

@@ -30,7 +30,8 @@ let tests =
                           "limits", "max_attempts"
                           "limits", "max_running_calls"
                           "limits", "operation_timeout_ms"
-                          "model", "max_concurrent_turns" ] do
+                          "model", "max_concurrent_turns"
+                          "model", "capabilities" ] do
                         let model =
                             if section = "model" then
                                 "{\"kind\":\"stub\","

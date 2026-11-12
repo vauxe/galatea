@@ -7,10 +7,8 @@ open System.Net
 open System.Net.Http
 open System.Net.WebSockets
 open System.Text
-open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading
-open System.Threading.Tasks
 open Galatea.Core
 open Galatea.Runtime
 
@@ -50,7 +48,7 @@ module internal ResponsesTransport =
         else
             None
 
-    let private readFrames maximumBytes canRecover subscription onData (current: ClientWebSocket) cancellation =
+    let private readFrames maximumBytes canRecover onData (current: ClientWebSocket) cancellation =
         task {
             let buffer = Array.zeroCreate<byte> 8192
             use message = new MemoryStream()
@@ -107,13 +105,9 @@ module internal ResponsesTransport =
                         try
                             ProviderErrors.checkResponseError value
                         with ProviderErrors.Failure _ as failure ->
-                            if subscription then
-                                raise failure
-                            else
-                                raise (ProviderErrors.notStarted failure)
+                            raise (ProviderErrors.notStarted failure)
                     else
                         outputObserved <- outputObserved || ProviderErrors.generated value
-
                         reading <- onData payload
 
             return retry
@@ -160,20 +154,17 @@ module internal ResponsesTransport =
 
                     if headers <> authorization.headers then
                         reset ()
-                        headers <- authorization.headers
+                        headers <- authorization.headers)
 
-                    if not configuration.capabilities.websockets then
-                        reset ())
-
+                let endpoint = configuration.baseUrl.TrimEnd('/') + "/responses"
                 let full = (JsonNode.Parse(body) |> nonNull).AsObject()
                 let mutable submitted = false
 
                 let rec attempt canRecover =
                     task {
-                        // Each attempt follows either initial admission or a confirmed rejection.
                         submitted <- false
 
-                        if not state.httpOnly && configuration.capabilities.websockets then
+                        if not state.httpOnly then
                             let current =
                                 lock gate (fun () ->
                                     ObjectDisposedException.ThrowIf(disposed, typeof<Session>)
@@ -192,7 +183,7 @@ module internal ResponsesTransport =
                                         value)
 
                             if current.State <> WebSocketState.Open then
-                                let builder = UriBuilder(configuration.baseUrl.TrimEnd('/') + "/responses")
+                                let builder = UriBuilder endpoint
                                 builder.Scheme <- if builder.Scheme = "https" then "wss" else "ws"
 
                                 try
@@ -217,15 +208,15 @@ module internal ResponsesTransport =
                                     else
                                         raise failure
 
-                        if state.httpOnly || not configuration.capabilities.websockets then
+                        if state.httpOnly then
                             submitted <- true
 
                             return!
                                 ProviderHttp.readSse
                                     configuration.maxResponseBytes
-                                    (configuration.baseUrl.TrimEnd('/') + "/responses")
+                                    endpoint
                                     authorization
-                                    (full.ToJsonString())
+                                    body
                                     onData
                                     finish
                                     cancellation
@@ -233,12 +224,11 @@ module internal ResponsesTransport =
                             let current = socket.Value
                             let request = properties full
                             request["type"] <- ProviderJson.text "response.create"
-
                             request.Remove "stream" |> ignore
 
                             match
                                 previous
-                                |> Option.bind (fun (request, response) -> incremental request response full)
+                                |> Option.bind (fun (prior, response) -> incremental prior response full)
                             with
                             | Some(id, input) ->
                                 request["previous_response_id"] <- ProviderJson.text id
@@ -252,13 +242,7 @@ module internal ResponsesTransport =
                             do! current.SendAsync(bytes.AsMemory(), WebSocketMessageType.Text, true, cancellation)
 
                             let! retry =
-                                readFrames
-                                    configuration.maxResponseBytes
-                                    canRecover
-                                    (ProviderKind.isSubscription configuration.kind)
-                                    onData
-                                    current
-                                    cancellation
+                                readFrames configuration.maxResponseBytes canRecover onData current cancellation
 
                             if retry then
                                 lock gate reset
@@ -296,13 +280,8 @@ module internal ResponsesTransport =
     /// Concurrent leases never share a socket, including overlapping requests for the same Session.
     type Pool(maximumIdle: int) =
         let gate = obj ()
-
-        let idle =
-            LinkedList<(ProviderKind * string * string option * string option * SessionId) * Session>()
-
-        let states =
-            Dictionary<ProviderKind * string * string option * string option * SessionId, SessionState>()
-
+        let idle = LinkedList<(string * string option * SessionId) * Session>()
+        let states = Dictionary<string * string option * SessionId, SessionState>()
         let active = HashSet<Session>()
         let mutable disposed = false
 
@@ -312,16 +291,10 @@ module internal ResponsesTransport =
 
         member _.ForgetSession session =
             lock gate (fun () ->
-                for key in
-                    states.Keys
-                    |> Seq.filter (fun (_, _, _, _, owner) -> owner = session)
-                    |> Seq.toArray do
+                for key in states.Keys |> Seq.filter (fun (_, _, owner) -> owner = session) |> Seq.toArray do
                     states.Remove key |> ignore
 
-                for pair in
-                    idle
-                    |> Seq.filter (fun ((_, _, _, _, owner), _) -> owner = session)
-                    |> Seq.toArray do
+                for pair in idle |> Seq.filter (fun ((_, _, owner), _) -> owner = session) |> Seq.toArray do
                     idle.Remove pair |> ignore
                     (snd pair :> IDisposable).Dispose())
 
@@ -339,78 +312,84 @@ module internal ResponsesTransport =
             task {
                 cancellation.ThrowIfCancellationRequested()
 
-                let key =
-                    configuration.kind,
-                    configuration.baseUrl,
-                    configuration.authFile,
-                    configuration.keyEnvironment,
-                    session
+                if configuration.kind <> ProviderKind.Responses then
+                    lock gate (fun () -> ObjectDisposedException.ThrowIf(disposed, typeof<Pool>))
 
-                let connection, state =
-                    lock gate (fun () ->
-                        ObjectDisposedException.ThrowIf(disposed, typeof<Pool>)
-
-                        let state =
-                            match states.TryGetValue key with
-                            | true, state when state.headers = authorization.headers -> state
-                            | _ ->
-                                let state =
-                                    { headers = authorization.headers
-                                      httpOnly = false }
-
-                                if maximumIdle > 0 then
-                                    states[key] <- state
-
-                                state
-
-                        let selected = idle |> Seq.tryFind (fun (owner, _) -> owner = key)
-
-                        let value =
-                            match selected with
-                            | Some pair ->
-                                idle.Remove pair |> ignore
-                                snd pair
-                            | None -> new Session()
-
-                        active.Add value |> ignore
-                        value, state)
-
-                try
                     return!
-                        connection.Read(
-                            configuration,
-                            authorization,
-                            state,
-                            body,
-                            onData,
-                            finish,
-                            completed,
+                        ProviderHttp.readSse
+                            configuration.maxResponseBytes
+                            (configuration.baseUrl.TrimEnd('/') + "/responses")
+                            authorization
+                            body
+                            onData
+                            finish
                             cancellation
-                        )
-                finally
-                    lock gate (fun () ->
-                        active.Remove connection |> ignore
+                else
+                    let key = configuration.baseUrl, configuration.keyEnvironment, session
 
-                        let retained =
-                            match states.TryGetValue key with
-                            | true, current -> Object.ReferenceEquals(current, state)
-                            | _ -> false
+                    let connection, state =
+                        lock gate (fun () ->
+                            ObjectDisposedException.ThrowIf(disposed, typeof<Pool>)
 
-                        if disposed || not retained then
-                            (connection :> IDisposable).Dispose()
-                        else
-                            match idle |> Seq.tryFind (fun (owner, _) -> owner = key) with
-                            | Some pair ->
-                                idle.Remove pair |> ignore
-                                (snd pair :> IDisposable).Dispose()
-                            | None -> ()
+                            let state =
+                                match states.TryGetValue key with
+                                | true, state when state.headers = authorization.headers -> state
+                                | _ ->
+                                    let state =
+                                        { headers = authorization.headers
+                                          httpOnly = false }
 
-                            idle.AddLast((key, connection)) |> ignore
+                                    if maximumIdle > 0 then
+                                        states[key] <- state
 
-                            while idle.Count > maximumIdle do
-                                let _, oldest = (nonNull idle.First).Value
-                                idle.RemoveFirst()
-                                (oldest :> IDisposable).Dispose())
+                                    state
+
+                            let value =
+                                match idle |> Seq.tryFind (fun (owner, _) -> owner = key) with
+                                | Some pair ->
+                                    idle.Remove pair |> ignore
+                                    snd pair
+                                | None -> new Session()
+
+                            active.Add value |> ignore
+                            value, state)
+
+                    try
+                        return!
+                            connection.Read(
+                                configuration,
+                                authorization,
+                                state,
+                                body,
+                                onData,
+                                finish,
+                                completed,
+                                cancellation
+                            )
+                    finally
+                        lock gate (fun () ->
+                            active.Remove connection |> ignore
+
+                            let retained =
+                                match states.TryGetValue key with
+                                | true, current -> Object.ReferenceEquals(current, state)
+                                | _ -> false
+
+                            if disposed || not retained then
+                                (connection :> IDisposable).Dispose()
+                            else
+                                match idle |> Seq.tryFind (fun (owner, _) -> owner = key) with
+                                | Some pair ->
+                                    idle.Remove pair |> ignore
+                                    (snd pair :> IDisposable).Dispose()
+                                | None -> ()
+
+                                idle.AddLast((key, connection)) |> ignore
+
+                                while idle.Count > maximumIdle do
+                                    let _, oldest = (nonNull idle.First).Value
+                                    idle.RemoveFirst()
+                                    (oldest :> IDisposable).Dispose())
             }
 
         interface IDisposable with

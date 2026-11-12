@@ -605,7 +605,7 @@ let private publicRoundTrips () =
 
 let private publicHttpFallback () =
     task {
-        for status in [ 404; 405; 426; 0 ] do
+        for status in [ 404; 405; 426 ] do
             do!
                 run (fun token ->
                     task {
@@ -620,10 +620,7 @@ let private publicHttpFallback () =
 
                         let config =
                             { config with
-                                baseUrl = endpoint.baseUrl
-                                capabilities =
-                                    { config.capabilities with
-                                        websockets = status <> 0 } }
+                                baseUrl = endpoint.baseUrl }
 
                         use pool = new ResponsesTransport.Pool(1)
 
@@ -633,11 +630,10 @@ let private publicHttpFallback () =
 
                         let server =
                             task {
-                                if status <> 0 then
-                                    let! upgrade = listener.GetContextAsync().WaitAsync token
-                                    Expect.isTrue upgrade.Request.IsWebSocketRequest "upgrade attempted first"
-                                    upgrade.Response.StatusCode <- status
-                                    upgrade.Response.Close()
+                                let! upgrade = listener.GetContextAsync().WaitAsync token
+                                Expect.isTrue upgrade.Request.IsWebSocketRequest "upgrade attempted first"
+                                upgrade.Response.StatusCode <- status
+                                upgrade.Response.Close()
 
                                 for _ in 1..2 do
                                     let! incoming = listener.GetContextAsync().WaitAsync token

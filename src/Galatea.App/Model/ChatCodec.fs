@@ -1,6 +1,6 @@
 namespace Galatea.App
 
-open System
+open System.Collections.Generic
 open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
@@ -26,26 +26,24 @@ module internal ChatCodec =
                   "content", text (Content.preview request.prefix) ]
         )
 
-        let replay =
-            if deepSeek then
-                reasoningReplay configuration request
-            else
-                reusable configuration request
-
         let reasoning =
-            request.envelopes
-            |> List.filter replay
-            |> List.choose (fun envelope ->
-                let saved = parse (ExactText.value envelope.content)
-                let name = stringField saved "field"
+            if not deepSeek then
+                Map.empty
+            else
+                let replay = reasoningReplay configuration request
 
-                if configuration.capabilities.reasoningField = Some name then
-                    Some(envelope.startIndex, (name, stringField saved "value"))
-                else
-                    None)
-            |> List.groupBy fst
-            |> List.map (fun (index, entries) -> index, List.map snd entries)
-            |> Map.ofList
+                request.envelopes
+                |> List.filter replay
+                |> List.choose (fun envelope ->
+                    let saved = parse (ExactText.value envelope.content)
+
+                    if stringField saved "field" = "reasoning_content" then
+                        Some(envelope.startIndex, stringField saved "value")
+                    else
+                        None)
+                |> List.groupBy fst
+                |> List.map (fun (index, entries) -> index, List.map snd entries)
+                |> Map.ofList
 
         let mutable assistant: JsonObject option = None
         let images = ResizeArray<JsonObject>()
@@ -61,7 +59,6 @@ module internal ChatCodec =
             | Some value -> value
             | None ->
                 let value = node [ "role", text "assistant"; "content", text "" ]
-
                 messages.Add value
                 assistant <- Some value
                 value
@@ -70,10 +67,10 @@ module internal ChatCodec =
             reasoning
             |> Map.tryFind index
             |> Option.defaultValue []
-            |> List.iter (fun (name, saved) ->
+            |> List.iter (fun saved ->
                 assistant <- None
                 let message = beginAssistant ()
-                message[name] <- text saved)
+                message["reasoning_content"] <- text saved)
 
         request.conversation
         |> List.iteri (fun index item ->
@@ -95,7 +92,7 @@ module internal ChatCodec =
                     match message["tool_calls"] with
                     | :? JsonArray as calls -> calls
                     | _ ->
-                        let calls = JsonArray() in
+                        let calls = JsonArray()
                         message["tool_calls"] <- calls
                         calls
 
@@ -140,7 +137,6 @@ module internal ChatCodec =
 
         flushImages ()
         continuity request.conversation.Length
-
         messages
 
     let render (configuration: ProviderConfiguration) resolve (request: TurnRequest) =
@@ -150,22 +146,14 @@ module internal ChatCodec =
         let tools =
             request.tools
             |> List.map (fun tool ->
-                let schema = JsonNode.Parse(ExactText.value tool.inputSchema)
-
-                let strict =
-                    configuration.capabilities.strictSchema
-                    && supportsStrict ProviderDialect.Chat schema
-
-                let definition =
-                    node
-                        [ "name", text tool.name
-                          "description", text tool.description
-                          "parameters", schema ]
-
-                if strict then
-                    definition["strict"] <- boolean true
-
-                node [ "type", text "function"; "function", definition ] :> JsonNode)
+                node
+                    [ "type", text "function"
+                      "function",
+                      node
+                          [ "name", text tool.name
+                            "description", text tool.description
+                            "parameters", JsonNode.Parse(ExactText.value tool.inputSchema) ] ]
+                :> JsonNode)
             |> array
 
         let root =
@@ -180,7 +168,7 @@ module internal ChatCodec =
             root["tools"] <- tools
 
             if not deepSeek then
-                root["parallel_tool_calls"] <- boolean configuration.capabilities.parallelTools
+                root["parallel_tool_calls"] <- boolean false
 
         match configuration.reasoningEffort with
         | Some "none" when deepSeek -> root["thinking"] <- node [ "type", text "disabled" ]
@@ -193,21 +181,64 @@ module internal ChatCodec =
         match optionalObject root "usage" with
         | None -> ModelUsage.unknown
         | Some value ->
+            let details = optionalObject value "prompt_tokens_details"
+
             { inputTokens = count value "prompt_tokens"
               outputTokens = count value "completion_tokens"
-              cacheReadTokens =
-                optionalObject value "prompt_tokens_details"
-                |> Option.bind (fun details -> count details "cached_tokens")
-              cacheWriteTokens =
-                optionalObject value "prompt_tokens_details"
-                |> Option.bind (fun details -> count details "cache_write_tokens") }
+              cacheReadTokens = details |> Option.bind (fun d -> count d "cached_tokens")
+              cacheWriteTokens = details |> Option.bind (fun d -> count d "cache_write_tokens") }
 
     /// A non-streaming reply arrives as one complete chat.completion object.
     let isComplete (value: JsonElement) =
         (field value "choices").IsSome
         && optionalString value "object" = Some "chat.completion"
 
-    let decode limits configuration request (root: JsonElement) =
+    let private decodeStop =
+        function
+        | "stop"
+        | "content_filter" -> StopReason.Natural
+        | "tool_calls" -> StopReason.ToolUse
+        | "length" -> StopReason.OutputLimit
+        | _ -> raise (JsonValue.InvalidJson "Unsupported Chat stop reason.")
+
+    let private decodeToolCall limits makeCall =
+        try
+            let id, toolType, name, arguments = makeCall ()
+
+            if toolType <> "function" then
+                raise (JsonValue.InvalidJson "Unsupported Chat tool type.")
+
+            parse arguments |> ignore
+
+            ModelItem.ToolCall
+                { providerCallId = id
+                  name = name
+                  arguments =
+                    ExactText.tryCreate limits.maxInlineUtf8Bytes arguments
+                    |> Result.mapError _.Message
+                    |> require }
+        with JsonValue.InvalidJson detail ->
+            ModelItem.Invalid(UnicodeText.prefixScalars 300 detail)
+
+    let private buildResponse limits (configuration: ProviderConfiguration) request items reasoning stop modelUsage =
+        let response =
+            { items = items
+              envelope = None
+              visibleReasoning = reasoning |> Option.toList |> visibleReasoning
+              stopReason = stop
+              usage = modelUsage }
+
+        match reasoning with
+        | Some value ->
+            withEnvelope
+                limits
+                configuration
+                request
+                ((node [ "field", text "reasoning_content"; "value", text value ]).ToJsonString())
+                response
+        | None -> response
+
+    let decode limits (configuration: ProviderConfiguration) request (root: JsonElement) =
         ProviderErrors.checkResponseError root
 
         let choice =
@@ -228,67 +259,29 @@ module internal ChatCodec =
         |> Option.iter (fun value -> result.Add(ModelItem.Text(content limits value)))
 
         for call in toolCalls message do
-            try
-                if stringField call "type" <> "function" then
-                    raise (JsonValue.InvalidJson "Unsupported Chat tool type.")
+            result.Add(
+                decodeToolCall limits (fun () ->
+                    let definition = requiredField call "function" |> asObject
 
-                let definition = requiredField call "function" |> asObject
-                let arguments = stringField definition "arguments"
-                parse arguments |> ignore
+                    stringField call "id",
+                    stringField call "type",
+                    stringField definition "name",
+                    stringField definition "arguments")
+            )
 
-                result.Add(
-                    ModelItem.ToolCall
-                        { providerCallId = stringField call "id"
-                          name = stringField definition "name"
-                          arguments =
-                            ExactText.tryCreate limits.maxInlineUtf8Bytes arguments
-                            |> Result.mapError _.Message
-                            |> require }
-                )
-            with JsonValue.InvalidJson detail ->
-                result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
+        let stop = decodeStop (stringField choice "finish_reason")
 
-        let stop =
-            match stringField choice "finish_reason" with
-            | "stop"
-            | "content_filter" -> StopReason.Natural
-            | "tool_calls" -> StopReason.ToolUse
-            | "length" -> StopReason.OutputLimit
-            | _ -> raise (JsonValue.InvalidJson "Unsupported Chat stop reason.")
-
-        let reasoningValue name =
-            try
-                optionalString message name
-            with JsonValue.InvalidJson detail ->
-                result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
+        let reasoning =
+            if configuration.kind <> ProviderKind.DeepSeekChat then
                 None
+            else
+                try
+                    optionalString message "reasoning_content"
+                with JsonValue.InvalidJson detail ->
+                    result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
+                    None
 
-        let replay =
-            configuration.capabilities.reasoningField
-            |> Option.bind (fun name -> reasoningValue name |> Option.map (fun value -> name, value))
-
-        let summary =
-            match configuration.capabilities.reasoningSummary.chatField with
-            | Some name when configuration.capabilities.reasoningField = Some name -> replay |> Option.map snd
-            | Some name -> reasoningValue name
-            | None -> None
-
-        let response =
-            { items = Seq.toList result
-              envelope = None
-              visibleReasoning = summary |> Option.toList |> visibleReasoning
-              stopReason = stop
-              usage = usage root }
-
-        replay
-        |> Option.map (fun (name, value) ->
-            withEnvelope
-                limits
-                configuration
-                request
-                ((node [ "field", text name; "value", text value ]).ToJsonString())
-                response)
-        |> Option.defaultValue response
+        buildResponse limits configuration request (Seq.toList result) reasoning stop (usage root)
 
     type private ToolParts =
         { id: StringBuilder
@@ -296,15 +289,14 @@ module internal ChatCodec =
           arguments: StringBuilder
           mutable supported: bool }
 
-    type Stream(limits, configuration, request, context: OperationContext) =
+    type Stream(limits, configuration: ProviderConfiguration, request, context: OperationContext) =
+        let deepSeek = configuration.kind = ProviderKind.DeepSeekChat
         let visible = StringBuilder()
         let refusal = StringBuilder()
         let reasoning = StringBuilder()
-        let summary = StringBuilder()
-        let calls = Collections.Generic.SortedDictionary<int, ToolParts>()
+        let calls = SortedDictionary<int, ToolParts>()
         let mutable stop = None
         let mutable observed = ModelUsage.unknown
-        let mutable usageNode: JsonNode | null = null
 
         member _.Receive raw =
             if raw = "[DONE]" then
@@ -312,12 +304,9 @@ module internal ChatCodec =
             else
                 let event = parse raw
 
-                match optionalObject event "usage" with
-                | Some value ->
+                if (optionalObject event "usage").IsSome then
                     observed <- ModelUsage.merge observed (usage event)
-                    usageNode <- JsonSerializer.SerializeToNode value
                     context.observeUsage observed
-                | _ -> ()
 
                 ProviderErrors.checkResponseError event
 
@@ -340,7 +329,6 @@ module internal ChatCodec =
                                 context.stream
                                     { session = context.session
                                       turn = context.callId
-
                                       reasoning = isReasoning
                                       text = value }
 
@@ -354,15 +342,11 @@ module internal ChatCodec =
                                 refusal.Append value |> ignore
                                 emit false value)
 
-                            configuration.capabilities.reasoningSummary.chatField
-                            |> Option.bind (optionalString delta)
-                            |> Option.iter (fun value ->
-                                summary.Append value |> ignore
-                                emit true value)
-
-                            configuration.capabilities.reasoningField
-                            |> Option.bind (optionalString delta)
-                            |> Option.iter (fun value -> reasoning.Append value |> ignore)
+                            if deepSeek then
+                                optionalString delta "reasoning_content"
+                                |> Option.iter (fun value ->
+                                    reasoning.Append value |> ignore
+                                    emit true value)
 
                             for item in toolCalls delta do
                                 let index = requiredField item "index" |> asInt32
@@ -378,7 +362,7 @@ module internal ChatCodec =
                                             { id = StringBuilder()
                                               name = StringBuilder()
                                               arguments = StringBuilder()
-                                              supported = true } in
+                                              supported = true }
 
                                         calls[index] <- parts
                                         parts
@@ -402,45 +386,34 @@ module internal ChatCodec =
                 true
 
         member _.Finish() =
-            let stop =
+            let stopReason =
                 stop
                 |> Option.defaultWith (fun () ->
                     raise (JsonValue.InvalidJson "Chat stream ended without a finish reason."))
+                |> decodeStop
 
-            let tools =
-                calls.Values
-                |> Seq.map (fun parts ->
-                    node
-                        [ "id", text (parts.id.ToString())
-                          "type", text (if parts.supported then "function" else "invalid")
-                          "function",
-                          node
-                              [ "name", text (parts.name.ToString())
-                                "arguments", text (parts.arguments.ToString()) ] ]
-                    :> JsonNode)
-                |> array
+            let result = ResizeArray<ModelItem>()
 
-            let message =
-                node
-                    [ "role", text "assistant"
-                      "content", text (visible.ToString())
-                      "tool_calls", tools ]
+            if visible.Length > 0 then
+                result.Add(ModelItem.Text(content limits (visible.ToString())))
 
             if refusal.Length > 0 then
-                message["refusal"] <- text (refusal.ToString())
+                result.Add(ModelItem.Text(content limits (refusal.ToString())))
 
-            configuration.capabilities.reasoningField
-            |> Option.iter (fun field -> message[field] <- text (reasoning.ToString()))
+            for parts in calls.Values do
+                result.Add(
+                    decodeToolCall limits (fun () ->
+                        parts.id.ToString(),
+                        (if parts.supported then "function" else "invalid"),
+                        parts.name.ToString(),
+                        parts.arguments.ToString())
+                )
 
-            configuration.capabilities.reasoningSummary.chatField
-            |> Option.iter (fun field -> message[field] <- text (summary.ToString()))
-
-            let root =
-                node
-                    [ "choices", array [ node [ "message", message; "finish_reason", text stop ] ]
-                      "usage", usageNode ]
-
-            use document = JsonDocument.Parse(root.ToJsonString())
-
-            { decode limits configuration request document.RootElement with
-                usage = observed }
+            buildResponse
+                limits
+                configuration
+                request
+                (Seq.toList result)
+                (if deepSeek then Some(reasoning.ToString()) else None)
+                stopReason
+                observed
