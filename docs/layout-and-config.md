@@ -108,7 +108,6 @@ Attached script EOF waits for pending request responses, then disconnects.
 Closing attached clients leaves the shared host and accepted work running.
 
 An idle shared host keeps running with no clients.
-The obsolete `serve --idle-exit` and `serve --detach` forms fail with a replacement instruction.
 
 Startup fixes configuration and credential sources.
 When it authorizes requests, App reads model API-key values.

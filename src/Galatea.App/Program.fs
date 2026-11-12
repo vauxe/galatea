@@ -182,12 +182,6 @@ let private run arguments =
     | [||] -> host false
     | [| "open" |] -> attach () |> fun work -> work.GetAwaiter().GetResult() |> complete
     | [| "serve" |] -> host true
-    | [| "serve"; "--idle-exit" |]
-    | [| "serve"; "--detach" |]
-    | [| "serve"; "--idle-exit"; "--detach" |] ->
-        complete (
-            Error "Automatic detachment and idle exit are no longer supported. Run galatea serve in the foreground."
-        )
     | _ ->
         usage Console.Error
         1

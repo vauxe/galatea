@@ -559,18 +559,12 @@ let tests =
                                 |> ignore)
                             "the admission boundary preserves fatal storage failures")
 
-                testCase "operator result replacement is rejected at the wire boundary"
+                testCase "result replacement has no wire control"
                 <| fun () ->
                     let raw =
                         """{"kind":"control","id":"old-resolution","session":"main","control":"resolve","call":"call_old","resolution":"returned","text":"claimed success"}"""
 
-                    match Protocol.decode 4096 raw with
-                    | Error reason ->
-                        Expect.stringContains
-                            reason.text
-                            "tool outcomes cannot be replaced"
-                            "original uncertainty cannot be overwritten"
-                    | Ok _ -> failtest "obsolete result replacement must fail"
+                    Expect.isError (Protocol.decode 4096 raw) "original uncertainty cannot be overwritten"
                 testCase "control contracts preserve binding intent"
                 <| fun () ->
                     let controls =

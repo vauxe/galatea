@@ -471,10 +471,6 @@ module ControlRequest =
         WireJson.fields "control" (Set.ofList allowed)
 
     let ofJson operation (root: JsonElement) =
-        if operation = "resolve" then
-            invalidOp
-                "resolve is no longer supported. Send observations as a new message; tool outcomes cannot be replaced."
-
         if operation = "goal" then
             ControlRequest.Goal(GoalRequest.ofJson root)
         else

@@ -20,7 +20,6 @@ Session bindings and settings have no path-scope fields.
 `read_scope`, `write_scope`, and MCP mount `writes` are rejected in controls, delegation arguments, and configuration where applicable.
 Use explicit tool selections for restricted tasks; selecting shell grants commands under the configured sandbox policy.
 
-Obsolete retry, completion-requirement, detachment, and idle-exit settings are rejected.
 The `check` and `tools` model tools, configured snapshot reviews, and `tools.checks` configuration have been removed.
 Remove `tools.checks` from existing configuration.
 The model-facing `status` tool has also been removed; remove it from explicit tool selections and delegation presets.

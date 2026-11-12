@@ -1037,17 +1037,13 @@ let tests =
                         Expect.equal host.ExitCode 0 (errors.GetAwaiter().GetResult())
                         Expect.isFalse (File.Exists path) "shutdown removes discovery"
                         output.GetAwaiter().GetResult() |> ignore
-                testCase "open refuses an absent host and obsolete launch flags fail"
+                testCase "open refuses an absent host"
                 <| fun () ->
                     withDirectory
                     <| fun root ->
                         let data = Path.Combine(root, "data")
 
-                        for arguments in
-                            [ [ "open" ]
-                              [ "serve"; "--idle-exit" ]
-                              [ "serve"; "--detach" ]
-                              [ "serve"; "--idle-exit"; "--detach" ] ] do
+                        for arguments in [ [ "open" ] ] do
                             use child = start data root arguments
                             let errors = child.StandardError.ReadToEndAsync()
                             child.StandardInput.Close()
