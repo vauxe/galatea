@@ -89,16 +89,17 @@ let private checkCalls (store: Store) root names =
               contractKey = name })
 
     let request: TurnRequest =
-        { session = session
-          purpose = ModelPurpose.Respond
-          imageDetailPolicy = ImageDetailPolicy.PerImage
-          binding = current.binding
-          prefix = body "instructions"
-          prefixDigest = "prefix"
-          tools = declarations
+        { facts =
+            { session = session
+              purpose = ModelPurpose.Respond
+              imageDetailPolicy = ImageDetailPolicy.PerImage
+              binding = current.binding
+              prefix = body "instructions"
+              prefixDigest = "prefix"
+              tools = declarations
+              inputs = inputs |> List.map _.id }
           conversation = Transcript.appendInputs [] inputs
-          envelopes = []
-          inputs = inputs |> List.map _.id }
+          envelopes = [] }
 
     let _, observation = store.BeginModelStep(request, Instant 1L) |> ok
 
@@ -230,16 +231,17 @@ let tests =
                         let inputs = store.PendingInputs session |> ok
 
                         let request: TurnRequest =
-                            { session = session
-                              purpose = ModelPurpose.Respond
-                              imageDetailPolicy = ImageDetailPolicy.PerImage
-                              binding = binding
-                              prefix = body "instructions"
-                              prefixDigest = "instructions"
-                              tools = []
+                            { facts =
+                                { session = session
+                                  purpose = ModelPurpose.Respond
+                                  imageDetailPolicy = ImageDetailPolicy.PerImage
+                                  binding = binding
+                                  prefix = body "instructions"
+                                  prefixDigest = "instructions"
+                                  tools = []
+                                  inputs = inputs |> List.map _.id }
                               conversation = Transcript.appendInputs [] inputs
-                              envelopes = []
-                              inputs = inputs |> List.map _.id }
+                              envelopes = [] }
 
                         let model, observation = store.BeginModelStep(request, Instant 3L) |> ok
 
@@ -337,7 +339,9 @@ let tests =
 
                         let next =
                             { request with
-                                inputs = pending |> List.map _.id
+                                facts =
+                                    { request.facts with
+                                        inputs = pending |> List.map _.id }
                                 conversation = Transcript.appendInputs [] pending }
 
                         let replacement, _ = store.BeginModelStep(next, Instant 9L) |> ok
@@ -469,16 +473,17 @@ let tests =
                               contractKey = "check-v1" }
 
                         let request: TurnRequest =
-                            { session = session
-                              purpose = ModelPurpose.Respond
-                              imageDetailPolicy = ImageDetailPolicy.PerImage
-                              binding = (store.Session session |> ok |> Option.get).binding
-                              prefix = body "instructions"
-                              prefixDigest = "prefix"
-                              tools = [ declaration ]
+                            { facts =
+                                { session = session
+                                  purpose = ModelPurpose.Respond
+                                  imageDetailPolicy = ImageDetailPolicy.PerImage
+                                  binding = (store.Session session |> ok |> Option.get).binding
+                                  prefix = body "instructions"
+                                  prefixDigest = "prefix"
+                                  tools = [ declaration ]
+                                  inputs = inputs |> List.map _.id }
                               conversation = Transcript.appendInputs [] inputs
-                              envelopes = []
-                              inputs = inputs |> List.map _.id }
+                              envelopes = [] }
 
                         let call, observation = store.BeginModelStep(request, Instant 2L) |> ok
 

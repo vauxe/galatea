@@ -17,7 +17,8 @@ A `Call` records an action to perform.
 A `CallObservation` retains the invocation observations and usage. It uses the invocation CallId and has no separate identity or retry lifecycle.
 Explicit resume creates a fresh model request; it does not replay interrupted tools.
 
-For model work, `TurnRequest` carries context and `TurnResponse` carries output.
+For model work, `TurnRequest` combines shared `ModelRequestRecord` facts with the composed conversation and native envelopes.
+The stored facts keep their existing format; context is reconstructed from retained history. `TurnResponse` carries output.
 `Admission.response` bounds the complete response; `Admission.items` checks each item.
 Runtime records replies and admits tool requests.
 `Transcript` converts records into conversation items.

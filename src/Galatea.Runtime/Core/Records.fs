@@ -195,18 +195,6 @@ type ModelPurpose =
     | Respond
     | Compact of CompactionCut
 
-type TurnRequest =
-    { session: SessionId
-      purpose: ModelPurpose
-      binding: SessionBinding
-      imageDetailPolicy: ImageDetailPolicy
-      prefix: AgentContent
-      prefixDigest: string
-      tools: ToolDeclaration list
-      conversation: TranscriptItem list
-      envelopes: NativeEnvelope list
-      inputs: EntryId list }
-
 /// Request facts needed after dispatch. Conversation bytes remain in their history records.
 type ModelRequestRecord =
     { session: SessionId
@@ -218,26 +206,26 @@ type ModelRequestRecord =
       tools: ToolDeclaration list
       inputs: EntryId list }
 
+/// Shared request facts combined with the currently composed history.
+type TurnRequest =
+    { facts: ModelRequestRecord
+      conversation: TranscriptItem list
+      envelopes: NativeEnvelope list }
+
+    member this.session = this.facts.session
+    member this.purpose = this.facts.purpose
+    member this.binding = this.facts.binding
+    member this.imageDetailPolicy = this.facts.imageDetailPolicy
+    member this.prefix = this.facts.prefix
+    member this.prefixDigest = this.facts.prefixDigest
+    member this.tools = this.facts.tools
+    member this.inputs = this.facts.inputs
+
 module ModelRequestRecord =
-    let ofRequest (request: TurnRequest) =
-        { session = request.session
-          purpose = request.purpose
-          binding = request.binding
-          imageDetailPolicy = request.imageDetailPolicy
-          prefix = request.prefix
-          prefixDigest = request.prefixDigest
-          tools = request.tools
-          inputs = request.inputs }
+    let ofRequest (request: TurnRequest) = request.facts
 
     let compose (record: ModelRequestRecord) conversation envelopes : TurnRequest =
-        { session = record.session
-          purpose = record.purpose
-          binding = record.binding
-          imageDetailPolicy = record.imageDetailPolicy
-          prefix = record.prefix
-          prefixDigest = record.prefixDigest
-          tools = record.tools
-          inputs = record.inputs
+        { facts = record
           conversation = conversation
           envelopes = envelopes }
 

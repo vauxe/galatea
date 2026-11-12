@@ -139,21 +139,22 @@ let tests =
                                 |> List.sum
 
                             let request =
-                                { session = SessionId.derive [ "estimate" ] |> ok
-                                  purpose = ModelPurpose.Respond
-                                  binding =
-                                    { model = "test"
-                                      dialect = "test"
-                                      reasoningEffort = None
-                                      workingDirectory = "/"
-                                      tools = Set.empty }
-                                  imageDetailPolicy = ImageDetailPolicy.PerImage
-                                  prefix = body
-                                  prefixDigest = "prefix"
-                                  tools = []
+                                { facts =
+                                    { session = SessionId.derive [ "estimate" ] |> ok
+                                      purpose = ModelPurpose.Respond
+                                      binding =
+                                        { model = "test"
+                                          dialect = "test"
+                                          reasoningEffort = None
+                                          workingDirectory = "/"
+                                          tools = Set.empty }
+                                      imageDetailPolicy = ImageDetailPolicy.PerImage
+                                      prefix = body
+                                      prefixDigest = "prefix"
+                                      tools = []
+                                      inputs = [] }
                                   conversation = items
-                                  envelopes = envelopes
-                                  inputs = [] }
+                                  envelopes = envelopes }
 
                             let actual = Context.breakdown request
                             actual.nativeContinuity = nativeCost && actual.conversation = neutralCost

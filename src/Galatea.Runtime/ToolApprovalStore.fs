@@ -449,21 +449,22 @@ module ToolApprovalStore =
                             tools = tools |> List.map _.name |> Set.ofList }
 
                     let makeRequest items =
-                        { session = parent.session
-                          purpose = ModelPurpose.Respond
-                          binding = binding
-                          imageDetailPolicy = ImageDetailPolicy.PerImage
-                          prefix = content limits policy
-                          prefixDigest = ContentDigest.compute (Utf8.encode policy) |> ContentDigest.toText
-                          tools = tools
+                        { facts =
+                            { session = parent.session
+                              purpose = ModelPurpose.Respond
+                              binding = binding
+                              imageDetailPolicy = ImageDetailPolicy.PerImage
+                              prefix = content limits policy
+                              prefixDigest = ContentDigest.compute (Utf8.encode policy) |> ContentDigest.toText
+                              tools = tools
+                              inputs = [] }
                           conversation =
                             [ TranscriptItem.Input(
                                   InputSource.Runtime "host-review-evidence",
                                   content limits (payload items)
                               ) ]
                             @ history
-                          envelopes = []
-                          inputs = [] }
+                          envelopes = [] }
 
                     let request, tokenReservation =
                         fitReviewRequest

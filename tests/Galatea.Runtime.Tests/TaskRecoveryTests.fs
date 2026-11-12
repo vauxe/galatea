@@ -66,20 +66,21 @@ let private request (store: Store) session =
     let history, envelopes = store.Conversation(session, limits) |> ok
     let pending = store.PendingInputs session |> ok
 
-    { session = session
-      purpose = ModelPurpose.Respond
-      imageDetailPolicy = ImageDetailPolicy.PerImage
-      binding = (store.Session session |> ok |> Option.get).binding
-      prefix = body "instructions"
-      prefixDigest = "instructions"
-      tools =
-        [ declaration "scan"
-          declaration "delegate"
-          declaration "write"
-          declaration "merge" ]
+    { facts =
+        { session = session
+          purpose = ModelPurpose.Respond
+          imageDetailPolicy = ImageDetailPolicy.PerImage
+          binding = (store.Session session |> ok |> Option.get).binding
+          prefix = body "instructions"
+          prefixDigest = "instructions"
+          tools =
+            [ declaration "scan"
+              declaration "delegate"
+              declaration "write"
+              declaration "merge" ]
+          inputs = pending |> List.map _.id }
       conversation = Transcript.appendInputs history pending
-      envelopes = envelopes
-      inputs = pending |> List.map _.id }
+      envelopes = envelopes }
 
 let private commit (store: Store) session items =
     let _, observation = store.BeginModelStep(request store session, now ()) |> ok

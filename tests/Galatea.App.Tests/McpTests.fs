@@ -571,16 +571,17 @@ let ``mounted MCP tools use the common capability adapter`` () =
 
                 let _, observation =
                     store.BeginModelStep(
-                        { session = parent
-                          purpose = ModelPurpose.Respond
-                          imageDetailPolicy = ImageDetailPolicy.PerImage
-                          binding = current.binding
-                          prefix = body "instructions"
-                          prefixDigest = "prefix"
-                          tools = [ declaration ]
+                        { facts =
+                            { session = parent
+                              purpose = ModelPurpose.Respond
+                              imageDetailPolicy = ImageDetailPolicy.PerImage
+                              binding = current.binding
+                              prefix = body "instructions"
+                              prefixDigest = "prefix"
+                              tools = [ declaration ]
+                              inputs = inputs |> List.map _.id }
                           conversation = Transcript.appendInputs history inputs
-                          envelopes = envelopes
-                          inputs = inputs |> List.map _.id },
+                          envelopes = envelopes },
                         Instant 1L
                     )
                     |> requireOk "turn"

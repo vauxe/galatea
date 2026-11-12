@@ -282,16 +282,17 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
             |> ContentDigest.compute
             |> ContentDigest.toText
 
-        { session = session.id
-          binding = session.binding
-          imageDetailPolicy = (settings.model session.binding).imageDetailPolicy
-          prefix = prefix
-          purpose = ModelPurpose.Respond
-          prefixDigest = prefixDigest
-          tools = declarations
+        { facts =
+            { session = session.id
+              binding = session.binding
+              imageDetailPolicy = (settings.model session.binding).imageDetailPolicy
+              prefix = prefix
+              purpose = ModelPurpose.Respond
+              prefixDigest = prefixDigest
+              tools = declarations
+              inputs = inputs |> List.map (fun (input: Input) -> input.id) }
           conversation = Transcript.appendInputs history inputs
-          envelopes = envelopes
-          inputs = inputs |> List.map (fun (input: Input) -> input.id) }
+          envelopes = envelopes }
 
     let preparationKey (session: Session) =
         { binding = session.binding

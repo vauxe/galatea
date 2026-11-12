@@ -80,21 +80,22 @@ let private declaration =
         "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"integer\"},\"note\":{\"type\":\"string\"}},\"required\":[\"value\"]}"
 
 let private request kind =
-    { session = session
-      binding =
-        { model = "fixture-model"
-          dialect = kind
-          reasoningEffort = None
-          workingDirectory = "/tmp"
-          tools = set [ "sum" ] }
-      prefix = body "instructions"
-      purpose = ModelPurpose.Respond
-      imageDetailPolicy = ImageDetailPolicy.PerImage
-      prefixDigest = "stable-prefix"
-      tools = [ declaration ]
+    { facts =
+        { session = session
+          binding =
+            { model = "fixture-model"
+              dialect = kind
+              reasoningEffort = None
+              workingDirectory = "/tmp"
+              tools = set [ "sum" ] }
+          prefix = body "instructions"
+          purpose = ModelPurpose.Respond
+          imageDetailPolicy = ImageDetailPolicy.PerImage
+          prefixDigest = "stable-prefix"
+          tools = [ declaration ]
+          inputs = [] }
       conversation = [ TranscriptItem.Input(source, body "calculate") ]
-      envelopes = []
-      inputs = [] }
+      envelopes = [] }
 
 let private context stream observe =
     { session = session
@@ -537,10 +538,14 @@ let tests =
                         """{"type":"object","properties":{"required":{"type":"string"},"nested":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"additionalProperties":false}},"required":["required"],"additionalProperties":false}"""
 
                     let input =
-                        { request "messages" with
-                            tools =
-                                [ for i in 1..9 ->
-                                      ToolContracts.declaration ("tool_" + string i) "Optional fields" schema ] }
+                        (let requestFactsSource = request "messages"
+
+                         { requestFactsSource with
+                             facts =
+                                 { requestFactsSource.facts with
+                                     tools =
+                                         [ for i in 1..9 ->
+                                               ToolContracts.declaration ("tool_" + string i) "Optional fields" schema ] } })
 
                     let wire = MessagesCodec.render (configuration "anthropic") noMedia input |> json
 
@@ -612,8 +617,10 @@ let tests =
 
                     input <-
                         { input with
-                            prefixDigest = "changed"
-                            prefix = body "new instructions"
+                            facts =
+                                { input.facts with
+                                    prefixDigest = "changed"
+                                    prefix = body "new instructions" }
                             envelopes = List.rev input.envelopes }
 
                     let wire = ChatCodec.render config noMedia input |> json
@@ -679,7 +686,9 @@ let tests =
 
                     let following =
                         { input with
-                            prefixDigest = "changed"
+                            facts =
+                                { input.facts with
+                                    prefixDigest = "changed" }
                             conversation =
                                 input.conversation
                                 @ (Admission.items limits input.tools response |> Transcript.response)
@@ -747,10 +756,17 @@ let tests =
                     for schema, maximum in schemas do
                         for count in [ maximum; maximum + 1 ] do
                             let input =
-                                { request "messages" with
-                                    tools =
-                                        [ for index in 1..count ->
-                                              ToolContracts.declaration ("tool_" + string index) "Fixture" schema ] }
+                                (let requestFactsSource = request "messages"
+
+                                 { requestFactsSource with
+                                     facts =
+                                         { requestFactsSource.facts with
+                                             tools =
+                                                 [ for index in 1..count ->
+                                                       ToolContracts.declaration
+                                                           ("tool_" + string index)
+                                                           "Fixture"
+                                                           schema ] } })
 
                             let rendered = MessagesCodec.render config noMedia input |> json
                             let tools = rendered.GetProperty("tools").EnumerateArray() |> Seq.toList
@@ -773,12 +789,16 @@ let tests =
                     let config = configuration "anthropic"
 
                     let input =
-                        { request "messages" with
-                            tools =
-                                [ ToolContracts.declaration
-                                      "sum"
-                                      "Fixture"
-                                      """{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false}""" ] }
+                        (let requestFactsSource = request "messages"
+
+                         { requestFactsSource with
+                             facts =
+                                 { requestFactsSource.facts with
+                                     tools =
+                                         [ ToolContracts.declaration
+                                               "sum"
+                                               "Fixture"
+                                               """{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"],"additionalProperties":false}""" ] } })
 
                     let response = MessagesCodec.decode limits config input (json messageJson)
                     let following = next input response
@@ -999,9 +1019,16 @@ let tests =
                 testCase "Messages rejects a truncated placeholder but accepts complete empty arguments"
                 <| fun () ->
                     let input =
-                        { request "messages" with
-                            tools =
-                                [ ToolContracts.declaration "sum" "Empty tool" """{"type":"object","properties":{}}""" ] }
+                        (let requestFactsSource = request "messages"
+
+                         { requestFactsSource with
+                             facts =
+                                 { requestFactsSource.facts with
+                                     tools =
+                                         [ ToolContracts.declaration
+                                               "sum"
+                                               "Empty tool"
+                                               """{"type":"object","properties":{}}""" ] } })
 
                     for arguments, stop, expected in
                         [ "", "max_tokens", false
@@ -1855,7 +1882,9 @@ let tests =
                         Expect.notEqual
                             (cacheKey
                                 { initial with
-                                    session = SessionId.derive [ "another-session" ] |> ok })
+                                    facts =
+                                        { initial.facts with
+                                            session = SessionId.derive [ "another-session" ] |> ok } })
                             key
                             "sessions have distinct keys"
                 testCase "all dialects send retained image bytes and preserve tool result ordering"
@@ -1996,7 +2025,9 @@ let tests =
 
                         for modified in
                             [ { following with
-                                  prefixDigest = "changed" }
+                                  facts =
+                                      { following.facts with
+                                          prefixDigest = "changed" } }
                               { following with envelopes = [] }
                               { following with
                                   envelopes =
@@ -2107,8 +2138,12 @@ let tests =
                                             strictSchema = enabled } }
 
                             let req =
-                                { request dialect with
-                                    tools = [ strictTool ] }
+                                (let requestFactsSource = request dialect
+
+                                 { requestFactsSource with
+                                     facts =
+                                         { requestFactsSource.facts with
+                                             tools = [ strictTool ] } })
 
                             let rendered = render config noMedia req |> json
                             let published = rendered.GetProperty("tools").[0]
@@ -2190,7 +2225,12 @@ let tests =
                                     { defaultConfig.capabilities with
                                         parallelTools = false } }
                             noMedia
-                            { request "messages" with tools = [] }
+                            (let requestFactsSource = request "messages"
+
+                             { requestFactsSource with
+                                 facts =
+                                     { requestFactsSource.facts with
+                                         tools = [] } })
                         |> json
 
                     Expect.isFalse (noTools.TryGetProperty "tools" |> fst) "empty publication is omitted"
@@ -2210,7 +2250,16 @@ let tests =
                     let config = configuration "openai-chat"
 
                     let render tools =
-                        ChatCodec.render config noMedia { request "chat" with tools = tools } |> json
+                        ChatCodec.render
+                            config
+                            noMedia
+                            (let requestFactsSource = request "chat"
+
+                             { requestFactsSource with
+                                 facts =
+                                     { requestFactsSource.facts with
+                                         tools = tools } })
+                        |> json
 
                     let wire = render [ declaration ]
 
@@ -2267,7 +2316,10 @@ let tests =
                             let! awaited23 =
                                 (model.turn
                                     (context ignore ignore)
-                                    { original with binding = binding }
+                                    { original with
+                                        facts =
+                                            { original.facts with
+                                                binding = binding } }
                                     CancellationToken.None)
 
                             match awaited23 with
@@ -2361,7 +2413,9 @@ let tests =
                         for cfg, req in
                             [ config,
                               { following with
-                                  prefixDigest = "changed-prefix" }
+                                  facts =
+                                      { following.facts with
+                                          prefixDigest = "changed-prefix" } }
                               { config with
                                   capabilities =
                                       { config.capabilities with
@@ -2456,7 +2510,10 @@ let tests =
                             (input.[index].GetRawText())
                             "stable prefix identity"
 
-                    let withoutTools = render { first with tools = [] }
+                    let withoutTools =
+                        render
+                            { first with
+                                facts = { first.facts with tools = [] } }
 
                     Expect.equal
                         (withoutTools.GetProperty("input").[0].GetProperty("type").GetString())
@@ -2466,8 +2523,10 @@ let tests =
                     let emptyPrefix =
                         render
                             { first with
-                                tools = []
-                                prefix = body "" }
+                                facts =
+                                    { first.facts with
+                                        tools = []
+                                        prefix = body "" } }
 
                     Expect.equal
                         (emptyPrefix.GetProperty("input").GetArrayLength())
@@ -2895,7 +2954,9 @@ let tests =
                             configuration
                             noMedia
                             { following with
-                                prefixDigest = "changed" }
+                                facts =
+                                    { following.facts with
+                                        prefixDigest = "changed" } }
                         |> json
 
                     Expect.isFalse
@@ -3113,7 +3174,9 @@ let tests =
 
                         let following =
                             { following with
-                                prefixDigest = "changed"
+                                facts =
+                                    { following.facts with
+                                        prefixDigest = "changed" }
                                 envelopes =
                                     following.envelopes
                                     |> List.map (fun envelope ->
@@ -3161,8 +3224,12 @@ let tests =
                     let config = configuration "anthropic"
 
                     let first =
-                        { request "messages" with
-                            prefix = body "" }
+                        (let requestFactsSource = request "messages"
+
+                         { requestFactsSource with
+                             facts =
+                                 { requestFactsSource.facts with
+                                     prefix = body "" } })
 
                     let decoded =
                         MessagesCodec.decode
@@ -3286,8 +3353,12 @@ let tests =
                             ResponsesCodec.render
                                 (configuration "openai-responses")
                                 noMedia
-                                { request "responses" with
-                                    tools = [ declaration ] }
+                                (let requestFactsSource = request "responses"
+
+                                 { requestFactsSource with
+                                     facts =
+                                         { requestFactsSource.facts with
+                                             tools = [ declaration ] } })
                             |> json
 
                         let tool = wire.GetProperty("tools").[0]
@@ -3316,8 +3387,12 @@ let tests =
                             MessagesCodec.render
                                 (configuration "anthropic")
                                 noMedia
-                                { request "messages" with
-                                    tools = [ tool ] }
+                                (let requestFactsSource = request "messages"
+
+                                 { requestFactsSource with
+                                     facts =
+                                         { requestFactsSource.facts with
+                                             tools = [ tool ] } })
                             |> json
 
                         Expect.isFalse
@@ -3328,8 +3403,12 @@ let tests =
                             ResponsesCodec.render
                                 (configuration "openai-responses")
                                 noMedia
-                                { request "responses" with
-                                    tools = [ tool ] }
+                                (let requestFactsSource = request "responses"
+
+                                 { requestFactsSource with
+                                     facts =
+                                         { requestFactsSource.facts with
+                                             tools = [ tool ] } })
                             |> json
 
                         Expect.isTrue
@@ -3758,8 +3837,10 @@ let tests =
 
                                 let changed =
                                     { following with
-                                        prefix = body "revised instructions"
-                                        prefixDigest = "revised-prefix" }
+                                        facts =
+                                            { following.facts with
+                                                prefix = body "revised instructions"
+                                                prefixDigest = "revised-prefix" } }
 
                                 let! _, changedWire, _, _ = invoke config changed payload
 
@@ -3975,7 +4056,10 @@ let tests =
                                         return!
                                             (selected.turn
                                                 (context ignore ignore)
-                                                { original with binding = binding }
+                                                { original with
+                                                    facts =
+                                                        { original.facts with
+                                                            binding = binding } }
                                                 token)
 
                                     })

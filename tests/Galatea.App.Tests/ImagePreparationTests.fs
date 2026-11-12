@@ -657,21 +657,22 @@ let tests =
                           [ TranscriptItem.Input(InputSource.User, body)
                             TranscriptItem.ToolResult("image-result", body) ] do
                           let request =
-                              { session = SessionId.derive [ "image-policy" ] |> ok
-                                purpose = ModelPurpose.Respond
-                                binding =
-                                  { model = config.model
-                                    dialect = "responses"
-                                    reasoningEffort = None
-                                    workingDirectory = "/"
-                                    tools = Set.empty }
-                                imageDetailPolicy = adapter.imageDetailPolicy
-                                prefix = Content.text limits "instructions" |> ok
-                                prefixDigest = "images"
-                                tools = []
+                              { facts =
+                                  { session = SessionId.derive [ "image-policy" ] |> ok
+                                    purpose = ModelPurpose.Respond
+                                    binding =
+                                      { model = config.model
+                                        dialect = "responses"
+                                        reasoningEffort = None
+                                        workingDirectory = "/"
+                                        tools = Set.empty }
+                                    imageDetailPolicy = adapter.imageDetailPolicy
+                                    prefix = Content.text limits "instructions" |> ok
+                                    prefixDigest = "images"
+                                    tools = []
+                                    inputs = [] }
                                 conversation = [ item ]
-                                envelopes = []
-                                inputs = [] }
+                                envelopes = [] }
 
                           let rendered = ResponsesCodec.render config (fun _ -> Ok bytes) request
                           let wire = rendered
@@ -691,7 +692,9 @@ let tests =
                           let high =
                               Context.estimate
                                   { request with
-                                      imageDetailPolicy = ImageDetailPolicy.HighOnly }
+                                      facts =
+                                          { request.facts with
+                                              imageDetailPolicy = ImageDetailPolicy.HighOnly } }
 
                           Expect.equal
                               (Context.estimate request - high)

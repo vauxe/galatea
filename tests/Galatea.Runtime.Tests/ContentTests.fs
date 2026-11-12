@@ -25,21 +25,22 @@ let private exact value =
 let private source = InputSource.User
 
 let private request directory =
-    { session = SessionId.derive [ "context-estimate" ] |> ok
-      purpose = ModelPurpose.Respond
-      imageDetailPolicy = ImageDetailPolicy.PerImage
-      binding =
-        { model = "scripted"
-          dialect = "test"
-          reasoningEffort = None
-          workingDirectory = directory
-          tools = Set.empty }
-      prefix = body "instructions"
-      prefixDigest = "prefix"
-      tools = []
+    { facts =
+        { session = SessionId.derive [ "context-estimate" ] |> ok
+          purpose = ModelPurpose.Respond
+          imageDetailPolicy = ImageDetailPolicy.PerImage
+          binding =
+            { model = "scripted"
+              dialect = "test"
+              reasoningEffort = None
+              workingDirectory = directory
+              tools = Set.empty }
+          prefix = body "instructions"
+          prefixDigest = "prefix"
+          tools = []
+          inputs = [] }
       conversation = []
-      envelopes = []
-      inputs = [] }
+      envelopes = [] }
 
 let private temporary action =
     let path =
@@ -69,8 +70,10 @@ let private compactionFixture (store: Store) path id historyText =
 
     let first =
         { template with
-            session = receipt.session
-            inputs = [ receipt.entry ]
+            facts =
+                { template.facts with
+                    session = receipt.session
+                    inputs = [ receipt.entry ] }
             conversation = store.PendingInputs receipt.session |> ok |> Transcript.appendInputs [] }
 
     let _, firstObservation = store.BeginModelStep(first, Instant 1L) |> ok
@@ -90,7 +93,7 @@ let private compactionFixture (store: Store) path id historyText =
 
     let ordinary =
         { first with
-            inputs = []
+            facts = { first.facts with inputs = [] }
             conversation = history
             envelopes = envelopes }
 
@@ -210,7 +213,7 @@ let tests =
 
                     let complete =
                         { original with
-                            tools = [ tool ]
+                            facts = { original.facts with tools = [ tool ] }
                             conversation =
                                 [ TranscriptItem.Input(source, body "question")
                                   TranscriptItem.ToolCall call
@@ -221,7 +224,9 @@ let tests =
 
                     let changedMetadata =
                         { complete with
-                            tools = [ { tool with contractKey = metadata } ]
+                            facts =
+                                { complete.facts with
+                                    tools = [ { tool with contractKey = metadata } ] }
                             envelopes =
                                 [ { envelope with
                                       prefixDigest = metadata
@@ -235,9 +240,11 @@ let tests =
 
                     let expandedSchema =
                         { complete with
-                            tools =
-                                [ { tool with
-                                      inputSchema = exact (String.replicate 1000 "s") } ] }
+                            facts =
+                                { complete.facts with
+                                    tools =
+                                        [ { tool with
+                                              inputSchema = exact (String.replicate 1000 "s") } ] } }
 
                     let expandedCall =
                         { complete with
@@ -482,9 +489,11 @@ let tests =
 
                         let turn =
                             { template with
-                                session = receipt.session
-                                imageDetailPolicy = ImageDetailPolicy.Original
-                                inputs = [ receipt.entry ]
+                                facts =
+                                    { template.facts with
+                                        session = receipt.session
+                                        imageDetailPolicy = ImageDetailPolicy.Original
+                                        inputs = [ receipt.entry ] }
                                 conversation = Transcript.appendInputs [] pending }
 
                         let output = ExecutionLimits.defaults.maxOutputTokens
@@ -492,7 +501,9 @@ let tests =
                         let highBudget =
                             Context.estimate
                                 { turn with
-                                    imageDetailPolicy = ImageDetailPolicy.HighOnly }
+                                    facts =
+                                        { turn.facts with
+                                            imageDetailPolicy = ImageDetailPolicy.HighOnly } }
                             + output
 
                         let originalBudget = Context.estimate turn + output
@@ -548,8 +559,10 @@ let tests =
 
                         let turn =
                             { template with
-                                session = receipt.session
-                                inputs = [ receipt.entry ]
+                                facts =
+                                    { template.facts with
+                                        session = receipt.session
+                                        inputs = [ receipt.entry ] }
                                 conversation = store.PendingInputs receipt.session |> ok |> Transcript.appendInputs [] }
 
                         let reservation = Context.estimate turn + ExecutionLimits.defaults.maxOutputTokens

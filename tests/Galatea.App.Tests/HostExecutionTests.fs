@@ -106,16 +106,17 @@ let private prepareManyWithGuidance wake fixture (mount: Shell.Mount) session ar
 
     let _, turn =
         store.BeginModelStep(
-            { session = session
-              purpose = ModelPurpose.Respond
-              imageDetailPolicy = ImageDetailPolicy.PerImage
-              binding = current.binding
-              prefix = body "test"
-              prefixDigest = "test"
-              tools = [ mount.adapter.declaration ]
+            { facts =
+                { session = session
+                  purpose = ModelPurpose.Respond
+                  imageDetailPolicy = ImageDetailPolicy.PerImage
+                  binding = current.binding
+                  prefix = body "test"
+                  prefixDigest = "test"
+                  tools = [ mount.adapter.declaration ]
+                  inputs = inputs |> List.map _.id }
               conversation = Transcript.appendInputs history inputs
-              envelopes = envelopes
-              inputs = inputs |> List.map _.id },
+              envelopes = envelopes },
             now ()
         )
         |> ok
@@ -363,16 +364,17 @@ let private compact fixture =
         let history, envelopes = fixture.store.Conversation(fixture.session, limits) |> ok
         let inputs = fixture.store.PendingInputs fixture.session |> ok
 
-        { session = fixture.session
-          purpose = ModelPurpose.Respond
-          imageDetailPolicy = ImageDetailPolicy.PerImage
-          binding = current.binding
-          prefix = body "test"
-          prefixDigest = "test"
-          tools = []
+        { facts =
+            { session = fixture.session
+              purpose = ModelPurpose.Respond
+              imageDetailPolicy = ImageDetailPolicy.PerImage
+              binding = current.binding
+              prefix = body "test"
+              prefixDigest = "test"
+              tools = []
+              inputs = inputs |> List.map _.id }
           conversation = Transcript.appendInputs history inputs
-          envelopes = envelopes
-          inputs = inputs |> List.map _.id }
+          envelopes = envelopes }
 
     let response =
         { items = [ ModelItem.Text(body "Continue the open process.") ]

@@ -206,14 +206,16 @@ module CompactionStore =
                           targetTokens = targetTokens }
 
                     let compact =
-                        { request with
-                            purpose = ModelPurpose.Compact cut
-                            prefix = prefix
-                            prefixDigest = Serialization.encode prefix |> ContentDigest.compute |> ContentDigest.toText
-                            conversation = covered
-                            envelopes = []
-                            tools = []
-                            inputs = [] }
+                        { facts =
+                            { request.facts with
+                                purpose = ModelPurpose.Compact cut
+                                prefix = prefix
+                                prefixDigest =
+                                    Serialization.encode prefix |> ContentDigest.compute |> ContentDigest.toText
+                                tools = []
+                                inputs = [] }
+                          conversation = covered
+                          envelopes = [] }
 
                     if not (Context.closed covered) then
                         Dispatch.reject "The compaction boundary splits a native tool exchange."

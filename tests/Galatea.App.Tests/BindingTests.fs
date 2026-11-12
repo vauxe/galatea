@@ -216,16 +216,17 @@ let tests =
                         let inputs = store.PendingInputs session |> ok
 
                         let request: TurnRequest =
-                            { session = session
-                              purpose = ModelPurpose.Respond
-                              imageDetailPolicy = ImageDetailPolicy.PerImage
-                              binding = (store.Session session |> ok |> Option.get).binding
-                              prefix = body "instructions"
-                              prefixDigest = "prefix"
-                              tools = []
-                              envelopes = []
-                              inputs = inputs |> List.map _.id
-                              conversation = Transcript.appendInputs [] inputs }
+                            { facts =
+                                { session = session
+                                  purpose = ModelPurpose.Respond
+                                  imageDetailPolicy = ImageDetailPolicy.PerImage
+                                  binding = (store.Session session |> ok |> Option.get).binding
+                                  prefix = body "instructions"
+                                  prefixDigest = "prefix"
+                                  tools = []
+                                  inputs = inputs |> List.map _.id }
+                              conversation = Transcript.appendInputs [] inputs
+                              envelopes = [] }
 
                         let _, observation = store.BeginModelStep(request, Instant 1L) |> ok
 

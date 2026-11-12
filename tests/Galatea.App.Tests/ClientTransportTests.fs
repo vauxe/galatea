@@ -759,16 +759,17 @@ let tests =
 
                                     let _, model =
                                         store.BeginModelStep(
-                                            { session = first.session
-                                              purpose = ModelPurpose.Respond
-                                              imageDetailPolicy = ImageDetailPolicy.PerImage
-                                              binding = binding
-                                              prefix = body "instructions"
-                                              prefixDigest = "prefix"
-                                              tools = []
+                                            { facts =
+                                                { session = first.session
+                                                  purpose = ModelPurpose.Respond
+                                                  imageDetailPolicy = ImageDetailPolicy.PerImage
+                                                  binding = binding
+                                                  prefix = body "instructions"
+                                                  prefixDigest = "prefix"
+                                                  tools = []
+                                                  inputs = [ first.entry ] }
                                               conversation = Transcript.appendInputs [] [ input ]
-                                              envelopes = []
-                                              inputs = [ first.entry ] },
+                                              envelopes = [] },
                                             Instant 1L
                                         )
                                         |> ok
@@ -857,16 +858,17 @@ let tests =
                                     let input = store.PendingInputs receipt.session |> ok |> List.exactlyOne
 
                                     store.BeginModelStep(
-                                        { session = receipt.session
-                                          purpose = ModelPurpose.Respond
-                                          imageDetailPolicy = ImageDetailPolicy.PerImage
-                                          binding = binding
-                                          prefix = Content.text limits "instructions" |> ok
-                                          prefixDigest = "prefix"
-                                          tools = []
+                                        { facts =
+                                            { session = receipt.session
+                                              purpose = ModelPurpose.Respond
+                                              imageDetailPolicy = ImageDetailPolicy.PerImage
+                                              binding = binding
+                                              prefix = Content.text limits "instructions" |> ok
+                                              prefixDigest = "prefix"
+                                              tools = []
+                                              inputs = [ input.id ] }
                                           conversation = Transcript.appendInputs [] [ input ]
-                                          envelopes = []
-                                          inputs = [ input.id ] },
+                                          envelopes = [] },
                                         Instant 1L
                                     )
                                     |> ok

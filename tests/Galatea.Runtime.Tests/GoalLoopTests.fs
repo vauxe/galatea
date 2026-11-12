@@ -127,16 +127,17 @@ let private request (store: Store) session declarations =
     let inputs = store.PendingInputs session |> ok
     let history, envelopes = store.Conversation(session, limits) |> ok
 
-    { session = session
-      purpose = ModelPurpose.Respond
-      imageDetailPolicy = ImageDetailPolicy.PerImage
-      binding = (store.Session session |> ok |> Option.get).binding
-      prefix = body "instructions"
-      prefixDigest = "prefix"
-      tools = declarations
+    { facts =
+        { session = session
+          purpose = ModelPurpose.Respond
+          imageDetailPolicy = ImageDetailPolicy.PerImage
+          binding = (store.Session session |> ok |> Option.get).binding
+          prefix = body "instructions"
+          prefixDigest = "prefix"
+          tools = declarations
+          inputs = inputs |> List.map (fun (input: Input) -> input.id) }
       conversation = Transcript.appendInputs history inputs
-      envelopes = envelopes
-      inputs = inputs |> List.map (fun (input: Input) -> input.id) }
+      envelopes = envelopes }
 
 let private stage (store: Store) session declarations output =
     let _, model =

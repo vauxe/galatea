@@ -58,16 +58,17 @@ let private claimOwnerTurn (store: Store) session tools =
     let inputs = store.PendingInputs session |> ok
 
     store.BeginModelStep(
-        { session = session
-          purpose = ModelPurpose.Respond
-          imageDetailPolicy = ImageDetailPolicy.PerImage
-          binding = current.binding
-          prefix = body "test"
-          prefixDigest = "test"
-          tools = tools
+        { facts =
+            { session = session
+              purpose = ModelPurpose.Respond
+              imageDetailPolicy = ImageDetailPolicy.PerImage
+              binding = current.binding
+              prefix = body "test"
+              prefixDigest = "test"
+              tools = tools
+              inputs = inputs |> List.map _.id }
           conversation = Transcript.appendInputs history inputs
-          envelopes = envelopes
-          inputs = inputs |> List.map _.id },
+          envelopes = envelopes },
         now ()
     )
     |> ok

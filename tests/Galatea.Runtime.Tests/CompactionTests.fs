@@ -70,16 +70,17 @@ let private request (store: Store) root session =
     let history, envelopes = store.Conversation(session, limits) |> ok
     let inputs = store.PendingInputs session |> ok
 
-    { session = session
-      purpose = ModelPurpose.Respond
-      imageDetailPolicy = ImageDetailPolicy.PerImage
-      binding = binding root
-      prefix = body "instructions"
-      prefixDigest = "prefix"
-      tools = []
+    { facts =
+        { session = session
+          purpose = ModelPurpose.Respond
+          imageDetailPolicy = ImageDetailPolicy.PerImage
+          binding = binding root
+          prefix = body "instructions"
+          prefixDigest = "prefix"
+          tools = []
+          inputs = inputs |> List.map _.id }
       conversation = Transcript.appendInputs history inputs
-      envelopes = envelopes
-      inputs = inputs |> List.map _.id }
+      envelopes = envelopes }
 
 let private seedHistory nativeContent (store: Store) root =
     let mutable session = None
@@ -136,8 +137,12 @@ let private seedToolHistory messages (store: Store) root =
         session <- Some receipt.session
 
         let turn =
-            { request store root receipt.session with
-                tools = [ declaration ] }
+            (let requestFactsSource = request store root receipt.session
+
+             { requestFactsSource with
+                 facts =
+                     { requestFactsSource.facts with
+                         tools = [ declaration ] } })
 
         let _, observation = store.BeginModelStep(turn, now ()) |> ok
 
@@ -800,8 +805,12 @@ let tests =
                                     let guidance = admit store root "main" "pending" (String.replicate 1000 "g")
 
                                     let ordinary =
-                                        { request store root session with
-                                            prefix = body (String.replicate 16000 "i") }
+                                        (let requestFactsSource = request store root session
+
+                                         { requestFactsSource with
+                                             facts =
+                                                 { requestFactsSource.facts with
+                                                     prefix = body (String.replicate 16000 "i") } })
 
                                     let historyLength = ordinary.conversation.Length - ordinary.inputs.Length
 
@@ -829,8 +838,12 @@ let tests =
                                         "guidance remains exact and pending"
 
                                     let continued =
-                                        { request store root session with
-                                            prefix = ordinary.prefix }
+                                        (let requestFactsSource = request store root session
+
+                                         { requestFactsSource with
+                                             facts =
+                                                 { requestFactsSource.facts with
+                                                     prefix = ordinary.prefix } })
 
                                     Expect.isLessThanOrEqual
                                         (Context.estimate continued)
@@ -1239,8 +1252,12 @@ let tests =
                                           contractKey = "work" }
 
                                     let request =
-                                        { request store root receipt.session with
-                                            tools = [ declaration ] }
+                                        (let requestFactsSource = request store root receipt.session
+
+                                         { requestFactsSource with
+                                             facts =
+                                                 { requestFactsSource.facts with
+                                                     tools = [ declaration ] } })
 
                                     let _, observation = store.BeginModelStep(request, now ()) |> ok
 

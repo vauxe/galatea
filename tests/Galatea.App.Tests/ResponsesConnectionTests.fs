@@ -480,20 +480,21 @@ let private publicRoundTrips () =
                               tools = set [ "sum" ] }
 
                         let first =
-                            { session = session
-                              binding = binding
-                              prefix = content "instructions"
-                              purpose = ModelPurpose.Respond
-                              imageDetailPolicy = ImageDetailPolicy.PerImage
-                              prefixDigest = "prefix"
-                              tools =
-                                [ ToolContracts.declaration
-                                      "sum"
-                                      "Add"
-                                      "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}" ]
+                            { facts =
+                                { session = session
+                                  binding = binding
+                                  prefix = content "instructions"
+                                  purpose = ModelPurpose.Respond
+                                  imageDetailPolicy = ImageDetailPolicy.PerImage
+                                  prefixDigest = "prefix"
+                                  tools =
+                                    [ ToolContracts.declaration
+                                          "sum"
+                                          "Add"
+                                          "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}" ]
+                                  inputs = [] }
                               conversation = [ TranscriptItem.Input(InputSource.User, content "calculate") ]
-                              envelopes = []
-                              inputs = [] }
+                              envelopes = [] }
 
                         let context =
                             { session = session
@@ -585,7 +586,9 @@ let private publicRoundTrips () =
                             (family binding).turn
                                 context
                                 { following with
-                                    prefix = content "changed" }
+                                    facts =
+                                        { following.facts with
+                                            prefix = content "changed" } }
                                 token
 
                         for outcome in [ second; changed ] do

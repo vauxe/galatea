@@ -181,7 +181,9 @@ module Context =
 
             { request with
                 conversation = Transcript.appendInputs history selected
-                inputs = selected |> List.map _.id }
+                facts =
+                    { request.facts with
+                        inputs = selected |> List.map _.id } }
 
         let fits selected =
             estimate (compose selected) + output <= window

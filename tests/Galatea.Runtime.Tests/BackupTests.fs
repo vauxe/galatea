@@ -215,18 +215,19 @@ let tests =
                                             let inputs = store.PendingInputs session.id |> ok
 
                                             let request =
-                                                { session = session.id
-                                                  purpose = ModelPurpose.Respond
-                                                  imageDetailPolicy = ImageDetailPolicy.PerImage
-                                                  binding =
-                                                    { session.binding with
-                                                        tools = set [ "work" ] }
-                                                  prefix = body "instructions"
-                                                  prefixDigest = "prefix"
-                                                  tools = [ declaration ]
+                                                { facts =
+                                                    { session = session.id
+                                                      purpose = ModelPurpose.Respond
+                                                      imageDetailPolicy = ImageDetailPolicy.PerImage
+                                                      binding =
+                                                        { session.binding with
+                                                            tools = set [ "work" ] }
+                                                      prefix = body "instructions"
+                                                      prefixDigest = "prefix"
+                                                      tools = [ declaration ]
+                                                      inputs = inputs |> List.map _.id }
                                                   conversation = Transcript.appendInputs [] inputs
-                                                  envelopes = []
-                                                  inputs = inputs |> List.map _.id }
+                                                  envelopes = [] }
 
                                             let _, model = store.BeginModelStep(request, Instant 1L) |> ok
 

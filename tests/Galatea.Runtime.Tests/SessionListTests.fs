@@ -360,16 +360,17 @@ let tests =
                             |> List.find (fun value -> value.id = running.entry)
 
                         let request =
-                            { session = running.session
-                              purpose = ModelPurpose.Respond
-                              imageDetailPolicy = ImageDetailPolicy.PerImage
-                              binding = session.binding
-                              prefix = body "instructions"
-                              prefixDigest = "prefix"
-                              tools = []
+                            { facts =
+                                { session = running.session
+                                  purpose = ModelPurpose.Respond
+                                  imageDetailPolicy = ImageDetailPolicy.PerImage
+                                  binding = session.binding
+                                  prefix = body "instructions"
+                                  prefixDigest = "prefix"
+                                  tools = []
+                                  inputs = [ running.entry ] }
                               conversation = Transcript.appendInputs [] [ input ]
-                              envelopes = []
-                              inputs = [ running.entry ] }
+                              envelopes = [] }
 
                         store.BeginModelStep(request, Instant 1L) |> ok |> ignore
 

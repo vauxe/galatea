@@ -77,16 +77,17 @@ let tests =
                                 let inputs = store.PendingInputs receipt.session |> ok
 
                                 let request =
-                                    { session = receipt.session
-                                      binding = (store.Session receipt.session |> ok |> Option.get).binding
-                                      prefix = body "instructions"
-                                      prefixDigest = "prefix"
-                                      purpose = ModelPurpose.Respond
-                                      imageDetailPolicy = ImageDetailPolicy.PerImage
-                                      tools = [ declaration ]
+                                    { facts =
+                                        { session = receipt.session
+                                          binding = (store.Session receipt.session |> ok |> Option.get).binding
+                                          prefix = body "instructions"
+                                          prefixDigest = "prefix"
+                                          purpose = ModelPurpose.Respond
+                                          imageDetailPolicy = ImageDetailPolicy.PerImage
+                                          tools = [ declaration ]
+                                          inputs = inputs |> List.map _.id }
                                       conversation = Transcript.appendInputs [] inputs
-                                      envelopes = []
-                                      inputs = inputs |> List.map _.id }
+                                      envelopes = [] }
 
                                 let _, observation = store.BeginModelStep(request, Instant 1L) |> ok
 
@@ -226,16 +227,17 @@ let tests =
                             store.AdmitMessage(limits, admission directory "request" "calculate") |> ok
 
                         let request =
-                            { session = receipt.session
-                              binding = binding directory
-                              prefix = body "instruction"
-                              purpose = ModelPurpose.Respond
-                              imageDetailPolicy = ImageDetailPolicy.PerImage
-                              prefixDigest = "prefix"
-                              tools = [ declaration ]
+                            { facts =
+                                { session = receipt.session
+                                  binding = binding directory
+                                  prefix = body "instruction"
+                                  purpose = ModelPurpose.Respond
+                                  imageDetailPolicy = ImageDetailPolicy.PerImage
+                                  prefixDigest = "prefix"
+                                  tools = [ declaration ]
+                                  inputs = [ receipt.entry ] }
                               conversation = store.PendingInputs receipt.session |> ok |> Transcript.appendInputs []
-                              envelopes = []
-                              inputs = [ receipt.entry ] }
+                              envelopes = [] }
 
                         let call, observation = store.BeginModelStep(request, Instant 1L) |> ok
 

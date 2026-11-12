@@ -60,20 +60,21 @@ let private response items =
 let private request (store: Store) directory (receipt: EntryReceipt) =
     let history, envelopes = store.Conversation(receipt.session, contentLimits) |> ok
 
-    { session = receipt.session
-      binding = binding directory
-      prefix = body "instructions"
-      purpose = ModelPurpose.Respond
-      imageDetailPolicy = ImageDetailPolicy.PerImage
-      prefixDigest = "prefix"
-      tools = [ declaration ]
+    { facts =
+        { session = receipt.session
+          binding = binding directory
+          prefix = body "instructions"
+          purpose = ModelPurpose.Respond
+          imageDetailPolicy = ImageDetailPolicy.PerImage
+          prefixDigest = "prefix"
+          tools = [ declaration ]
+          inputs = [ receipt.entry ] }
       conversation =
         store.PendingInputs receipt.session
         |> ok
         |> List.filter (fun input -> input.id = receipt.entry)
         |> Transcript.appendInputs history
-      envelopes = envelopes
-      inputs = [ receipt.entry ] }
+      envelopes = envelopes }
 
 let private temporary action =
     task {
@@ -178,9 +179,13 @@ let private prepareGoalCall (store: Store) directory =
 
     let _, observation =
         store.BeginModelStep(
-            { request store directory receipt with
-                inputs = inputs |> List.map _.id
-                conversation = Transcript.appendInputs [] inputs },
+            (let requestFactsSource = request store directory receipt
+
+             { requestFactsSource with
+                 facts =
+                     { requestFactsSource.facts with
+                         inputs = inputs |> List.map _.id }
+                 conversation = Transcript.appendInputs [] inputs }),
             Instant 1L
         )
         |> ok
@@ -894,9 +899,13 @@ let tests =
 
                                     let _, observation =
                                         store.BeginModelStep(
-                                            { request store directory receipt with
-                                                inputs = inputs |> List.map _.id
-                                                conversation = Transcript.appendInputs [] inputs },
+                                            (let requestFactsSource = request store directory receipt
+
+                                             { requestFactsSource with
+                                                 facts =
+                                                     { requestFactsSource.facts with
+                                                         inputs = inputs |> List.map _.id }
+                                                 conversation = Transcript.appendInputs [] inputs }),
                                             now ()
                                         )
                                         |> ok
@@ -2041,9 +2050,13 @@ let tests =
 
                                     let _, turn =
                                         store.BeginModelStep(
-                                            { request store directory parent with
-                                                binding = admission.binding
-                                                tools = [ delegateDeclaration ] },
+                                            (let requestFactsSource = request store directory parent
+
+                                             { requestFactsSource with
+                                                 facts =
+                                                     { requestFactsSource.facts with
+                                                         binding = admission.binding
+                                                         tools = [ delegateDeclaration ] } }),
                                             now ()
                                         )
                                         |> ok
@@ -2099,12 +2112,16 @@ let tests =
 
                                     let _, finished =
                                         store.BeginModelStep(
-                                            { request store directory parent with
-                                                session = last
-                                                binding = admission.binding
-                                                tools = []
-                                                conversation = Transcript.appendInputs [] inputs
-                                                inputs = inputs |> List.map _.id },
+                                            (let requestFactsSource = request store directory parent
+
+                                             { requestFactsSource with
+                                                 facts =
+                                                     { requestFactsSource.facts with
+                                                         session = last
+                                                         binding = admission.binding
+                                                         tools = []
+                                                         inputs = inputs |> List.map _.id }
+                                                 conversation = Transcript.appendInputs [] inputs }),
                                             now ()
                                         )
                                         |> ok
@@ -3311,16 +3328,17 @@ let tests =
                                             let inputs = store.PendingInputs session |> ok
 
                                             let request =
-                                                { session = session
-                                                  purpose = ModelPurpose.Respond
-                                                  imageDetailPolicy = ImageDetailPolicy.PerImage
-                                                  binding = binding directory
-                                                  prefix = body "instructions"
-                                                  prefixDigest = "prefix"
-                                                  tools = [ declaration ]
+                                                { facts =
+                                                    { session = session
+                                                      purpose = ModelPurpose.Respond
+                                                      imageDetailPolicy = ImageDetailPolicy.PerImage
+                                                      binding = binding directory
+                                                      prefix = body "instructions"
+                                                      prefixDigest = "prefix"
+                                                      tools = [ declaration ]
+                                                      inputs = inputs |> List.map _.id }
                                                   conversation = Transcript.appendInputs history inputs
-                                                  envelopes = envelopes
-                                                  inputs = inputs |> List.map _.id }
+                                                  envelopes = envelopes }
 
                                             reading <- Some(store.BeginModelStep(request, now ()) |> ok |> snd)
 

@@ -148,16 +148,17 @@ let private compact (store: Store) session =
     let history, envelopes = store.Conversation(session, limits) |> ok
 
     let request =
-        { session = session
-          purpose = ModelPurpose.Respond
-          imageDetailPolicy = ImageDetailPolicy.PerImage
-          binding = current.binding
-          prefix = body "instructions"
-          prefixDigest = "summary-prefix"
-          tools = [ (QuestionTool.create limits store).declaration ]
+        { facts =
+            { session = session
+              purpose = ModelPurpose.Respond
+              imageDetailPolicy = ImageDetailPolicy.PerImage
+              binding = current.binding
+              prefix = body "instructions"
+              prefixDigest = "summary-prefix"
+              tools = [ (QuestionTool.create limits store).declaration ]
+              inputs = [] }
           conversation = history
-          envelopes = envelopes
-          inputs = [] }
+          envelopes = envelopes }
 
     let request =
         store.CompactionRequest(request, history.Length, 128000L, 96_000L, limits)

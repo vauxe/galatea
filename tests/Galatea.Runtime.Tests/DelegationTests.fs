@@ -52,16 +52,17 @@ let private request (store: Store) session =
     let history, envelopes = store.Conversation(session, limits) |> ok
     let inputs = store.PendingInputs session |> ok
 
-    { session = session
-      purpose = ModelPurpose.Respond
-      imageDetailPolicy = ImageDetailPolicy.PerImage
-      binding = current.binding
-      prefix = body "instructions"
-      prefixDigest = "prefix"
-      tools = []
+    { facts =
+        { session = session
+          purpose = ModelPurpose.Respond
+          imageDetailPolicy = ImageDetailPolicy.PerImage
+          binding = current.binding
+          prefix = body "instructions"
+          prefixDigest = "prefix"
+          tools = []
+          inputs = inputs |> List.map _.id }
       conversation = Transcript.appendInputs history inputs
-      envelopes = envelopes
-      inputs = inputs |> List.map _.id }
+      envelopes = envelopes }
 
 let private prepareAt (store: Store) root count goal selector =
     store.Configure
@@ -107,8 +108,12 @@ let private prepareAt (store: Store) root count goal selector =
 
     let _, observation =
         store.BeginModelStep(
-            { request store receipt.session with
-                tools = [ declaration ] },
+            (let requestFactsSource = request store receipt.session
+
+             { requestFactsSource with
+                 facts =
+                     { requestFactsSource.facts with
+                         tools = [ declaration ] } }),
             Instant 1L
         )
         |> ok
@@ -761,8 +766,12 @@ let tests =
 
                                     let _, model =
                                         store.BeginModelStep(
-                                            { request store parent with
-                                                tools = [ declaration ] },
+                                            (let requestFactsSource = request store parent
+
+                                             { requestFactsSource with
+                                                 facts =
+                                                     { requestFactsSource.facts with
+                                                         tools = [ declaration ] } }),
                                             Instant 5L
                                         )
                                         |> ok
@@ -1072,8 +1081,12 @@ let tests =
                                         let native session declaration arguments =
                                             let _, model =
                                                 store.BeginModelStep(
-                                                    { request store session with
-                                                        tools = [ declaration ] },
+                                                    (let requestFactsSource = request store session
+
+                                                     { requestFactsSource with
+                                                         facts =
+                                                             { requestFactsSource.facts with
+                                                                 tools = [ declaration ] } }),
                                                     Instant 5L
                                                 )
                                                 |> ok
@@ -1626,8 +1639,12 @@ let tests =
 
                                     let _, model =
                                         store.BeginModelStep(
-                                            { request store child with
-                                                tools = [ declaration ] },
+                                            (let requestFactsSource = request store child
+
+                                             { requestFactsSource with
+                                                 facts =
+                                                     { requestFactsSource.facts with
+                                                         tools = [ declaration ] } }),
                                             Instant 5L
                                         )
                                         |> ok
@@ -1857,8 +1874,12 @@ let tests =
                                         store.PrepareContinuation(child, limits) |> ok |> ignore
 
                                         let request =
-                                            { request store child with
-                                                tools = [ GoalTool.declaration ] }
+                                            (let requestFactsSource = request store child
+
+                                             { requestFactsSource with
+                                                 facts =
+                                                     { requestFactsSource.facts with
+                                                         tools = [ GoalTool.declaration ] } })
 
                                         let _, model = store.BeginModelStep(request, Instant 7L) |> ok
 

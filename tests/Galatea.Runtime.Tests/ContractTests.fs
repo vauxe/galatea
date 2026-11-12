@@ -129,16 +129,17 @@ let private claimOwnerTurn (store: Store) session tools =
     let inputs = store.PendingInputs session |> ok
 
     store.BeginModelStep(
-        { session = session
-          purpose = ModelPurpose.Respond
-          imageDetailPolicy = ImageDetailPolicy.PerImage
-          binding = current.binding
-          prefix = body "instructions"
-          prefixDigest = "prefix"
-          tools = tools
+        { facts =
+            { session = session
+              purpose = ModelPurpose.Respond
+              imageDetailPolicy = ImageDetailPolicy.PerImage
+              binding = current.binding
+              prefix = body "instructions"
+              prefixDigest = "prefix"
+              tools = tools
+              inputs = inputs |> List.map _.id }
           conversation = Transcript.appendInputs history inputs
-          envelopes = envelopes
-          inputs = inputs |> List.map _.id },
+          envelopes = envelopes },
         now ()
     )
     |> ok
@@ -2019,16 +2020,17 @@ let tests =
                                         "the rejected presentation leaves no record"
 
                                     let request =
-                                        { session = session.id
-                                          binding = session.binding
-                                          prefix = body "Prepared before cancellation."
-                                          purpose = ModelPurpose.Respond
-                                          imageDetailPolicy = ImageDetailPolicy.PerImage
-                                          prefixDigest = "old-prefix"
-                                          tools = []
+                                        { facts =
+                                            { session = session.id
+                                              binding = session.binding
+                                              prefix = body "Prepared before cancellation."
+                                              purpose = ModelPurpose.Respond
+                                              imageDetailPolicy = ImageDetailPolicy.PerImage
+                                              prefixDigest = "old-prefix"
+                                              tools = []
+                                              inputs = inputs |> List.map _.id }
                                           conversation = Transcript.appendInputs [] inputs
-                                          envelopes = []
-                                          inputs = inputs |> List.map _.id }
+                                          envelopes = [] }
 
                                     Expect.contains
                                         request.inputs
@@ -2048,8 +2050,10 @@ let tests =
 
                                     let current =
                                         { request with
-                                            prefix = body "Prepared after cancellation."
-                                            prefixDigest = "current-prefix" }
+                                            facts =
+                                                { request.facts with
+                                                    prefix = body "Prepared after cancellation."
+                                                    prefixDigest = "current-prefix" } }
 
                                     let _, observation =
                                         store.BeginModelStep(current, now (), expectedCancelPosition = afterCancel)

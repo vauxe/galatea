@@ -59,16 +59,17 @@ let private request (store: Store) binding session tools =
     let history, envelopes = store.Conversation(session, limits) |> ok
     let inputs = store.PendingInputs session |> ok
 
-    { session = session
-      purpose = ModelPurpose.Respond
-      imageDetailPolicy = ImageDetailPolicy.PerImage
-      binding = binding
-      prefix = body "instructions"
-      prefixDigest = "prefix"
-      tools = tools
+    { facts =
+        { session = session
+          purpose = ModelPurpose.Respond
+          imageDetailPolicy = ImageDetailPolicy.PerImage
+          binding = binding
+          prefix = body "instructions"
+          prefixDigest = "prefix"
+          tools = tools
+          inputs = inputs |> List.map _.id }
       conversation = Transcript.appendInputs history inputs
-      envelopes = envelopes
-      inputs = inputs |> List.map _.id }
+      envelopes = envelopes }
 
 let private response items =
     { items = items
@@ -449,9 +450,14 @@ let tests =
                                                   let prefix = if shared && index = 2 then "1" else string index
 
                                                   let requested =
-                                                      { request store binding receipt.session [] with
-                                                          prefix = body (String.replicate 60000 prefix)
-                                                          prefixDigest = prefix }
+                                                      (let requestFactsSource =
+                                                          request store binding receipt.session []
+
+                                                       { requestFactsSource with
+                                                           facts =
+                                                               { requestFactsSource.facts with
+                                                                   prefix = body (String.replicate 60000 prefix)
+                                                                   prefixDigest = prefix } })
 
                                                   let _, observation =
                                                       store.BeginModelStep(requested, Instant 1L) |> ok
@@ -666,8 +672,12 @@ let tests =
                                         let receipt = admit (string index) (body (String.replicate 1000 "x"))
 
                                         let requested =
-                                            { request store binding receipt.session [] with
-                                                prefix = body "searchable shared instructions" }
+                                            (let requestFactsSource = request store binding receipt.session []
+
+                                             { requestFactsSource with
+                                                 facts =
+                                                     { requestFactsSource.facts with
+                                                         prefix = body "searchable shared instructions" } })
 
                                         let _, observation = store.BeginModelStep(requested, Instant 1L) |> ok
 

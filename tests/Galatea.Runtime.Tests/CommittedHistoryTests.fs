@@ -70,16 +70,17 @@ let private admittedTool (store: Store) directory name =
     let inputs = store.PendingInputs receipt.session |> ok
 
     let request =
-        { session = receipt.session
-          binding = admitted.binding
-          prefix = body "instruction"
-          purpose = ModelPurpose.Respond
-          imageDetailPolicy = ImageDetailPolicy.PerImage
-          prefixDigest = "prefix"
-          tools = [ { declaration with name = name } ]
+        { facts =
+            { session = receipt.session
+              binding = admitted.binding
+              prefix = body "instruction"
+              purpose = ModelPurpose.Respond
+              imageDetailPolicy = ImageDetailPolicy.PerImage
+              prefixDigest = "prefix"
+              tools = [ { declaration with name = name } ]
+              inputs = inputs |> List.map _.id }
           conversation = Transcript.appendInputs [] inputs
-          envelopes = []
-          inputs = inputs |> List.map _.id }
+          envelopes = [] }
 
     let _, model = store.BeginModelStep(request, Instant 1L) |> ok
 
@@ -270,16 +271,17 @@ let tests =
                         Expect.equal inputs.Length 2 "context-only text is queued for the next turn"
 
                         let request =
-                            { session = guidance.session
-                              binding = binding directory
-                              prefix = body "instruction"
-                              purpose = ModelPurpose.Respond
-                              imageDetailPolicy = ImageDetailPolicy.PerImage
-                              prefixDigest = "prefix"
-                              tools = []
+                            { facts =
+                                { session = guidance.session
+                                  binding = binding directory
+                                  prefix = body "instruction"
+                                  purpose = ModelPurpose.Respond
+                                  imageDetailPolicy = ImageDetailPolicy.PerImage
+                                  prefixDigest = "prefix"
+                                  tools = []
+                                  inputs = inputs |> List.map _.id }
                               conversation = Transcript.appendInputs [] inputs
-                              envelopes = []
-                              inputs = inputs |> List.map _.id }
+                              envelopes = [] }
 
                         let _, observation = store.BeginModelStep(request, Instant 1L) |> ok
 
