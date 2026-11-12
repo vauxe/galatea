@@ -1,0 +1,74 @@
+module Galatea.Runtime.StrictJsonTests
+
+open System.Text.Json
+open Expecto
+
+type Entry = { name: string; note: string option }
+
+type Settings =
+    { kind: string
+      count: int64 option
+      entries: Entry list option
+      named: Map<string, Entry> option }
+
+type Document = { settings: Settings }
+
+let private decode text = StrictJson.decode<Document> text
+
+let private failsWith (expected: string) text =
+    match decode text with
+    | Error reason -> Expect.equal reason expected text
+    | Ok value -> failtestf "Expected %s, decoded %A" expected value
+
+let tests =
+    testList
+        "strict JSON/unit"
+        [ testCase "absent option members decode as None"
+          <| fun () ->
+              match decode """{"settings":{"kind":"a"}}""" with
+              | Ok document ->
+                  Expect.equal document.settings.kind "a" "required member"
+                  Expect.isNone document.settings.count "absent option"
+              | Error reason -> failtest reason
+          testCase "lists and maps decode with nested records"
+          <| fun () ->
+              match
+                  decode """{"settings":{"kind":"a","entries":[{"name":"x"}],"named":{"k":{"name":"y","note":"n"}}}}"""
+              with
+              | Ok document ->
+                  Expect.equal document.settings.entries (Some [ { name = "x"; note = None } ]) "list"
+                  Expect.equal document.settings.named.Value["k"].note (Some "n") "map value"
+              | Error reason -> failtest reason
+          testCase "errors name the JSON path and the reason"
+          <| fun () ->
+              failsWith "$.settings.extra is not a known field" """{"settings":{"kind":"a","extra":1}}"""
+              failsWith "$.settings.kind is repeated" """{"settings":{"kind":"a","kind":"b"}}"""
+              failsWith "$.settings.count has the wrong value type" """{"settings":{"kind":"a","count":"1"}}"""
+              failsWith "$.settings.count has the wrong value type" """{"settings":{"kind":"a","count":1.5}}"""
+              failsWith "$.settings.kind cannot be null" """{"settings":{"kind":null}}"""
+              failsWith "$.settings is not valid JSON" """{"settings":"""
+          testCase "missing required members are reported at any depth"
+          <| fun () ->
+              failsWith "$.settings is required" "{}"
+              failsWith "$.settings.kind is required" """{"settings":{}}"""
+
+              failsWith
+                  "$.settings.entries[1].name is required"
+                  """{"settings":{"kind":"a","entries":[{"name":"x"},{}]}}"""
+
+              failsWith "$.settings.named.k.name is required" """{"settings":{"kind":"a","named":{"k":{}}}}"""
+          testCase "elements decode with the same rules"
+          <| fun () ->
+              use document = JsonDocument.Parse """{"kind":"a","count":2}"""
+
+              Expect.equal
+                  (StrictJson.decodeElement<Settings> document.RootElement |> Result.map _.count)
+                  (Ok(Some 2L))
+                  "element"
+
+              use invalid = JsonDocument.Parse """{"count":2}"""
+
+              Expect.equal
+                  (StrictJson.decodeElement<Settings> invalid.RootElement)
+                  (Error "$.kind is required")
+                  "element path" ]

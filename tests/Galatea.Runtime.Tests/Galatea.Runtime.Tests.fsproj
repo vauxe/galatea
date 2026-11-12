@@ -24,6 +24,7 @@
     <Compile Include="ContractTests.fs" />
     <Compile Include="SessionListTests.fs" />
     <Compile Include="SerializationTests.fs" />
+    <Compile Include="StrictJsonTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

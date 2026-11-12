@@ -14,6 +14,7 @@
     <Compile Include="DispatchError.fs" />
     <Compile Include="Schema.fs" />
     <Compile Include="Serialization.fs" />
+    <Compile Include="StrictJson.fs" />
     <Compile Include="ContentPreview.fs" />
     <Compile Include="Context.fs" />
     <Compile Include="ChildBinding.fs" />
