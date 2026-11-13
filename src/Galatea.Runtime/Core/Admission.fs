@@ -24,7 +24,7 @@ module Admission =
         source sourceValue
         |> Result.bind (fun _ ->
             AgentContent.tryCreate limits parts
-            |> Result.mapError (fun failure -> sprintf "Invalid content: %A" failure))
+            |> Result.mapError (fun failure -> "Invalid content: " + failure.Message))
 
     /// Bound the complete neutral response before admitting any item or retaining its payload.
     let response limits (value: TurnResponse) =

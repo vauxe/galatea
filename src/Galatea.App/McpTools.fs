@@ -30,10 +30,10 @@ module McpTools =
                 "MCP result could not be retained"
 
         match ExactText.tryCreate limits.maxInlineUtf8Bytes text with
-        | Error failure -> invalidOp (sprintf "invalid MCP diagnostic text: %A" failure)
+        | Error failure -> invalidOp ("invalid MCP diagnostic text: " + failure.Message)
         | Ok exact ->
             AgentContent.tryCreate limits [ ContentPart.Text exact ]
-            |> Result.defaultWith (fun failure -> invalidOp (sprintf "invalid MCP diagnostic: %A" failure))
+            |> Result.defaultWith (fun failure -> invalidOp ("invalid MCP diagnostic: " + failure.Message))
             |> Problem.create
 
     let private decodeMedia maximumBytes label acceptsMediaType (mediaType: string) (encoded: string) =
