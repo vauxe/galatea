@@ -427,14 +427,14 @@ type CallState =
     | Blocked
 
 module CallState =
-    let name =
+    let key =
         function
         | CallState.Admitted -> "admitted"
         | CallState.Running -> "running"
         | CallState.Settled -> "settled"
         | CallState.Blocked -> "blocked"
 
-    let parse =
+    let ofKey =
         function
         | "admitted" -> Ok CallState.Admitted
         | "running" -> Ok CallState.Running
@@ -463,20 +463,15 @@ module ApprovalStatus =
         | ApprovalStatus.Failed -> "failed"
         | ApprovalStatus.Cancelled -> "cancelled"
 
-    let tryOfKey =
+    let ofKey =
         function
-        | "reviewing" -> Some ApprovalStatus.Reviewing
-        | "awaiting_user" -> Some ApprovalStatus.AwaitingUser
-        | "approved" -> Some ApprovalStatus.Approved
-        | "denied" -> Some ApprovalStatus.Denied
-        | "failed" -> Some ApprovalStatus.Failed
-        | "cancelled" -> Some ApprovalStatus.Cancelled
-        | _ -> None
-
-    let ofKey text =
-        match tryOfKey text with
-        | Some status -> status
-        | None -> invalidArg (nameof text) ("Unknown approval status: " + text)
+        | "reviewing" -> Ok ApprovalStatus.Reviewing
+        | "awaiting_user" -> Ok ApprovalStatus.AwaitingUser
+        | "approved" -> Ok ApprovalStatus.Approved
+        | "denied" -> Ok ApprovalStatus.Denied
+        | "failed" -> Ok ApprovalStatus.Failed
+        | "cancelled" -> Ok ApprovalStatus.Cancelled
+        | key -> Error("Unknown approval status: " + key)
 
     /// True while the review still awaits a decision.
     let isOpen status =
@@ -491,10 +486,10 @@ module CallPurpose =
         function
         | CallPurpose.HostReview -> "host_review"
 
-    let tryOfKey =
+    let ofKey =
         function
-        | "host_review" -> Some CallPurpose.HostReview
-        | _ -> None
+        | "host_review" -> Ok CallPurpose.HostReview
+        | key -> Error("Unknown Call purpose: " + key)
 
 type TextDelta =
     { session: SessionId
@@ -546,7 +541,7 @@ type SessionControl =
     | Goal of expectedRevision: int64 * definition: ExactText option
 
 module SessionControl =
-    let name =
+    let key =
         function
         | SessionControl.Pause -> "pause"
         | SessionControl.Compact -> "compact"

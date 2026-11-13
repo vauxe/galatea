@@ -216,7 +216,7 @@ module ApprovalSnapshot =
 
             do!
                 check
-                    (Galatea.Core.ApprovalStatus.tryOfKey approval.status |> Option.isSome)
+                    (Galatea.Core.ApprovalStatus.ofKey approval.status |> Result.isOk)
                     (at "status" + " is not a known review status.")
 
             return approval

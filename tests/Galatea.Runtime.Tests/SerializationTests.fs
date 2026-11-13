@@ -254,9 +254,9 @@ let tests =
                         let text = Serialization.encode approval |> Utf8.decode
                         Expect.stringContains text $"\"status\":\"{ApprovalStatus.key status}\"" "stored key"
                         Expect.equal (roundTrip approval) approval "round trip"
-                        Expect.equal (ApprovalStatus.ofKey (ApprovalStatus.key status)) status "key round trip"
+                        Expect.equal (ApprovalStatus.ofKey (ApprovalStatus.key status)) (Ok status) "key round trip"
 
-                    Expect.isNone (ApprovalStatus.tryOfKey "trust-me") "unknown key rejected"
+                    Expect.isError (ApprovalStatus.ofKey "trust-me") "unknown key rejected"
 
                     Expect.throws
                         (fun () ->

@@ -154,7 +154,7 @@ module TranscriptPresentation =
             singleLine.Substring(0, cut).TrimEnd() + "…"
 
     let approvalLabel (approval: ApprovalSnapshot) =
-        match ApprovalStatus.tryOfKey approval.status with
+        match ApprovalStatus.ofKey approval.status |> Result.toOption with
         | Some ApprovalStatus.Reviewing -> "Reviewing"
         | Some ApprovalStatus.AwaitingUser -> "Awaiting approval"
         | Some ApprovalStatus.Approved -> "Approved"
@@ -168,7 +168,7 @@ module TranscriptPresentation =
         | None -> summary
         | Some approval ->
             let parts =
-                if ApprovalStatus.tryOfKey approval.status |> Option.exists ApprovalStatus.isOpen then
+                if ApprovalStatus.ofKey approval.status |> Result.exists ApprovalStatus.isOpen then
                     summary.parts |> List.filter (fun (role, _) -> role <> StatusPart)
                 else
                     summary.parts

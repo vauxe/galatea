@@ -114,7 +114,7 @@ module internal Delegation =
                 transaction
                 "SELECT COUNT(*) FROM sessions s JOIN calls c ON c.id = s.execution_call WHERE c.session_id = @session AND c.cancelled <> @revoked AND s.report_input IS NULL;"
                 [ "@session", box (SessionId.toText child.id)
-                  "@revoked", box (CallCancellation.code CallCancellation.AuthorityRevoked) ]
+                  "@revoked", box (CallCancellation.key CallCancellation.AuthorityRevoked) ]
             |> unbox<int64>
 
         let latest =

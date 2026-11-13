@@ -28,13 +28,13 @@ module ConversationKind =
         | ConversationKind.Call -> "call"
         | ConversationKind.Observation -> "observation"
 
-    let tryOfKey =
+    let ofKey =
         function
-        | "input" -> Some ConversationKind.Input
-        | "control" -> Some ConversationKind.Control
-        | "call" -> Some ConversationKind.Call
-        | "observation" -> Some ConversationKind.Observation
-        | _ -> None
+        | "input" -> Ok ConversationKind.Input
+        | "control" -> Ok ConversationKind.Control
+        | "call" -> Ok ConversationKind.Call
+        | "observation" -> Ok ConversationKind.Observation
+        | key -> Error("Unknown conversation record kind: " + key)
 
 type ConversationRecord =
     { kind: ConversationKind
@@ -98,9 +98,7 @@ type ConversationPage
 [<AutoOpen>]
 module HistoryStore =
     let private readRecord (reader: Microsoft.Data.Sqlite.SqliteDataReader) =
-        let kind =
-            ConversationKind.tryOfKey (reader.GetString 0)
-            |> Option.defaultWith (fun () -> Stored.corrupt "Unknown conversation record kind.")
+        let kind = ConversationKind.ofKey (reader.GetString 0) |> Stored.corruptOnError
 
         let payload =
             if reader.IsDBNull 4 then
@@ -136,8 +134,7 @@ module HistoryStore =
             if reader.IsDBNull 7 then
                 None
             else
-                CallPurpose.tryOfKey (reader.GetString 7)
-                |> Option.orElseWith (fun () -> Stored.corrupt "Unknown Call purpose.")
+                CallPurpose.ofKey (reader.GetString 7) |> Stored.corruptOnError |> Some
 
           approval =
             if reader.IsDBNull 8 then
@@ -329,7 +326,7 @@ module HistoryStore =
 
                 let kind, identity =
                     match identity.Split(':', 2) with
-                    | [| kind; id |] when (ConversationKind.tryOfKey kind).IsSome -> kind, id
+                    | [| kind; id |] when (ConversationKind.ofKey kind |> Result.isOk) -> kind, id
                     | _ -> "", identity
 
                 query
@@ -528,7 +525,8 @@ module HistoryStore =
                                  |> Result.mapError _.Message
                                  |> Stored.corruptOnError),
                                 reader.GetInt64 1,
-                                CallCancellation.ofCode (reader.GetInt64 2) <> CallCancellation.Active)
+                                (CallCancellation.ofKey (reader.GetInt64 2) |> Stored.corruptOnError)
+                                <> CallCancellation.Active)
                         |> List.tryHead
                         |> Option.defaultWith (fun () -> invalidOp "Call owner is unavailable: Call not found.")
 
@@ -680,7 +678,7 @@ module HistoryStore =
                     []
                     (fun reader ->
                         Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
-                        (CallState.parse (reader.GetString 1) |> Stored.corruptOnError)))
+                        (CallState.ofKey (reader.GetString 1) |> Stored.corruptOnError)))
 
         member this.ActiveCalls(?session: SessionId) =
             this.Transact(fun transaction ->
@@ -694,7 +692,7 @@ module HistoryStore =
                      |> Option.defaultValue [])
                     (fun reader ->
                         Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
-                        (CallState.parse (reader.GetString 1) |> Stored.corruptOnError)))
+                        (CallState.ofKey (reader.GetString 1) |> Stored.corruptOnError)))
 
         member this.CallState(id) =
             this.Transact(fun transaction -> callIn transaction id |> snd)

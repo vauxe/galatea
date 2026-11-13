@@ -26,8 +26,8 @@ module internal GoalQueries =
             transaction
             "SELECT id FROM calls WHERE session_id = @session AND state <> 'settled' AND cancelled = @active UNION SELECT s.execution_call FROM sessions s JOIN calls c ON c.id = s.execution_call WHERE c.session_id = @session AND c.cancelled <> @revoked AND s.report_input IS NULL ORDER BY 1;"
             [ "@session", box (SessionId.toText session)
-              "@active", box (CallCancellation.code CallCancellation.Active)
-              "@revoked", box (CallCancellation.code CallCancellation.AuthorityRevoked) ]
+              "@active", box (CallCancellation.key CallCancellation.Active)
+              "@revoked", box (CallCancellation.key CallCancellation.AuthorityRevoked) ]
             (fun reader ->
                 CallId.tryParse (reader.GetString 0)
                 |> Result.mapError _.Message
@@ -39,7 +39,7 @@ module internal GoalQueries =
             "SELECT a.payload FROM observations a JOIN calls c ON c.id = a.id WHERE c.session_id = @session AND c.goal_revision = @revision AND c.cancelled = @active AND a.purpose = 'respond' AND a.context_committed = 1 ORDER BY a.position DESC LIMIT 1;"
             [ "@session", box (SessionId.toText session)
               "@revision", box goal.revision
-              "@active", box (CallCancellation.code CallCancellation.Active) ]
+              "@active", box (CallCancellation.key CallCancellation.Active) ]
             (fun reader -> Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 0))
         |> List.tryHead
         |> Option.filter (fun observation ->

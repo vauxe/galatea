@@ -223,7 +223,7 @@ module SessionStore =
                              WHERE source.session_id = s.id AND source.cancelled <> @revoked AND child.report_input IS NULL)
                ))
             ORDER BY s.id;
-            """ [ "@revoked", box (CallCancellation.code CallCancellation.AuthorityRevoked) ] (fun reader ->
+            """ [ "@revoked", box (CallCancellation.key CallCancellation.AuthorityRevoked) ] (fun reader ->
             SessionId.tryParse (reader.GetString 0)
             |> Result.mapError _.Message
             |> Stored.corruptOnError)
@@ -894,7 +894,7 @@ module SessionStore =
                                     else
                                         Some(Serialization.decode<CallObservation> (reader.GetFieldValue<byte[]> 2))
 
-                                let state = CallState.parse (reader.GetString 1) |> Stored.corruptOnError
+                                let state = CallState.ofKey (reader.GetString 1) |> Stored.corruptOnError
 
                                 call, observation, state)
 

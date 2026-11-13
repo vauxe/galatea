@@ -20,18 +20,18 @@ type internal CallCancellation =
 
 /// Codes stored in the `calls.cancelled` column. SQL predicates compare these codes.
 module internal CallCancellation =
-    let code =
+    let key =
         function
         | CallCancellation.Active -> 0L
         | CallCancellation.AuthorityRevoked -> 1L
         | CallCancellation.Interrupted -> 2L
 
-    let ofCode =
+    let ofKey =
         function
-        | 0L -> CallCancellation.Active
-        | 1L -> CallCancellation.AuthorityRevoked
-        | 2L -> CallCancellation.Interrupted
-        | value -> Stored.corrupt (sprintf "Unknown Call cancellation code %d." value)
+        | 0L -> Ok CallCancellation.Active
+        | 1L -> Ok CallCancellation.AuthorityRevoked
+        | 2L -> Ok CallCancellation.Interrupted
+        | key -> Error(sprintf "Unknown Call cancellation code %d." key)
 
 module internal Database =
     let command (connection: SqliteConnection) (transaction: SqliteTransaction | null) sql parameters =
@@ -175,7 +175,8 @@ module internal StoreRecords =
                     [ "@id", box (SessionId.toText id) ]
                     (fun reader ->
                         reader.GetInt64 0,
-                        CallCancellation.ofCode (reader.GetInt64 1) = CallCancellation.AuthorityRevoked)
+                        (CallCancellation.ofKey (reader.GetInt64 1) |> Stored.corruptOnError) =
+                            CallCancellation.AuthorityRevoked)
                 |> List.exactlyOne
 
             let stop =
@@ -203,7 +204,7 @@ module internal StoreRecords =
                     Dispatch.reject "Call detail is unavailable after retention."
 
                 Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
-                (CallState.parse (reader.GetString 1) |> Stored.corruptOnError))
+                (CallState.ofKey (reader.GetString 1) |> Stored.corruptOnError))
         |> List.tryHead
         |> Option.defaultWith (fun () -> Dispatch.reject "Call not found.")
 
@@ -214,7 +215,8 @@ module internal StoreRecords =
     let private cancellationIn transaction (call: Call) =
         scalar transaction "SELECT cancelled FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
         |> unbox<int64>
-        |> CallCancellation.ofCode
+        |> CallCancellation.ofKey
+        |> Stored.corruptOnError
 
     let callAuthorityCancelled transaction call =
         outsideCancellationBoundary transaction call
@@ -409,7 +411,7 @@ module internal StoreRecords =
                 transaction
                 record.session
                 record
-                (SessionControl.name record.operation)
+                (SessionControl.key record.operation)
                 (Some record.source)
                 None
                 None
@@ -965,7 +967,7 @@ module internal StoreRecords =
         execute
             transaction
             "UPDATE calls SET state = @state WHERE id = @id;"
-            [ "@state", box (CallState.name state); "@id", box (CallId.toText call.id) ]
+            [ "@state", box (CallState.key state); "@id", box (CallId.toText call.id) ]
         |> ignore
 
         match toolApprovalIn transaction call.id with
@@ -1156,7 +1158,7 @@ module internal StoreRecords =
             transaction
             $"UPDATE entries SET useful = 0, retired = CASE WHEN kind IN ('result', 'presentation') THEN retired ELSE 1 END WHERE session_id = @session AND consumed_by IS NULL AND json_extract(metadata, '{StorePath.Entry.parent}') IN (SELECT id FROM calls WHERE cancelled = @revoked);"
             [ "@session", box (SessionId.toText sessionId)
-              "@revoked", box (CallCancellation.code CallCancellation.AuthorityRevoked) ]
+              "@revoked", box (CallCancellation.key CallCancellation.AuthorityRevoked) ]
         |> ignore
 
         let unstarted =
@@ -1164,10 +1166,10 @@ module internal StoreRecords =
                 transaction
                 "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled <> @active AND state IN ('admitted', 'blocked');"
                 [ "@session", box (SessionId.toText sessionId)
-                  "@active", box (CallCancellation.code CallCancellation.Active) ]
+                  "@active", box (CallCancellation.key CallCancellation.Active) ]
                 (fun reader ->
                     Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
-                    (CallState.parse (reader.GetString 1) |> Stored.corruptOnError))
+                    (CallState.ofKey (reader.GetString 1) |> Stored.corruptOnError))
 
         for call, state in unstarted do
             if state = CallState.Admitted then
@@ -1212,10 +1214,10 @@ module internal StoreRecords =
                 transaction
                 "SELECT payload, state FROM calls WHERE session_id = @session AND cancelled <> @active AND kind = 'tool' AND initial_result = 0;"
                 [ "@session", box (SessionId.toText sessionId)
-                  "@active", box (CallCancellation.code CallCancellation.Active) ]
+                  "@active", box (CallCancellation.key CallCancellation.Active) ]
                 (fun reader ->
                     Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
-                    (CallState.parse (reader.GetString 1) |> Stored.corruptOnError))
+                    (CallState.ofKey (reader.GetString 1) |> Stored.corruptOnError))
 
         for call, state in unpaired do
             match call.target with
@@ -1248,7 +1250,7 @@ module internal StoreRecords =
             transaction
             "UPDATE calls SET cancelled = @revoked WHERE session_id = @session AND (@revision IS NULL OR goal_revision = @revision);"
             [ "@session", box (SessionId.toText sessionId)
-              "@revoked", box (CallCancellation.code CallCancellation.AuthorityRevoked)
+              "@revoked", box (CallCancellation.key CallCancellation.AuthorityRevoked)
               "@revision", revision |> Option.map box |> Option.defaultValue (box DBNull.Value) ]
         |> ignore
 

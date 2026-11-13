@@ -66,7 +66,7 @@ module internal ChildMessages =
                     OR EXISTS(SELECT 1 FROM sessions WHERE id = @session AND execution_call IS NOT NULL AND report_input IS NULL);
                 """
                 [ "@session", box (SessionId.toText input.session)
-                  "@active", box (CallCancellation.code CallCancellation.Active)
+                  "@active", box (CallCancellation.key CallCancellation.Active)
                   "@input", box (EntryId.toText input.id) ]
             |> unbox<int64>
             <> 0L
