@@ -7,6 +7,9 @@ open JsonValue
 open ProviderJson
 
 module internal ProviderMedia =
+    let private failLocal kind detail =
+        raise (ProviderErrors.local kind detail)
+
     let hasMedia content =
         AgentContent.parts content
         |> List.exists (function
@@ -21,11 +24,7 @@ module internal ProviderMedia =
             let length = ExactContentRef.byteLength reference
 
             if length > remaining then
-                raise (
-                    ProviderErrors.local
-                        ProviderErrorKind.RequestTooLarge
-                        "Media in this request exceeds the content byte limit."
-                )
+                failLocal ProviderErrorKind.RequestTooLarge "Media in this request exceeds the content byte limit."
 
             remaining <- remaining - length
             resolve reference
@@ -37,52 +36,40 @@ module internal ProviderMedia =
         (resolve: ExactContentRef -> Result<byte[], string>)
         reference
         =
-        let imageInput, _ = ModelCapabilities.image configuration configuration.model
-
-        if not imageInput then
-            raise (
-                ProviderErrors.local
-                    ProviderErrorKind.InvalidRequest
-                    "The selected model does not support image inputs."
-            )
+        if not (fst (ModelCapabilities.image configuration configuration.model)) then
+            failLocal ProviderErrorKind.InvalidRequest "The selected model does not support image inputs."
 
         let bytes =
             resolve reference
-            |> Result.defaultWith (fun detail -> raise (ProviderErrors.local ProviderErrorKind.InvalidRequest detail))
+            |> Result.defaultWith (failLocal ProviderErrorKind.InvalidRequest)
 
         if
             bytes.LongLength <> ExactContentRef.byteLength reference
             || ContentDigest.compute bytes <> ExactContentRef.digest reference
         then
-            raise (ProviderErrors.local ProviderErrorKind.InvalidRequest "Stored media does not match its reference.")
+            failLocal ProviderErrorKind.InvalidRequest "Stored media does not match its reference."
 
         let detail = ImageDetailPolicy.resolve policy requestedDetail
 
         try
             ImagePreparation.prepare detail bytes, detail
         with
-        | ImagePreparation.SizeLimitExceeded detail ->
-            raise (ProviderErrors.local ProviderErrorKind.RequestTooLarge detail)
-        | failure -> raise (ProviderErrors.local ProviderErrorKind.InvalidRequest failure.Message)
+        | ImagePreparation.SizeLimitExceeded detail -> failLocal ProviderErrorKind.RequestTooLarge detail
+        | failure -> failLocal ProviderErrorKind.InvalidRequest failure.Message
 
     let blocks (configuration: ProviderConfiguration) policy resolve attribution content =
         let dialect = ProviderKind.dialect configuration.kind
 
-        let textBlock value =
-            node
-                [ "type",
-                  text (
-                      if dialect = ProviderDialect.Responses then
-                          "input_text"
-                      else
-                          "text"
-                  )
-                  "text", text value ]
+        let blockType =
+            if dialect = ProviderDialect.Responses then
+                "input_text"
+            else
+                "text"
 
-        [ yield!
-              attribution
-              |> Option.map (textBlock >> List.singleton)
-              |> Option.defaultValue []
+        let textBlock value =
+            node [ "type", text blockType; "text", text value ]
+
+        [ yield! attribution |> Option.map textBlock |> Option.toList
           for part in AgentContent.parts content do
               match part with
               | ContentPart.Text value -> yield textBlock (ExactText.value value)
@@ -91,15 +78,11 @@ module internal ProviderMedia =
               | ContentPart.Image(reference, _) ->
                   yield textBlock (ExactContentRef.describe reference)
 
-                  if
-                      not (
-                          List.contains
-                              (ExactContentRef.mediaType reference)
-                              [ "image/png"; "image/jpeg"; "image/gif"; "image/webp" ]
-                      )
-                  then
-                      yield textBlock "This adapter cannot present this media type; use the retained content reference."
-                  else
+                  match ExactContentRef.mediaType reference with
+                  | "image/png"
+                  | "image/jpeg"
+                  | "image/gif"
+                  | "image/webp" ->
                       let requested =
                           match part with
                           | ContentPart.Image(_, detail) -> detail
@@ -107,6 +90,7 @@ module internal ProviderMedia =
 
                       let prepared, detail = image configuration policy requested resolve reference
                       let media, data = prepared.mediaType, Convert.ToBase64String prepared.bytes
+                      let dataUrl = $"data:%s{media};base64,%s{data}"
                       let detail = if detail = ImageDetail.Original then "original" else "high"
 
                       if
@@ -114,14 +98,8 @@ module internal ProviderMedia =
                           || prepared.height <> prepared.sourceHeight
                       then
                           yield
-                              textBlock (
-                                  sprintf
-                                      "Image resized from %dx%d to %dx%d pixels."
-                                      prepared.sourceWidth
-                                      prepared.sourceHeight
-                                      prepared.width
-                                      prepared.height
-                              )
+                              textBlock
+                                  $"Image resized from %d{prepared.sourceWidth}x%d{prepared.sourceHeight} to %d{prepared.width}x%d{prepared.height} pixels."
 
                       match dialect with
                       | ProviderDialect.Messages ->
@@ -134,18 +112,14 @@ module internal ProviderMedia =
                           yield
                               node
                                   [ "type", text "image_url"
-                                    "image_url",
-                                    node [ "url", text ("data:" + media + ";base64," + data); "detail", text detail ] ]
-                      | _ ->
-                          yield
-                              node
-                                  [ "type", text "input_image"
-                                    "image_url", text ("data:" + media + ";base64," + data)
-                                    "detail", text detail ] ]
+                                    "image_url", node [ "url", text dataUrl; "detail", text detail ] ]
+                      | _ -> yield node [ "type", text "input_image"; "image_url", text dataUrl; "detail", text detail ]
+                  | _ ->
+                      yield textBlock "This adapter cannot present this media type; use the retained content reference." ]
 
     let value configuration policy resolve source body =
         if hasMedia body then
-            blocks configuration policy resolve (source |> Option.map InputSource.header) body
+            blocks configuration policy resolve (Option.map InputSource.header source) body
             |> List.map (fun value -> value :> System.Text.Json.Nodes.JsonNode)
             |> array
             :> System.Text.Json.Nodes.JsonNode

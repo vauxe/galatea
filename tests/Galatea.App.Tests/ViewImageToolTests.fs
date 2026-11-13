@@ -33,7 +33,7 @@ let private executePrepared (adapter: ToolAdapter) (context: OperationContext) r
     | Ok prepared -> prepared.run context cancellation
     | Error reason -> Task.FromResult(CallOutcome.Refused(Problem.create (Content.text limits reason |> ok)))
 
-let private fixtureWithModel model capabilities environment cancellation action =
+let private fixtureWithModel kind model environment cancellation action =
     task {
         if not (OperatingSystem.IsLinux()) then
             skiptest "Sandbox command fixtures require Linux."
@@ -98,12 +98,7 @@ let private fixtureWithModel model capabilities environment cancellation action 
                     .model
 
             let tool =
-                ViewImageTool.create
-                    limits
-                    store
-                    (environment binding)
-                    { configuration with
-                        capabilities = capabilities }
+                ViewImageTool.create limits store (environment binding) { configuration with kind = kind }
 
             let context =
                 { session = SessionId.ofSelector "fixture" |> ok
@@ -136,16 +131,8 @@ let private fixtureWithModel model capabilities environment cancellation action 
 
     }
 
-let private fixtureWithCapabilities capabilities environment cancellation action =
-    task { return! fixtureWithModel "test" capabilities environment cancellation action }
-
-let private imageCapabilities =
-    { ProviderKind.defaultCapabilities ProviderKind.Responses with
-        imageInput = Some true
-        imageDetailOriginal = Some true }
-
 let private fixtureWithCancellation environment cancellation action =
-    task { return! fixtureWithCapabilities imageCapabilities environment cancellation action }
+    task { return! fixtureWithModel ProviderKind.Responses "gpt-6.1-sol" environment cancellation action }
 
 let private fixture action =
     task { return! fixtureWithCancellation ExecutionEnvironment.createDocker CancellationToken.None action }
@@ -175,16 +162,9 @@ let tests =
 
                         let environment = ExecutionEnvironment.createHostForTests "/unused" []
 
-                        for unified in [ false; true ] do
+                        for model in [ "gpt-6.1-sol"; "fixture" ] do
                             let tool =
-                                ViewImageTool.create
-                                    limits
-                                    store
-                                    environment
-                                    { configuration with
-                                        capabilities =
-                                            { imageCapabilities with
-                                                unifiedImageBudget = unified } }
+                                ViewImageTool.create limits store environment { configuration with model = model }
 
                             use schema = JsonDocument.Parse(ExactText.value tool.declaration.inputSchema)
                             let root = schema.RootElement
@@ -240,8 +220,8 @@ let tests =
                             [ "gpt-6.1-sol", ImageDetail.Original; "unknown-model", ImageDetail.High ] do
                             do!
                                 fixtureWithModel
+                                    ProviderKind.Responses
                                     model
-                                    (ProviderKind.defaultCapabilities ProviderKind.Responses)
                                     (fun _ -> ExecutionEnvironment.createHostForTests "/this-command-must-not-run" [])
                                     CancellationToken.None
                                     (fun host _ _ invoke _ ->
@@ -498,10 +478,9 @@ let tests =
                 <| fun () ->
                     task {
                         do!
-                            fixtureWithCapabilities
-                                { imageCapabilities with
-                                    imageInput = Some false
-                                    imageDetailOriginal = Some false }
+                            fixtureWithModel
+                                ProviderKind.Stub
+                                "stub"
                                 ExecutionEnvironment.createDocker
                                 CancellationToken.None
                                 (fun _ remote _ invoke _ ->
@@ -528,20 +507,17 @@ let tests =
                 testCaseTask "view_image selects detail from model support budget policy and requested hint"
                 <| fun () ->
                     task {
-                        for supported, unified, hint, expected in
-                            [ true, false, None, ImageDetail.High
-                              true, false, Some "high", ImageDetail.High
-                              true, false, Some "original", ImageDetail.Original
-                              true, true, None, ImageDetail.Original
-                              true, true, Some "high", ImageDetail.Original
-                              true, true, Some "original", ImageDetail.Original
-                              false, true, Some "original", ImageDetail.High
-                              false, false, Some "original", ImageDetail.High ] do
+                        for model, hint, expected in
+                            [ "gpt-6.1-sol", None, ImageDetail.Original
+                              "gpt-6.1-sol", Some "high", ImageDetail.Original
+                              "gpt-6.1-sol", Some "original", ImageDetail.Original
+                              "unknown-model", None, ImageDetail.High
+                              "unknown-model", Some "high", ImageDetail.High
+                              "unknown-model", Some "original", ImageDetail.High ] do
                             do!
-                                fixtureWithCapabilities
-                                    { imageCapabilities with
-                                        imageDetailOriginal = Some supported
-                                        unifiedImageBudget = unified }
+                                fixtureWithModel
+                                    ProviderKind.Responses
+                                    model
                                     ExecutionEnvironment.createDocker
                                     CancellationToken.None
                                     (fun _ remote store invoke _ ->

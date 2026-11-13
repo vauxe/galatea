@@ -63,8 +63,7 @@ let private limits =
       maxPreviewUtf8Bytes = 1024L }
 
 let private configuration =
-    Config.parse
-        """{"model":{"kind":"openai-responses","model":"fixture","key_env":"IMAGE_TEST_KEY","capabilities":{"image_input":true,"image_detail_original":true,"unified_image_budget":false}}}"""
+    Config.parse """{"model":{"kind":"openai-responses","model":"gpt-6.1-sol","key_env":"IMAGE_TEST_KEY"}}"""
     |> ok
     |> _.model
 
@@ -643,8 +642,7 @@ let tests =
               for config in
                   [ configured
                     { configured with
-                        model = "unknown-model" }
-                    configuration ] do
+                        model = "unknown-model" } ] do
                   let adapter = ProviderFixture.create limits (fun _ -> Ok bytes) config
 
                   for part in
@@ -677,15 +675,7 @@ let tests =
                           let rendered = ResponsesCodec.render config (fun _ -> Ok bytes) request
                           let wire = rendered
                           let original = wire.Contains "\"detail\":\"original\""
-
-                          let requested =
-                              match part with
-                              | ContentPart.Image(_, detail) -> detail
-                              | _ -> ImageDetail.High
-
-                          let expected =
-                              config.model = "gpt-6.1-sol"
-                              || (config.model = "fixture" && requested = ImageDetail.Original)
+                          let expected = config.model = "gpt-6.1-sol"
 
                           Expect.equal original expected "the selected model and configuration determine wire detail"
 
@@ -735,9 +725,7 @@ let tests =
 
               let highOnly =
                   { configuration with
-                      capabilities =
-                          { configuration.capabilities with
-                              imageDetailOriginal = Some false } }
+                      model = "unknown-model" }
 
               let nodes = blocks highOnly (fun _ -> Ok bytes) None body
               let high = imageNode nodes
@@ -763,13 +751,8 @@ let tests =
           <| fun () ->
               let bytes = encoded SKEncodedImageFormat.Png 2304 864
 
-              let unified =
-                  { configuration with
-                      capabilities =
-                          { configuration.capabilities with
-                              unifiedImageBudget = true } }
-
-              let nodes = blocks unified (fun _ -> Ok bytes) None (content ImageDetail.High bytes)
+              let nodes =
+                  blocks configuration (fun _ -> Ok bytes) None (content ImageDetail.High bytes)
 
               let image = imageNode nodes
 
@@ -787,13 +770,7 @@ let tests =
           <| fun () ->
               let bytes = encoded SKEncodedImageFormat.Png 2 2
               let mutable resolved = false
-
-              let textOnly =
-                  { configuration with
-                      capabilities =
-                          { configuration.capabilities with
-                              imageInput = Some false
-                              imageDetailOriginal = Some false } }
+              let textOnly = (Config.parse """{"model":{"kind":"stub"}}""" |> ok).model
 
               Expect.throws
                   (fun () ->
@@ -816,8 +793,6 @@ let tests =
                       """{"model":{"kind":"openai-responses","model":"gpt-6.1-sol","key_env":"IMAGE_TEST_KEY"}}"""
                   |> ok
                   |> _.model
-
-              Expect.equal automatic.capabilities.imageInput None "omitted capability remains automatic"
 
               Expect.equal
                   (ModelCapabilities.image automatic automatic.model)
@@ -856,40 +831,4 @@ let tests =
                   "custom endpoints do not inherit OpenAI metadata by name"
 
               let stub = Config.parse """{"model":{"kind":"stub"}}""" |> ok
-              Expect.equal (ModelCapabilities.image stub.model "stub") (false, false) "stub has no vision model"
-
-          testCase "explicit image overrides take precedence and invalid combinations fail"
-          <| fun () ->
-              let parse capabilities =
-                  Config.parse (
-                      "{\"model\":{\"kind\":\"openai-responses\",\"model\":\"gpt-6.1-sol\",\"key_env\":\"IMAGE_TEST_KEY\",\"capabilities\":"
-                      + capabilities
-                      + "}}"
-                  )
-
-              for json, expected in
-                  [ """{"image_input":false}""", (false, false)
-                    """{"image_detail_original":false}""", (true, false)
-                    """{"image_detail_original":true}""", (true, true) ] do
-                  let parsed = (parse json |> ok).model
-                  Expect.equal (ModelCapabilities.image parsed parsed.model) expected "explicit override wins"
-
-              Expect.isError
-                  (parse """{"image_input":false,"image_detail_original":true}""")
-                  "inconsistent overrides fail"
-
-              Expect.isError (parse """{"image_input":"true"}""") "override must be boolean"
-
-              Expect.isError
-                  (Config.parse
-                      """{"model":{"kind":"openai-chat","model":"fixture","key_env":"IMAGE_TEST_KEY","capabilities":{"image_detail_original":true}}}""")
-                  "original detail requires Responses"
-
-              let custom =
-                  { configuration with
-                      baseUrl = "https://compatible.example/v1" }
-
-              Expect.equal
-                  (ModelCapabilities.image custom "custom-model")
-                  (true, true)
-                  "custom model can explicitly opt into original" ]
+              Expect.equal (ModelCapabilities.image stub.model "stub") (false, false) "stub has no vision model" ]

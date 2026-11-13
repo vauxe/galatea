@@ -3,7 +3,7 @@ namespace Galatea.App
 open System.Text.Json
 open Galatea.Core
 
-/// Image capability defaults from the bundled OpenAI model catalog, with explicit overrides.
+/// Image capability resolution from the bundled OpenAI model catalog and provider kind.
 module internal ModelCapabilities =
     let private catalog =
         lazy
@@ -25,38 +25,24 @@ module internal ModelCapabilities =
             |> Map.ofSeq
 
     let image (configuration: ProviderConfiguration) model =
-        let known =
+        let acceptsImages, supportsOriginal =
             if
                 configuration.baseUrl.TrimEnd('/') = "https://api.openai.com/v1"
                 && (configuration.kind = ProviderKind.Responses
                     || configuration.kind = ProviderKind.ChatGpt
                     || configuration.kind = ProviderKind.Chat)
             then
-                Map.tryFind model catalog.Value
+                Map.tryFind model catalog.Value |> Option.defaultValue (true, false)
             else
-                None
+                configuration.kind <> ProviderKind.Stub, false
 
-        // Missing modality metadata permits image input, as in Codex's legacy fallback.
-        let acceptsImages, supportsOriginal =
-            known |> Option.defaultValue (configuration.kind <> ProviderKind.Stub, false)
-
-        let input =
-            configuration.capabilities.imageInput |> Option.defaultValue acceptsImages
-
-        let original =
-            input
-            && ProviderKind.dialect configuration.kind = ProviderDialect.Responses
-            && (configuration.capabilities.imageDetailOriginal
-                |> Option.defaultValue supportsOriginal)
-
-        input, original
+        acceptsImages,
+        acceptsImages
+        && ProviderKind.dialect configuration.kind = ProviderDialect.Responses
+        && supportsOriginal
 
     let imageDetailPolicy configuration model =
-        let _, supportsOriginal = image configuration model
-
-        if not supportsOriginal then
-            ImageDetailPolicy.HighOnly
-        elif configuration.capabilities.unifiedImageBudget then
+        if snd (image configuration model) then
             ImageDetailPolicy.Original
         else
-            ImageDetailPolicy.PerImage
+            ImageDetailPolicy.HighOnly
