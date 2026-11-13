@@ -361,7 +361,7 @@ Replacing an unconsumed completed frame returns its pooled buffer.
 The UI copies selected results into immutable images before releasing pooled ownership.
 Discrete scene changes and viewport dimensions must match before selection.
 
-The [shared rendering contract](client-architecture.md#rendering) owns terminal queues, successful-frame commits, and run lifecycle.
+The [shared rendering contract](../src/Galatea.App/Tui/README.md#rendering) owns terminal queues, successful-frame commits, and run lifecycle.
 A render failure stops avatar production and displays a notice without stopping the conversation.
 The client does not restart a failed renderer automatically.
 

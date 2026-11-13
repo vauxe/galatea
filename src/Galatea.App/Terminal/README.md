@@ -38,7 +38,7 @@ preparation returns a replacement snapshot. Drawing reads that snapshot.
 `CommandProcess` and `TerminalOutputCapture` provide process primitives. Tui's
 `UserShell` owns their conversation presentation and sharing behavior.
 
-The [client rendering contract](../../../docs/client-architecture.md#rendering)
+The [client rendering contract](../Tui/README.md#rendering)
 describes terminal behavior and its use in the client. [Implementation
 status](../../../docs/status.md) records verification and limits. [Terminal
 tests](../../../tests/Galatea.Terminal.Tests) cover text, input, layout, frame

@@ -19,7 +19,7 @@ This file defines development workflow. [CONTRIBUTING.md](CONTRIBUTING.md) defin
 | Docker Sandbox shell | [Shell](docs/shell.md) |
 | child Sessions and briefs | [Delegation](docs/subagents.md) |
 | client wire messages and transports | [Client protocol](docs/client.md) |
-| client state, effects, and rendering | [Client architecture](docs/client-architecture.md) |
+| client state, effects, and rendering | [Client architecture](src/Galatea.App/Tui/README.md) |
 | terminal interaction | [Terminal client](docs/terminal-client.md) |
 | avatar assets, rendering, lifecycle, and native builds | [Terminal avatar](docs/avatar.md) |
 | test organization, runner, and process fixtures | [Testing](docs/testing.md) |

@@ -51,7 +51,7 @@ It is disabled by default and requires user-supplied model assets and a compatib
   [process and network boundary](docs/sandbox.md).
 - Interface: [client protocol](docs/client.md),
   [terminal interactions](docs/terminal-client.md),
-  [client architecture](docs/client-architecture.md),
+  [client architecture](src/Galatea.App/Tui/README.md),
   [client testing and acceptance](docs/client-acceptance.md), [avatar](docs/avatar.md).
 - Source navigation: [Core](src/Galatea.Runtime/Core/README.md),
   [Runtime](src/Galatea.Runtime/README.md), [App](src/Galatea.App/README.md),

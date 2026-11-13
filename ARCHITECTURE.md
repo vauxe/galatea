@@ -478,7 +478,7 @@ Runtime execution -> Runtime.Core
 
 Terminal has no Runtime, client-protocol, or conversation dependencies.
 Tui uses injected App operations, Protocol values, and Terminal primitives without accessing Runtime execution or persistence.
-[Client architecture](docs/client-architecture.md) owns client state and rendering contracts; [Terminal avatar](docs/avatar.md) owns renderer contracts.
+[Client architecture](src/Galatea.App/Tui/README.md) owns client state and rendering contracts; [Terminal avatar](docs/avatar.md) owns renderer contracts.
 Introduce another assembly only for an independent consumer, packaging requirement, or dependency constraint that justifies its cost.
 
 App supplies Runtime's provider and tool operations through dependency injection.

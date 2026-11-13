@@ -7,7 +7,7 @@ Verification follows the [terminal scope](terminal-client.md#scope).
 [Implementation status](status.md#verification) records verification boundaries and outstanding acceptance.
 
 Use [Client protocol](client.md) for wire contracts, [Client
-architecture](client-architecture.md) for state and rendering rules, and
+architecture](../src/Galatea.App/Tui/README.md) for state and rendering rules, and
 [Terminal client](terminal-client.md) for interaction requirements. Test
 commands and CI gates belong to [AGENTS.md](../AGENTS.md#build-test-and-run).
 

@@ -332,7 +332,7 @@ See [provider contracts](providers.md) and the [tool interface](tool-interface.m
 
 ## Client architecture
 
-The [client architecture](client-architecture.md) and [terminal scope](terminal-client.md#scope) define required behavior and optional extensions.
+The [client architecture](../src/Galatea.App/Tui/README.md) and [terminal scope](terminal-client.md#scope) define required behavior and optional extensions.
 
 - WebUI, separately packaged clients, and generated cross-language contracts are unimplemented.
   Framework replacement and language migration have no comparative benchmark; they remain conditional options.
@@ -350,7 +350,7 @@ The [client architecture](client-architecture.md) and [terminal scope](terminal-
 - Ordinary key events carry no reliable paste identity.
   Timing-based paste detection and folded-paste editing are outside the required scope.
 - Shell output sharing has a message-size limit below the combined capture limit; oversized results remain local.
-  See [user shell commands](terminal-client.md#user-shell-commands) for the limits and refusal behavior.
+  See [user shell commands](terminal-client.md#local-shell-commands) for the limits and refusal behavior.
 - Some generated labels still contain Unicode punctuation when simple symbols are selected.
   Glyph width, font fallback, contrast, clipboard interoperability, and accessibility require real-terminal acceptance.
 
