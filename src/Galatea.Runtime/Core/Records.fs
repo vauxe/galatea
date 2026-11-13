@@ -442,6 +442,48 @@ module CallState =
         | "blocked" -> Ok CallState.Blocked
         | _ -> Error "Invalid stored Call state."
 
+/// The stored `calls.kind` of a Call: what its target is, without the target's arguments.
+[<RequireQualifiedAccess>]
+type CallKind =
+    | Model
+    | Tool
+
+module CallKind =
+    let ofTarget =
+        function
+        | CallTarget.Model -> CallKind.Model
+        | CallTarget.Tool _ -> CallKind.Tool
+
+    let key =
+        function
+        | CallKind.Model -> "model"
+        | CallKind.Tool -> "tool"
+
+    let ofKey =
+        function
+        | "model" -> Ok CallKind.Model
+        | "tool" -> Ok CallKind.Tool
+        | key -> Error("Unknown Call kind: " + key)
+
+/// Who decides a command review.
+[<RequireQualifiedAccess>]
+type ApprovalMode =
+    | Model
+    | User
+
+module ApprovalMode =
+    /// Stored as the approval reviewer and sent on the client wire.
+    let key =
+        function
+        | ApprovalMode.Model -> "model"
+        | ApprovalMode.User -> "user"
+
+    let ofKey =
+        function
+        | "model" -> Ok ApprovalMode.Model
+        | "user" -> Ok ApprovalMode.User
+        | key -> Error("Unknown approval reviewer: " + key)
+
 /// The state of one command review. Only `Reviewing` and `AwaitingUser` are open.
 [<RequireQualifiedAccess>]
 type ApprovalStatus =

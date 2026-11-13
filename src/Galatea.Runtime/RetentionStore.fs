@@ -91,7 +91,7 @@ module RetentionStore =
                 AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id = c.id)
             ) SELECT kind, id, size FROM candidates ORDER BY position LIMIT @limit;
             """ [ "@limit", box maximumRecords; "@questionTool", box UserQuestions.toolName ] (fun reader ->
-            reader.GetString 0, reader.GetString 1, reader.GetInt64 2)
+            ConversationKind.ofKey (reader.GetString 0) |> Stored.corruptOnError, reader.GetString 1, reader.GetInt64 2)
 
     /// Select an ordered prefix from the transaction snapshot without performing writes.
     let private payloadPlan maximumBytes retained candidates =
@@ -107,19 +107,19 @@ module RetentionStore =
         for kind, id, _ in candidates do
             let sql =
                 match kind with
-                | "input" -> "UPDATE entries SET payload = NULL WHERE id = @id;"
-                | "call" ->
+                | ConversationKind.Input -> "UPDATE entries SET payload = NULL WHERE id = @id;"
+                | ConversationKind.Call ->
                     $"UPDATE calls SET payload = NULL, metadata = CAST(CASE WHEN json_type(metadata, '{StorePath.Call.approval}') = 'object' THEN json_set(metadata, '{StorePath.Call.toolAuthority}', NULL, '{StorePath.Call.authorizationSource}', NULL, '{StorePath.Call.approvalRationale}', '') ELSE json_set(metadata, '{StorePath.Call.toolAuthority}', NULL, '{StorePath.Call.authorizationSource}', NULL) END AS BLOB) WHERE id = @id;"
-                | "observation" ->
+                | ConversationKind.Observation ->
                     "UPDATE observations SET payload = NULL, purpose = NULL, context_committed = 0 WHERE id = @id;"
-                | _ -> invalidOp "Unknown retained record kind."
+                | ConversationKind.Control -> invalidOp "Control records retain no payload."
 
             execute transaction sql [ "@id", box id ] |> ignore
 
             execute
                 transaction
                 "DELETE FROM record_content WHERE record_kind = @kind AND record_id = @id;"
-                [ "@kind", box kind; "@id", box id ]
+                [ "@kind", box (ConversationKind.key kind); "@id", box id ]
             |> ignore
 
 

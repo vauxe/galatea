@@ -272,7 +272,7 @@ module Shell =
         |> Option.iter (fun review ->
             root["approval"] <-
                 JsonSerializer.SerializeToNode
-                    {| reviewer = review.reviewer
+                    {| reviewer = ApprovalMode.key review.reviewer
                        status = ApprovalStatus.key review.status
                        rationale = review.rationale |})
 

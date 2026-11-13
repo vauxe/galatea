@@ -114,7 +114,7 @@ module PresentationStore =
                                       ("Goal revision "
                                        + string goal.revision
                                        + " is "
-                                       + Goal.stateName goal.state
+                                       + GoalState.key goal.state
                                        + ". It does not authorize automatic continuation.")
                           | Some goal ->
                               yield

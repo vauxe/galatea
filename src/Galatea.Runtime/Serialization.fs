@@ -60,7 +60,8 @@ module internal Serialization =
                 ExactContentRef.tryCreate stored.digest stored.mediaType stored.byteLength stored.preview
                 |> content)
 
-        add ApprovalStatus.key (fun key -> ApprovalStatus.ofKey key)
+        add ApprovalStatus.key ApprovalStatus.ofKey
+        add ApprovalMode.key ApprovalMode.ofKey
 
         add
             AgentContent.parts

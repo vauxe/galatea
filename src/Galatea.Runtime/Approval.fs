@@ -3,14 +3,9 @@ namespace Galatea.Runtime
 open System
 open Galatea.Core
 
-[<RequireQualifiedAccess>]
-type ApprovalMode =
-    | Model
-    | User
-
 /// A review decision; reusable authority also requires an explicit backend-owned task scope.
 type ToolApproval =
-    { reviewer: string
+    { reviewer: ApprovalMode
       status: ApprovalStatus
       rationale: string
       position: int64 }

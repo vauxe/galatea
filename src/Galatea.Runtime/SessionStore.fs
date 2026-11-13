@@ -159,9 +159,9 @@ module SessionStore =
                 (fun reader ->
                     let target = target (reader.GetFieldValue<byte[]> 0)
 
-                    match reader.GetString 1 with
-                    | "blocked" -> Blocked target
-                    | "running" -> Running target
+                    match CallState.ofKey (reader.GetString 1) |> Stored.corruptOnError with
+                    | CallState.Blocked -> Blocked target
+                    | CallState.Running -> Running target
                     | _ -> Runnable)
             |> List.tryHead
 

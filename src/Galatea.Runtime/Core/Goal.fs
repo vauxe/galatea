@@ -10,6 +10,16 @@ type GoalState =
     | Failed
     | Cancelled
 
+module GoalState =
+    /// Stored in the `goals.state` column. The Goal payload, not this column, restores the state.
+    let key =
+        function
+        | GoalState.Active -> "active"
+        | GoalState.Waiting -> "waiting"
+        | GoalState.Completed -> "completed"
+        | GoalState.Failed -> "failed"
+        | GoalState.Cancelled -> "cancelled"
+
 /// Optional continuation authority. Ordinary child assignments do not create a Goal.
 type Goal =
     { revision: int64
@@ -66,14 +76,6 @@ module Goal =
             Error "A goal decision requires a reason."
         else
             Ok()
-
-    let stateName =
-        function
-        | GoalState.Active -> "active"
-        | GoalState.Waiting -> "waiting"
-        | GoalState.Completed -> "completed"
-        | GoalState.Failed -> "failed"
-        | GoalState.Cancelled -> "cancelled"
 
     let resume reason (goal: Goal) =
         if goal.state = GoalState.Waiting then

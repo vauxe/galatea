@@ -246,13 +246,14 @@ let tests =
                           ApprovalStatus.Failed
                           ApprovalStatus.Cancelled ] do
                         let approval =
-                            { reviewer = "model"
+                            { reviewer = ApprovalMode.Model
                               status = status
                               rationale = "r"
                               position = 1L }
 
                         let text = Serialization.encode approval |> Utf8.decode
                         Expect.stringContains text $"\"status\":\"{ApprovalStatus.key status}\"" "stored key"
+                        Expect.stringContains text "\"reviewer\":\"model\"" "stored reviewer key"
                         Expect.equal (roundTrip approval) approval "round trip"
                         Expect.equal (ApprovalStatus.ofKey (ApprovalStatus.key status)) (Ok status) "key round trip"
 

@@ -211,7 +211,7 @@ module ApprovalSnapshot =
         result {
             do!
                 check
-                    (List.contains approval.reviewer [ "model"; "user" ])
+                    (Galatea.Core.ApprovalMode.ofKey approval.reviewer |> Result.isOk)
                     (at "reviewer" + " is not a known reviewer.")
 
             do!

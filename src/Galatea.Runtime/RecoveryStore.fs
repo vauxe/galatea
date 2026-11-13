@@ -68,7 +68,9 @@ module RecoveryStore =
                         transaction
                         "SELECT payload, state FROM calls WHERE state = 'running' OR (state = 'admitted' AND position < @startup) ORDER BY position;"
                         [ "@startup", box this.StartupPosition ]
-                        (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0), reader.GetString 1)
+                        (fun reader ->
+                            Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0),
+                            CallState.ofKey (reader.GetString 1) |> Stored.corruptOnError)
 
                 let interruptedRoots =
                     unfinished |> List.map (fun (call, _) -> rootSessionIn transaction call.session)
@@ -79,23 +81,23 @@ module RecoveryStore =
                     let detail =
                         content
                             contentLimits
-                            (if state = "running" then
+                            (if state = CallState.Running then
                                  "Execution was interrupted before its outcome was saved. External effects are unknown. This operation will not be replayed."
                              else
                                  "The host stopped before this operation started. Execution was refused; resume uses a fresh model request.")
 
                     let outcome =
-                        if state = "running" then
+                        if state = CallState.Running then
                             CallOutcome.Indeterminate(Problem.interrupted detail)
                         else
                             CallOutcome.Refused(Problem.create detail |> Problem.notStarted)
 
                     let recordedState =
                         match call.target with
-                        | CallTarget.Tool _ when state = "running" -> CallState.Blocked
+                        | CallTarget.Tool _ when state = CallState.Running -> CallState.Blocked
                         | _ -> CallState.Settled
 
-                    if state = "running" then
+                    if state = CallState.Running then
                         let observation =
                             query
                                 transaction

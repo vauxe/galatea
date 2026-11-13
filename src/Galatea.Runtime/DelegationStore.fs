@@ -60,7 +60,7 @@ module internal Delegation =
           controls: ControlState
           sourceCancelled: bool
           cancelled: bool
-          activeSample: (string * string * string) list
+          activeSample: (string * CallKind * CallState) list
           pending: int64
           owed: int64
           latest: CallObservation option
@@ -100,7 +100,10 @@ module internal Delegation =
                 transaction
                 "SELECT id, kind, state FROM calls WHERE session_id = @session AND state <> 'settled' ORDER BY CASE WHEN kind = 'tool' AND state IN ('running', 'blocked') THEN 0 ELSE 1 END, position LIMIT 33;"
                 [ "@session", box (SessionId.toText child.id) ]
-                (fun reader -> reader.GetString 0, reader.GetString 1, reader.GetString 2)
+                (fun reader ->
+                    reader.GetString 0,
+                    CallKind.ofKey (reader.GetString 1) |> Stored.corruptOnError,
+                    CallState.ofKey (reader.GetString 2) |> Stored.corruptOnError)
 
         let pending =
             scalar
@@ -206,14 +209,18 @@ module internal Delegation =
             "SELECT s.payload, c.state, c.initial_result FROM sessions s JOIN calls c ON c.id = s.execution_call WHERE s.report_input IS NULL;"
             []
             (fun reader ->
-                Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0), reader.GetString 1, reader.GetInt64 2)
+                Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0),
+                CallState.ofKey (reader.GetString 1) |> Stored.corruptOnError,
+                reader.GetInt64 2)
         |> List.exists (fun (child, sourceState, initial) ->
             let state = reportState transaction child
 
             let ready = reportOutcome includeSuspended state |> Option.isSome
 
             (state.cancelled
-             || ((sourceState = "settled" || sourceState = "blocked") && initial = 1L && ready)))
+             || ((sourceState = CallState.Settled || sourceState = CallState.Blocked)
+                 && initial = 1L
+                 && ready)))
 
 [<AutoOpen>]
 module DelegationStore =
@@ -233,7 +240,7 @@ module DelegationStore =
         let unresolved =
             active
             |> List.choose (fun (id, kind, state) ->
-                if kind = "tool" && (state = "running" || state = "blocked") then
+                if kind = CallKind.Tool && (state = CallState.Running || state = CallState.Blocked) then
                     Some id
                 else
                     None)
@@ -281,7 +288,7 @@ module DelegationStore =
                     goal
                     |> Option.map (fun goal ->
                         {| revision = goal.revision
-                           state = Goal.stateName goal.state
+                           state = GoalState.key goal.state
                            reason = ExactText.value goal.reason
                            evidence = goal.observations |> List.map CallId.toText |})
                    reason = reason
@@ -410,7 +417,7 @@ module DelegationStore =
                         [ "@after", box after; "@through", box through ]
                         (fun reader ->
                             Serialization.decode<Session> (reader.GetFieldValue<byte[]> 0),
-                            reader.GetString 1,
+                            CallState.ofKey (reader.GetString 1) |> Stored.corruptOnError,
                             reader.GetInt64 2,
                             reader.GetInt64 3)
 
@@ -449,7 +456,8 @@ module DelegationStore =
                     match outcome with
                     | Some(status, reason) when
                         (cancelled
-                         || ((sourceState = "settled" || sourceState = "blocked") && initial = 1L))
+                         || ((sourceState = CallState.Settled || sourceState = CallState.Blocked)
+                             && initial = 1L))
                         && (cancelled || canClose child.id (latest |> Option.map _.id))
                         ->
                         let report, finalOutput, finalSources =
@@ -755,7 +763,7 @@ module DelegationStore =
                    goal_revision = GoalRecords.revision transaction target
                    goal =
                     GoalRecords.read transaction target
-                    |> Option.map (fun goal -> Goal.stateName goal.state)
+                    |> Option.map (fun goal -> GoalState.key goal.state)
                    active = List.truncate 32 active
                    active_more = active.Length > 32 |})
 

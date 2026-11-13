@@ -41,7 +41,7 @@ module internal GoalRecords =
             [ "@session", box (SessionId.toText session)
               "@revision", box goal.revision
               "@source", box (EntryId.toText goal.source)
-              "@state", box (Goal.stateName goal.state)
+              "@state", box (GoalState.key goal.state)
               "@decision", goal.lastDecision |> Option.map CallId.toText |> Database.optionalText
               "@payload", Database.blob goal ]
         |> ignore

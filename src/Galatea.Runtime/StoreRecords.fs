@@ -428,10 +428,7 @@ module internal StoreRecords =
         |> ignore
 
     let private recordCall transaction (call: Call) =
-        let kind =
-            match call.target with
-            | CallTarget.Model -> "model"
-            | CallTarget.Tool _ -> "tool"
+        let kind = CallKind.ofTarget call.target
 
         let revision =
             match call.parent with
@@ -456,8 +453,15 @@ module internal StoreRecords =
               "@revision", if isNull revision then box DBNull.Value else revision
               "@key", Database.optionalText call.resources.exclusionKey
               "@slot", box (if call.resources.consumesSlot then 1 else 0)
-              "@kind", box kind
-              "@state", box (if kind = "model" then "running" else "admitted")
+              "@kind", box (CallKind.key kind)
+              "@state",
+              box (
+                  CallState.key (
+                      match kind with
+                      | CallKind.Model -> CallState.Running
+                      | CallKind.Tool -> CallState.Admitted
+                  )
+              )
               "@initial",
               box (
                   match call.target with

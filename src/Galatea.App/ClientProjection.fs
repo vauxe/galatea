@@ -55,7 +55,7 @@ module ClientProjection =
                   preview = ExactContentRef.preview value |> Option.map ExactText.value })
 
     let private approvalSnapshot (approval: ToolApproval) : ApprovalSnapshot =
-        { reviewer = approval.reviewer
+        { reviewer = ApprovalMode.key approval.reviewer
           status = ApprovalStatus.key approval.status
           rationale = approval.rationale }
 

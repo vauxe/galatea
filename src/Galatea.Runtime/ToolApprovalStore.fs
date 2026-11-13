@@ -46,7 +46,7 @@ module ToolApprovalStore =
                     {| session = current.id
                        source_entry = goal.source
                        source = source
-                       state = Goal.stateName goal.state
+                       state = GoalState.key goal.state
                        definition = goal.definition |}))
 
         let guidance =
@@ -124,7 +124,7 @@ module ToolApprovalStore =
         setToolApprovalIn
             transaction
             request
-            { reviewer = if mode = ApprovalMode.Model then "model" else "user"
+            { reviewer = mode
               status =
                 if mode = ApprovalMode.Model then
                     ApprovalStatus.Reviewing
@@ -604,7 +604,7 @@ module ToolApprovalStore =
                 setToolApprovalIn
                     transaction
                     parent
-                    { reviewer = "model"
+                    { reviewer = ApprovalMode.Model
                       status = decision.status
                       rationale = decision.rationale
                       position = nextPosition transaction }
@@ -806,12 +806,12 @@ module ToolApprovalStore =
                 | (:? string), _ -> Dispatch.reject "Task authorization cannot authorize host execution."
                 | _ ->
                     match approval.reviewer, approval.status with
-                    | "model", ApprovalStatus.Approved ->
+                    | ApprovalMode.Model, ApprovalStatus.Approved ->
                         let current, _ = evidence transaction session action
 
                         if current <> revision then
                             Dispatch.reject "User guidance or Session authority changed after review."
-                    | "user", ApprovalStatus.AwaitingUser ->
+                    | ApprovalMode.User, ApprovalStatus.AwaitingUser ->
                         let answer =
                             answer
                             |> Option.defaultWith (fun () -> Dispatch.reject "An explicit user answer is required.")
@@ -844,7 +844,10 @@ module ToolApprovalStore =
                 if executionBlocked transaction session then
                     None
                 else
-                    if approval.reviewer = "user" && (inherited = null || inherited = box DBNull.Value) then
+                    if
+                        approval.reviewer = ApprovalMode.User
+                        && (inherited = null || inherited = box DBNull.Value)
+                    then
                         setToolApprovalIn
                             transaction
                             action
