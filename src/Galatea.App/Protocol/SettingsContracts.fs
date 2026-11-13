@@ -83,18 +83,21 @@ module SettingsWire =
           ``local.root``: JsonElement }
 
 module SettingEdit =
+    let private node name value =
+        name, JsonSerializer.SerializeToNode value
+
     let field =
         function
-        | SettingEdit.Kind value -> "kind", JsonSerializer.SerializeToNode value
-        | SettingEdit.Model value -> "model", JsonSerializer.SerializeToNode value
-        | SettingEdit.BaseUrl value -> "base_url", JsonSerializer.SerializeToNode value
-        | SettingEdit.KeyEnvironment value -> "key_env", JsonSerializer.SerializeToNode value
-        | SettingEdit.AuthFile value -> "auth_file", JsonSerializer.SerializeToNode value
-        | SettingEdit.ContextWindow value -> "context_window", JsonSerializer.SerializeToNode value
-        | SettingEdit.MaxTokens value -> "max_tokens", JsonSerializer.SerializeToNode value
-        | SettingEdit.ReasoningEffort value -> "reasoning_effort", JsonSerializer.SerializeToNode value
-        | SettingEdit.LocalEnabled value -> "local.enabled", JsonSerializer.SerializeToNode value
-        | SettingEdit.LocalRoot value -> "local.root", JsonSerializer.SerializeToNode value
+        | SettingEdit.Kind value -> node "kind" value
+        | SettingEdit.Model value -> node "model" value
+        | SettingEdit.BaseUrl value -> node "base_url" value
+        | SettingEdit.KeyEnvironment value -> node "key_env" value
+        | SettingEdit.AuthFile value -> node "auth_file" value
+        | SettingEdit.ContextWindow value -> node "context_window" value
+        | SettingEdit.MaxTokens value -> node "max_tokens" value
+        | SettingEdit.ReasoningEffort value -> node "reasoning_effort" value
+        | SettingEdit.LocalEnabled value -> node "local.enabled" value
+        | SettingEdit.LocalRoot value -> node "local.root" value
 
     let private edit (item: JsonProperty) =
         let path = "$.values." + item.Name
@@ -112,11 +115,14 @@ module SettingEdit =
                 Error(path + " must be text or null.")
 
         let number (value: JsonElement) =
-            match value.ValueKind with
-            | JsonValueKind.Number ->
-                match value.TryGetInt64() with
-                | true, number -> Ok number
-                | _ -> Error(path + " must be an integer or null.")
+            match
+                value.ValueKind = JsonValueKind.Number,
+                (if value.ValueKind = JsonValueKind.Number then
+                     value.TryGetInt64()
+                 else
+                     false, 0L)
+            with
+            | true, (true, number) -> Ok number
             | _ -> Error(path + " must be an integer or null.")
 
         let flag (value: JsonElement) =
@@ -164,7 +170,7 @@ module SettingsRequest =
         | SettingsRequest.SetDefaults _ -> SettingsOperation.SetDefaults
         | SettingsRequest.Capabilities _ -> SettingsOperation.Capabilities
 
-    let private version (path: string) (value: string) =
+    let private nonBlank (path: string) (value: string) =
         check (not (RequestChecks.isBlank value)) (path + " must not be empty.")
         |> Result.map (fun () -> value)
 
@@ -175,7 +181,7 @@ module SettingsRequest =
     let private setDefaults root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<SettingsWire.SetDefaults> root
-            let! expected = version "$.expected_version" wire.expected_version
+            let! expected = nonBlank "$.expected_version" wire.expected_version
             let! edits = SettingEdit.decode wire.values
             return SettingsRequest.SetDefaults(expected, edits)
         }
@@ -183,11 +189,10 @@ module SettingsRequest =
     let private capabilities root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<SettingsWire.Capabilities> root
-
             let query = defaultArg wire.query ""
             do! check (query.Length <= 256) "$.query is too long."
             let! size = RequestChecks.size "$.page_size" 30 100 wire.page_size
-            let! session = version "$.session_id" wire.session_id
+            let! session = nonBlank "$.session_id" wire.session_id
 
             return
                 SettingsRequest.Capabilities
@@ -205,19 +210,14 @@ module SettingsRequest =
 
     let toJson id request =
         let root = JsonObject()
-        root["kind"] <- JsonValue.Create "settings"
-        root["id"] <- JsonValue.Create(id: string)
-
-        let optional (name: string) value =
-            value
-            |> Option.iter (fun (value: string) -> root[name] <- JsonValue.Create value)
-
-        root["operation"] <- JsonValue.Create(operation request |> SettingsOperation.name)
+        JsonOut.text root "kind" "settings"
+        JsonOut.text root "id" id
+        JsonOut.text root "operation" (operation request |> SettingsOperation.name)
 
         match request with
-        | SettingsRequest.Get workdir -> optional "workdir" workdir
+        | SettingsRequest.Get workdir -> JsonOut.optText root "workdir" workdir
         | SettingsRequest.SetDefaults(version, edits) ->
-            root["expected_version"] <- JsonValue.Create version
+            JsonOut.text root "expected_version" version
             let values = JsonObject()
 
             for edit in edits do
@@ -226,10 +226,10 @@ module SettingsRequest =
 
             root["values"] <- values
         | SettingsRequest.Capabilities query ->
-            root["session_id"] <- JsonValue.Create query.session_id
-            root["query"] <- JsonValue.Create query.query
-            root["page_size"] <- JsonValue.Create query.page_size
-            optional "cursor" query.cursor
+            JsonOut.text root "session_id" query.session_id
+            JsonOut.text root "query" query.query
+            JsonOut.int32 root "page_size" query.page_size
+            JsonOut.optText root "cursor" query.cursor
 
         root
 
@@ -266,7 +266,6 @@ type SettingsSnapshot =
       restart_required: bool }
 
 /// Shape of a settings reply. Field names are the JSON member names.
-/// The host omits a member that has no value, so those members are `option` fields.
 module SettingsReplyWire =
     type Provider =
         { kind: string
@@ -278,26 +277,15 @@ module SettingsReplyWire =
           max_tokens: int64
           reasoning_effort: string option }
 
-    type Project =
-        { workdir: string
-          model: string
-          reasoning_effort: string option }
-
-    type Local =
-        { saved_enabled: bool
-          saved_root: string option
-          effective_enabled: bool
-          effective_root: string option }
-
     type Snapshot =
         { version: string
           saved: Provider
           effective: Provider
-          project: Project option
+          project: ProjectSettings option
           model_choices: string list
           reasoning_choices: string list
           reasoning_free_text: bool
-          local: Local
+          local: LocalSettings
           restart_required: bool }
 
 module SettingsSnapshot =
@@ -328,33 +316,20 @@ module SettingsSnapshot =
                   reasoning_effort = wire.reasoning_effort }
         }
 
-    let private project (wire: SettingsReplyWire.Snapshot) : Result<ProjectSettings option, string> =
-        result {
-            match wire.project with
-            | None -> return None
-            | Some project ->
-                let! workdir = nonBlank "$.project" "workdir" project.workdir
-                let! model = nonBlank "$.project" "model" project.model
-
-                return
-                    Some
-                        { workdir = workdir
-                          model = model
-                          reasoning_effort = project.reasoning_effort }
-        }
-
-    let private local (wire: SettingsReplyWire.Local) : LocalSettings =
-        { saved_enabled = wire.saved_enabled
-          saved_root = wire.saved_root
-          effective_enabled = wire.effective_enabled
-          effective_root = wire.effective_root }
-
     let private snapshot (wire: SettingsReplyWire.Snapshot) : Result<SettingsSnapshot, string> =
         result {
             let! version = nonBlank "$" "version" wire.version
             let! saved = provider "$.saved" wire.saved
             let! effective = provider "$.effective" wire.effective
-            let! project = project wire
+
+            let! project =
+                wire.project
+                |> traverseOption (fun project ->
+                    result {
+                        let! _ = nonBlank "$.project" "workdir" project.workdir
+                        let! _ = nonBlank "$.project" "model" project.model
+                        return project
+                    })
 
             return
                 { version = version
@@ -364,7 +339,7 @@ module SettingsSnapshot =
                   model_choices = wire.model_choices
                   reasoning_choices = wire.reasoning_choices
                   reasoning_free_text = wire.reasoning_free_text
-                  local = local wire.local
+                  local = wire.local
                   restart_required = wire.restart_required }
         }
 

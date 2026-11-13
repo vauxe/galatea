@@ -1,7 +1,5 @@
 namespace Galatea.Protocol
 
-open System
-open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.App.ResultWorkflow
@@ -75,7 +73,6 @@ module NotificationWire =
           operation: string
           items: JsonElement option }
 
-    /// The sessions, settings, and renamed replies.
     type Items =
         { kind: string
           id: string
@@ -89,10 +86,10 @@ module ClientProtocol =
         match request with
         | Request.Diagnostics(id, session, call) ->
             let root = JsonObject()
-            root.Add("kind", JsonValue.Create "diagnostics")
-            root.Add("id", JsonValue.Create id)
-            root.Add("session_id", JsonValue.Create session)
-            call |> Option.iter (fun call -> root.Add("call_id", JsonValue.Create call))
+            JsonOut.text root "kind" "diagnostics"
+            JsonOut.text root "id" id
+            JsonOut.text root "session_id" session
+            JsonOut.optText root "call_id" call
             root.ToJsonString()
         | Request.Answer(id, session, question, answer) ->
             JsonSerializer.Serialize
@@ -115,24 +112,21 @@ module ClientProtocol =
         | Request.Sessions(id, query) -> (SessionsQuery.toJson id query).ToJsonString()
         | Request.Message message ->
             let root = JsonObject()
-            root.Add("kind", JsonValue.Create "message")
-            root.Add("id", JsonValue.Create message.id)
-
-            let optional (name: string) (value: string option) =
-                value |> Option.iter (fun value -> root.Add(name, JsonValue.Create value))
+            JsonOut.text root "kind" "message"
+            JsonOut.text root "id" message.id
 
             match message.target with
             | MessageTarget.Selector(selector, workdir, model, reasoningEffort) ->
-                root.Add("session", JsonValue.Create selector)
-                optional "workdir" workdir
-                optional "model" model
-                optional "reasoning_effort" reasoningEffort
-            | MessageTarget.Session id -> root.Add("session_id", JsonValue.Create id)
+                JsonOut.text root "session" selector
+                JsonOut.optText root "workdir" workdir
+                JsonOut.optText root "model" model
+                JsonOut.optText root "reasoning_effort" reasoningEffort
+            | MessageTarget.Session id -> JsonOut.text root "session_id" id
 
-            root.Add("text", JsonValue.Create message.text)
+            JsonOut.text root "text" message.text
             root.Add("attachments", JsonSerializer.SerializeToNode message.attachments)
             root.Add("captures", JsonSerializer.SerializeToNode message.captures)
-            root.Add("context_only", JsonValue.Create message.context_only)
+            JsonOut.flag root "context_only" message.context_only
 
             message.capture
             |> Option.iter (fun capture -> root.Add("capture", HostJson.serializeToNode capture))
@@ -157,20 +151,6 @@ module ClientProtocol =
             )
         | Error text, None -> Error text
 
-    let private diagnostics (root: JsonElement) =
-        result {
-            let! wire = StrictJson.decodeElement<NotificationWire.Diagnostics> root
-            let! data = wire.data |> ofOption "$.data is required"
-            return Notification.Diagnostics(wire.id, data)
-        }
-
-    let private quitting (root: JsonElement) =
-        result {
-            let! wire = StrictJson.decodeElement<NotificationWire.Quitting> root
-            let! id = RequestChecks.identity "$.id" wire.id
-            return Notification.Quitting id
-        }
-
     let private host (root: JsonElement) =
         result {
             let! wire = StrictJson.decodeElement<NotificationWire.Host> root
@@ -191,18 +171,6 @@ module ClientProtocol =
             return Notification.Host { instance = instance; mode = mode }
         }
 
-    let private accepted (root: JsonElement) =
-        StrictJson.decodeElement<NotificationWire.Accepted> root
-        |> Result.map (fun wire -> Notification.Accepted(wire.id, wire.session, wire.input, wire.sequence))
-
-    let private control (root: JsonElement) =
-        StrictJson.decodeElement<NotificationWire.Control> root
-        |> Result.map (fun wire -> Notification.Control(wire.session, wire.input, wire.sequence, wire.text))
-
-    let private reply (root: JsonElement) =
-        StrictJson.decodeElement<NotificationWire.Reply> root
-        |> Result.map (fun wire -> Notification.Reply(wire.session, wire.call, wire.sequence, wire.text, wire.turn))
-
     let private delta (root: JsonElement) =
         result {
             let! wire = StrictJson.decodeElement<NotificationWire.Delta> root
@@ -214,26 +182,6 @@ module ClientProtocol =
                 | _ -> Error "$.content_kind must be one of: text, reasoning."
 
             return Notification.Delta(wire.session, wire.turn, reasoning, wire.text)
-        }
-
-    let private problem (root: JsonElement) =
-        StrictJson.decodeElement<NotificationWire.Problem> root
-        |> Result.map (fun wire ->
-            Notification.Problem
-                { id = wire.id
-                  session = wire.session
-                  text = wire.text })
-
-    let private historyLimit (root: JsonElement) =
-        result {
-            let! wire = StrictJson.decodeElement<NotificationWire.HistoryLimit> root
-
-            do!
-                check
-                    (wire.retained_bytes |> Option.forall (fun count -> count >= 0L))
-                    "$.retained_bytes must be nonnegative."
-
-            return Notification.HistoryLimit wire.retained_bytes
         }
 
     let private history =
@@ -254,14 +202,12 @@ module ClientProtocol =
                 return Notification.History(wire.id, reply)
             })
 
-    let private sessions =
-        correlated (fun root ->
-            result {
-                let! wire = StrictJson.decodeElement<NotificationWire.Items> root
-                let! items = wire.items |> ofOption "$.items is required"
-                let! page = SessionPage.decode items |> Result.mapError (StrictJson.under "$.items")
-                return Notification.Sessions(wire.id, page)
-            })
+    let private itemsReply decodeBody root =
+        result {
+            let! wire = StrictJson.decodeElement<NotificationWire.Items> root
+            let! items = wire.items |> ofOption "$.items is required"
+            return! decodeBody wire.id items
+        }
 
     let private workspace =
         correlated (fun root ->
@@ -277,53 +223,84 @@ module ClientProtocol =
                 return Notification.Workspace(wire.id, reply)
             })
 
-    let private isCapabilityPage (items: JsonElement) =
-        items.ValueKind = JsonValueKind.Object && fst (items.TryGetProperty "entries")
-
     let private settings =
-        correlated (fun root ->
-            result {
-                let! wire = StrictJson.decodeElement<NotificationWire.Items> root
-                let! items = wire.items |> ofOption "$.items is required"
-
-                if isCapabilityPage items then
-                    let! page = CapabilityPage.decode items |> Result.mapError (StrictJson.under "$.items")
-                    return Notification.Capabilities(wire.id, page)
+        correlated (
+            itemsReply (fun id items ->
+                if items.ValueKind = JsonValueKind.Object && fst (items.TryGetProperty "entries") then
+                    CapabilityPage.decode items
+                    |> Result.mapError (StrictJson.under "$.items")
+                    |> Result.map (fun page -> Notification.Capabilities(id, page))
                 else
-                    let! snapshot = SettingsSnapshot.decode items |> Result.mapError (StrictJson.under "$.items")
-                    return Notification.Settings(wire.id, snapshot)
-            })
+                    SettingsSnapshot.decode items
+                    |> Result.mapError (StrictJson.under "$.items")
+                    |> Result.map (fun snapshot -> Notification.Settings(id, snapshot)))
+        )
 
     let private renamed =
-        correlated (fun root ->
-            result {
-                let! wire = StrictJson.decodeElement<NotificationWire.Items> root
-                let! items = wire.items |> ofOption "$.items is required"
-
-                let! rename = ReplyChecks.wire<NotificationWire.Rename> "$.items" items
-
-                let! session = ReplyChecks.nonBlank "$.items" "session" rename.session
-                return Notification.Renamed(wire.id, session)
-            })
+        correlated (
+            itemsReply (fun id items ->
+                ReplyChecks.wire<NotificationWire.Rename> "$.items" items
+                |> Result.bind (fun r -> ReplyChecks.nonBlank "$.items" "session" r.session)
+                |> Result.map (fun session -> Notification.Renamed(id, session)))
+        )
 
     let private cases =
-        [ "diagnostics", diagnostics
-          "quitting", quitting
+        [ "diagnostics",
+          (fun root ->
+              StrictJson.decodeElement<NotificationWire.Diagnostics> root
+              |> Result.bind (fun w ->
+                  w.data
+                  |> ofOption "$.data is required"
+                  |> Result.map (fun d -> Notification.Diagnostics(w.id, d))))
+          "quitting",
+          (fun root ->
+              StrictJson.decodeElement<NotificationWire.Quitting> root
+              |> Result.bind (fun w -> RequestChecks.identity "$.id" w.id)
+              |> Result.map Notification.Quitting)
           "host", host
-          "accepted", accepted
+          "accepted",
+          (fun root ->
+              StrictJson.decodeElement<NotificationWire.Accepted> root
+              |> Result.map (fun w -> Notification.Accepted(w.id, w.session, w.input, w.sequence)))
           "session", (fun root -> SessionSnapshot.decodeNotification root |> Result.map Notification.Session)
           "call",
           (fun root ->
               ReplyChecks.wire<SnapshotWire.Call> "$" root
               |> Result.bind (CallSnapshotDecoder.decode "$")
               |> Result.map Notification.Call)
-          "control", control
-          "reply", reply
+          "control",
+          (fun root ->
+              StrictJson.decodeElement<NotificationWire.Control> root
+              |> Result.map (fun w -> Notification.Control(w.session, w.input, w.sequence, w.text)))
+          "reply",
+          (fun root ->
+              StrictJson.decodeElement<NotificationWire.Reply> root
+              |> Result.map (fun w -> Notification.Reply(w.session, w.call, w.sequence, w.text, w.turn)))
           "delta", delta
-          "problem", problem
-          "history_limit", historyLimit
+          "problem",
+          (fun root ->
+              StrictJson.decodeElement<NotificationWire.Problem> root
+              |> Result.map (fun w ->
+                  Notification.Problem
+                      { id = w.id
+                        session = w.session
+                        text = w.text }))
+          "history_limit",
+          (fun root ->
+              StrictJson.decodeElement<NotificationWire.HistoryLimit> root
+              |> Result.bind (fun w ->
+                  check
+                      (w.retained_bytes |> Option.forall (fun count -> count >= 0L))
+                      "$.retained_bytes must be nonnegative."
+                  |> Result.map (fun () -> Notification.HistoryLimit w.retained_bytes)))
           "history", history
-          "sessions", sessions
+          "sessions",
+          correlated (
+              itemsReply (fun id items ->
+                  SessionPage.decode items
+                  |> Result.mapError (StrictJson.under "$.items")
+                  |> Result.map (fun page -> Notification.Sessions(id, page)))
+          )
           "workspace", workspace
           "settings", settings
           "renamed", renamed ]

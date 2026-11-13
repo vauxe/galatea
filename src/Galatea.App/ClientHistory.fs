@@ -47,8 +47,8 @@ module internal ClientHistory =
             let page, text = align bytes.Length
             let ending = offset + int64 page.Length
 
-            let page: ContentSlice =
-                { digest = ContentDigest.toText (ExactContentRef.digest reference)
+            return
+                { ContentSlice.digest = ContentDigest.toText (ExactContentRef.digest reference)
                   media_type = ExactContentRef.mediaType reference
                   byte_length = ExactContentRef.byteLength reference
                   range_start = offset
@@ -56,8 +56,6 @@ module internal ClientHistory =
                   complete = ending = ExactContentRef.byteLength reference
                   text = text
                   base64 = Convert.ToBase64String page }
-
-            return page
         }
 
     let private recordText (store: Store) summarize session (identity: RecordId) entry field offset maximum =

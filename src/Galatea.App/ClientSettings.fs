@@ -46,21 +46,17 @@ module internal ClientSettings =
         (project: (string * ProviderConfiguration) option)
         : SettingsSnapshot =
         let choices =
-            [ yield saved.model.model
-              yield effective.model.model
+            [ saved.model.model
+              effective.model.model
               yield! project |> Option.map (snd >> _.model) |> Option.toList
-              for preset in saved.presets.Values do
-                  match preset.model with
-                  | Some model -> yield model
-                  | None -> () ]
+              yield! saved.presets.Values |> Seq.choose _.model ]
             |> List.distinct
 
         let reasoningChoices =
             [ yield! Option.toList saved.model.reasoningEffort
               yield! Option.toList effective.model.reasoningEffort
               yield! project |> Option.bind (snd >> _.reasoningEffort) |> Option.toList
-              for preset in saved.presets.Values do
-                  yield! Option.toList preset.reasoningEffort ]
+              yield! saved.presets.Values |> Seq.choose _.reasoningEffort ]
             |> List.distinct
 
         { version = version
@@ -81,6 +77,14 @@ module internal ClientSettings =
               effective_enabled = effective.localEnabled
               effective_root = effective.localRoot }
           restart_required = (saved <> effective) }
+
+    let private ensureObject (parent: JsonObject) (name: string) =
+        match parent[name] with
+        | :? JsonObject as existing -> existing
+        | _ ->
+            let created = JsonObject()
+            parent[name] <- created
+            created
 
     let handle directory (effective: HostConfiguration) (request: SettingsRequest) =
         try
@@ -118,7 +122,6 @@ module internal ClientSettings =
                                 "Configuration changed; refresh settings before applying."
 
                         do! check (not changes.IsEmpty) "No settings were supplied."
-
                         let edits = changes |> List.map SettingEdit.field
 
                         do!
@@ -134,23 +137,7 @@ module internal ClientSettings =
                         for field, value in edits do
                             let! target, name =
                                 if field.StartsWith("local.", StringComparison.Ordinal) then
-                                    let tools =
-                                        match tree["tools"] with
-                                        | :? JsonObject as existing -> existing
-                                        | _ ->
-                                            let created = JsonObject() in
-                                            tree["tools"] <- created
-                                            created
-
-                                    let local =
-                                        match tools["local"] with
-                                        | :? JsonObject as existing -> existing
-                                        | _ ->
-                                            let created = JsonObject() in
-                                            tools["local"] <- created
-                                            created
-
-                                    Ok(local, field.Substring(6))
+                                    Ok(ensureObject (ensureObject tree "tools") "local", field.Substring(6))
                                 else
                                     match tree["model"] with
                                     | :? JsonObject as model -> Ok(model, field)

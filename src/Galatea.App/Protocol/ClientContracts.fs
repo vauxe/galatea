@@ -6,6 +6,14 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.App.ResultWorkflow
 
+module internal JsonOut =
+    let text (root: JsonObject) (name: string) (value: string) = root[name] <- JsonValue.Create value
+    let optText root name value = value |> Option.iter (text root name)
+    let int64 (root: JsonObject) (name: string) (value: int64) = root[name] <- JsonValue.Create value
+    let optInt64 root name value = value |> Option.iter (int64 root name)
+    let int32 (root: JsonObject) (name: string) (value: int) = root[name] <- JsonValue.Create value
+    let flag (root: JsonObject) (name: string) (value: bool) = root[name] <- JsonValue.Create value
+
 /// Checks shared by the client request decoders. Every error starts with its JSON path.
 module internal RequestChecks =
     let private strictUtf8 = UTF8Encoding(false, true)
@@ -162,28 +170,21 @@ module SessionsQuery =
 
     let toJson id (query: SessionsQuery) =
         let root = JsonObject()
-        root.Add("kind", JsonValue.Create "sessions")
-        root.Add("id", JsonValue.Create(id: string))
-
-        let optional name value =
-            value
-            |> Option.iter (fun (text: string) -> root.Add(name, JsonValue.Create text))
-
-        optional "session_id" query.session_id
-        optional "query" query.query
-        optional "directory" query.directory
-        optional "state" (query.state |> Option.map _.key)
-        optional "cursor" query.cursor
+        JsonOut.text root "kind" "sessions"
+        JsonOut.text root "id" id
+        JsonOut.optText root "session_id" query.session_id
+        JsonOut.optText root "query" query.query
+        JsonOut.optText root "directory" query.directory
+        JsonOut.optText root "state" (query.state |> Option.map _.key)
+        JsonOut.optText root "cursor" query.cursor
 
         if query.include_ended then
-            root.Add("include_ended", JsonValue.Create true)
+            JsonOut.flag root "include_ended" true
 
         if query.attention_only then
-            root.Add("attention_only", JsonValue.Create true)
+            JsonOut.flag root "attention_only" true
 
-        query.page_size
-        |> Option.iter (fun count -> root.Add("page_size", JsonValue.Create count))
-
+        query.page_size |> Option.iter (JsonOut.int32 root "page_size")
         root
 
 type HistoryPart =
@@ -331,32 +332,24 @@ module HistoryItemWire =
 module HistoryItem =
     open ReplyChecks
 
-    let private decodePart (_path: string) (wire: HistoryItemWire.Part) : Result<HistoryPart, string> =
-        Ok
-            { kind = ContentPartKind.ofKey wire.kind
-              text = wire.text
-              digest = wire.digest
-              media_type = wire.media_type
-              byte_length = wire.byte_length
-              preview = wire.preview }
-
-    let private record (path: string) (wire: HistoryItemWire.Item) =
-        match wire.record with
-        | None -> Ok None
-        | Some value -> recordId path "record" value |> Result.map Some
+    let private toPart (wire: HistoryItemWire.Part) : HistoryPart =
+        { kind = ContentPartKind.ofKey wire.kind
+          text = wire.text
+          digest = wire.digest
+          media_type = wire.media_type
+          byte_length = wire.byte_length
+          preview = wire.preview }
 
     /// Maps a decoded item to its value. Error paths start at `path`.
-    let fromWire (path: string) (wire: HistoryItemWire.Item) =
+    let internal fromWire (path: string) (wire: HistoryItemWire.Item) =
         result {
-            let! record = record path wire
-            let! parts = traverseAt path "parts" decodePart wire.parts
+            let! record = wire.record |> traverseOption (recordId path "record")
 
             do!
-                match wire.metadata |> Option.bind _.approval with
-                | None -> Ok()
-                | Some approval ->
-                    ApprovalSnapshot.validate (at (at path "metadata") "approval") approval
-                    |> Result.map ignore
+                wire.metadata
+                |> Option.bind _.approval
+                |> traverseOption (ApprovalSnapshot.validate (at (at path "metadata") "approval"))
+                |> Result.map ignore
 
             return
                 { id = wire.id
@@ -372,7 +365,7 @@ module HistoryItem =
                   call = wire.call
                   turn = wire.turn
                   source = wire.source
-                  parts = parts
+                  parts = wire.parts |> List.map toPart
                   part_count = wire.part_count
                   arguments = wire.arguments
                   summary = wire.summary
@@ -406,18 +399,17 @@ module GoalWire =
           clear: JsonElement }
 
 module GoalRequest =
-    let private definition (wire: GoalWire.Request) =
-        match wire.clear.ValueKind, wire.objective with
-        | JsonValueKind.Undefined, Some objective -> Ok(Some { objective = objective })
-        | JsonValueKind.Undefined, None -> Error "$.objective is required."
-        | JsonValueKind.True, None -> Ok None
-        | _ -> Error "$.clear requires clear:true and no definition fields."
-
     let decode (root: JsonElement) : Result<GoalRequest, string> =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<GoalWire.Request> root
             do! check (wire.expected_revision >= 0L) "$.expected_revision must be a nonnegative integer."
-            let! definition = definition wire
+
+            let! definition =
+                match wire.clear.ValueKind, wire.objective with
+                | JsonValueKind.Undefined, Some objective -> Ok(Some { objective = objective })
+                | JsonValueKind.Undefined, None -> Error "$.objective is required."
+                | JsonValueKind.True, None -> Ok None
+                | _ -> Error "$.clear requires clear:true and no definition fields."
 
             return
                 { session = wire.session
@@ -587,7 +579,7 @@ module HistoryRead =
             let! field =
                 match wire.field with
                 | None -> Ok RecordField.Text
-                | Some key -> RecordField.tryOfKey key |> Result.mapError (fun reason -> "$.field " + reason)
+                | Some key -> RecordField.tryOfKey key |> Result.mapError ((+) "$.field ")
 
             return
                 { session = session
@@ -628,44 +620,37 @@ module HistoryRead =
 
     let toJson id (request: HistoryRead) =
         let root = JsonObject()
-        root["kind"] <- JsonValue.Create "history"
-        root["id"] <- JsonValue.Create(id: string)
-        root["session_id"] <- JsonValue.Create request.session
-        let text (name: string) (value: string) = root[name] <- JsonValue.Create value
-        let optional name value = value |> Option.iter (text name)
+        JsonOut.text root "kind" "history"
+        JsonOut.text root "id" id
+        JsonOut.text root "session_id" request.session
 
         let range value =
-            root["offset"] <- JsonValue.Create value.offset
-            root["maximum_bytes"] <- JsonValue.Create value.maximumBytes
+            JsonOut.int64 root "offset" value.offset
+            JsonOut.int32 root "maximum_bytes" value.maximumBytes
 
         match request.view with
         | HistoryReadView.InputDraft record ->
-            text "view" "input_draft"
-            text "record" record.value
+            JsonOut.text root "view" "input_draft"
+            JsonOut.text root "record" record.value
         | HistoryReadView.ContentBytes(digest, slice) ->
-            text "view" "content_bytes"
-            text "digest" digest
+            JsonOut.text root "view" "content_bytes"
+            JsonOut.text root "digest" digest
             range slice
         | HistoryReadView.RecordText(record, entry, field, slice) ->
-            text "view" "record_text"
-            text "record" record.value
-            optional "entry" entry
-            text "field" field.key
+            JsonOut.text root "view" "record_text"
+            JsonOut.text root "record" record.value
+            JsonOut.optText root "entry" entry
+            JsonOut.text root "field" field.key
             range slice
         | HistoryReadView.Conversation query ->
-            text "view" "conversation"
-            optional "query" query.query
-            optional "around" (query.around |> Option.map _.value)
-            optional "record" (query.record |> Option.map _.value)
-            optional "cursor" query.cursor
-
-            query.after
-            |> Option.iter (fun value -> root["after"] <- JsonValue.Create value)
-
-            query.through
-            |> Option.iter (fun value -> root["through"] <- JsonValue.Create value)
-
-            root["page_size"] <- JsonValue.Create query.pageSize
+            JsonOut.text root "view" "conversation"
+            JsonOut.optText root "query" query.query
+            JsonOut.optText root "around" (query.around |> Option.map _.value)
+            JsonOut.optText root "record" (query.record |> Option.map _.value)
+            JsonOut.optText root "cursor" query.cursor
+            JsonOut.optInt64 root "after" query.after
+            JsonOut.optInt64 root "through" query.through
+            JsonOut.int32 root "page_size" query.pageSize
 
         root
 
@@ -749,22 +734,6 @@ module ControlRequest =
         Galatea.Runtime.StrictJson.decodeElement<ControlWire.Session> root
         |> Result.map (fun wire -> make wire.session)
 
-    let private withdraw root =
-        Galatea.Runtime.StrictJson.decodeElement<ControlWire.Input> root
-        |> Result.map (fun wire -> ControlRequest.WithdrawInput(wire.session, wire.input_id))
-
-    let private rewind root =
-        Galatea.Runtime.StrictJson.decodeElement<ControlWire.Rewind> root
-        |> Result.map (fun wire -> ControlRequest.Rewind(wire.session, wire.before_input))
-
-    let private fork root =
-        Galatea.Runtime.StrictJson.decodeElement<ControlWire.Fork> root
-        |> Result.map (fun wire -> ControlRequest.Fork(wire.session, wire.selector, wire.before_input))
-
-    let private budget root =
-        Galatea.Runtime.StrictJson.decodeElement<ControlWire.Budget> root
-        |> Result.map (fun wire -> ControlRequest.Budget(wire.session, wire.tokens))
-
     let private bind root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<ControlWire.Bind> root
@@ -795,34 +764,44 @@ module ControlRequest =
               "cancel", simple ControlRequest.Cancel
               "close", simple ControlRequest.Close
               "compact", simple ControlRequest.Compact
-              "withdraw_input", withdraw
-              "rewind", rewind
-              "fork", fork
-              "budget", budget
+              "withdraw_input",
+              (fun r ->
+                  Galatea.Runtime.StrictJson.decodeElement<ControlWire.Input> r
+                  |> Result.map (fun w -> ControlRequest.WithdrawInput(w.session, w.input_id)))
+              "rewind",
+              (fun r ->
+                  Galatea.Runtime.StrictJson.decodeElement<ControlWire.Rewind> r
+                  |> Result.map (fun w -> ControlRequest.Rewind(w.session, w.before_input)))
+              "fork",
+              (fun r ->
+                  Galatea.Runtime.StrictJson.decodeElement<ControlWire.Fork> r
+                  |> Result.map (fun w -> ControlRequest.Fork(w.session, w.selector, w.before_input)))
+              "budget",
+              (fun r ->
+                  Galatea.Runtime.StrictJson.decodeElement<ControlWire.Budget> r
+                  |> Result.map (fun w -> ControlRequest.Budget(w.session, w.tokens)))
               "bind", bind
               "goal", GoalRequest.decode >> Result.map ControlRequest.Goal ]
             root
 
     let toJson id control =
         let root = JsonObject()
-        let text name (value: string) = root.Add(name, JsonValue.Create value)
-        let optional name value = value |> Option.iter (text name)
 
         let operation name session =
-            text "control" name
-            text "session" session
+            JsonOut.text root "control" name
+            JsonOut.text root "session" session
 
-        text "kind" "control"
-        text "id" id
+        JsonOut.text root "kind" "control"
+        JsonOut.text root "id" id
 
         match control with
         | ControlRequest.Goal goal ->
             operation "goal" goal.session
-            root["expected_revision"] <- JsonValue.Create goal.expected_revision
+            JsonOut.int64 root "expected_revision" goal.expected_revision
 
             match goal.definition with
-            | None -> root["clear"] <- JsonValue.Create true
-            | Some definition -> text "objective" definition.objective
+            | None -> JsonOut.flag root "clear" true
+            | Some definition -> JsonOut.text root "objective" definition.objective
         | ControlRequest.Pause session -> operation "pause" session
         | ControlRequest.Resume session -> operation "resume" session
         | ControlRequest.Cancel session -> operation "cancel" session
@@ -830,21 +809,21 @@ module ControlRequest =
         | ControlRequest.Compact session -> operation "compact" session
         | ControlRequest.WithdrawInput(session, input) ->
             operation "withdraw_input" session
-            text "input_id" input
+            JsonOut.text root "input_id" input
         | ControlRequest.Rewind(session, before) ->
             operation "rewind" session
-            text "before_input" before
+            JsonOut.text root "before_input" before
         | ControlRequest.Fork(session, selector, before) ->
             operation "fork" session
-            text "selector" selector
-            optional "before_input" before
+            JsonOut.text root "selector" selector
+            JsonOut.optText root "before_input" before
         | ControlRequest.Budget(session, tokens) ->
             operation "budget" session
-            root.Add("tokens", JsonValue.Create tokens)
+            JsonOut.int64 root "tokens" tokens
         | ControlRequest.Bind(session, change) ->
             operation "bind" session
-            optional "model" change.model
-            optional "workdir" change.workdir
+            JsonOut.optText root "model" change.model
+            JsonOut.optText root "workdir" change.workdir
 
             change.reasoning_effort
             |> Option.iter (fun value -> root.Add("reasoning_effort", JsonSerializer.SerializeToNode value))

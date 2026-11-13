@@ -17,14 +17,6 @@ open ResultWorkflow
 /// Operator workspace operations. The host supplies the authority and the
 /// configured host boundary; Session tool selections do not constrain user operations.
 module internal ClientWorkspace =
-    type private GitChange =
-        { path: string
-          index: string
-          worktree: string
-          untracked: bool
-          conflicted: bool
-          renamed_from: string option }
-
     let private resolve authority workdir path =
         HostFilePath.resolve HostFileLimits.defaults authority workdir path
         |> Result.mapError _.Message
@@ -308,12 +300,11 @@ module internal ClientWorkspace =
                       literalPathspec relative ]
 
             let records = raw.Split('\000', StringSplitOptions.RemoveEmptyEntries)
-            let entries = ResizeArray<GitChange>()
+            let entries = ResizeArray<GitStatusEntry>()
             let mutable index = 0
 
             while index < records.Length do
                 let record = records[index]
-
                 do! check (record.Length >= 4 && record[2] = ' ') "Git returned malformed status."
 
                 let code = record.Substring(0, 2)
@@ -325,7 +316,6 @@ module internal ClientWorkspace =
                     do! check (index < records.Length) "Git returned incomplete rename status."
 
                 let previous = if renamed then Some records[index] else None
-
                 let full = Path.GetFullPath(named, root)
 
                 let visible candidate =
@@ -338,14 +328,7 @@ module internal ClientWorkspace =
                           index = code.Substring(0, 1)
                           worktree = code.Substring(1, 1)
                           untracked = code = "??"
-                          conflicted =
-                            code = "UU"
-                            || code = "AA"
-                            || code = "DD"
-                            || code = "AU"
-                            || code = "UA"
-                            || code = "DU"
-                            || code = "UD"
+                          conflicted = List.contains code [ "UU"; "AA"; "DD"; "AU"; "UA"; "DU"; "UD" ]
                           renamed_from =
                             previous
                             |> Option.map (fun old -> Path.GetFullPath(old, root))
@@ -363,9 +346,7 @@ module internal ClientWorkspace =
             else
                 let names = paths |> Array.map (fun path -> Path.GetRelativePath(root, path))
                 let input = String.concat "\000" names + "\000"
-
                 do! check (Utf8.byteCount input <= 1_048_576) "Directory names exceed the Git query limit."
-
                 let! raw = gitWithInput cancellation [ 0; 1 ] root [ "check-ignore"; "-z"; "--stdin" ] (Some input)
 
                 return
@@ -374,69 +355,56 @@ module internal ClientWorkspace =
                     |> Set.ofArray
         }
 
+    let private encodeBase64 value =
+        JsonSerializer.SerializeToUtf8Bytes value |> Convert.ToBase64String
+
+    let private decodePageCursor label changedMsg invalidMsg expected parse value =
+        result {
+            let! stored, after = JsonCursor.decode 16_384 label parse value
+            do! check (stored = expected) changedMsg
+            do! check (after >= 0) invalidMsg
+            return after
+        }
+
     let private encodeCursor path fingerprint after showIgnored =
-        JsonSerializer.SerializeToUtf8Bytes
+        encodeBase64
             {| path = path
                fingerprint = fingerprint
                after = after
                show_ignored = showIgnored |}
-        |> Convert.ToBase64String
 
     let private decodeCursor path fingerprint showIgnored value =
-        result {
-            let! storedPath, storedFingerprint, storedIgnored, after =
-                JsonCursor.decode
-                    16_384
-                    "Directory"
-                    (fun root ->
-                        JsonValue.stringField root "path",
-                        JsonValue.stringField root "fingerprint",
-                        JsonValue.requiredField root "show_ignored" |> JsonValue.asBoolean,
-                        JsonValue.requiredField root "after" |> JsonValue.asInt32)
-                    value
-
-            do!
-                check
-                    (storedPath = path
-                     && storedFingerprint = fingerprint
-                     && storedIgnored = showIgnored)
-                    "Directory changed; refresh its first page."
-
-            do! check (after >= 0) "Invalid directory cursor."
-            return after
-        }
+        decodePageCursor
+            "Directory"
+            "Directory changed; refresh its first page."
+            "Invalid directory cursor."
+            (path, fingerprint, showIgnored)
+            (fun root ->
+                (JsonValue.stringField root "path",
+                 JsonValue.stringField root "fingerprint",
+                 JsonValue.requiredField root "show_ignored" |> JsonValue.asBoolean),
+                JsonValue.requiredField root "after" |> JsonValue.asInt32)
+            value
 
     let private encodeStatusCursor directory repository version after =
-        JsonSerializer.SerializeToUtf8Bytes
+        encodeBase64
             {| directory = directory
                repository = repository
                version = version
                after = after |}
-        |> Convert.ToBase64String
 
     let private decodeStatusCursor directory repository version value =
-        result {
-            let! storedDirectory, storedRepository, storedVersion, after =
-                JsonCursor.decode
-                    16_384
-                    "Git status"
-                    (fun root ->
-                        JsonValue.stringField root "directory",
-                        JsonValue.stringField root "repository",
-                        JsonValue.stringField root "version",
-                        JsonValue.requiredField root "after" |> JsonValue.asInt32)
-                    value
-
-            do!
-                check
-                    (storedDirectory = directory
-                     && storedRepository = repository
-                     && storedVersion = version)
-                    "Git status changed; refresh its first page."
-
-            do! check (after >= 0) "Invalid Git status cursor."
-            return after
-        }
+        decodePageCursor
+            "Git status"
+            "Git status changed; refresh its first page."
+            "Invalid Git status cursor."
+            (directory, repository, version)
+            (fun root ->
+                (JsonValue.stringField root "directory",
+                 JsonValue.stringField root "repository",
+                 JsonValue.stringField root "version"),
+                JsonValue.requiredField root "after" |> JsonValue.asInt32)
+            value
 
     let private diffPage (bytes: byte[]) offset maximum =
         result {
@@ -852,25 +820,14 @@ module internal ClientWorkspace =
     let private gitStatus authority workdir (cancellation: CancellationToken) path cursor pageSize =
         result {
             do! check (pageSize >= 1 && pageSize <= 128) "Git status page size must be 1 to 128."
-
             let! directory = resolve authority workdir path
-
             do! check (Directory.Exists directory) "Directory does not exist."
-
             let! root = gitRoot cancellation authority directory
-
             let! changes = statusEntries cancellation authority root directory
 
-            let entries: GitStatusEntry array =
+            let entries =
                 changes
                 |> Array.sortBy (fun change -> change.path, change.index, change.worktree)
-                |> Array.map (fun change ->
-                    { path = change.path
-                      index = change.index
-                      worktree = change.worktree
-                      untracked = change.untracked
-                      conflicted = change.conflicted
-                      renamed_from = change.renamed_from })
 
             let version =
                 entries
@@ -894,7 +851,6 @@ module internal ClientWorkspace =
 
                 if bytes + itemBytes > 262_144 then
                     do! check (count > 0) "A Git status entry exceeds the page byte limit."
-
                     adding <- false
                 else
                     bytes <- bytes + itemBytes
@@ -926,9 +882,7 @@ module internal ClientWorkspace =
                     "Diff continuation requires expected_version."
 
             let! full = resolve authority workdir path
-
             do! check (not (Directory.Exists full)) "Select a file to read its diff."
-
             let! root = gitRoot cancellation authority workdir
             let relative = Path.GetRelativePath(root, full)
 
@@ -948,21 +902,14 @@ module internal ClientWorkspace =
                     DiffComparison.EmptyToWorkingTree
                 else
                     let args =
-                        if staged then
-                            [ "diff"
+                        [ "diff"
+                          if staged then
                               "--cached"
-                              "--ignore-submodules=all"
-                              "--no-ext-diff"
-                              "--no-textconv"
-                              "--"
-                              literalPathspec relative ]
-                        else
-                            [ "diff"
-                              "--ignore-submodules=all"
-                              "--no-ext-diff"
-                              "--no-textconv"
-                              "--"
-                              literalPathspec relative ]
+                          "--ignore-submodules=all"
+                          "--no-ext-diff"
+                          "--no-textconv"
+                          "--"
+                          literalPathspec relative ]
 
                     git cancellation root args,
                     (if staged then
@@ -973,9 +920,7 @@ module internal ClientWorkspace =
             let! diff = pendingDiff
             let bytes = Utf8.encode diff
             let version = ContentDigest.compute bytes |> ContentDigest.toText
-
             do! check (expected |> Option.forall ((=) version)) "Diff changed; refresh its first page."
-
             let! page, ending = diffPage bytes offset maximum
 
             return

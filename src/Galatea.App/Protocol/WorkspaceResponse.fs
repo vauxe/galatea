@@ -149,66 +149,39 @@ module WorkspaceReply =
             |> nonNull
         | WorkspaceReply.Capture capture ->
             let root = JsonObject()
-            root["token"] <- JsonValue.Create capture.token
-            root["digest"] <- JsonValue.Create capture.digest
-            root["media_type"] <- JsonValue.Create capture.media_type
-            root["byte_length"] <- JsonValue.Create capture.byte_length
-
-            capture.preview
-            |> Option.iter (fun preview -> root["preview"] <- JsonValue.Create preview)
-
-            root["preview_truncated"] <- JsonValue.Create capture.preview_truncated
-            root["preview_unavailable"] <- JsonValue.Create capture.preview.IsNone
-
-            capture.sourceVersion
-            |> Option.iter (fun version -> root["source_version"] <- JsonValue.Create version)
+            JsonOut.text root "token" capture.token
+            JsonOut.text root "digest" capture.digest
+            JsonOut.text root "media_type" capture.media_type
+            JsonOut.int64 root "byte_length" capture.byte_length
+            JsonOut.optText root "preview" capture.preview
+            JsonOut.flag root "preview_truncated" capture.preview_truncated
+            JsonOut.flag root "preview_unavailable" capture.preview.IsNone
+            JsonOut.optText root "source_version" capture.sourceVersion
 
             match capture.origin with
             | CaptureOrigin.File(path, first, ending) ->
-                root["source_verified"] <- JsonValue.Create true
-                root["path"] <- JsonValue.Create path
-                root["range_start"] <- JsonValue.Create first
-                root["range_end"] <- JsonValue.Create ending
+                JsonOut.flag root "source_verified" true
+                JsonOut.text root "path" path
+                JsonOut.int64 root "range_start" first
+                JsonOut.int64 root "range_end" ending
             | CaptureOrigin.Text source ->
-                root["source_verified"] <- JsonValue.Create false
+                JsonOut.flag root "source_verified" false
                 root["source"] <- CaptureSource.toJson source
 
             root
 
 /// Shapes of the workspace replies. Field names are the JSON member names.
-/// The host omits a member that has no value, so those members are `option` fields.
 module WorkspaceReplyWire =
-    type GitMarks =
-        { staged: bool
-          unstaged: bool
-          untracked: bool
-          conflicted: bool }
-
-    type Entry =
-        { name: string
-          path: string
-          directory: bool
-          link: bool
-          git: GitMarks option }
-
     type Directory =
         { path: string
-          items: Entry list
+          items: DirectoryEntry list
           cursor: string option
           repository: string option
           complete: bool }
 
-    type StatusEntry =
-        { path: string
-          index: string
-          worktree: string
-          untracked: bool
-          conflicted: bool
-          renamed_from: string option }
-
     type Status =
         { repository: string
-          entries: StatusEntry list
+          entries: GitStatusEntry list
           cursor: string option
           total_entries: int64
           source_version: string
@@ -264,23 +237,11 @@ module WorkspaceResponse =
             return cursor
         }
 
-    let private directoryEntry (path: string) (wire: WorkspaceReplyWire.Entry) : Result<DirectoryEntry, string> =
+    let private directoryEntry (path: string) (entry: DirectoryEntry) : Result<DirectoryEntry, string> =
         result {
-            do! check (wire.name <> "") (at path "name" + " must not be empty.")
-            let! entryPath = nonBlank path "path" wire.path
-
-            return
-                { name = wire.name
-                  path = entryPath
-                  directory = wire.directory
-                  link = wire.link
-                  git =
-                    wire.git
-                    |> Option.map (fun marks ->
-                        { staged = marks.staged
-                          unstaged = marks.unstaged
-                          untracked = marks.untracked
-                          conflicted = marks.conflicted }) }
+            do! check (entry.name <> "") (at path "name" + " must not be empty.")
+            let! _ = nonBlank path "path" entry.path
+            return entry
         }
 
     let private directory (wire: WorkspaceReplyWire.Directory) : Result<DirectoryPage, string> =
@@ -296,23 +257,12 @@ module WorkspaceResponse =
                   repository = wire.repository }
         }
 
-    let private statusEntry (path: string) (wire: WorkspaceReplyWire.StatusEntry) : Result<GitStatusEntry, string> =
-        let code (name: string) (value: string) =
-            check (value.Length = 1) (at path name + " must be one character.")
-            |> Result.map (fun () -> value)
-
+    let private statusEntry (path: string) (entry: GitStatusEntry) : Result<GitStatusEntry, string> =
         result {
-            let! entryPath = nonBlank path "path" wire.path
-            let! index = code "index" wire.index
-            let! worktree = code "worktree" wire.worktree
-
-            return
-                { path = entryPath
-                  index = index
-                  worktree = worktree
-                  untracked = wire.untracked
-                  conflicted = wire.conflicted
-                  renamed_from = wire.renamed_from }
+            let! _ = nonBlank path "path" entry.path
+            do! check (entry.index.Length = 1) (at path "index" + " must be one character.")
+            do! check (entry.worktree.Length = 1) (at path "worktree" + " must be one character.")
+            return entry
         }
 
     let private gitStatus (wire: WorkspaceReplyWire.Status) : Result<GitStatusPage, string> =
@@ -333,27 +283,20 @@ module WorkspaceResponse =
         }
 
     let private hit (path: string) (wire: WorkspaceReplyWire.Hit) : Result<FileSearchHit, string> =
-        let coordinate (name: string) (value: int64 option) =
-            result {
-                do! check (value |> Option.forall (fun number -> number > 0L)) (at path name + " must start at one.")
-
-                return value
-            }
-
         result {
             let! kind =
                 SearchHitKind.tryOfKey wire.kind
                 |> ofOption (at path "kind" + " is not a known kind.")
 
             let! hitPath = nonBlank path "path" wire.path
-            let! line = coordinate "line" wire.line
-            let! column = coordinate "column" wire.column
+            do! check (wire.line |> Option.forall (fun n -> n > 0L)) (at path "line" + " must start at one.")
+            do! check (wire.column |> Option.forall (fun n -> n > 0L)) (at path "column" + " must start at one.")
 
             return
                 { path = hitPath
                   kind = kind
-                  line = line
-                  column = column
+                  line = wire.line
+                  column = wire.column
                   preview = wire.preview
                   preview_truncated = wire.preview_truncated }
         }
@@ -415,7 +358,7 @@ module WorkspaceResponse =
         }
 
     /// Maps a decoded capture reference to its value. Error paths start at `$`.
-    let capture (wire: WorkspaceReplyWire.Capture) : Result<CapturedContent, string> =
+    let internal capture (wire: WorkspaceReplyWire.Capture) : Result<CapturedContent, string> =
         result {
             let! digest = nonBlank "$" "digest" wire.digest
             do! check (isDigest digest) "$.digest must be a 64-character lowercase hexadecimal digest."

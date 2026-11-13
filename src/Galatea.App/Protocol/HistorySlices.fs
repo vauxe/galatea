@@ -27,8 +27,7 @@ type ContentSlice =
       text: string option
       base64: string }
 
-/// Shapes of the retained-content responses. Field names are the JSON member names.
-/// The host omits content `text` when the bytes have no text form.
+/// Shape of the retained-text response. Field names are the JSON member names.
 module SliceWire =
     type RecordText =
         { entry: string
@@ -39,30 +38,16 @@ module SliceWire =
           complete: bool
           text: string }
 
-    type Content =
-        { digest: string
-          media_type: string
-          range_start: int64
-          range_end: int64
-          byte_length: int64
-          complete: bool
-          text: string option
-          base64: string }
-
 module private SliceChecks =
-    /// Checks a byte range and returns it with its completeness.
     let range start finish total complete =
-        if
-            start < 0L
-            || finish < start
-            || finish > total
-            || finish - start > 16_384L
-            || complete <> (finish = total)
-            || (not complete && finish = start)
-        then
-            Error "$ has an invalid retained-content range."
-        else
-            Ok()
+        check
+            (start >= 0L
+             && finish >= start
+             && finish <= total
+             && finish - start <= 16_384L
+             && complete = (finish = total)
+             && (complete || finish > start))
+            "$ has an invalid retained-content range."
 
     let bytes (base64: string) =
         let buffer = Array.zeroCreate<byte> (base64.Length / 4 * 3 + 3)
@@ -83,9 +68,7 @@ module RecordTextSlice =
                     (int64 (Encoding.UTF8.GetByteCount wire.text) = wire.range_end - wire.range_start)
                     "$.text does not match its byte range."
 
-            let! field =
-                RecordField.tryOfKey wire.field
-                |> Result.mapError (fun reason -> "$.field " + reason)
+            let! field = RecordField.tryOfKey wire.field |> Result.mapError ((+) "$.field ")
 
             return
                 { entry = wire.entry
@@ -102,29 +85,21 @@ module RecordTextSlice =
         ReplyChecks.wire<SliceWire.RecordText> "$" root |> Result.bind validate
 
 module ContentSlice =
-    let private validate (wire: SliceWire.Content) =
+    let private validate (slice: ContentSlice) =
         result {
-            do! SliceChecks.range wire.range_start wire.range_end wire.byte_length wire.complete
-            do! check (not (String.IsNullOrWhiteSpace wire.media_type)) "$.media_type must not be empty."
-            let! bytes = SliceChecks.bytes wire.base64
+            do! SliceChecks.range slice.range_start slice.range_end slice.byte_length slice.complete
+            do! check (not (String.IsNullOrWhiteSpace slice.media_type)) "$.media_type must not be empty."
+            let! bytes = SliceChecks.bytes slice.base64
 
             do!
                 check
-                    (int64 bytes.Length = wire.range_end - wire.range_start
-                     && wire.text |> Option.forall (fun value -> Encoding.UTF8.GetBytes value = bytes))
+                    (int64 bytes.Length = slice.range_end - slice.range_start
+                     && slice.text |> Option.forall (fun value -> Encoding.UTF8.GetBytes value = bytes))
                     "$.base64 does not match its byte range."
 
-            return
-                { digest = wire.digest
-                  media_type = wire.media_type
-                  range_start = wire.range_start
-                  range_end = wire.range_end
-                  byte_length = wire.byte_length
-                  complete = wire.complete
-                  text = wire.text
-                  base64 = wire.base64 }
+            return slice
         }
 
     /// Decodes a content response. Error paths start at `$`.
     let tryDecode (root: JsonElement) =
-        ReplyChecks.wire<SliceWire.Content> "$" root |> Result.bind validate
+        ReplyChecks.wire<ContentSlice> "$" root |> Result.bind validate

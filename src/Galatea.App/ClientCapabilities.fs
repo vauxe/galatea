@@ -71,67 +71,61 @@ module ClientCapabilities =
         (unavailable: (McpMountOptions * string) list)
         =
         let sources =
-            [ for skill in skills.catalog do
-                  yield
-                      source
-                          CapabilityKind.Skill
-                          skill.name
-                          skill.name
-                          skill.description
-                          (Some skill.source)
-                          ActivationState.Activated
-                          None
-              for notice in skills.notices do
-                  yield
-                      source
-                          CapabilityKind.Skill
-                          ("notice:" + hash notice)
-                          "Skill activation notice"
-                          ""
-                          (Some notice.source)
-                          ActivationState.Notice
-                          (Some notice.reason)
-              for notice in plugins.notices do
-                  yield
-                      source
-                          CapabilityKind.Skill
-                          ("plugin-notice:" + hash notice)
-                          (notice.selection + "/" + notice.subject)
-                          "Plugin component activation notice"
-                          (Some notice.selection)
-                          ActivationState.Notice
-                          (Some notice.reason)
-              for options, _ in mounts do
+            [ for skill in skills.catalog ->
+                  source
+                      CapabilityKind.Skill
+                      skill.name
+                      skill.name
+                      skill.description
+                      (Some skill.source)
+                      ActivationState.Activated
+                      None
+              for notice in skills.notices ->
+                  source
+                      CapabilityKind.Skill
+                      ("notice:" + hash notice)
+                      "Skill activation notice"
+                      ""
+                      (Some notice.source)
+                      ActivationState.Notice
+                      (Some notice.reason)
+              for notice in plugins.notices ->
+                  source
+                      CapabilityKind.Skill
+                      ("plugin-notice:" + hash notice)
+                      (notice.selection + "/" + notice.subject)
+                      "Plugin component activation notice"
+                      (Some notice.selection)
+                      ActivationState.Notice
+                      (Some notice.reason)
+              for options, _ in mounts ->
                   let origin =
                       match options.transport with
                       | McpMountTransport.Http(_, url) -> sanitize url
                       | McpMountTransport.Stdio(_, command, _) -> command
 
-                  yield
-                      source
-                          CapabilityKind.Mcp
-                          options.prefix
-                          options.prefix
-                          "Activated MCP mount; current network health is not checked."
-                          (Some origin)
-                          ActivationState.Activated
-                          None
-              for options, reason in unavailable do
-                  yield
-                      source
-                          CapabilityKind.Mcp
-                          options.prefix
-                          options.prefix
-                          "MCP mount is unavailable."
-                          None
-                          ActivationState.Unavailable
-                          (Some reason) ]
+                  source
+                      CapabilityKind.Mcp
+                      options.prefix
+                      options.prefix
+                      "Activated MCP mount; current network health is not checked."
+                      (Some origin)
+                      ActivationState.Activated
+                      None
+              for options, reason in unavailable ->
+                  source
+                      CapabilityKind.Mcp
+                      options.prefix
+                      options.prefix
+                      "MCP mount is unavailable."
+                      None
+                      ActivationState.Unavailable
+                      (Some reason) ]
 
         { sources = sources |> List.map bounded
           toolSources =
             [ for options, mount in mounts do
-                  for tool in mount.registrations do
-                      yield tool.declaration.contractKey, "mcp:" + options.prefix ]
+                  for tool in mount.registrations -> tool.declaration.contractKey, "mcp:" + options.prefix ]
             |> Map.ofList
           version =
             hash (
@@ -151,14 +145,12 @@ module ClientCapabilities =
 
             let! retained = store.Session target
             let! session = retained |> ofOption "Session is unavailable."
+            do! check (request.query.Length <= 256) "Capability search is too long."
 
-            let query = request.query
-
-            do! check (query.Length <= 256) "Capability search is too long."
-
-            let pageSize = request.page_size
-
-            do! check (pageSize >= 1 && pageSize <= 100) "Capability page size must be between 1 and 100."
+            do!
+                check
+                    (request.page_size >= 1 && request.page_size <= 100)
+                    "Capability page size must be between 1 and 100."
 
             let binding: BindingSnapshot =
                 { model = session.binding.model
@@ -169,7 +161,6 @@ module ClientCapabilities =
             let entries =
                 [ for tool in tools do
                       let selected = Set.contains tool.declaration.name session.binding.tools
-                      let available = ToolAdapter.available session tool
 
                       yield
                           { id = "tool:" + tool.declaration.contractKey
@@ -182,16 +173,16 @@ module ClientCapabilities =
                               |> Option.orElse (Some "Galatea")
                             contract_key = Some tool.declaration.contractKey
                             selected = Some selected
-                            available = Some available
+                            available = Some(ToolAdapter.available session tool)
                             activation = None
                             reason =
-                              if not selected then
-                                  Some "Not selected by this Session binding."
-                              else
+                              if selected then
                                   None
+                              else
+                                  Some "Not selected by this Session binding."
                             shortened = false }
                   for name in session.binding.tools do
-                      if tools |> List.exists (fun tool -> tool.declaration.name = name) |> not then
+                      if not (tools |> List.exists (fun tool -> tool.declaration.name = name)) then
                           yield
                               { source
                                     CapabilityKind.Tool
@@ -207,7 +198,7 @@ module ClientCapabilities =
                 |> List.sortBy (fun entry -> entry.kind, entry.name, entry.id)
 
             let version = hash (binding, catalog.version, entries)
-            let identity = hash (target |> SessionId.toText, version, query)
+            let identity = hash (SessionId.toText target, version, request.query)
 
             let! offset =
                 match request.cursor with
@@ -234,44 +225,43 @@ module ClientCapabilities =
             let matching =
                 entries
                 |> List.filter (fun entry ->
-                    [ entry.name; entry.description; entry.source |> Option.defaultValue "" ]
-                    |> List.exists (fun value -> value.Contains(query, StringComparison.OrdinalIgnoreCase)))
+                    [ entry.name; entry.description; defaultArg entry.source "" ]
+                    |> List.exists (fun value -> value.Contains(request.query, StringComparison.OrdinalIgnoreCase)))
 
             do! check (offset <= matching.Length) "Capability cursor exceeds the result set."
 
+            let build (items: CapabilityEntry list) : CapabilityPage =
+                { session_id = SessionId.toText target
+                  version = version
+                  binding = binding
+                  entries = items
+                  cursor =
+                    if offset + items.Length < matching.Length then
+                        Some(
+                            JsonSerializer.SerializeToUtf8Bytes
+                                {| identity = identity
+                                   offset = offset + items.Length |}
+                            |> Convert.ToBase64String
+                        )
+                    else
+                        None }
+
             let mutable page =
-                matching |> List.skip offset |> List.truncate pageSize |> List.map bounded
+                matching
+                |> List.skip offset
+                |> List.truncate request.page_size
+                |> List.map bounded
 
-            let output () =
-                let response: CapabilityPage =
-                    { session_id = SessionId.toText target
-                      version = version
-                      binding = binding
-                      entries = page
-                      cursor =
-                        if offset + page.Length < matching.Length then
-                            Some(
-                                JsonSerializer.SerializeToUtf8Bytes
-                                    {| identity = identity
-                                       offset = offset + page.Length |}
-                                |> Convert.ToBase64String
-                            )
-                        else
-                            None }
+            let mutable response = build page
 
-                response
-
-            let mutable result = output ()
-
-            while int64 (HostJson.serializeToUtf8Bytes(result).Length) > 524_288
-                  && page.Length > 1 do
+            while (HostJson.serializeToUtf8Bytes response).Length > 524_288 && page.Length > 1 do
                 page <- page |> List.take (page.Length - 1)
-                result <- output ()
+                response <- build page
 
             do!
                 check
-                    (int64 (HostJson.serializeToUtf8Bytes(result).Length) <= 524_288)
+                    ((HostJson.serializeToUtf8Bytes response).Length <= 524_288)
                     "Capability binding or entry exceeds the inspection output limit."
 
-            return result
+            return response
         }
