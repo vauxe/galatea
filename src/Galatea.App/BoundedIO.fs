@@ -116,64 +116,6 @@ module internal BoundedIO =
                 handle.Dispose()
                 raise error
 
-    let utf8LineReader (maxBytes: int) (label: string) (stream: Stream) : unit -> Task<string option> =
-        validateLimit maxBytes
-
-        if String.IsNullOrWhiteSpace label then
-            invalidArg (nameof label) "a bounded input label must not be blank"
-
-        let utf8 = UTF8Encoding(false, true)
-        let readBuffer = Array.zeroCreate<byte> 8192
-        let mutable readOffset = 0
-        let mutable readCount = 0
-
-        fun () ->
-            task {
-                use value = new MemoryStream(min 4096 maxBytes)
-                let mutable complete = false
-                let mutable eof = false
-
-                while not complete && not eof do
-                    if readOffset = readCount then
-                        let! count = stream.ReadAsync(readBuffer.AsMemory(0, readBuffer.Length))
-                        readOffset <- 0
-                        readCount <- count
-                        eof <- count = 0
-
-                    if readOffset < readCount then
-                        let mutable newline = readOffset
-
-                        while newline < readCount && readBuffer.[newline] <> byte '\n' do
-                            newline <- newline + 1
-
-                        let segmentLength = newline - readOffset
-
-                        if value.Length + int64 segmentLength > int64 maxBytes then
-                            raise (tooLarge label maxBytes)
-
-                        value.Write(readBuffer, readOffset, segmentLength)
-
-                        if newline < readCount then
-                            readOffset <- newline + 1
-                            complete <- true
-                        else
-                            readOffset <- readCount
-
-                if eof && value.Length = 0L then
-                    return None
-                else
-                    let bytes = value.GetBuffer()
-                    let mutable length = int value.Length
-
-                    if length > 0 && bytes.[length - 1] = byte '\r' then
-                        length <- length - 1
-
-                    try
-                        return Some(utf8.GetString(bytes, 0, length))
-                    with :? DecoderFallbackException as error ->
-                        return raise (InvalidDataException(label + " is not valid UTF-8", error))
-            }
-
     let private readFileWith refuseFinalLink (maxBytes: int) (label: string) (path: string) : byte[] =
         validateLimit maxBytes
 

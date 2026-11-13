@@ -139,119 +139,116 @@ module internal ScriptClient =
             let mutable receiving = Some(receive ())
             let mutable outcome = None
 
+            let mutable failure = None
+
             // Relay boundary: any failure is rethrown after the owned work below stops.
-            let! failure =
-                task {
-                    try
-                        while outcome.IsNone do
-                            let current: Task list =
-                                match step with
-                                | Step.Reading work -> [ work ]
-                                | Step.Sending(_, work) -> [ work ]
-                                | Step.Draining deadline -> [ deadline ]
-                                | Step.Finishing work -> [ work ]
-                                | Step.AwaitingReceipt
-                                | Step.Closing _ -> []
+            try
+                while outcome.IsNone do
+                    let current: Task list =
+                        match step with
+                        | Step.Reading work -> [ work ]
+                        | Step.Sending(_, work) -> [ work ]
+                        | Step.Draining deadline -> [ deadline ]
+                        | Step.Finishing work -> [ work ]
+                        | Step.AwaitingReceipt
+                        | Step.Closing _ -> []
 
-                            let notifications: Task list =
-                                match receiving with
-                                | Some work -> [ work ]
-                                | None -> []
+                    let notifications: Task list =
+                        match receiving with
+                        | Some work -> [ work ]
+                        | None -> []
 
-                            let! _ = Task.WhenAny(current @ notifications)
-                            cancellation.ThrowIfCancellationRequested()
+                    let! _ = Task.WhenAny(current @ notifications)
+                    cancellation.ThrowIfCancellationRequested()
 
-                            match receiving with
-                            | Some work when work.IsCompleted ->
-                                match! work with
-                                | Some(Ok notification) ->
-                                    do! emit notification
-                                    relay <- observe notification relay
-                                    receiving <- Some(receive ())
-                                | Some(Error detail) -> outcome <- Some(Error detail)
-                                | None ->
-                                    receiving <- None
+                    match receiving with
+                    | Some work when work.IsCompleted ->
+                        match! work with
+                        | Some(Ok notification) ->
+                            do! emit notification
+                            relay <- observe notification relay
+                            receiving <- Some(receive ())
+                        | Some(Error detail) -> outcome <- Some(Error detail)
+                        | None ->
+                            receiving <- None
 
-                                    match step with
-                                    | Step.Finishing _ -> ()
-                                    | Step.Closing result -> outcome <- Some result
-                                    | _ when relay.quitConfirmed -> ()
-                                    | _ -> outcome <- Some(Error(disconnected relay step))
-                            | _ ->
-                                match step with
-                                | Step.Reading work when work.IsCompleted ->
-                                    match! work with
-                                    | None -> step <- Step.Draining(acknowledgements ())
-                                    | Some line ->
-                                        match parseInput workdir selector relay.plainSessionCreated line with
-                                        | Error problem ->
-                                            do! emit (Notification.Problem problem)
-                                            step <- Step.Reading(read ())
-                                        | Ok(plain, request) ->
-                                            relay <-
-                                                { relay with
-                                                    pending = expect request relay.pending
-                                                    receipt = if plain then Some(Request.id request, None) else None
-                                                    quitRequested =
-                                                        relay.quitRequested
-                                                        || (match request with
-                                                            | Request.QuitAgent _ -> true
-                                                            | _ -> false) }
-
-                                            step <- Step.Sending(request, connection.Send(request, stop.Token))
-                                | Step.Sending(request, work) when work.IsCompleted ->
-                                    match! work with
-                                    | Ok() -> ()
-                                    | Error problem ->
-                                        relay <-
-                                            { relay with
-                                                pending =
-                                                    settle
-                                                        (Request.id request)
-                                                        (Some(Request.responseKind request))
-                                                        relay.pending
-                                                receipt = None }
-
-                                        do! emit (Notification.Problem problem)
-
-                                    step <-
-                                        match relay.receipt with
-                                        | Some _ -> Step.AwaitingReceipt
-                                        | None when relay.quitRequested -> Step.Draining(acknowledgements ())
-                                        | None -> Step.Reading(read ())
-                                | Step.Draining deadline when deadline.IsCompleted ->
-                                    outcome <- Some(Error "Input acknowledgements did not arrive within 15 seconds.")
-                                | Step.Finishing work when work.IsCompleted ->
-                                    let! result = work
-
-                                    if receiving.IsNone then
-                                        outcome <- Some result
-                                    else
-                                        step <- Step.Closing result
-                                | _ -> ()
-
-                            // Steps that wait only on the relay state.
                             match step with
-                            | Step.AwaitingReceipt ->
-                                match relay.receipt with
-                                | Some(_, Some accepted) ->
+                            | Step.Finishing _ -> ()
+                            | Step.Closing result -> outcome <- Some result
+                            | _ when relay.quitConfirmed -> ()
+                            | _ -> outcome <- Some(Error(disconnected relay step))
+                    | _ ->
+                        match step with
+                        | Step.Reading work when work.IsCompleted ->
+                            match! work with
+                            | None -> step <- Step.Draining(acknowledgements ())
+                            | Some line ->
+                                match parseInput workdir selector relay.plainSessionCreated line with
+                                | Error problem ->
+                                    do! emit (Notification.Problem problem)
+                                    step <- Step.Reading(read ())
+                                | Ok(plain, request) ->
                                     relay <-
                                         { relay with
-                                            receipt = None
-                                            plainSessionCreated = relay.plainSessionCreated || accepted }
+                                            pending = expect request relay.pending
+                                            receipt = if plain then Some(Request.id request, None) else None
+                                            quitRequested =
+                                                relay.quitRequested
+                                                || (match request with
+                                                    | Request.QuitAgent _ -> true
+                                                    | _ -> false) }
 
-                                    step <- Step.Reading(read ())
-                                | _ -> ()
-                            | Step.Draining _ when relay.pending.IsEmpty && outcome.IsNone ->
-                                match (if relay.quitRequested then None else finishInput) with
-                                | Some finish -> step <- Step.Finishing(finish stop.Token)
-                                | None -> outcome <- Some(Ok())
-                            | _ -> ()
+                                    step <- Step.Sending(request, connection.Send(request, stop.Token))
+                        | Step.Sending(request, work) when work.IsCompleted ->
+                            match! work with
+                            | Ok() -> ()
+                            | Error problem ->
+                                relay <-
+                                    { relay with
+                                        pending =
+                                            settle
+                                                (Request.id request)
+                                                (Some(Request.responseKind request))
+                                                relay.pending
+                                        receipt = None }
 
-                        return None
-                    with failure ->
-                        return Some(ExceptionDispatchInfo.Capture failure)
-                }
+                                do! emit (Notification.Problem problem)
+
+                            step <-
+                                match relay.receipt with
+                                | Some _ -> Step.AwaitingReceipt
+                                | None when relay.quitRequested -> Step.Draining(acknowledgements ())
+                                | None -> Step.Reading(read ())
+                        | Step.Draining deadline when deadline.IsCompleted ->
+                            outcome <- Some(Error "Input acknowledgements did not arrive within 15 seconds.")
+                        | Step.Finishing work when work.IsCompleted ->
+                            let! result = work
+
+                            if receiving.IsNone then
+                                outcome <- Some result
+                            else
+                                step <- Step.Closing result
+                        | _ -> ()
+
+                    // Steps that wait only on the relay state.
+                    match step with
+                    | Step.AwaitingReceipt ->
+                        match relay.receipt with
+                        | Some(_, Some accepted) ->
+                            relay <-
+                                { relay with
+                                    receipt = None
+                                    plainSessionCreated = relay.plainSessionCreated || accepted }
+
+                            step <- Step.Reading(read ())
+                        | _ -> ()
+                    | Step.Draining _ when relay.pending.IsEmpty && outcome.IsNone ->
+                        match (if relay.quitRequested then None else finishInput) with
+                        | Some finish -> step <- Step.Finishing(finish stop.Token)
+                        | None -> outcome <- Some(Ok())
+                    | _ -> ()
+            with error ->
+                failure <- Some(ExceptionDispatchInfo.Capture error)
 
             // A blocked send, standalone draining, and the notification read stop before the relay returns.
             // A pending input read is not joined: standard input cannot always be cancelled.

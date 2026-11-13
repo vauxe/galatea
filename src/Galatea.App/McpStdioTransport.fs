@@ -60,8 +60,17 @@ module internal McpStdioTransport =
 
         let strictUtf8 = UTF8Encoding(false, true)
 
-        let receive =
-            BoundedIO.utf8LineReader maxMessageBytes "mcp stdio message" proc.StandardOutput.BaseStream
+        let lines =
+            Galatea.Protocol.LineReader(proc.StandardOutput.BaseStream, maxMessageBytes)
+
+        // A malformed or oversized message ends the connection: the server broke its framing contract.
+        let receive () =
+            task {
+                match! lines.Read CancellationToken.None with
+                | Some(Ok line) -> return Some line
+                | Some(Error detail) -> return raise (InvalidDataException("mcp stdio message: " + detail))
+                | None -> return None
+            }
 
         let oversized () =
             InvalidDataException(sprintf "mcp stdio message exceeds the configured %d bytes" maxMessageBytes)
