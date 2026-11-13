@@ -8,13 +8,15 @@ open Expecto
 let private runLifecycle scheduler transport busy cleanup token =
     AgentHost.runLifecycle scheduler (fun _ cancellation -> transport cancellation) busy cleanup token
 
+let private tcs () =
+    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
 let tests =
     testList
         "host lifecycle"
         [ testList
               "unit"
-              [ testCaseTask "canceled mount adoption retains cleanup ownership"
-                <| fun () ->
+              [ testCaseTask "canceled mount adoption retains cleanup ownership" (fun () ->
                     task {
                         use cancellation = new CancellationTokenSource()
                         let resources = ResizeArray<string * (unit -> unit)>()
@@ -30,12 +32,11 @@ let tests =
                             (fun () -> AgentHost.registerMount resources cancellation.Token "fixture" mount)
                             "cancellation stops startup after adoption"
 
-                        let! failures = (ResourceCleanup.close (TimeSpan.FromSeconds 2.) (List.ofSeq resources))
+                        let! failures = ResourceCleanup.close (TimeSpan.FromSeconds 2.) (List.ofSeq resources)
                         Expect.isEmpty failures "adopted mount closes successfully"
                         Expect.equal closed 1 "successful acquisition has exactly one cleanup owner"
-                    }
-                testCaseTask "resource cleanup observes all owners and keeps primary failures"
-                <| fun () ->
+                    })
+                testCaseTask "resource cleanup observes all owners and keeps primary failures" (fun () ->
                     task {
                         let mutable failedObservations = 0
                         let mutable goodObservations = 0
@@ -59,62 +60,60 @@ let tests =
                             (ResourceCleanup.combine (Error "startup failed") failures)
                             (Error "startup failed\nfailed: close failed")
                             "cleanup preserves the primary failure"
-                    }
-                testCaseTask "resource cleanup reports unfinished owners without blocking independent cleanup"
-                <| fun () ->
-                    task {
-                        use release = new ManualResetEventSlim(false)
-                        use ended = new ManualResetEventSlim(false)
-                        use good = new ManualResetEventSlim(false)
+                    })
+                testCaseTask
+                    "resource cleanup reports unfinished owners without blocking independent cleanup"
+                    (fun () ->
+                        task {
+                            use release = new ManualResetEventSlim(false)
+                            use ended = new ManualResetEventSlim(false)
+                            use good = new ManualResetEventSlim(false)
 
-                        let resources =
-                            [ "waiting",
-                              (fun () ->
-                                  try
-                                      release.Wait()
-                                  finally
-                                      ended.Set())
-                              "good", (fun () -> good.Set()) ]
+                            let resources =
+                                [ "waiting",
+                                  (fun () ->
+                                      try
+                                          release.Wait()
+                                      finally
+                                          ended.Set())
+                                  "good", (fun () -> good.Set()) ]
 
-                        do!
-                            (Galatea.TestSupport.withAsyncCleanup
-                                (fun () ->
-                                    task {
-                                        let! failures =
-                                            (ResourceCleanup.close (TimeSpan.FromMilliseconds 50.) resources)
-                                                .WaitAsync(TimeSpan.FromSeconds 10.)
+                            do!
+                                Galatea.TestSupport.withAsyncCleanup
+                                    (fun () ->
+                                        task {
+                                            let! failures =
+                                                (ResourceCleanup.close (TimeSpan.FromMilliseconds 50.) resources)
+                                                    .WaitAsync(TimeSpan.FromSeconds 10.)
 
+                                            let! signalled =
+                                                Galatea.TestSupport.TestWait.ForSignal(
+                                                    good.WaitHandle,
+                                                    TimeSpan.FromSeconds 5.
+                                                )
 
-                                        let! awaited1 =
-                                            Galatea.TestSupport.TestWait.ForSignal(
-                                                good.WaitHandle,
-                                                TimeSpan.FromSeconds 5.
-                                            )
+                                            Expect.isTrue signalled "blocked cleanup does not skip another owner"
 
-                                        Expect.isTrue (awaited1) "blocked cleanup does not skip another owner"
-
-                                        return
                                             Expect.isTrue
                                                 (failures
                                                  |> List.exists (fun text ->
-                                                     text.Contains("waiting: cleanup did not finish")))
+                                                     text.Contains "waiting: cleanup did not finish"))
                                                 "unfinished ownership remains explicit"
-                                    })
-                                (fun () ->
-                                    task {
-                                        release.Set()
+                                        })
+                                    (fun () ->
+                                        task {
+                                            release.Set()
 
-                                        let! awaited2 =
-                                            Galatea.TestSupport.TestWait.ForSignal(
-                                                ended.WaitHandle,
-                                                TimeSpan.FromSeconds 5.
-                                            )
+                                            let! exited =
+                                                Galatea.TestSupport.TestWait.ForSignal(
+                                                    ended.WaitHandle,
+                                                    TimeSpan.FromSeconds 5.
+                                                )
 
-                                        return Expect.isTrue (awaited2) "controlled closer exits"
-                                    }))
-                    }
-                testCaseTask "failed or prematurely stopped startup never accepts clients"
-                <| fun () ->
+                                            Expect.isTrue exited "controlled closer exits"
+                                        })
+                        })
+                testCaseTask "failed or prematurely stopped startup never accepts clients" (fun () ->
                     task {
                         for start in
                             [ (fun (_: CancellationToken) ->
@@ -136,19 +135,12 @@ let tests =
 
                             Expect.isError result "startup failure is reported"
                             Expect.isFalse accepting "transport cannot announce readiness after failed recovery"
-                    }
-                testCaseTask "scheduler failure stops and joins its transport before final cleanup"
-                <| fun () ->
+                    })
+                testCaseTask "scheduler failure stops and joins its transport before final cleanup" (fun () ->
                     task {
-                        let scheduler =
-                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                        let cancelled =
-                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                        let release =
-                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
+                        let scheduler = tcs ()
+                        let cancelled = tcs ()
+                        let release = tcs ()
                         let mutable joined = false
                         let mutable cleanups = 0
                         let mutable cleanedAfterJoin = false
@@ -180,12 +172,16 @@ let tests =
                         Expect.isFalse host.IsCompleted "stopping waits for transport cleanup"
                         release.SetResult()
                         let! result = host.WaitAsync(TimeSpan.FromSeconds 2.)
-                        Expect.equal result (Error "scheduler failed") "the scheduler failure remains the primary error"
+
+                        Expect.equal
+                            result
+                            (Error "scheduler failed")
+                            "the scheduler failure remains the primary error"
+
                         Expect.equal cleanups 2 "history cleanup runs before startup and after joined shutdown"
                         Expect.isTrue cleanedAfterJoin "transport cleanup completed before host cleanup"
-                    }
-                testCaseTask "transport startup failure still joins the started scheduler"
-                <| fun () ->
+                    })
+                testCaseTask "transport startup failure still joins the started scheduler" (fun () ->
                     task {
                         let mutable joined = false
 
@@ -206,60 +202,61 @@ let tests =
                                 CancellationToken.None)
                                 .WaitAsync(TimeSpan.FromSeconds 2.)
 
-
                         Expect.equal
                             result
                             (Error "transport startup failed")
                             "synchronous transport failure is preserved"
 
                         Expect.isTrue joined "scheduler drainage finishes before the host returns"
-                    }
-                testCaseTask "stdio EOF waits for busy work and cancellation failures cannot skip scheduler join"
-                <| fun () ->
-                    task {
-                        for throwingCancellation, cancelledDrain in [ false, false; true, false; false, true ] do
-                            let idle =
-                                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+                    })
+                testCaseTask
+                    "stdio EOF waits for busy work and cancellation failures cannot skip scheduler join"
+                    (fun () ->
+                        task {
+                            for throwingCancellation, cancelledDrain in [ false, false; true, false; false, true ] do
+                                let idle = tcs ()
+                                let mutable joined = false
 
-                            let mutable joined = false
+                                let host =
+                                    runLifecycle
+                                        (fun token ->
+                                            task {
+                                                use _callback =
+                                                    token.Register(fun () ->
+                                                        if throwingCancellation then
+                                                            raise (
+                                                                InvalidOperationException "cancel callback failed"
+                                                            ))
 
-                            let host =
-                                runLifecycle
-                                    (fun token ->
-                                        task {
-                                            use _callback =
-                                                token.Register(fun () ->
-                                                    if throwingCancellation then
-                                                        raise (InvalidOperationException "cancel callback failed"))
+                                                try
+                                                    do! Task.Delay(Timeout.Infinite, token)
+                                                with :? OperationCanceledException ->
+                                                    ()
 
-                                            try
-                                                do! Task.Delay(Timeout.Infinite, token)
-                                            with :? OperationCanceledException ->
-                                                ()
+                                                joined <- true
 
-                                            joined <- true
+                                                if cancelledDrain then
+                                                    raise (
+                                                        OperationCanceledException("Drain cancellation failed", token)
+                                                    )
+                                            })
+                                        (fun _ -> Task.FromResult())
+                                        (fun ct -> idle.Task.WaitAsync ct)
+                                        ignore
+                                        CancellationToken.None
 
-                                            if cancelledDrain then
-                                                raise (OperationCanceledException("Drain cancellation failed", token))
-                                        })
-                                    (fun _ -> Task.FromResult())
-                                    (fun ct -> idle.Task.WaitAsync ct)
-                                    ignore
-                                    CancellationToken.None
+                                Expect.isFalse host.IsCompleted "EOF does not discard immediately executable work"
+                                idle.SetResult()
+                                let! result = host.WaitAsync(TimeSpan.FromSeconds 2.)
 
-                            Expect.isFalse host.IsCompleted "EOF does not discard immediately executable work"
-                            idle.SetResult()
-                            let! result = host.WaitAsync(TimeSpan.FromSeconds 2.)
+                                if throwingCancellation || cancelledDrain then
+                                    Expect.isError result "cancellation callback or Drain failure remains visible"
+                                else
+                                    Expect.equal result (Ok()) "EOF ends once immediate work finishes"
 
-                            if throwingCancellation || cancelledDrain then
-                                Expect.isError result "cancellation callback or Drain failure remains visible"
-                            else
-                                Expect.equal result (Ok()) "EOF ends once immediate work finishes"
-
-                            Expect.isTrue joined "Run drainage is joined even after cancellation throws"
-                    }
-                testCaseTask "external host stop succeeds without hiding scheduler failures"
-                <| fun () ->
+                                Expect.isTrue joined "Run drainage is joined even after cancellation throws"
+                        })
+                testCaseTask "external host stop succeeds without hiding scheduler failures" (fun () ->
                     task {
                         for schedulerFailure in [ None; Some "fault"; Some "cancellation" ] do
                             use stop = new CancellationTokenSource()
@@ -278,7 +275,8 @@ let tests =
                                             schedulerJoined <- true
 
                                             match schedulerFailure with
-                                            | Some "fault" -> raise (InvalidOperationException "scheduler stop failed")
+                                            | Some "fault" ->
+                                                raise (InvalidOperationException "scheduler stop failed")
                                             | Some "cancellation" ->
                                                 raise (OperationCanceledException("Drain cancellation failed", token))
                                             | _ -> ()
@@ -311,9 +309,8 @@ let tests =
 
                             Expect.isTrue schedulerJoined "scheduler drainage finishes before return"
                             Expect.isTrue transportJoined "transport shutdown finishes before return"
-                    }
-                testCaseTask "a pre-cancelled host never starts accepting clients"
-                <| fun () ->
+                    })
+                testCaseTask "a pre-cancelled host never starts accepting clients" (fun () ->
                     task {
                         use stop = new CancellationTokenSource()
                         stop.Cancel()
@@ -332,4 +329,4 @@ let tests =
 
                         Expect.equal result (Ok()) "already requested shutdown is not an unexpected scheduler exit"
                         Expect.isFalse accepting "pre-cancellation cannot report readiness"
-                    } ] ]
+                    }) ] ]

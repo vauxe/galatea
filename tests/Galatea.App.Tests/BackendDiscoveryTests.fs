@@ -5,8 +5,8 @@ open System.IO
 open System.Security.AccessControl
 open System.Security.Principal
 open System.Text
-open System.Text.Json
 open Expecto
+open Galatea.App.Fixtures
 
 let private createOwnedDirectory path =
     let directory = Directory.CreateDirectory path
@@ -19,9 +19,7 @@ let private createOwnedDirectory path =
         FileSystemAclExtensions.SetAccessControl(directory, security)
 
 let private fixture action =
-    let root =
-        Path.Combine(Path.GetTempPath(), "galatea-discovery-" + Guid.NewGuid().ToString("N"))
-
+    let root = TestPaths.temporaryPath "galatea-discovery-"
     createOwnedDirectory root
 
     try
@@ -34,8 +32,8 @@ let private endpoint () : BackendEndpoint =
       endpoint = "http://127.0.0.1:7341/"
       accessKey = String.replicate 64 "a" }
 
-let private encode value =
-    JsonSerializer.Serialize
+let private encode (value: BackendEndpoint) =
+    json
         {| instance = value.instance
            endpoint = value.endpoint
            access_key = value.accessKey |}
@@ -45,8 +43,7 @@ let tests =
         "backend discovery"
         [ testList
               "unit"
-              [ testCase "discovery replacement and removal preserve instance ownership"
-                <| fun () ->
+              [ testCase "discovery replacement and removal preserve instance ownership" (fun () ->
                     fixture (fun root ->
                         let directory = Path.Combine(root, "app")
                         Expect.isNone (BackendDiscovery.read directory) "first launch has no record"
@@ -81,60 +78,59 @@ let tests =
 
                         BackendDiscovery.remove directory second.instance
                         Expect.isNone (BackendDiscovery.read directory) "current owner removes its own record"
-                        Expect.isEmpty (Directory.GetFiles directory) "atomic staging files are cleaned")
+                        Expect.isEmpty (Directory.GetFiles directory) "atomic staging files are cleaned"))
+                testCase
+                    "discovery refuses remote endpoints and malformed records without echoing credentials"
+                    (fun () ->
+                        fixture (fun root ->
+                            let valid = endpoint ()
+                            BackendDiscovery.publish root valid
+                            let path = Path.Combine(root, "backend.json")
 
-                testCase "discovery refuses remote endpoints and malformed records without echoing credentials"
-                <| fun () ->
-                    fixture (fun root ->
-                        let valid = endpoint ()
-                        BackendDiscovery.publish root valid
-                        let path = Path.Combine(root, "backend.json")
+                            let invalid =
+                                [ for ep in
+                                      [ "https://127.0.0.1:7341/"
+                                        "http://localhost:7341/"
+                                        "http://192.0.2.1:7341/"
+                                        "http://127.0.0.1:7341/path"
+                                        "http://user:secret@127.0.0.1:7341/"
+                                        "http://127.0.0.1:7341/?key=secret"
+                                        "http://127.0.0.1:7341/#secret"
+                                        "http://127.0.0.1:0/" ] -> encode { valid with endpoint = ep }
+                                  yield
+                                      encode
+                                          { valid with
+                                              accessKey = "secret_marker" }
+                                  yield encode { valid with instance = "invalid" }
+                                  yield "{"
+                                  yield (encode valid).Replace("{", "{\"unknown\":true,")
+                                  yield (encode valid).Replace("{", "{\"instance\":\"duplicate\",") ]
 
-                        let invalid =
-                            [ for endpoint in
-                                  [ "https://127.0.0.1:7341/"
-                                    "http://localhost:7341/"
-                                    "http://192.0.2.1:7341/"
-                                    "http://127.0.0.1:7341/path"
-                                    "http://user:secret@127.0.0.1:7341/"
-                                    "http://127.0.0.1:7341/?key=secret"
-                                    "http://127.0.0.1:7341/#secret"
-                                    "http://127.0.0.1:0/" ] -> encode { valid with endpoint = endpoint }
-                              yield
-                                  encode
-                                      { valid with
-                                          accessKey = "secret_marker" }
-                              yield encode { valid with instance = "invalid" }
-                              yield "{"
-                              yield (encode valid).Replace("{", "{\"unknown\":true,")
-                              yield (encode valid).Replace("{", "{\"instance\":\"duplicate\",") ]
+                            for raw in invalid do
+                                File.WriteAllText(path, raw)
+                                let mutable refused = false
 
-                        for raw in invalid do
-                            File.WriteAllText(path, raw)
-                            let mutable refused = false
+                                try
+                                    BackendDiscovery.read root |> ignore
+                                with error ->
+                                    refused <- true
+                                    let text = error.ToString()
+                                    Expect.isFalse (text.Contains "secret") "error text does not echo record contents"
 
-                            try
-                                BackendDiscovery.read root |> ignore
-                            with error ->
-                                refused <- true
+                                    Expect.isFalse
+                                        (text.Contains valid.accessKey)
+                                        "error text never echoes the access key"
 
-                                Expect.isFalse
-                                    (error.ToString().Contains "secret")
-                                    "error text does not echo record contents"
+                                Expect.isTrue refused "invalid existing records fail closed"
 
-                                Expect.isFalse
-                                    (error.ToString().Contains valid.accessKey)
-                                    "error text never echoes the access key"
+                            File.WriteAllBytes(path, [| 0xffuy |])
+                            Expect.throws (fun () -> BackendDiscovery.read root |> ignore) "invalid UTF-8 is refused"
+                            File.WriteAllText(path, String.replicate 16_385 "x", UTF8Encoding false)
 
-                            Expect.isTrue refused "invalid existing records fail closed"
-
-                        File.WriteAllBytes(path, [| 0xffuy |])
-                        Expect.throws (fun () -> BackendDiscovery.read root |> ignore) "invalid UTF-8 is refused"
-                        File.WriteAllText(path, String.replicate 16_385 "x", UTF8Encoding(false))
-                        Expect.throws (fun () -> BackendDiscovery.read root |> ignore) "record reads have a byte bound")
-
-                testCase "discovery distinguishes unrestricted and empty Windows DACLs"
-                <| fun () ->
+                            Expect.throws
+                                (fun () -> BackendDiscovery.read root |> ignore)
+                                "record reads have a byte bound"))
+                testCase "discovery distinguishes unrestricted and empty Windows DACLs" (fun () ->
                     if not (OperatingSystem.IsWindows()) then
                         Tests.skiptest "Windows security descriptor APIs"
 
@@ -145,7 +141,7 @@ let tests =
                             (fun () -> BackendDiscovery.requireDacl descriptor)
                             "absent and null DACLs allow unrestricted access"
 
-                    let denied =
+                    BackendDiscovery.requireDacl (
                         RawSecurityDescriptor(
                             ControlFlags.DiscretionaryAclPresent,
                             null,
@@ -153,11 +149,8 @@ let tests =
                             null,
                             RawAcl(GenericAcl.AclRevision, 0)
                         )
-
-                    BackendDiscovery.requireDacl denied
-
-                testCase "discovery rejects shared permissions and symbolic links"
-                <| fun () ->
+                    ))
+                testCase "discovery rejects shared permissions and symbolic links" (fun () ->
                     if OperatingSystem.IsWindows() then
                         Tests.skiptest "Unix permission and link checks"
 
@@ -215,4 +208,4 @@ let tests =
 
                         Expect.throws
                             (fun () -> BackendDiscovery.publish directory value)
-                            "dangling record links are also refused") ] ]
+                            "dangling record links are also refused")) ] ]

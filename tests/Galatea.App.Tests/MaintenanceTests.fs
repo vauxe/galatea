@@ -1,31 +1,22 @@
 module Galatea.App.MaintenanceTests
 
-open System
 open System.IO
 open Expecto
+open Galatea.App.Fixtures
 open Galatea.Runtime
-
-let private ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%A" error
 
 let tests =
     testList
         "maintenance"
         [ testList
               "integration"
-              [ testCase "portable restore installs a safe profile and never overwrites data"
-                <| fun () ->
-                    let root =
-                        Path.Combine(Path.GetTempPath(), "galatea-maintenance-" + Guid.NewGuid().ToString("N"))
-
-                    try
+              [ testCase "portable restore installs a safe profile and never overwrites data" (fun () ->
+                    withDirectorySync "galatea-maintenance-" (fun root ->
                         let source = Path.Combine(root, "source")
                         AgentDirectory.initialize source
 
                         do
-                            use store = Store.openDirectory (Path.Combine(source, "store")) |> ok
+                            use _ = Store.openDirectory (Path.Combine(source, "store")) |> ok
                             ()
 
                         // An earlier restore can leave an evidence archive in the store. Backup preserves it.
@@ -72,14 +63,8 @@ let tests =
 
                         Expect.isError (Maintenance.restore target archive) "restore never overwrites existing data"
                         use restored = Store.openDirectory (Path.Combine(target, "store")) |> ok
-                        Expect.isEmpty (restored.Sessions() |> ok) "restored database opens"
-                    finally
-                        if Directory.Exists root then
-                            Directory.Delete(root, true)
-                testCase "backup cannot silently initialize a missing store"
-                <| fun () ->
-                    let root =
-                        Path.Combine(Path.GetTempPath(), "galatea-missing-" + Guid.NewGuid().ToString("N"))
-
+                        Expect.isEmpty (restored.Sessions() |> ok) "restored database opens"))
+                testCase "backup cannot silently initialize a missing store" (fun () ->
+                    let root = TestPaths.temporaryPath "galatea-missing-"
                     Expect.isError (Maintenance.backup root (root + "-backup")) "missing source refuses"
-                    Expect.isFalse (Directory.Exists root) "source was not created" ] ]
+                    Expect.isFalse (Directory.Exists root) "source was not created") ] ]

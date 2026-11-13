@@ -2,82 +2,67 @@ module Galatea.App.AgentContextTests
 
 open System
 open System.IO
-open System.Text.Json
-open System.Threading
 open Expecto
+open Galatea.App.Fixtures
 open Galatea.Core
 open Galatea.Runtime
 
-let private ok =
-    function
-    | Ok value -> value
-    | Error error -> failtestf "%A" error
+let private contextLimits = { limits with maxParts = 32 }
 
-let private limits =
-    { maxParts = 32
-      maxInlineUtf8Bytes = 65_536L
-      maxReferencedBytes = 1_048_576L
-      maxPreviewUtf8Bytes = 4096L }
+let private contextCase name action =
+    testCase name (fun () ->
+        withDirectorySync "galatea-context-" (fun root ->
+            let data = Path.Combine(root, "data")
+            let work = Path.Combine(root, "work")
+            Directory.CreateDirectory work |> ignore
+            AgentDirectory.initialize data
+            let workspace = HostFileAuthority.tryCreate work [] |> ok
+            let notes = AgentContext.activateNotes data None
+            use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
 
-let private body text = Content.text limits text |> ok
+            let receipt =
+                store.AdmitMessage(
+                    contextLimits,
+                    { requestId = "first"
+                      selector = "main"
+                      requestedWorkdir = None
+                      binding =
+                        { model = "test"
+                          dialect = "test"
+                          reasoningEffort = None
+                          workingDirectory = work
+                          tools = set [ "open"; "shell" ] }
+                      content = Content.text contextLimits (String.replicate 4000 "task ") |> ok }
+                )
+                |> ok
 
-let private temporary action =
-    let root =
-        Path.Combine(Path.GetTempPath(), "galatea-context-" + Guid.NewGuid().ToString("N"))
+            let session = store.Session receipt.session |> ok |> Option.get
+            action data work workspace notes store session))
 
-    let data = Path.Combine(root, "data")
-    let work = Path.Combine(root, "work")
-
-    try
-        Directory.CreateDirectory work |> ignore
-        AgentDirectory.initialize data
-        let workspace = HostFileAuthority.tryCreate work [] |> ok
-        let notes = AgentContext.activateNotes data None
-        action data work workspace notes
-    finally
-        if Directory.Exists root then
-            Directory.Delete(root, true)
-
-let private admit (store: Store) work =
-    store.AdmitMessage(
-        limits,
-        { requestId = "first"
-          selector = "main"
-          requestedWorkdir = None
-          binding =
-            { model = "test"
-              dialect = "test"
-              reasoningEffort = None
-              workingDirectory = work
-              tools = set [ "open"; "shell" ] }
-          content = body (String.replicate 4000 "task ") }
-    )
-    |> ok
+let private buildPrefix data workspace notes shellWork rootWork session =
+    AgentContext.prefix
+        contextLimits
+        data
+        { workspace = workspace
+          excluded = []
+          notes = notes }
+        shellWork
+        rootWork
+        session
 
 let tests =
     testList
         "agent context"
         [ testList
               "integration"
-              [ testCase "prefix combines defaults, optional user instructions, and scoped workspace instructions"
-                <| fun () ->
-                    temporary (fun data work workspace notes ->
-                        use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
-                        let receipt = admit store work
-                        let session = store.Session receipt.session |> ok |> Option.get
+              [ contextCase
+                    "prefix combines defaults, optional user instructions, and scoped workspace instructions"
+                    (fun data work workspace notes _ session ->
                         let path = Path.Combine(work, "AGENTS.md")
                         File.WriteAllText(path, "Follow the project checks.")
 
                         let prefix () =
-                            AgentContext.prefix
-                                limits
-                                data
-                                { workspace = WorkspaceAccess.Root workspace
-                                  excluded = []
-                                  notes = notes }
-                                (Some work)
-                                work
-                                session
+                            buildPrefix data (WorkspaceAccess.Root workspace) notes (Some work) work session
 
                         let first = prefix ()
                         Expect.equal (prefix ()) first "same sources produce the exact same prefix"
@@ -91,7 +76,6 @@ let tests =
                         Expect.isFalse (File.Exists user) "initialization does not create user instructions"
                         File.WriteAllText(Path.Combine(data, "seed.md"), "Obsolete instructions.")
                         Expect.equal (prefix ()) first "old seed files are not loaded"
-
                         File.WriteAllText(user, "In role-play, speak as the librarian Lia.")
                         let customized = prefix ()
                         let text = Content.preview customized
@@ -117,11 +101,9 @@ let tests =
 
                         File.WriteAllText(path, "Use the revised checks.")
                         Expect.notEqual (prefix ()) first "source changes take effect on the next request")
-                testCase "child directories cannot expand the default workspace instruction boundary"
-                <| fun () ->
-                    temporary (fun data work _ notes ->
-                        use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
-                        let parent = store.Session (admit store work).session |> ok |> Option.get
+                contextCase
+                    "child directories cannot expand the default workspace instruction boundary"
+                    (fun data work _ notes store parent ->
                         let nested = Path.Combine(work, "nested")
                         let outside = Path.Combine(data, "outside")
                         Directory.CreateDirectory nested |> ignore
@@ -138,12 +120,10 @@ let tests =
                                             workingDirectory = directory
                                             tools = Set.empty } }
 
-                            AgentContext.prefix
-                                limits
+                            buildPrefix
                                 data
-                                { workspace = WorkspaceAccess.WorkingDirectory
-                                  excluded = []
-                                  notes = notes }
+                                WorkspaceAccess.WorkingDirectory
+                                notes
                                 None
                                 (store.RootWorkingDirectory parent.id |> ok)
                                 child
@@ -152,33 +132,22 @@ let tests =
                         let inside = prefix nested
                         Expect.stringContains inside "ROOT_MARKER" "the trusted root instructions are inherited"
                         Expect.stringContains inside "NESTED_MARKER" "nested instructions remain available"
-                        let escaped = prefix outside
 
                         Expect.isFalse
-                            (escaped.Contains "HOST_ONLY_MARKER")
+                            ((prefix outside).Contains "HOST_ONLY_MARKER")
                             "a model-selected directory grants no host read"
 
                         Expect.stringContains
                             (prefix work)
                             "ROOT_MARKER"
                             "root Sessions retain default instruction loading")
-                testCase "existing invalid user instructions fail instead of being skipped"
-                <| fun () ->
-                    temporary (fun data work workspace notes ->
-                        use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
-                        let session = store.Session (admit store work).session |> ok |> Option.get
+                contextCase
+                    "existing invalid user instructions fail instead of being skipped"
+                    (fun data work workspace notes _ session ->
                         let path = Path.Combine(data, "AGENTS.md")
 
                         let prefix () =
-                            AgentContext.prefix
-                                limits
-                                data
-                                { workspace = WorkspaceAccess.Root workspace
-                                  excluded = []
-                                  notes = notes }
-                                (Some work)
-                                work
-                                session
+                            buildPrefix data (WorkspaceAccess.Root workspace) notes (Some work) work session
                             |> ignore
 
                         for bytes in [ [| 0xFFuy |]; Array.create 65_537 (byte 'x') ] do
@@ -195,12 +164,9 @@ let tests =
                             File.WriteAllText(source, "Linked instructions.")
                             File.CreateSymbolicLink(path, source) |> ignore
                             Expect.throws prefix "linked user instructions are refused")
-                testCase "prefix advertises only sandbox notes without reading or creating note files"
-                <| fun () ->
-                    temporary (fun data work workspace notes ->
-                        use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
-                        let receipt = admit store work
-                        let session = store.Session receipt.session |> ok |> Option.get
+                contextCase
+                    "prefix advertises only sandbox notes without reading or creating note files"
+                    (fun data work workspace notes _ session ->
                         let root = Path.Combine(work, "notes")
                         let sandboxNotes = AgentContext.activateNotes data (Some root)
                         let plan = Path.Combine(root, "plan-" + SessionId.toText session.id + ".md")
@@ -208,43 +174,19 @@ let tests =
                         File.WriteAllText(index, "private note body")
 
                         let prefix () =
-                            AgentContext.prefix
-                                limits
-                                data
-                                { workspace = WorkspaceAccess.Root workspace
-                                  excluded = []
-                                  notes = sandboxNotes }
-                                (Some work)
-                                work
-                                session
+                            buildPrefix data (WorkspaceAccess.Root workspace) sandboxNotes (Some work) work session
 
                         let first = prefix ()
 
                         let unavailable =
-                            AgentContext.prefix
-                                limits
-                                data
-                                { workspace = WorkspaceAccess.Root workspace
-                                  excluded = []
-                                  notes = notes }
-                                (Some work)
-                                work
-                                session
+                            buildPrefix data (WorkspaceAccess.Root workspace) notes (Some work) work session
 
                         Expect.isFalse
                             ((Content.preview unavailable).Contains "Notes directory:")
                             "host notes are not advertised"
 
                         let noShell =
-                            AgentContext.prefix
-                                limits
-                                data
-                                { workspace = WorkspaceAccess.Root workspace
-                                  excluded = []
-                                  notes = sandboxNotes }
-                                None
-                                work
-                                session
+                            buildPrefix data (WorkspaceAccess.Root workspace) sandboxNotes None work session
 
                         Expect.isFalse
                             ((Content.preview noShell).Contains "Notes directory:")
