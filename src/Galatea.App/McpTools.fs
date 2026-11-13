@@ -13,6 +13,9 @@ type MountedTools =
     { registrations: ToolAdapter list
       close: unit -> unit }
 
+    interface IDisposable with
+        member this.Dispose() = this.close ()
+
 module McpTools =
 
     type private ResultPart =

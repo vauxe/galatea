@@ -1,8 +1,10 @@
 namespace Galatea.Tui
 
 open System
+open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Globalization
+open System.Threading
 open Galatea.Core
 open Galatea.Protocol
 open Galatea.Terminal
@@ -282,41 +284,27 @@ type internal TranscriptMetric =
 
 type internal TranscriptLine = TranscriptGlyph array * bool * bool * TranscriptStyle * int * int
 
+/// Styled glyph arrays shared across conversation snapshots, which several render readers use at once.
+/// The cache owns payloads, never snapshots. When it passes its budget it starts again empty:
+/// every entry is reconstructible from source, so dropping all of them only costs recomputation.
 type private TranscriptGlyphCache() =
-    // Shared across conversation snapshots. The cache owns payloads, never snapshots.
     let budget = 8L * 1024L * 1024L
-    let gate = obj ()
-    let items = Dictionary<obj, LinkedListNode<obj * TranscriptGlyph array * int64>>()
-    let order = LinkedList<obj * TranscriptGlyph array * int64>()
+    let items = ConcurrentDictionary<obj, TranscriptGlyph array>(HashIdentity.Reference)
     let mutable bytes = 0L
 
     member _.TryFind(key) =
-        lock gate (fun () ->
-            match items.TryGetValue key with
-            | true, node ->
-                order.Remove node
-                order.AddLast node
-                let _, data, _ = node.Value
-                Some data
-            | _ -> None)
+        match items.TryGetValue key with
+        | true, data -> Some data
+        | _ -> None
 
     member _.Retain(key, data, size) =
-        lock gate (fun () ->
-            match items.TryGetValue key with
-            | true, node ->
-                order.Remove node
-                order.AddLast node
-            | _ when size <= budget ->
-                while bytes + size > budget && order.Count > 0 do
-                    let oldKey, _, oldSize = (order.First |> Option.ofObj |> Option.get).Value
-                    items.Remove oldKey |> ignore
-                    order.RemoveFirst()
-                    bytes <- bytes - oldSize
-
-                let node = order.AddLast((key, data, size))
-                items.Add(key, node)
-                bytes <- bytes + size
-            | _ -> ())
+        if
+            size <= budget
+            && items.TryAdd(key, data)
+            && Interlocked.Add(&bytes, size) > budget
+        then
+            items.Clear()
+            Interlocked.Exchange(&bytes, 0L) |> ignore
 
 type internal TranscriptAppendState =
     { stablePrefix: int

@@ -5,10 +5,14 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 
+/// An owned MCP transport. Disposal is idempotent and stops its physical connection.
 type McpTransport =
     { send: string -> Task<unit>
       receive: unit -> Task<string option>
       dispose: unit -> unit }
+
+    interface IDisposable with
+        member this.Dispose() = this.dispose ()
 
 // A call ends at its deadline or caller cancellation without closing the connection.
 // `isClosed` reports a dead transport, which the mount replaces on the next call.
@@ -17,6 +21,9 @@ type McpClient =
       notify: string -> obj -> Task<unit>
       isClosed: unit -> bool
       dispose: unit -> unit }
+
+    interface IDisposable with
+        member this.Dispose() = this.dispose ()
 
 type internal McpSessionExpiredException(message: string) =
     inherit Exception(message)

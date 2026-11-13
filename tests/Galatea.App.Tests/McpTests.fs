@@ -29,6 +29,26 @@ let private limits: ContentLimits =
 let private directory () =
     Path.Combine(Path.GetTempPath(), "galatea-mcp-test-" + Guid.NewGuid().ToString("N"))
 
+let ``an MCP client and its transport dispose once through IDisposable`` () =
+    let mutable transportDisposals = 0
+
+    let closed =
+        TaskCompletionSource<string option>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let transport: McpTransport =
+        { send = fun _ -> Task.FromResult()
+          receive = fun () -> closed.Task
+          dispose =
+            fun () ->
+                transportDisposals <- transportDisposals + 1
+                closed.TrySetResult None |> ignore }
+
+    do
+        use client = McpJsonRpcClient.connect (TimeSpan.FromSeconds 1.0) transport
+        Expect.isFalse (client.isClosed ()) "the client starts open"
+
+    Expect.equal transportDisposals 1 "leaving scope disposes the transport once"
+
 let ``MCP pagination rejects a repeated cursor`` () =
     task {
         let mutable calls = 0
@@ -873,6 +893,9 @@ let tests =
                 testCaseTask
                     "cancelled MCP setup closes its client and cannot send late initialization"
                     ``cancelled MCP setup closes its client and cannot send late initialization``
+                testCase
+                    "an MCP client and its transport dispose once through IDisposable"
+                    ``an MCP client and its transport dispose once through IDisposable``
                 testCaseTask "MCP pagination rejects a repeated cursor" ``MCP pagination rejects a repeated cursor``
                 testCaseTask
                     "an MCP deadline ends one call and keeps the connection"
