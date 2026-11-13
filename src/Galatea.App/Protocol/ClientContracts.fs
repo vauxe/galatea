@@ -56,20 +56,16 @@ module internal RequestChecks =
         | Some number when number < 0L -> Error(path + " must be nonnegative.")
         | _ -> Ok value
 
-    /// The text of a string element, or None for text that holds an unpaired surrogate escape.
-    let tryText (element: JsonElement) =
-        try
-            element.GetString() |> Option.ofObj
-        with :? InvalidOperationException ->
-            None
-
     /// Reads a member that may be absent, null, or text. A text member that accepts null as absent
     /// is a `JsonElement` in its wire shape, because `StrictJson` rejects null on `option` members.
     let optionalText (path: string) (element: JsonElement) =
         match element.ValueKind with
         | JsonValueKind.Undefined
         | JsonValueKind.Null -> Ok None
-        | JsonValueKind.String -> tryText element |> ofOption (path + " must be valid text.") |> Result.map Some
+        | JsonValueKind.String ->
+            Galatea.Runtime.StrictJson.text element
+            |> ofOption (path + " must be valid text.")
+            |> Result.map Some
         | _ -> Error(path + " must be text or null.")
 
 

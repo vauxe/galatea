@@ -94,7 +94,7 @@ module AvatarOptions =
         | false, _ -> Ok None
         | true, field when field.ValueKind = JsonValueKind.Null -> Ok None
         | true, field when field.ValueKind = JsonValueKind.String ->
-            Galatea.Protocol.RequestChecks.tryText field
+            Galatea.Runtime.StrictJson.text field
             |> ofOption ("Avatar " + name + " must be text.")
             |> Result.map Some
         | _ -> Error("Avatar " + name + " must be text.")

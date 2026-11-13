@@ -333,9 +333,11 @@ let tests =
                             "typed requests preserve their source"
 
                     for value in [ ""; "   " ] do
-                        Expect.throwsT<InvalidOperationException>
+                        Expect.isError (RecordId.tryCreate value) "empty identity is invalid"
+
+                        Expect.throwsT<ArgumentException>
                             (fun () -> RecordId.create value |> ignore)
-                            "empty identity is invalid"
+                            "an empty held identity is a bug"
 
                         let packet =
                             JsonSerializer.Serialize
@@ -367,6 +369,43 @@ let tests =
                     | HistoryReply.Conversation page ->
                         Expect.isNone page.entries.Head.record "missing provenance stays unavailable"
                     | _ -> failtest "expected conversation page"
+
+                testCase "protocol values keep open names and reject unknown closed names"
+                <| fun () ->
+                    Expect.equal (JsonSerializer.Serialize CaptureKind.Diff) "\"diff\"" "closed values write their key"
+
+                    Expect.equal
+                        (JsonSerializer.Deserialize<CaptureKind> "\"log\"")
+                        CaptureKind.Log
+                        "closed values read their key"
+
+                    Expect.throwsT<JsonException>
+                        (fun () -> JsonSerializer.Deserialize<CaptureKind> "\"bogus\"" |> ignore)
+                        "unknown closed name"
+
+                    Expect.throwsT<JsonException>
+                        (fun () -> JsonSerializer.Deserialize<ProviderKind> "null" |> ignore)
+                        "null closed name"
+
+                    Expect.throwsT<JsonException>
+                        (fun () -> JsonSerializer.Deserialize("\"\"", typeof<RecordId>) |> ignore)
+                        "empty identity"
+
+                    Expect.throwsT<JsonException>
+                        (fun () -> JsonSerializer.Deserialize<ItemKind> "3" |> ignore)
+                        "non-text value"
+
+                    Expect.equal
+                        (JsonSerializer.Deserialize<ItemKind> "\"later\"")
+                        (ItemKind.Other "later")
+                        "open values keep unknown names"
+
+                    Expect.equal
+                        (JsonSerializer.Deserialize<ItemState> "null")
+                        ItemState.None
+                        "null reads as empty text"
+
+                    Expect.isError (StrictJson.decode<CaptureKind> "\"bogus\"") "strict decoding reports the value"
 
                 testCase "capability kinds and activation states retain their wire values"
                 <| fun () ->

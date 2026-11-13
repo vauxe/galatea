@@ -338,7 +338,7 @@ module Protocol =
     let private readId (root: JsonElement) =
         match root.EnumerateObject() |> Seq.filter _.NameEquals("id") |> Seq.toList with
         | [ property ] when property.Value.ValueKind = JsonValueKind.String ->
-            RequestChecks.tryText property.Value
+            Galatea.Runtime.StrictJson.text property.Value
             |> ofOption "$.id must be valid text."
             |> Result.bind (identity "$.id")
         | [ _ ] -> Error "$.id has the wrong value type"

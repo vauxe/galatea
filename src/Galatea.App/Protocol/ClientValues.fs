@@ -4,25 +4,6 @@ open System
 open System.Text.Json
 open System.Text.Json.Serialization
 
-/// Wire values remain JSON strings. Unknown response values retain their text.
-[<AbstractClass>]
-type WireValueConverter<'T>() =
-    inherit JsonConverter<'T>()
-    abstract Parse: string -> 'T
-    abstract Format: 'T -> string
-    override _.HandleNull = true
-
-    override this.Read(reader: byref<Utf8JsonReader>, _, _) =
-        if reader.TokenType = JsonTokenType.Null then
-            this.Parse ""
-        elif reader.TokenType <> JsonTokenType.String then
-            raise (JsonException "Expected a text value.")
-        else
-            this.Parse(reader.GetString() |> Option.ofObj |> Option.defaultValue "")
-
-    override this.Write(writer, value, _) =
-        writer.WriteStringValue(this.Format value)
-
 /// Serialization of host-to-client messages.
 /// An absent value (`None`) is an omitted member, never `null`; a member the host always writes keeps its value.
 module HostJson =
@@ -45,25 +26,28 @@ module HostJson =
         JsonSerializer.SerializeToUtf8Bytes(value, options)
 
 /// An opaque retained-record identity, distinct from a rendered entry key.
-[<Struct; JsonConverter(typeof<RecordIdConverter>)>]
+[<Struct; JsonConverter(typeof<WireValueConverter>)>]
 type RecordId =
     private
     | RecordId of string
 
     member this.value = let (RecordId value) = this in value
 
-    static member create value =
+    static member tryCreate value =
         if String.IsNullOrWhiteSpace value then
-            invalidOp "Record identity must not be empty."
+            Error "Record identity must not be empty."
+        else
+            Ok(RecordId value)
 
-        RecordId value
+    /// For identities the caller already holds; an empty identity is a bug.
+    static member create value =
+        RecordId.tryCreate value |> Result.defaultWith (invalidArg (nameof value))
 
-and RecordIdConverter() =
-    inherit WireValueConverter<RecordId>()
-    override _.Parse value = RecordId.create value
-    override _.Format value = value.value
+    interface IWireValue<RecordId> with
+        member this.key = this.value
+        static member parse value = RecordId.tryCreate value
 
-[<RequireQualifiedAccess; JsonConverter(typeof<ItemKindConverter>)>]
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type ItemKind =
     | Input
     | ToolResult
@@ -120,12 +104,11 @@ type ItemKind =
         | "notice" -> ItemKind.Notice
         | value -> ItemKind.Other value
 
-and ItemKindConverter() =
-    inherit WireValueConverter<ItemKind>()
-    override _.Parse value = ItemKind.ofKey value
-    override _.Format value = value.key
+    interface IWireValue<ItemKind> with
+        member this.key = this.key
+        static member parse value = Ok(ItemKind.ofKey value)
 
-[<RequireQualifiedAccess; JsonConverter(typeof<ItemStateConverter>)>]
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type ItemState =
     | None
     | Complete
@@ -209,12 +192,11 @@ type ItemState =
         | "needs_attention" -> ItemState.NeedsAttention
         | value -> ItemState.Other value
 
-and ItemStateConverter() =
-    inherit WireValueConverter<ItemState>()
-    override _.Parse value = ItemState.ofKey value
-    override _.Format value = value.key
+    interface IWireValue<ItemState> with
+        member this.key = this.key
+        static member parse value = Ok(ItemState.ofKey value)
 
-[<RequireQualifiedAccess; JsonConverter(typeof<ContentAvailabilityConverter>)>]
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type ContentAvailability =
     | Exact
     | Chunked
@@ -241,12 +223,11 @@ type ContentAvailability =
         | "partial" -> ContentAvailability.Partial
         | value -> ContentAvailability.Other value
 
-and ContentAvailabilityConverter() =
-    inherit WireValueConverter<ContentAvailability>()
-    override _.Parse value = ContentAvailability.ofKey value
-    override _.Format value = value.key
+    interface IWireValue<ContentAvailability> with
+        member this.key = this.key
+        static member parse value = Ok(ContentAvailability.ofKey value)
 
-[<RequireQualifiedAccess; JsonConverter(typeof<ContentPartKindConverter>)>]
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type ContentPartKind =
     | Text
     | Media
@@ -267,12 +248,11 @@ type ContentPartKind =
         | "text" -> ContentPartKind.Text
         | value -> ContentPartKind.Other value
 
-and ContentPartKindConverter() =
-    inherit WireValueConverter<ContentPartKind>()
-    override _.Parse value = ContentPartKind.ofKey value
-    override _.Format value = value.key
+    interface IWireValue<ContentPartKind> with
+        member this.key = this.key
+        static member parse value = Ok(ContentPartKind.ofKey value)
 
-[<RequireQualifiedAccess; JsonConverter(typeof<SessionRunStateConverter>)>]
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type SessionRunState =
     | Idle
     | Running
@@ -345,12 +325,11 @@ type SessionRunState =
         | "closed" -> SessionRunState.Closed
         | value -> SessionRunState.Other value
 
-and SessionRunStateConverter() =
-    inherit WireValueConverter<SessionRunState>()
-    override _.Parse value = SessionRunState.ofKey value
-    override _.Format value = value.key
+    interface IWireValue<SessionRunState> with
+        member this.key = this.key
+        static member parse value = Ok(SessionRunState.ofKey value)
 
-[<RequireQualifiedAccess; JsonConverter(typeof<GoalRunStateConverter>)>]
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type GoalRunState =
     | Active
     | Waiting
@@ -380,12 +359,11 @@ type GoalRunState =
         | "verifying" -> GoalRunState.Verifying
         | value -> GoalRunState.Other value
 
-and GoalRunStateConverter() =
-    inherit WireValueConverter<GoalRunState>()
-    override _.Parse value = GoalRunState.ofKey value
-    override _.Format value = value.key
+    interface IWireValue<GoalRunState> with
+        member this.key = this.key
+        static member parse value = Ok(GoalRunState.ofKey value)
 
-[<RequireQualifiedAccess; JsonConverter(typeof<CallRunStateConverter>)>]
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type CallRunState =
     | Admitted
     | Running
@@ -409,12 +387,11 @@ type CallRunState =
         | "blocked" -> CallRunState.Blocked
         | value -> CallRunState.Other value
 
-and CallRunStateConverter() =
-    inherit WireValueConverter<CallRunState>()
-    override _.Parse value = CallRunState.ofKey value
-    override _.Format value = value.key
+    interface IWireValue<CallRunState> with
+        member this.key = this.key
+        static member parse value = Ok(CallRunState.ofKey value)
 
-[<RequireQualifiedAccess; JsonConverter(typeof<RecordFieldConverter>)>]
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type RecordField =
     | Text
     | Arguments
@@ -437,15 +414,12 @@ type RecordField =
             | _ -> Error "Part index is invalid."
         | _ -> Error "Unknown record text field."
 
-    static member ofKey(value: string) =
-        RecordField.tryOfKey value |> Result.defaultWith invalidOp
 
-and RecordFieldConverter() =
-    inherit WireValueConverter<RecordField>()
-    override _.Parse value = RecordField.ofKey value
-    override _.Format value = value.key
+    interface IWireValue<RecordField> with
+        member this.key = this.key
+        static member parse value = RecordField.tryOfKey value
 
-[<RequireQualifiedAccess; JsonConverter(typeof<CaptureKindConverter>)>]
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type CaptureKind =
     | Diff
     | Message
@@ -467,16 +441,16 @@ type CaptureKind =
         | "text" -> Some CaptureKind.Text
         | _ -> None
 
-    static member ofKey(value: string) =
-        CaptureKind.tryOfKey value
-        |> Option.defaultWith (fun () -> invalidOp "Unknown CaptureKind.")
 
-and CaptureKindConverter() =
-    inherit WireValueConverter<CaptureKind>()
-    override _.Parse value = CaptureKind.ofKey value
-    override _.Format value = value.key
+    interface IWireValue<CaptureKind> with
+        member this.key = this.key
 
-[<RequireQualifiedAccess; JsonConverter(typeof<DiffComparisonConverter>)>]
+        static member parse value =
+            CaptureKind.tryOfKey value
+            |> Option.map Ok
+            |> Option.defaultValue (Error "Unknown CaptureKind.")
+
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type DiffComparison =
     | HeadToIndex
     | IndexToWorkingTree
@@ -495,16 +469,16 @@ type DiffComparison =
         | "empty to working tree" -> Some DiffComparison.EmptyToWorkingTree
         | _ -> None
 
-    static member ofKey(value: string) =
-        DiffComparison.tryOfKey value
-        |> Option.defaultWith (fun () -> invalidOp "Unknown DiffComparison.")
 
-and DiffComparisonConverter() =
-    inherit WireValueConverter<DiffComparison>()
-    override _.Parse value = DiffComparison.ofKey value
-    override _.Format value = value.key
+    interface IWireValue<DiffComparison> with
+        member this.key = this.key
 
-[<RequireQualifiedAccess; JsonConverter(typeof<SearchHitKindConverter>)>]
+        static member parse value =
+            DiffComparison.tryOfKey value
+            |> Option.map Ok
+            |> Option.defaultValue (Error "Unknown DiffComparison.")
+
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type SearchHitKind =
     | File
     | Directory
@@ -523,16 +497,16 @@ type SearchHitKind =
         | "Text" -> Some SearchHitKind.Text
         | _ -> None
 
-    static member ofKey(value: string) =
-        SearchHitKind.tryOfKey value
-        |> Option.defaultWith (fun () -> invalidOp "Unknown SearchHitKind.")
 
-and SearchHitKindConverter() =
-    inherit WireValueConverter<SearchHitKind>()
-    override _.Parse value = SearchHitKind.ofKey value
-    override _.Format value = value.key
+    interface IWireValue<SearchHitKind> with
+        member this.key = this.key
 
-[<RequireQualifiedAccess; JsonConverter(typeof<ProviderKindConverter>)>]
+        static member parse value =
+            SearchHitKind.tryOfKey value
+            |> Option.map Ok
+            |> Option.defaultValue (Error "Unknown SearchHitKind.")
+
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type ProviderKind =
     | Stub
     | Responses
@@ -563,13 +537,10 @@ type ProviderKind =
         | "deepseek-responses" -> Ok ProviderKind.DeepSeekResponses
         | _ -> Error "Unknown model dialect."
 
-    static member ofKey value =
-        ProviderKind.tryParse value |> Result.defaultWith invalidOp
 
-and ProviderKindConverter() =
-    inherit WireValueConverter<ProviderKind>()
-    override _.Parse value = ProviderKind.ofKey value
-    override _.Format value = value.key
+    interface IWireValue<ProviderKind> with
+        member this.key = this.key
+        static member parse value = ProviderKind.tryParse value
 
 /// Names remain open for tools. Legacy snapshots without a category remain unclassified.
 [<RequireQualifiedAccess>]
@@ -592,7 +563,7 @@ type CallTargetView =
         | CallTargetView.Compaction -> true
         | _ -> false
 
-[<RequireQualifiedAccess; JsonConverter(typeof<CapabilityKindConverter>)>]
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type CapabilityKind =
     | Tool
     | Skill
@@ -613,12 +584,11 @@ type CapabilityKind =
         | "mcp" -> CapabilityKind.Mcp
         | value -> CapabilityKind.Other value
 
-and CapabilityKindConverter() =
-    inherit WireValueConverter<CapabilityKind>()
-    override _.Parse value = CapabilityKind.ofKey value
-    override _.Format value = value.key
+    interface IWireValue<CapabilityKind> with
+        member this.key = this.key
+        static member parse value = Ok(CapabilityKind.ofKey value)
 
-[<RequireQualifiedAccess; JsonConverter(typeof<ActivationStateConverter>)>]
+[<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type ActivationState =
     | Activated
     | Notice
@@ -639,7 +609,6 @@ type ActivationState =
         | "unavailable" -> ActivationState.Unavailable
         | value -> ActivationState.Other value
 
-and ActivationStateConverter() =
-    inherit WireValueConverter<ActivationState>()
-    override _.Parse value = ActivationState.ofKey value
-    override _.Format value = value.key
+    interface IWireValue<ActivationState> with
+        member this.key = this.key
+        static member parse value = Ok(ActivationState.ofKey value)

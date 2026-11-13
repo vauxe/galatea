@@ -110,9 +110,8 @@ module StrictJson =
 
         let reason =
             match failure.InnerException with
-            | :? InvalidOperationException
-            | :? FormatException
-            | :? OverflowException -> "has the wrong value type"
+            // The serializer wraps reader failures, such as text that is not valid UTF-16 or a number out of range.
+            | NonNull _ -> "has the wrong value type"
             | _ when message.StartsWith("The JSON property", StringComparison.Ordinal) -> "is not a known field"
             | _ when message.StartsWith("Duplicate propert", StringComparison.Ordinal) -> "is repeated"
             | _ when message.Contains("allow null", StringComparison.Ordinal) -> "cannot be null"
@@ -134,6 +133,10 @@ module StrictJson =
         with :? JsonException as failure ->
             Error(describe failure)
 
+    /// The text of a string element. Text with an unpaired surrogate escape is not valid text.
+    let text (element: JsonElement) =
+        decodeElement<string> element |> Result.toOption
+
     /// Decode a JSON text. Repeated members are reported, with their path, when the element is deserialized.
     let decode<'T> (json: string) : Result<'T, string> =
         try
@@ -154,12 +157,8 @@ module StrictJson =
         else
             match root.TryGetProperty tag with
             | true, value when value.ValueKind = JsonValueKind.String ->
-                let name =
-                    try
-                        value.GetString() |> nonNull
-                    with :? InvalidOperationException ->
-                        // Unpaired surrogate escapes never name a case.
-                        ""
+                // Unpaired surrogate escapes never name a case.
+                let name = decodeElement<string> value |> Result.defaultValue ""
 
                 match cases |> List.tryFind (fun (case, _) -> case = name) with
                 | Some(_, decodeCase) -> decodeCase root

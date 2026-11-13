@@ -100,52 +100,24 @@ module internal JsonCursor =
 
 module MachineJson =
 
-    let rec private duplicateMember (value: JsonElement) =
-        match value.ValueKind with
-        | JsonValueKind.Object ->
-            let names = HashSet<string>(StringComparer.Ordinal)
-            let mutable duplicate = None
-            let mutable properties = value.EnumerateObject()
-
-            while duplicate.IsNone && properties.MoveNext() do
-                let property = properties.Current
-
-                duplicate <-
-                    if names.Add property.Name then
-                        duplicateMember property.Value
-                    else
-                        Some property.Name
-
-            duplicate
-        | JsonValueKind.Array ->
-            let mutable duplicate = None
-            let mutable elements = value.EnumerateArray()
-
-            while duplicate.IsNone && elements.MoveNext() do
-                duplicate <- duplicateMember elements.Current
-
-            duplicate
-        | _ -> None
+    // Strict JSON rejects repeated members at any depth and names that are not valid UTF-16; both are invalid JSON here.
+    let private strict = JsonSerializerOptions(JsonSerializerOptions.Strict)
 
     let parseObject (kind: string) (raw: string | null) =
         match Option.ofObj raw with
         | None -> Error(kind + " must be valid JSON")
         | Some raw ->
             try
-                use document = JsonDocument.Parse raw
-                let root = document.RootElement
+                let root =
+                    JsonSerializer.Deserialize(raw, typeof<JsonElement>, strict)
+                    |> unbox<JsonElement>
 
                 if root.ValueKind <> JsonValueKind.Object then
                     Error(kind + " must be a JSON object")
                 else
-                    match duplicateMember root with
-                    | Some name -> Error(sprintf "%s contains duplicate member '%s'" kind name)
-                    | None -> Ok(root.Clone())
-            with
-            | :? JsonException
-            | :? ArgumentException
-            // JsonProperty.Name throws InvalidOperationException for a member name with a lone surrogate escape.
-            | :? InvalidOperationException -> Error(kind + " must be valid JSON")
+                    Ok root
+            with :? JsonException ->
+                Error(kind + " must be valid JSON")
 
 module Json =
 

@@ -110,7 +110,8 @@ module SettingEdit =
 
         let text (value: JsonElement) =
             if value.ValueKind = JsonValueKind.String then
-                RequestChecks.tryText value |> ofOption (path + " must be valid text.")
+                Galatea.Runtime.StrictJson.text value
+                |> ofOption (path + " must be valid text.")
             else
                 Error(path + " must be text or null.")
 

@@ -174,8 +174,6 @@ module DockerSandbox =
             with
             | :? OperationCanceledException -> Error "process timed out"
             | :? Win32Exception as failure -> Error failure.Message
-            // Process.Start and Process.HasExited throw InvalidOperationException for an unusable start or a missing process.
-            | :? InvalidOperationException as failure -> Error failure.Message
             | :? IOException as failure -> Error failure.Message
             | :? DecoderFallbackException as failure -> Error failure.Message
 

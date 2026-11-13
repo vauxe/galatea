@@ -6,17 +6,6 @@ open Expecto
 
 let private repo = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 
-/// Files that may catch `InvalidOperationException`. Each entry guards a .NET call that throws it for a
-/// state the caller cannot test first. Code must not throw it for an expected failure and catch it again.
-let private allowed =
-    [ "src/Galatea.App/Json.fs", "JsonProperty.Name throws it for a member name with a lone surrogate escape"
-      "src/Galatea.App/DockerSandbox.fs", "Process.Start and Process.HasExited throw it for an unusable process"
-      "src/Galatea.App/ShellCommands.fs",
-      "Process.Kill and Process.HasExited throw it for a process that is not running"
-      "src/Galatea.App/OwnedProcess.fs", "Process.Id throws it for a process that never started"
-      "src/Galatea.App/Protocol/ClientContracts.fs", "JsonElement.GetString throws it for a lone surrogate escape"
-      "src/Galatea.Runtime/StrictJson.fs", "JsonElement.GetString throws it for a lone surrogate escape" ]
-
 let private pattern = ":? InvalidOperationException"
 
 let private sources () =
@@ -28,26 +17,14 @@ let private sources () =
 let tests =
     testList
         "unit.source conventions"
-        [ testCase "InvalidOperationException is caught only where a BCL call throws it"
+        [ testCase "source code never catches InvalidOperationException"
           <| fun _ ->
-              let permitted = allowed |> List.map fst |> Set.ofList
-
               let offenders =
                   sources ()
-                  |> Seq.map (fun path -> Path.GetRelativePath(repo, path).Replace('\\', '/'), File.ReadAllText path)
-                  |> Seq.filter (fun (relative, text) -> text.Contains pattern && not (permitted.Contains relative))
-                  |> Seq.map fst
+                  |> Seq.filter (fun path -> (File.ReadAllText path).Contains pattern)
+                  |> Seq.map (fun path -> Path.GetRelativePath(repo, path).Replace('\\', '/'))
                   |> List.ofSeq
 
               Expect.isEmpty
                   offenders
-                  "Return Result for expected failures instead of throwing and catching InvalidOperationException. Extend the allow-list only for a BCL call."
-          testCase "every allow-listed file still needs its entry"
-          <| fun _ ->
-              let stale =
-                  allowed
-                  |> List.map fst
-                  |> List.filter (fun relative ->
-                      not ((File.ReadAllText(Path.Combine(repo, relative))).Contains pattern))
-
-              Expect.isEmpty stale "Remove allow-list entries for files that no longer catch InvalidOperationException." ]
+                  "Return Result for expected failures. Read JSON text through StrictJson, and track process state instead of catching BCL state errors." ]

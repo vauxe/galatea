@@ -110,19 +110,8 @@ module internal ShellProcess =
             { stdin = child.StandardInput.BaseStream
               stdout = child.StandardOutput.BaseStream
               stderr = child.StandardError.BaseStream
-              stop =
-                fun () ->
-                    try
-                        child.Kill true
-                    with
-                    | :? InvalidOperationException
-                    | :? NotSupportedException -> ()
-              exited =
-                fun () ->
-                    try
-                        child.HasExited
-                    with :? InvalidOperationException ->
-                        false
+              stop = fun () -> child.Kill true
+              exited = fun () -> completion.IsCompleted
               completion = completion
               release = child.Dispose }
 

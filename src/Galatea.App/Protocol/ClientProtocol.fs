@@ -135,7 +135,7 @@ module ClientProtocol =
 
     let private correlationId (root: JsonElement) =
         match root.TryGetProperty "id" with
-        | true, value when value.ValueKind = JsonValueKind.String -> RequestChecks.tryText value
+        | true, value when value.ValueKind = JsonValueKind.String -> Galatea.Runtime.StrictJson.text value
         | _ -> None
 
     /// A reply that answers a request reports its decoding failure as a `problem` for that request.

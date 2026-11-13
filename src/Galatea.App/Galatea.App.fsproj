@@ -11,6 +11,7 @@
     <Compile Include="OwnedProcess.fs" />
     <Compile Include="WindowsProcessJob.fs" />
     <Compile Include="ResultWorkflow.fs" />
+    <Compile Include="Protocol/WireValue.fs" />
     <Compile Include="Protocol/ClientValues.fs" />
     <Compile Include="Protocol/ClientContracts.fs" />
     <Compile Include="Protocol/HistorySlices.fs" />

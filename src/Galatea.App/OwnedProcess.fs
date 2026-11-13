@@ -46,7 +46,8 @@ module internal OwnedProcess =
                 new Process(StartInfo = ProcessStartInfo(command, UseShellExecute = false))
 
             arguments |> List.iter child.StartInfo.ArgumentList.Add
-            let mutable observationed = false
+            let mutable commandRequested = false
+            let mutable started = false
             let mutable status = 0
             let mutable exitCode = 137
             let mutable detail = ""
@@ -63,9 +64,11 @@ module internal OwnedProcess =
                     observe stopping
 
                     if not stopping.IsCompleted then
-                        observationed <- true
+                        commandRequested <- true
 
-                        if not (LinuxChildProcesses.startCommand child) then
+                        started <- LinuxChildProcesses.startCommand child
+
+                        if not started then
                             invalidOp "Owned command did not start."
 
 
@@ -85,20 +88,12 @@ module internal OwnedProcess =
                     invalidOp "Unknown process-owner request."
             // Process-owner boundary: any failure becomes the status and detail reported to the host.
             with failure ->
-                status <- if observationed then 2 else 3
+                status <- if commandRequested then 2 else 3
                 detail <- failure.Message
 
-                if observationed then
+                if commandRequested then
                     try
-                        let managed =
-                            try
-                                child.Id |> ignore
-                                Some child
-                            // Process.Id throws InvalidOperationException when the process never started.
-                            with :? InvalidOperationException ->
-                                None
-
-                        let! _ = clearChildren managed
+                        let! _ = clearChildren (if started then Some child else None)
                         ()
                     with _ ->
                         // Best-effort cleanup; the original failure is already reported.
