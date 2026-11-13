@@ -1,8 +1,10 @@
 module Galatea.App.ToolSummaryTests
 
+open System.IO
 open Expecto
 open Galatea.Core
 open Galatea.Runtime
+open Galatea.App.Fixtures
 
 let private ok =
     function
@@ -23,8 +25,51 @@ let private session = SessionId.derive [ "summary" ] |> ok |> SessionId.toText
 
 let private handle = ShellHandle.derive (CallId.derive [ "summary" ] |> ok)
 
-let private shell arguments returned =
-    Shell.summarize (request "shell" arguments) returned
+let private callId = CallId.derive [ "summary" ] |> ok
+
+/// Summarize through the adapter's own `prepare`, as a client projection does.
+let private summaryOf (adapter: ToolAdapter) (value: ToolRequest) returned =
+    ToolAdapter.summarizer [ adapter ] callId value returned
+
+type private Tools =
+    { shell: ToolAdapter
+      content: ToolAdapter
+      delegation: ToolAdapter
+      question: ToolAdapter
+      image: ToolAdapter
+      skill: ToolAdapter }
+
+/// The adapters need a Store and a skill package; their summaries read neither.
+let private toolTest name (test: Tools -> unit) =
+    testCase name (fun () ->
+        withDirectorySync "galatea-summary-" (fun root ->
+            use store = Store.openDirectory (Path.Combine(root, "store")) |> ok
+
+            use shell =
+                Shell.createWithHost ShellLimits.defaults limits None true None store |> ok
+
+            let skills = Path.Combine(root, "skills")
+            Directory.CreateDirectory(Path.Combine(skills, "review")) |> ignore
+
+            File.WriteAllText(
+                Path.Combine(skills, "review", "SKILL.md"),
+                "---\nname: review\ndescription: Review changes.\n---\nInstructions.\n"
+            )
+
+            let configuration =
+                (Config.parse
+                    """{"model":{"kind":"openai-responses","model":"gpt-6.1-sol","key_env":"SUMMARY_KEY"}}"""
+                 |> ok)
+                    .model
+
+            test
+                { shell = shell.adapter
+                  content = ContentTool.create limits store
+                  delegation = DelegateTool.create limits store Map.empty
+                  question = QuestionTool.create limits store
+                  image =
+                    ViewImageTool.create limits store (ExecutionEnvironment.createHost "/bin/sh" []) configuration
+                  skill = (Skills.activate [ skills ] limits store |> ok).registration |> Option.get }))
 
 let private generic (value: ToolRequest) returned = CallSummary.generic value returned
 
@@ -60,9 +105,12 @@ let private running = """{"status":"ok","command_state":"running"}"""
 
 let tests =
     testList
-        "tool summaries/unit"
-        [ testCase "shell run names the command and reports its exit code"
-          <| fun () ->
+        "tool summaries/integration"
+        [ toolTest "shell run names the command and reports its exit code"
+          <| fun tools ->
+              let shell raw returned =
+                  summaryOf tools.shell (request "shell" raw) returned
+
               Expect.equal
                   (shell """{"operation":"run","command":"make test"}""" (Some exited))
                   { action = "Run"
@@ -71,15 +119,21 @@ let tests =
                     detail = None }
                   "sandbox run"
 
-          testCase "shell outcome falls back to the command state"
-          <| fun () ->
+          toolTest "shell outcome falls back to the command state"
+          <| fun tools ->
+              let shell raw returned =
+                  summaryOf tools.shell (request "shell" raw) returned
+
               let run = """{"operation":"run","command":"sleep 99"}"""
               Expect.equal (shell run (Some running)).outcome (Some "running") "running command"
               Expect.isNone (shell run None).outcome "no outcome before return"
               Expect.isNone (shell run (Some """{"status":"refused"}""")).outcome "refusal has no command state"
 
-          testCase "shell host run carries the review text as detail"
-          <| fun () ->
+          toolTest "shell host run carries the review text as detail"
+          <| fun tools ->
+              let shell raw returned =
+                  summaryOf tools.shell (request "shell" raw) returned
+
               let summary = shell hostRun None
               Expect.equal summary.action "Run on host" "action"
               Expect.equal summary.subject (Some "git status") "subject"
@@ -94,8 +148,11 @@ let tests =
                   ))
                   "detail"
 
-          testCase "shell interact names the session; host input adds its review detail"
-          <| fun () ->
+          toolTest "shell interact names the session; host input adds its review detail"
+          <| fun tools ->
+              let shell raw returned =
+                  summaryOf tools.shell (request "shell" raw) returned
+
               let poll =
                   shell (sprintf """{"operation":"interact","session":"%s"}""" handle) (Some running)
 
@@ -122,8 +179,11 @@ let tests =
                   ))
                   "input detail"
 
-          testCase "shell terminate names the session"
-          <| fun () ->
+          toolTest "shell terminate names the session"
+          <| fun tools ->
+              let shell raw returned =
+                  summaryOf tools.shell (request "shell" raw) returned
+
               Expect.equal
                   (shell
                       (sprintf """{"operation":"terminate","session":"%s"}""" handle)
@@ -134,8 +194,11 @@ let tests =
                     detail = None }
                   "terminate"
 
-          testCase "shell invalid arguments give the generic summary"
-          <| fun () ->
+          toolTest "shell invalid arguments give the generic summary"
+          <| fun tools ->
+              let shell raw returned =
+                  summaryOf tools.shell (request "shell" raw) returned
+
               for raw in
                   [ "not json"
                     """{"operation":"run"}"""
@@ -143,7 +206,7 @@ let tests =
                     """{"operation":"interact","session":"nope"}"""
                     """{"operation":"fly"}""" ] do
                   let value = request "shell" raw
-                  Expect.equal (Shell.summarize value (Some "first\nsecond")) (generic value (Some "first\nsecond")) raw
+                  Expect.equal (shell raw (Some "first\nsecond")) (generic value (Some "first\nsecond")) raw
 
           testCase "generic summary is the tool name and the first nonblank returned line"
           <| fun () ->
@@ -159,13 +222,13 @@ let tests =
 
               Expect.isNone (generic value None).outcome "nothing before return"
 
-          testCase "open names the content and reports a problem"
-          <| fun () ->
+          toolTest "open names the content and reports a problem"
+          <| fun tools ->
               let digest = String.replicate 64 "a"
               let value = request "open" (sprintf """{"digest":"%s","offset":4}""" digest)
 
               Expect.equal
-                  (ContentTool.summarize value (Some """{"text":"x"}"""))
+                  (summaryOf tools.content value (Some """{"text":"x"}"""))
                   { action = "Read"
                     subject = Some digest
                     outcome = None
@@ -173,22 +236,22 @@ let tests =
                   "success"
 
               Expect.equal
-                  (ContentTool.summarize value (Some """{"problem":"Offset is outside the content."}""")).outcome
+                  (summaryOf tools.content value (Some """{"problem":"Offset is outside the content."}""")).outcome
                   (Some "Offset is outside the content.")
                   "problem"
 
               Expect.equal
-                  (ContentTool.summarize (request "open" """{"entry_id":"e-1","part":1}""") None).subject
+                  (summaryOf tools.content (request "open" """{"entry_id":"e-1","part":1}""") None).subject
                   (Some "e-1")
                   "entry"
 
               let invalid = request "open" """{"digest":"a","entry_id":"b"}"""
-              Expect.equal (ContentTool.summarize invalid None) (generic invalid None) "invalid arguments"
+              Expect.equal (summaryOf tools.content invalid None) (generic invalid None) "invalid arguments"
 
-          testCase "delegate names its operation and target or objective"
-          <| fun () ->
+          toolTest "delegate names its operation and target or objective"
+          <| fun tools ->
               let summarize raw =
-                  DelegateTool.summarize limits (request "delegate" raw) None
+                  summaryOf tools.delegation (request "delegate" raw) None
 
               Expect.equal
                   (summarize """{"operation":"start","objective":"Fix the parser"}""")
@@ -208,12 +271,12 @@ let tests =
               let invalid =
                   request "delegate" """{"operation":"send","target":"x","message":"m"}"""
 
-              Expect.equal (DelegateTool.summarize limits invalid None) (generic invalid None) "invalid target"
+              Expect.equal (summaryOf tools.delegation invalid None) (generic invalid None) "invalid target"
 
-          testCase "view_image, ask_user, and skill name their subject"
-          <| fun () ->
+          toolTest "view_image, ask_user, and skill name their subject"
+          <| fun tools ->
               Expect.equal
-                  (ViewImageTool.summarize (request "view_image" """{"path":"shot.png"}""") (Some "ignored"))
+                  (summaryOf tools.image (request "view_image" """{"path":"shot.png"}""") (Some "ignored"))
                   { action = "View image"
                     subject = Some "shot.png"
                     outcome = None
@@ -221,13 +284,13 @@ let tests =
                   "view_image"
 
               Expect.equal
-                  (QuestionTool.summarize (request "ask_user" """{"question":"Which branch?","options":["a"]}""") None)
+                  (summaryOf tools.question (request "ask_user" """{"question":"Which branch?","options":["a"]}""") None)
                       .subject
                   (Some "Which branch?")
                   "ask_user"
 
               Expect.equal
-                  (Skills.summarize (request "skill" """{"operation":"load","name":"review"}""") None)
+                  (summaryOf tools.skill (request "skill" """{"operation":"load","name":"review"}""") None)
                   { action = "Skill"
                     subject = Some "load review"
                     outcome = None
@@ -235,23 +298,26 @@ let tests =
                   "load"
 
               Expect.equal
-                  (Skills.summarize (request "skill" """{"operation":"resource","name":"review","path":"a.md"}""") None)
+                  (summaryOf
+                      tools.skill
+                      (request "skill" """{"operation":"resource","name":"review","path":"a.md"}""")
+                      None)
                       .subject
                   (Some "resource review a.md")
                   "resource"
 
               let image = request "view_image" """{"path":"a","detail":"huge"}"""
-              Expect.equal (ViewImageTool.summarize image None) (generic image None) "view_image invalid"
+              Expect.equal (summaryOf tools.image image None) (generic image None) "view_image invalid"
 
               let question = request "ask_user" """{"question":" "}"""
-              Expect.equal (QuestionTool.summarize question None) (generic question None) "ask_user invalid"
+              Expect.equal (summaryOf tools.question question None) (generic question None) "ask_user invalid"
 
               let skill = request "skill" """{"operation":"unknown"}"""
-              Expect.equal (Skills.summarize skill None) (generic skill None) "skill invalid"
+              Expect.equal (summaryOf tools.skill skill None) (generic skill None) "skill invalid"
 
           testCase "the summarizer covers goal_decide and falls back to generic for unknown tools"
           <| fun () ->
-              let summarize = ToolAdapter.summarizer []
+              let summarize = ToolAdapter.summarizer [] callId
 
               Expect.equal
                   (summarize (request "goal_decide" """{"action":"wait","reason":"blocked"}""") None)
@@ -267,12 +333,17 @@ let tests =
               let invalid = request "goal_decide" """{"action":1}"""
               Expect.equal (summarize invalid None) (generic invalid None) "invalid goal"
 
-          testCase "a problem text replaces the tool outcome in the projection"
-          <| fun () ->
+          toolTest "a problem text replaces the tool outcome in the projection"
+          <| fun tools ->
               let call = toolCall (request "shell" """{"operation":"run","command":"make"}""")
 
               let project outcome =
-                  (ClientProjection.call limits Shell.summarize call (Some(observation call outcome)) CallState.Settled)
+                  (ClientProjection.call
+                      limits
+                      (ToolAdapter.summarizer [ tools.shell ])
+                      call
+                      (Some(observation call outcome))
+                      CallState.Settled)
                       .summary
                   |> Option.get
 
@@ -289,20 +360,22 @@ let tests =
               Expect.equal refused.outcome (Some "Denied by policy") "the first problem line, on one line"
 
               let pending =
-                  (ClientProjection.call limits Shell.summarize call None CallState.Admitted).summary
+                  (ClientProjection.call limits (ToolAdapter.summarizer [ tools.shell ]) call None CallState.Admitted)
+                      .summary
                   |> Option.get
 
               Expect.isNone pending.outcome "no outcome before the Call returns"
 
-          testCase "summary fields are bounded once"
-          <| fun () ->
+          toolTest "summary fields are bounded once"
+          <| fun tools ->
               let long = String.replicate 600 "é"
 
               let call =
                   toolCall (request "shell" (sprintf """{"operation":"run","command":"%s"}""" long))
 
               let summary =
-                  (ClientProjection.call limits Shell.summarize call None CallState.Admitted).summary
+                  (ClientProjection.call limits (ToolAdapter.summarizer [ tools.shell ]) call None CallState.Admitted)
+                      .summary
                   |> Option.get
 
               Expect.isLessThanOrEqual (Utf8.byteCount summary.subject.Value) 512 "subject bytes"
@@ -315,7 +388,8 @@ let tests =
                       maxPreviewUtf8Bytes = 1024L }
 
               let detail =
-                  (ClientProjection.call small Shell.summarize host None CallState.Admitted).summary
+                  (ClientProjection.call small (ToolAdapter.summarizer [ tools.shell ]) host None CallState.Admitted)
+                      .summary
                   |> Option.get
 
               Expect.isLessThanOrEqual (Utf8.byteCount detail.detail.Value) 1024 "detail follows the preview limit" ]

@@ -7,25 +7,19 @@ open Galatea.Runtime
 
 /// Questions are retained tool calls; answers use ordinary, deduplicated user admission.
 module internal QuestionTool =
-    let summarize (request: ToolRequest) (returned: string option) =
-        let generic = CallSummary.generic request returned
-
-        match UserQuestions.parse request.arguments with
-        | Ok(question, _) ->
-            { generic with
-                action = "Ask"
-                subject = Some question }
-        | Error _ -> generic
-
     let create limits (store: Store) =
         { declaration = UserQuestions.declaration
-          summarize = summarize
           prepare =
             fun id call ->
                 UserQuestions.decode id call.arguments
                 |> Result.mapError (ToolContracts.diagnosticText "ask_user" "invalid_arguments")
                 |> Result.map (fun question ->
-                    { resources = CallResources.execution (Some "user-questions")
+                    { summary =
+                        fun returned ->
+                            { CallSummary.generic call returned with
+                                action = "Ask"
+                                subject = Some question.text }
+                      resources = CallResources.execution (Some "user-questions")
                       run =
                         fun context cancellation ->
                             ToolContracts.guardExecution limits cancellation (fun () ->

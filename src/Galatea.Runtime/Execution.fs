@@ -14,11 +14,6 @@ type ModelAdapter =
     { imageDetailPolicy: ImageDetailPolicy
       turn: OperationContext -> TurnRequest -> CancellationToken -> Task<CallOutcome<TurnResponse>> }
 
-/// A tool Call whose arguments have been checked: the resources it holds while it runs, and how to run it.
-type PreparedCall =
-    { resources: CallResources
-      run: OperationContext -> CancellationToken -> Task<CallOutcome<AgentContent option>> }
-
 /// What a client shows for a tool Call. The tool derives it from its own arguments and latest returned text.
 type CallSummary =
     {
@@ -47,6 +42,16 @@ module CallSummary =
           outcome = returned |> Option.bind firstLine
           detail = None }
 
+/// A tool Call whose arguments were parsed once: what a client shows for it, the resources it holds
+/// while it runs, and how to run it.
+type PreparedCall =
+    {
+        /// The summary given the latest returned text, `None` before the Call returns or when it did not return.
+        summary: string option -> CallSummary
+        resources: CallResources
+        run: OperationContext -> CancellationToken -> Task<CallOutcome<AgentContent option>>
+    }
+
 module internal GoalSummary =
     /// The `goal_decide` summary: its action.
     let summarize (request: ToolRequest) (returned: string option) =
@@ -58,13 +63,8 @@ module internal GoalSummary =
         | Error _ -> CallSummary.generic request returned
 
 type ToolAdapter =
-    {
-        declaration: ToolDeclaration
-        prepare: CallId -> ToolRequest -> Result<PreparedCall, string>
-        /// Total: invalid or unexpected arguments give `CallSummary.generic`.
-        /// The second argument is the returned text, `None` before the Call returns or when it did not return.
-        summarize: ToolRequest -> string option -> CallSummary
-    }
+    { declaration: ToolDeclaration
+      prepare: CallId -> ToolRequest -> Result<PreparedCall, string> }
 
 module ToolAdapter =
     let available (session: Session) (adapter: ToolAdapter) =
@@ -82,18 +82,24 @@ module ToolAdapter =
         else
             declarations
 
-    /// Summaries by tool name for a client projection; unknown tools get `CallSummary.generic`.
+    /// Summaries for a client projection, prepared again from retained arguments.
+    /// Unknown tools and arguments that no longer prepare get `CallSummary.generic`.
     let summarizer (adapters: ToolAdapter list) =
-        let summaries =
-            (GoalTool.toolName, GoalSummary.summarize)
-            :: (adapters
-                |> List.map (fun adapter -> adapter.declaration.name, adapter.summarize))
+        let adapters =
+            adapters
+            |> List.map (fun adapter -> adapter.declaration.name, adapter)
             |> Map.ofList
 
-        fun (request: ToolRequest) returned ->
-            match Map.tryFind request.name summaries with
-            | Some summarize -> summarize request returned
-            | None -> CallSummary.generic request returned
+        fun (id: CallId) (request: ToolRequest) returned ->
+            if request.name = GoalTool.toolName then
+                GoalSummary.summarize request returned
+            else
+                match
+                    Map.tryFind request.name adapters
+                    |> Option.map (fun adapter -> adapter.prepare id request)
+                with
+                | Some(Ok prepared) -> prepared.summary returned
+                | _ -> CallSummary.generic request returned
 
     let prepare id call adapter =
         try
@@ -459,11 +465,11 @@ type Execution
 
     let goalTool =
         { declaration = GoalTool.declaration
-          summarize = GoalSummary.summarize
           prepare =
-            fun _ _ ->
+            fun _ call ->
                 Ok
-                    { resources = CallResources.execution None
+                    { summary = GoalSummary.summarize call
+                      resources = CallResources.execution None
                       run =
                         fun _ _ ->
                             Task.FromResult(

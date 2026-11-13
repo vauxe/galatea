@@ -187,7 +187,7 @@ let tests =
                                           through = None
                                           pageSize = 32 } }
 
-                            let reply = ClientHistory.read store CallSummary.generic request |> ok
+                            let reply = ClientHistory.read store (ToolAdapter.summarizer []) request |> ok
                             let wire = Protocol.encode (Notification.History("history-page", reply))
                             let page = HistoryReply.encode reply |> HostJson.serializeToElement
 

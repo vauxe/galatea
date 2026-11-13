@@ -161,12 +161,12 @@ let modelTurn turn =
 
 let toolAdapter decl bind run =
     { declaration = decl
-      summarize = CallSummary.generic
       prepare =
         fun id request ->
             bind id request
             |> Result.map (fun resources ->
-                { resources = resources
+                { summary = CallSummary.generic request
+                  resources = resources
                   run = fun context cancellation -> run context request cancellation }) }
 
 let simpleTool name run =

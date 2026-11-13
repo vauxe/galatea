@@ -190,7 +190,7 @@ module Shell =
 
             label + ": " + mark + padding + value + padding + mark
 
-    let summarize (request: ToolRequest) (returned: string option) =
+    let private summary (request: ToolRequest) input (returned: string option) =
         let generic = CallSummary.generic request returned
 
         let outcome () =
@@ -200,8 +200,8 @@ module Shell =
                 | Some code -> Some(sprintf "exit %d" code)
                 | None -> ToolContracts.stringMember "command_state" value)
 
-        match parse request.arguments with
-        | Ok(RunHost(host, _)) ->
+        match input with
+        | RunHost(host, _) ->
             let detail =
                 [ "Backend host · unrestricted account access · outside Docker."
                   labelled "Directory" host.workingDirectory
@@ -214,12 +214,12 @@ module Shell =
                 subject = Some host.command
                 outcome = outcome ()
                 detail = Some detail }
-        | Ok(Run(command, _, _)) ->
+        | Run(command, _, _) ->
             { generic with
                 action = "Run"
                 subject = Some command
                 outcome = outcome () }
-        | Ok(Interact(session, _, _, _)) ->
+        | Interact(session, _, _, _) ->
             let detail =
                 match HostExecutionRequest.decodeInput request.arguments with
                 | Ok(input, reason) ->
@@ -241,12 +241,11 @@ module Shell =
                 subject = Some session
                 outcome = outcome ()
                 detail = detail }
-        | Ok(Terminate(session, _)) ->
+        | Terminate(session, _) ->
             { generic with
                 action = "Terminate"
                 subject = Some session
                 outcome = outcome () }
-        | Error _ -> generic
 
     let private commandState =
         function
@@ -545,13 +544,13 @@ module Shell =
         let declaration = shellDeclaration environment hostBackend.IsSome
 
         { declaration = declaration
-          summarize = summarize
           prepare =
             fun callId call ->
                 parse call.arguments
                 |> Result.mapError (ToolContracts.diagnosticText "shell" "invalid_arguments")
                 |> Result.map (fun input ->
-                    { resources =
+                    { summary = summary call input
+                      resources =
                         match input with
                         | Run _
                         | RunHost _ -> CallResources.execution (Some("shell:" + ShellHandle.derive callId))

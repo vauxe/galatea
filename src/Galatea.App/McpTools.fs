@@ -243,99 +243,91 @@ module McpTools =
             ToolContracts.declaration declaration.publicName declaration.description declaration.schema
 
         { declaration = definition
-          summarize = CallSummary.generic
           prepare =
             fun _ call ->
-                Ok
-                    { resources = CallResources.execution None
+                MachineJson.parseObject "MCP tool arguments" (ExactText.value call.arguments)
+                |> Result.mapError (ToolContracts.diagnosticText declaration.publicName "invalid_arguments")
+                |> Result.map (fun arguments ->
+                    { summary = CallSummary.generic call
+                      resources = CallResources.execution None
                       run =
                         fun _ cancellation ->
                             task {
                                 // Runtime checks Session availability before execution.
-                                let arguments =
-                                    MachineJson.parseObject "MCP tool arguments" (ExactText.value call.arguments)
+                                cancellation.ThrowIfCancellationRequested()
 
-                                match arguments with
-                                | Error reason -> return CallOutcome.Refused(diagnostic limits reason)
-                                | Ok arguments ->
+                                try
+                                    let! client = connection.Client cancellation
+
+                                    let! response =
+                                        client.call
+                                            "tools/call"
+                                            {| name = declaration.serverName
+                                               arguments = arguments |}
+                                            cancellation
+
                                     cancellation.ThrowIfCancellationRequested()
 
-                                    try
-                                        let! client = connection.Client cancellation
+                                    match resultParts limits.maxReferencedBytes response with
+                                    | Error reason -> return CallOutcome.Indeterminate(diagnostic limits reason)
+                                    | Ok(failed, parts) ->
+                                        let count = max 1 parts.Length
 
-                                        let! response =
-                                            client.call
-                                                "tools/call"
-                                                {| name = declaration.serverName
-                                                   arguments = arguments |}
-                                                cancellation
+                                        let partLimits =
+                                            { limits with
+                                                maxPreviewUtf8Bytes = limits.maxPreviewUtf8Bytes / int64 count }
 
-                                        cancellation.ThrowIfCancellationRequested()
+                                        let content =
+                                            parts
+                                            |> List.map (function
+                                                | Text text ->
+                                                    match
+                                                        ExactText.tryCreate
+                                                            (limits.maxInlineUtf8Bytes / int64 count)
+                                                            text
+                                                    with
+                                                    | Ok text -> ContentPart.Text text
+                                                    | Error _ ->
+                                                        ContentPart.Reference(
+                                                            store.CaptureContent(
+                                                                partLimits,
+                                                                "text/plain; charset=utf-8",
+                                                                Utf8.encode text
+                                                            )
+                                                        )
+                                                | Media(mediaType, bytes) ->
+                                                    let reference = store.CaptureContent(partLimits, mediaType, bytes)
 
-                                        match resultParts limits.maxReferencedBytes response with
-                                        | Error reason -> return CallOutcome.Indeterminate(diagnostic limits reason)
-                                        | Ok(failed, parts) ->
-                                            let count = max 1 parts.Length
+                                                    match store.ContentReference(ExactContentRef.digest reference) with
+                                                    | Ok(Some _) -> ContentPart.Media reference
+                                                    | _ -> ContentPart.Reference reference)
 
-                                            let partLimits =
-                                                { limits with
-                                                    maxPreviewUtf8Bytes = limits.maxPreviewUtf8Bytes / int64 count }
+                                        match AgentContent.tryCreate limits content with
+                                        | Ok content when failed -> return CallOutcome.Failed(Problem.create content)
+                                        | Ok content -> return CallOutcome.Returned(Some content)
+                                        | Error _ ->
+                                            // Keep the returned payload identifiable even when its part structure exceeds presentation limits.
+                                            let reference =
+                                                store.CaptureContent(
+                                                    limits,
+                                                    "application/json",
+                                                    Utf8.encode (response.GetRawText())
+                                                )
 
                                             let content =
-                                                parts
-                                                |> List.map (function
-                                                    | Text text ->
-                                                        match
-                                                            ExactText.tryCreate
-                                                                (limits.maxInlineUtf8Bytes / int64 count)
-                                                                text
-                                                        with
-                                                        | Ok text -> ContentPart.Text text
-                                                        | Error _ ->
-                                                            ContentPart.Reference(
-                                                                store.CaptureContent(
-                                                                    partLimits,
-                                                                    "text/plain; charset=utf-8",
-                                                                    Utf8.encode text
-                                                                )
-                                                            )
-                                                    | Media(mediaType, bytes) ->
-                                                        let reference =
-                                                            store.CaptureContent(partLimits, mediaType, bytes)
+                                                AgentContent.tryCreate
+                                                    { limits with
+                                                        maxReferencedBytes = Int64.MaxValue }
+                                                    [ ContentPart.Reference reference ]
+                                                |> Result.defaultWith (fun error -> invalidOp (error.Message))
 
-                                                        match
-                                                            store.ContentReference(ExactContentRef.digest reference)
-                                                        with
-                                                        | Ok(Some _) -> ContentPart.Media reference
-                                                        | _ -> ContentPart.Reference reference)
-
-                                            match AgentContent.tryCreate limits content with
-                                            | Ok content when failed ->
+                                            if failed then
                                                 return CallOutcome.Failed(Problem.create content)
-                                            | Ok content -> return CallOutcome.Returned(Some content)
-                                            | Error _ ->
-                                                // Keep the returned payload identifiable even when its part structure exceeds presentation limits.
-                                                let reference =
-                                                    store.CaptureContent(
-                                                        limits,
-                                                        "application/json",
-                                                        Utf8.encode (response.GetRawText())
-                                                    )
-
-                                                let content =
-                                                    AgentContent.tryCreate
-                                                        { limits with
-                                                            maxReferencedBytes = Int64.MaxValue }
-                                                        [ ContentPart.Reference reference ]
-                                                    |> Result.defaultWith (fun error -> invalidOp (error.Message))
-
-                                                if failed then
-                                                    return CallOutcome.Failed(Problem.create content)
-                                                else
-                                                    return CallOutcome.Returned(Some content)
-                                    with :? McpSessionExpiredException as failure ->
-                                        return CallOutcome.Refused(diagnostic limits failure.Message)
-                            } } }
+                                            else
+                                                return CallOutcome.Returned(Some content)
+                                with :? McpSessionExpiredException as failure ->
+                                    return CallOutcome.Refused(diagnostic limits failure.Message)
+                            } }) }
 
     let internal mountClient
         limits

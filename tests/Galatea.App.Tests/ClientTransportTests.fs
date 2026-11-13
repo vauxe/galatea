@@ -913,7 +913,7 @@ let tests =
                                     let read session =
                                         ClientHistory.read
                                             store
-                                            CallSummary.generic
+                                            (ToolAdapter.summarizer [])
                                             { session = SessionId.toText session
                                               view =
                                                 HistoryReadView.InputDraft(RecordId.create (EntryId.toText input.id)) }
@@ -1003,7 +1003,7 @@ let tests =
                                         Expect.isError
                                             (ClientHistory.read
                                                 store
-                                                CallSummary.generic
+                                                (ToolAdapter.summarizer [])
                                                 { session = SessionId.toText fork.session
                                                   view =
                                                     HistoryReadView.InputDraft(
@@ -1288,7 +1288,11 @@ let tests =
                           Some detailedId, detailedId
                           Some conversationId, conversationId ] do
                         let item =
-                            Galatea.App.ClientProjection.conversationEntry CallSummary.generic session identity record
+                            Galatea.App.ClientProjection.conversationEntry
+                                (ToolAdapter.summarizer [])
+                                session
+                                identity
+                                record
                             |> Option.get
 
                         Expect.equal item.id expected "requested identity is retained"
@@ -1298,7 +1302,7 @@ let tests =
 
                     Expect.isNone
                         (Galatea.App.ClientProjection.conversationEntry
-                            CallSummary.generic
+                            (ToolAdapter.summarizer [])
                             session
                             (Some "missing")
                             record)

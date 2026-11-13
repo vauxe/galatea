@@ -30,16 +30,11 @@ module internal ViewImageTool =
 
     let declaration = ToolContracts.declaration "view_image" description schema
 
-    let summarize (request: ToolRequest) (returned: string option) =
-        let generic = CallSummary.generic request returned
-
-        match parse request with
-        | Ok(path, _) ->
-            { generic with
-                action = "View image"
-                subject = Some path
-                outcome = None }
-        | Error _ -> generic
+    let private summary (request: ToolRequest) path (returned: string option) =
+        { CallSummary.generic request returned with
+            action = "View image"
+            subject = Some path
+            outcome = None }
 
     let create (limits: ContentLimits) (store: Store) environment (configuration: ProviderConfiguration) =
         let problem message =
@@ -66,11 +61,13 @@ module internal ViewImageTool =
             | Error outcome -> outcome
 
         { declaration = declaration
-          summarize = summarize
           prepare =
             fun _ call ->
-                Ok
-                    { resources = CallResources.execution None
+                parse call
+                |> Result.mapError (ToolContracts.diagnosticText "view_image" "invalid_arguments")
+                |> Result.map (fun (requested, requestedDetail) ->
+                    { summary = summary call requested
+                      resources = CallResources.execution None
                       run =
                         fun (context: OperationContext) cancellation ->
                             ToolContracts.guardExecution limits cancellation (fun () ->
@@ -84,28 +81,25 @@ module internal ViewImageTool =
                                                     "view_image is not allowed because the selected model does not support image inputs."
                                             )
                                     else
-                                        match parse call with
-                                        | Error message -> return CallOutcome.Refused(problem message)
-                                        | Ok(requested, requestedDetail) ->
-                                            let detail =
-                                                ImageDetailPolicy.resolve
-                                                    (ModelCapabilities.imageDetailPolicy
-                                                        configuration
-                                                        context.binding.model)
-                                                    requestedDetail
+                                        let detail =
+                                            ImageDetailPolicy.resolve
+                                                (ModelCapabilities.imageDetailPolicy
+                                                    configuration
+                                                    context.binding.model)
+                                                requestedDetail
 
-                                            let! result =
-                                                ExecutionEnvironment.readFile
-                                                    environment
-                                                    context.binding.workingDirectory
-                                                    requested
-                                                    maximumImageBytes
-                                                    cancellation
+                                        let! result =
+                                            ExecutionEnvironment.readFile
+                                                environment
+                                                context.binding.workingDirectory
+                                                requested
+                                                maximumImageBytes
+                                                cancellation
 
-                                            match result with
-                                            | Error(CommandFailure.Refused message) ->
-                                                return CallOutcome.Refused(problem message)
-                                            | Error(CommandFailure.Indeterminate message) ->
-                                                return CallOutcome.Failed(problem message)
-                                            | Ok bytes -> return retain detail bytes
-                                }) } }
+                                        match result with
+                                        | Error(CommandFailure.Refused message) ->
+                                            return CallOutcome.Refused(problem message)
+                                        | Error(CommandFailure.Indeterminate message) ->
+                                            return CallOutcome.Failed(problem message)
+                                        | Ok bytes -> return retain detail bytes
+                                }) }) }

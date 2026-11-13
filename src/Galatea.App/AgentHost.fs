@@ -683,14 +683,14 @@ module internal AgentHost =
                 @ [ DelegateTool.create limits store config.presets
                     QuestionTool.create limits store ]
 
+            // Summaries follow the tool's arguments, whatever the current access policy allows.
+            let summarize = ToolAdapter.summarizer tools
             let tools = protectTools config store authorization activatedMounts tools
 
             let capabilities =
                 ClientCapabilities.catalog skills plugins (Seq.toList activatedMounts) (Seq.toList unavailableMounts)
 
             let validateBinding = BindingValidation.validate config.model tools
-            let summarize = ToolAdapter.summarizer tools
-
             store.ConfigureContent config.contentBytes
 
             let execution = createExecution config store model tools prefix notify shellMount

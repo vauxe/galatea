@@ -323,21 +323,16 @@ module Skills =
             [ "catalog", decodeCatalog; "load", decodeLoad; "resource", decodeResource ]
             (ExactText.value input)
 
-    let summarize (request: ToolRequest) (returned: string option) =
-        let generic = CallSummary.generic request returned
+    let private summary (request: ToolRequest) operation (returned: string option) =
+        let subject =
+            match operation with
+            | Catalog _ -> "catalog"
+            | Load name -> "load " + name
+            | Resource(name, path) -> sprintf "resource %s %s" name path
 
-        match parse request.arguments with
-        | Ok operation ->
-            let subject =
-                match operation with
-                | Catalog _ -> "catalog"
-                | Load name -> "load " + name
-                | Resource(name, path) -> sprintf "resource %s %s" name path
-
-            { generic with
-                action = "Skill"
-                subject = Some subject }
-        | Error _ -> generic
+        { CallSummary.generic request returned with
+            action = "Skill"
+            subject = Some subject }
 
     let private catalog limits skills offset pageSize =
         let page = skills |> List.skip (min offset skills.Length) |> List.truncate pageSize
@@ -545,13 +540,13 @@ module Skills =
 
                         Some
                             { declaration = declaration
-                              summarize = summarize
                               prepare =
                                 fun _ call ->
                                     parse call.arguments
                                     |> Result.mapError (ToolContracts.diagnosticText "skill" "invalid_arguments")
                                     |> Result.map (fun operation ->
-                                        { resources = CallResources.execution None
+                                        { summary = summary call operation
+                                          resources = CallResources.execution None
                                           run =
                                             fun _ cancellation ->
                                                 cancellation.ThrowIfCancellationRequested()

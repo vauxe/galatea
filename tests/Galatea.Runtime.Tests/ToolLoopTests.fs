@@ -146,7 +146,6 @@ let tests =
 
                         let tool =
                             { declaration = sumDecl
-                              summarize = CallSummary.generic
                               prepare = fun _ _ -> Error(String.replicate 5000 "\u00e9") }
 
                         do!
@@ -175,14 +174,14 @@ let tests =
 
                         let tool =
                             { declaration = sumDecl
-                              summarize = CallSummary.generic
                               prepare =
-                                fun _ _ ->
+                                fun _ request ->
                                     preparations <- preparations + 1
 
                                     if preparations = 1 then
                                         Ok
-                                            { resources = CallResources.execution None
+                                            { summary = CallSummary.generic request
+                                              resources = CallResources.execution None
                                               run = fun _ _ -> failtest "A refused Call must not run." }
                                     else
                                         Error "Tool access is denied by backend policy." }

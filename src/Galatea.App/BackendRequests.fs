@@ -22,7 +22,7 @@ module internal BackendRequests =
           store: Store
           execution: Execution
           tools: ToolAdapter list
-          summarize: ToolRequest -> string option -> CallSummary
+          summarize: CallId -> ToolRequest -> string option -> CallSummary
           capabilities: ClientCapabilities.Catalog
           fileAccess: HostFileAccess
           validateBinding: SessionBinding -> Result<SessionBinding, string>

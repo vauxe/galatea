@@ -41,18 +41,13 @@ module internal ContentTool =
         StrictJson.decode<ContentArguments.Open> (ExactText.value arguments)
         |> Result.bind validate
 
-    let summarize (request: ToolRequest) (returned: string option) =
-        let generic = CallSummary.generic request returned
-
-        match parse request.arguments with
-        | Ok(dto, _, _) ->
-            { generic with
-                action = "Read"
-                subject = Option.orElse dto.entry_id dto.digest
-                outcome =
-                    ToolContracts.returnedObject returned
-                    |> Option.bind (ToolContracts.stringMember "problem") }
-        | Error _ -> generic
+    let private summary (request: ToolRequest) (dto: ContentArguments.Open) (returned: string option) =
+        { CallSummary.generic request returned with
+            action = "Read"
+            subject = Option.orElse dto.entry_id dto.digest
+            outcome =
+                ToolContracts.returnedObject returned
+                |> Option.bind (ToolContracts.stringMember "problem") }
 
     let declaration =
         ToolContracts.declaration
@@ -247,18 +242,20 @@ module internal ContentTool =
             | _ -> Error "Specify exactly one of digest or entry_id."
 
         { declaration = declaration
-          summarize = summarize
           prepare =
             fun _ call ->
-                Ok
-                    { resources = CallResources.execution None
+                parse call.arguments
+                |> Result.mapError (ToolContracts.diagnosticText "open" "invalid_arguments")
+                |> Result.map (fun ((dto, _, _) as arguments) ->
+                    { summary = summary call dto
+                      resources = CallResources.execution None
                       run =
                         fun _ cancellation ->
                             cancellation.ThrowIfCancellationRequested()
 
                             ToolContracts.guardExecution contentLimits cancellation (fun () ->
                                 task {
-                                    match parse call.arguments |> Result.bind read with
+                                    match read arguments with
                                     | Ok outcome -> return outcome
                                     | Error message -> return CallOutcome.Refused(problem message)
-                                }) } }
+                                }) }) }

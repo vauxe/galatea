@@ -64,7 +64,6 @@ let private fixture action =
 
 let private tool name =
     { declaration = ToolContracts.declaration name ("Description of " + name) "{\"type\":\"object\"}"
-      summarize = CallSummary.generic
       prepare = fun _ _ -> failtest "Inspection must not bind a Call." }
 
 let private catalog: ClientCapabilities.Catalog =
@@ -261,7 +260,7 @@ let tests =
                                     let snapshot =
                                         ClientProjection.session
                                             limits
-                                            CallSummary.generic
+                                            (ToolAdapter.summarizer [])
                                             4096L
                                             (store.SessionStatus session |> ok |> Option.get)
 
@@ -286,7 +285,7 @@ let tests =
                                     let snapshot =
                                         { ClientProjection.session
                                               limits
-                                              CallSummary.generic
+                                              (ToolAdapter.summarizer [])
                                               4096L
                                               (store.SessionStatus session |> ok |> Option.get) with
                                             instance = "fixture" }

@@ -99,7 +99,8 @@ module ClientProjection =
     /// The summary of a tool Call from its latest outcome. A problem text replaces the tool's outcome.
     let private toolSummary
         previewBytes
-        (summarize: ToolRequest -> string option -> CallSummary)
+        (summarize: CallId -> ToolRequest -> string option -> CallSummary)
+        (id: CallId)
         (tool: ToolRequest)
         (outcome: CallOutcome<InvocationOutput> option)
         =
@@ -116,7 +117,7 @@ module ClientProjection =
             | Some(CallOutcome.Indeterminate detail) -> None, CallSummary.firstLine (Content.preview detail.detail)
             | _ -> None, None
 
-        let summary = summarize tool returned
+        let summary = summarize id tool returned
 
         bounded
             previewBytes
@@ -357,14 +358,14 @@ module ClientProjection =
     /// Adds the tool summary to the history item of a tool Call.
     let private summarized summarize (record: ConversationRecord) (entry: HistoryItem) =
         match record.payload with
-        | ConversationPayload.Call({ target = CallTarget.Tool(tool, _) }, _) ->
+        | ConversationPayload.Call(({ target = CallTarget.Tool(tool, _) } as call), _) ->
             { entry with
-                summary = Some(toolSummary historyPreviewBytes summarize tool None) }
+                summary = Some(toolSummary historyPreviewBytes summarize call.id tool None) }
         | ConversationPayload.CallObservation observation when entry.kind = ItemKind.Tool ->
             match record.call with
-            | Some { target = CallTarget.Tool(tool, _) } ->
+            | Some({ target = CallTarget.Tool(tool, _) } as call) ->
                 { entry with
-                    summary = Some(toolSummary historyPreviewBytes summarize tool observation.outcome) }
+                    summary = Some(toolSummary historyPreviewBytes summarize call.id tool observation.outcome) }
             | _ -> entry
         | _ -> entry
 
@@ -550,7 +551,9 @@ module ClientProjection =
           summary =
             match call.target with
             | CallTarget.Tool(tool, _) ->
-                Some(toolSummary limits.maxPreviewUtf8Bytes summarize tool (observation |> Option.bind _.outcome))
+                Some(
+                    toolSummary limits.maxPreviewUtf8Bytes summarize call.id tool (observation |> Option.bind _.outcome)
+                )
             | _ -> None
           approval = None }
 

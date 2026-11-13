@@ -169,11 +169,11 @@ let tests =
 
                         let writer =
                             { declaration = ToolContracts.declaration "mcp_write" "External writer" "{}"
-                              summarize = CallSummary.generic
                               prepare =
-                                fun _ _ ->
+                                fun _ request ->
                                     Ok
-                                        { resources = CallResources.execution None
+                                        { summary = CallSummary.generic request
+                                          resources = CallResources.execution None
                                           run = fun _ _ -> failtest "No dispatch in selection fixture" } }
 
                         let tools = [ writer; ContentTool.create limits store ]

@@ -293,7 +293,7 @@ let private clientSnapshot (f: Fixture) =
     f.store.SessionStatus f.session
     |> ok
     |> Option.get
-    |> ClientProjection.session limits CallSummary.generic 128_000L
+    |> ClientProjection.session limits (ToolAdapter.summarizer []) 128_000L
 
 let private childReviews (f: Fixture) parent =
     f.store.Observations()
@@ -420,11 +420,11 @@ let private withAuthorizedService (f: Fixture) access respond test =
                 "service_write"
                 "Write fixture data."
                 """{"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}"""
-          summarize = CallSummary.generic
           prepare =
             fun _ call ->
                 Ok
-                    { resources = CallResources.execution None
+                    { summary = CallSummary.generic call
+                      resources = CallResources.execution None
                       run =
                         fun _ _ ->
                             executions <- executions + 1
@@ -625,7 +625,7 @@ let tests =
                             Expect.equal record.purpose (Some CallPurpose.HostReview) "explicit purpose persisted"
 
                             let project diag item =
-                                ClientProjection.conversationEntries CallSummary.generic f.session diag item
+                                ClientProjection.conversationEntries (ToolAdapter.summarizer []) f.session diag item
 
                             Expect.isEmpty (project false record) "review is not assistant speech"
                             Expect.isNonEmpty (project true record) "diagnostics remain"
@@ -1141,11 +1141,11 @@ let tests =
                                         { f.mount with
                                             adapter =
                                                 { f.mount.adapter with
-                                                    summarize = CallSummary.generic
                                                     prepare =
-                                                        fun _ _ ->
+                                                        fun _ request ->
                                                             Ok
-                                                                { resources = CallResources.execution None
+                                                                { summary = CallSummary.generic request
+                                                                  resources = CallResources.execution None
                                                                   run =
                                                                     fun _ _ ->
                                                                         failtest "Bypassed requests are not run." } } }
@@ -1515,7 +1515,7 @@ let tests =
                                                 if record.purpose = Some CallPurpose.HostReview then
                                                     Expect.isEmpty
                                                         (ClientProjection.conversationEntries
-                                                            CallSummary.generic
+                                                            (ToolAdapter.summarizer [])
                                                             f.session
                                                             false
                                                             record)
