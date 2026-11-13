@@ -23,9 +23,7 @@ let defaults: SettingsSnapshot =
       reasoning_choices = []
       reasoning_free_text = true
       local =
-        { saved_enabled = true
-          saved_root = None
-          effective_enabled = true
+        { saved_root = None
           effective_root = None }
       restart_required = false }
 

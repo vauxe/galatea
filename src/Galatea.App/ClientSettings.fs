@@ -72,9 +72,7 @@ module internal ClientSettings =
           reasoning_choices = reasoningChoices
           reasoning_free_text = true
           local =
-            { saved_enabled = saved.localEnabled
-              saved_root = saved.localRoot
-              effective_enabled = effective.localEnabled
+            { saved_root = saved.localRoot
               effective_root = effective.localRoot }
           restart_required = (saved <> effective) }
 

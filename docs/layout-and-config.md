@@ -333,7 +333,7 @@ Without a configured root, client file operations use the selected directory as 
 Workspace instructions instead use the root Session working directory selected by the user.
 A child working directory cannot expand that instruction boundary.
 
-`tools.local.enabled: false` disables client workspace file operations and workspace instruction loading.
+Client workspace file operations and workspace instruction loading are always available within that boundary.
 These host settings do not control shell availability or sandbox permissions.
 
 `excluded` lists absolute paths for host reads, including client browsing and workspace instructions.

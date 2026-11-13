@@ -279,14 +279,13 @@ module internal AgentHost =
 
         let fileAccess =
             { workspace =
-                match config.localEnabled, config.localRoot with
-                | false, _ -> WorkspaceAccess.Disabled
-                | true, Some root ->
+                match config.localRoot with
+                | Some root ->
                     HostFileAuthority.tryCreate root excluded
                     |> Result.mapError _.Message
                     |> Result.defaultWith invalidOp
                     |> WorkspaceAccess.Root
-                | true, None -> WorkspaceAccess.WorkingDirectory
+                | None -> WorkspaceAccess.WorkingDirectory
               excluded = excluded
               notes = notes }
 

@@ -1195,7 +1195,7 @@ let private runKeyboardWorkflow () =
 
             let settings =
                 SettingsFixtures.json
-                    """{"version":"v1","effective":{"kind":"stub","model":"fake"},"saved":{"kind":"stub","model":"fake"},"model_choices":["fake","custom-model"],"reasoning_choices":[],"local":{"saved_enabled":true}}"""
+                    """{"version":"v1","effective":{"kind":"stub","model":"fake"},"saved":{"kind":"stub","model":"fake"},"model_choices":["fake","custom-model"],"reasoning_choices":[],"local":{}}"""
 
             let mutable sessionsResponse = ""
 

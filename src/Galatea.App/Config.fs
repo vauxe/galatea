@@ -24,7 +24,6 @@ type HostConfiguration =
       inlineResultBytes: int64
       notesRoot: string option
       localRoot: string option
-      localEnabled: bool
       localExcluded: string list
       mcp: McpMountOptions list
       sandbox: DockerSandboxConfig option
@@ -68,8 +67,7 @@ type LimitsDto =
       max_content_bytes: int64 option }
 
 type LocalDto =
-    { enabled: bool option
-      root: string option
+    { root: string option
       excluded: string list option
       notes: string option }
 
@@ -398,7 +396,6 @@ module Config =
                   mcp = mounts
                   notesRoot = notesRoot
                   localRoot = localRoot
-                  localEnabled = local |> Option.bind _.enabled |> Option.defaultValue true
                   localExcluded = excluded
                   historyBytes = historyBytes
                   contentBytes = contentBytes

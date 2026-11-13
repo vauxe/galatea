@@ -369,7 +369,7 @@ let private unitTests =
                         [ SettingEdit.Model(Some "next")
                           SettingEdit.ReasoningEffort None
                           SettingEdit.MaxTokens(Some 512L)
-                          SettingEdit.LocalEnabled(Some false) ]
+                          SettingEdit.LocalRoot(Some "/work") ]
                     )
                     SettingsRequest.Capabilities
                         { session_id = "session"
@@ -431,7 +431,7 @@ let private unitTests =
                     "reasoning_effort" ] do
                   Expect.isError (SettingsSnapshot.decode (remove "saved" name)) (name + " cannot silently default")
 
-              for name in [ "saved_enabled"; "saved_root"; "effective_enabled"; "effective_root" ] do
+              for name in [ "saved_root"; "effective_root" ] do
                   Expect.isError (SettingsSnapshot.decode (remove "local" name)) (name + " cannot silently default")
 
               for invalid in

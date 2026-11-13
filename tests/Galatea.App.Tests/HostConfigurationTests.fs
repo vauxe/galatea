@@ -113,8 +113,12 @@ let tests =
                         """{"model":{"kind":"stub","max_tokens":"8"}}"""
 
                     failsWith
-                        "$.tools.local.enabled has the wrong value type"
-                        """{"model":{"kind":"stub"},"tools":{"local":{"enabled":"yes"}}}"""
+                        "$.tools.local.root has the wrong value type"
+                        """{"model":{"kind":"stub"},"tools":{"local":{"root":true}}}"""
+
+                    failsWith
+                        "$.tools.local.enabled is not a known field"
+                        """{"model":{"kind":"stub"},"tools":{"local":{"enabled":false}}}"""
 
                     failsWith
                         "$.mcp[1].prefix is required"

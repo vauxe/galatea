@@ -179,13 +179,6 @@ module internal BackendRequests =
 
     let private workspace (backend: Backend) id (request: WorkspaceRequest) cancellation =
         result {
-            let textCapture =
-                match request.action with
-                | WorkspaceAction.CaptureText _ -> true
-                | _ -> false
-
-            do! check (backend.config.localEnabled || textCapture) "Workspace access is disabled."
-
             let! selected, workdir =
                 match request.target with
                 | WorkspaceTarget.Session value ->
@@ -203,13 +196,7 @@ module internal BackendRequests =
                     }
 
             do! check (Directory.Exists workdir) "Workspace directory is unavailable."
-            // User reads follow the configured root, or the requested directory without one.
-            let! authority =
-                match backend.fileAccess.workspace with
-                | WorkspaceAccess.Root root -> Ok root
-                | _ ->
-                    HostFileAuthority.tryCreate workdir backend.fileAccess.excluded
-                    |> Result.mapError _.Message
+            let! authority = HostFileAccess.authorityFor backend.fileAccess workdir
 
             let! output =
                 ClientWorkspace.handle

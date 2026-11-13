@@ -187,9 +187,7 @@ let private settings: SettingsSnapshot =
                   reasoning_effort = Some "low" }
         model_choices = [ "a"; "b" ]
         local =
-            { saved_enabled = true
-              saved_root = Some "/saved"
-              effective_enabled = false
+            { saved_root = Some "/saved"
               effective_root = Some "/effective" } }
 
 let private sessions: SessionPage =

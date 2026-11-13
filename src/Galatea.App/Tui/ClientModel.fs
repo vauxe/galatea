@@ -745,10 +745,6 @@ module internal SettingFields =
 
     let savedField name settings =
         match name with
-        | SettingField.LocalEnabled ->
-            settings
-            |> Option.map (fun value -> if value.local.saved_enabled then "true" else "false")
-            |> Option.defaultValue ""
         | SettingField.LocalRoot ->
             settings
             |> Option.bind (fun value -> value.local.saved_root)
@@ -788,13 +784,6 @@ module ConfigurationDraft =
         | SettingField.LocalRoot -> Ok(SettingEdit.LocalRoot value)
         | SettingField.ContextWindow -> integer SettingEdit.ContextWindow
         | SettingField.MaxTokens -> integer SettingEdit.MaxTokens
-        | SettingField.LocalEnabled ->
-            match value with
-            | None -> Ok(SettingEdit.LocalEnabled None)
-            | Some text ->
-                match Boolean.TryParse text with
-                | true, flag -> Ok(SettingEdit.LocalEnabled(Some flag))
-                | _ -> Error "local.enabled must be true or false."
         | _ -> Error "This field is a Session binding, not a saved default."
 
     let set version name draft =

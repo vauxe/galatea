@@ -30,7 +30,6 @@ type SettingEdit =
     | ContextWindow of int64 option
     | MaxTokens of int64 option
     | ReasoningEffort of string option
-    | LocalEnabled of bool option
     | LocalRoot of string option
 
 type CapabilityQuery =
@@ -79,7 +78,6 @@ module SettingsWire =
           context_window: JsonElement
           max_tokens: JsonElement
           reasoning_effort: JsonElement
-          ``local.enabled``: JsonElement
           ``local.root``: JsonElement }
 
 module SettingEdit =
@@ -96,7 +94,6 @@ module SettingEdit =
         | SettingEdit.ContextWindow value -> node "context_window" value
         | SettingEdit.MaxTokens value -> node "max_tokens" value
         | SettingEdit.ReasoningEffort value -> node "reasoning_effort" value
-        | SettingEdit.LocalEnabled value -> node "local.enabled" value
         | SettingEdit.LocalRoot value -> node "local.root" value
 
     let private edit (item: JsonProperty) =
@@ -126,12 +123,6 @@ module SettingEdit =
             | true, (true, number) -> Ok number
             | _ -> Error(path + " must be an integer or null.")
 
-        let flag (value: JsonElement) =
-            match value.ValueKind with
-            | JsonValueKind.True -> Ok true
-            | JsonValueKind.False -> Ok false
-            | _ -> Error(path + " must be a boolean or null.")
-
         let kind value =
             text value
             |> Result.bind (fun key ->
@@ -147,7 +138,6 @@ module SettingEdit =
         | "context_window" -> nullable number |> Result.map SettingEdit.ContextWindow
         | "max_tokens" -> nullable number |> Result.map SettingEdit.MaxTokens
         | "reasoning_effort" -> nullable text |> Result.map SettingEdit.ReasoningEffort
-        | "local.enabled" -> nullable flag |> Result.map SettingEdit.LocalEnabled
         | _ -> nullable text |> Result.map SettingEdit.LocalRoot
 
     /// Decodes the `values` object. Edits keep the order in which the document wrote them.
@@ -250,9 +240,7 @@ type ProjectSettings =
       reasoning_effort: string option }
 
 type LocalSettings =
-    { saved_enabled: bool
-      saved_root: string option
-      effective_enabled: bool
+    { saved_root: string option
       effective_root: string option }
 
 type SettingsSnapshot =

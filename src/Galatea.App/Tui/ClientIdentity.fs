@@ -110,7 +110,6 @@ type SettingField =
     | ContextWindow
     | MaxTokens
     | ReasoningEffort
-    | LocalEnabled
     | LocalRoot
     | Workdir
     | Tools
@@ -125,7 +124,6 @@ type SettingField =
         | SettingField.ContextWindow -> "context_window"
         | SettingField.MaxTokens -> "max_tokens"
         | SettingField.ReasoningEffort -> "reasoning_effort"
-        | SettingField.LocalEnabled -> "local.enabled"
         | SettingField.LocalRoot -> "local.root"
         | SettingField.Workdir -> "workdir"
         | SettingField.Tools -> "tools"

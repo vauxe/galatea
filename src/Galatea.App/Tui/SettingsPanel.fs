@@ -146,7 +146,6 @@ module internal SettingsPanel =
                   SettingField.BaseUrl
                   SettingField.ContextWindow
                   SettingField.MaxTokens
-                  SettingField.LocalEnabled
                   SettingField.LocalRoot ]
                 |> List.map (fun name -> name, SettingFields.savedField name settings)
             else

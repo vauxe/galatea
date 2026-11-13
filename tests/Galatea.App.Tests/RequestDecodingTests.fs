@@ -149,7 +149,6 @@ let private requests: (string * Request) list =
                 SettingEdit.ContextWindow(Some 4096L)
                 SettingEdit.MaxTokens None
                 SettingEdit.ReasoningEffort(Some "high")
-                SettingEdit.LocalEnabled(Some true)
                 SettingEdit.LocalRoot None ]
           )
       )

@@ -132,7 +132,7 @@ let tests =
                               excluded = [ hidden ]
                               notes = local }
 
-                        let dynamic = HostFileAccess.authorityFor access second |> ok |> Option.get
+                        let dynamic = HostFileAccess.authorityFor access second |> ok
                         Expect.equal (HostFileAuthority.root dynamic) second "user selects the directory"
 
                         let fixedRoot =
@@ -141,7 +141,6 @@ let tests =
                                     workspace = WorkspaceAccess.Root local }
                                 second
                             |> ok
-                            |> Option.get
 
                         Expect.equal (HostFileAuthority.root fixedRoot) first "host root remains the ceiling"
 
@@ -151,16 +150,7 @@ let tests =
 
                         Expect.isError
                             (HostFilePath.resolve HostFileLimits.defaults fixedRoot first hidden)
-                            "host exclusions still apply"
-
-                        Expect.equal
-                            (HostFileAccess.authorityFor
-                                { access with
-                                    workspace = WorkspaceAccess.Disabled }
-                                first
-                             |> ok)
-                            None
-                            "host can disable instruction reads")
+                            "host exclusions still apply")
                 testCase "tool selection controls publication and obsolete path grants are refused"
                 <| fun () ->
                     temporary (fun root ->

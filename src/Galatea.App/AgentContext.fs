@@ -87,37 +87,38 @@ module internal AgentContext =
 
             includeFile "User instructions" userInstructions
 
-        HostFileAccess.authorityFor access workspaceDirectory
-        |> Result.defaultWith invalidOp
-        |> Option.iter (fun authority ->
-            let root = HostFileAuthority.root authority
-            let working = session.binding.workingDirectory
+        let authority =
+            HostFileAccess.authorityFor access workspaceDirectory
+            |> Result.defaultWith invalidOp
 
-            if HostFilePath.within root working then
-                let rec ancestors path remaining =
-                    if remaining = 0 then
-                        invalidOp "Workspace instruction path is too deep."
+        let root = HostFileAuthority.root authority
+        let working = session.binding.workingDirectory
 
-                    if HostFilePath.samePath path root then
-                        [ root ]
-                    else
-                        let parent =
-                            Path.GetDirectoryName path
-                            |> Option.ofObj
-                            |> Option.defaultWith (fun () -> invalidOp "Invalid workspace path.")
+        if HostFilePath.within root working then
+            let rec ancestors path remaining =
+                if remaining = 0 then
+                    invalidOp "Workspace instruction path is too deep."
 
-                        ancestors parent (remaining - 1) @ [ path ]
+                if HostFilePath.samePath path root then
+                    [ root ]
+                else
+                    let parent =
+                        Path.GetDirectoryName path
+                        |> Option.ofObj
+                        |> Option.defaultWith (fun () -> invalidOp "Invalid workspace path.")
 
-                for folder in ancestors working 128 do
-                    let path = Path.Combine(folder, "AGENTS.md")
+                    ancestors parent (remaining - 1) @ [ path ]
 
-                    if File.Exists path then
-                        let path =
-                            HostFilePath.resolve HostFileLimits.defaults authority root path
-                            |> Result.mapError _.Message
-                            |> Result.defaultWith invalidOp
+            for folder in ancestors working 128 do
+                let path = Path.Combine(folder, "AGENTS.md")
 
-                        includeFile "Workspace instructions" path)
+                if File.Exists path then
+                    let path =
+                        HostFilePath.resolve HostFileLimits.defaults authority root path
+                        |> Result.mapError _.Message
+                        |> Result.defaultWith invalidOp
+
+                    includeFile "Workspace instructions" path
 
         Content.text limits (String.concat "\n\n" fragments)
         |> Result.defaultWith invalidOp

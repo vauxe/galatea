@@ -330,7 +330,7 @@ let private sendQuery (writer: ClientConnectionFixture) kind id (json: string) c
     }
 
 let private testSettings =
-    """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"},"model_choices":["echo","review-model"],"reasoning_choices":[],"local":{"saved_enabled":true}}"""
+    """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"},"model_choices":["echo","review-model"],"reasoning_choices":[],"local":{}}"""
 
 let private expectRequest
     (reader: ClientConnectionFixture)
@@ -1092,7 +1092,7 @@ let tests =
                                                reasoning_effort = "high" |}
                                            model_choices = [| "echo"; "selected-model" |]
                                            reasoning_choices = [| "high" |]
-                                           local = {| saved_enabled = true |} |}
+                                           local = Map.empty<string, string> |}
 
                                 let! initial =
                                     expectRequest
