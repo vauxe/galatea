@@ -94,23 +94,21 @@ let private sessionNotice id selector title state runningCalls =
               window_tokens = 10000L } }
 
 let private nextUserRequest reader writer cancellation =
-    task {
-        let rec loop () =
-            task {
-                let! awaited7 = read reader cancellation
+    let rec loop () =
+        task {
+            let! awaited7 = read reader cancellation
 
-                match awaited7 with
-                | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
-                    do! respond writer "settings" id settings cancellation
-                    return! loop ()
-                | HistoryRequest(id, _) ->
-                    do! respond writer "history" id """{"entries":[]}""" cancellation
-                    return! loop ()
-                | request -> return request
-            }
+            match awaited7 with
+            | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
+                do! respond writer "settings" id settings cancellation
+                return! loop ()
+            | HistoryRequest(id, _) ->
+                do! respond writer "history" id """{"entries":[]}""" cancellation
+                return! loop ()
+            | request -> return request
+        }
 
-        return! loop ()
-    }
+    loop ()
 
 let private expectNoUserRequest reader writer (cancellation: CancellationToken) =
     task {

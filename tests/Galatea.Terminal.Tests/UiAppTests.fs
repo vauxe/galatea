@@ -1116,15 +1116,29 @@ let tests =
 
                 testCaseTask "self-posting work presents intermediate frames"
                 <| fun () ->
+                    let device = TestTerminalDevice(30, 3)
+                    let count = ref 0
+                    let sawIntermediate = ref false
+
+                    let completed =
+                        TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                    let app = UiApp(device, fun () -> Ui.text (sprintf "count=%06d" count.Value))
+
+                    // Spend time inside the synchronous posted action to exercise frame fairness.
+                    let rec work () =
+                        count.Value <- count.Value + 1
+                        Thread.Sleep 1
+
+                        if count.Value = 64 then
+                            sawIntermediate.Value <- not (device.Contains "count=000000")
+
+                        if count.Value < 256 then
+                            app.Post work
+                        else
+                            completed.TrySetResult() |> ignore
+
                     task {
-                        let device = TestTerminalDevice(30, 3)
-                        let mutable count = 0
-                        let mutable sawIntermediate = false
-
-                        let completed =
-                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                        let app = UiApp(device, fun () -> Ui.text (sprintf "count=%06d" count))
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
                         let running = app.RunAsync cancellation.Token
 
@@ -1133,20 +1147,6 @@ let tests =
                                 (fun () ->
                                     task {
                                         do! waitScreen device "count=000000"
-
-                                        // Spend time inside the synchronous posted action to exercise frame fairness.
-                                        let rec work () =
-                                            count <- count + 1
-                                            Thread.Sleep 1
-
-                                            if count = 64 then
-                                                sawIntermediate <- not (device.Contains "count=000000")
-
-                                            if count < 256 then
-                                                app.Post work
-                                            else
-                                                completed.TrySetResult() |> ignore
-
                                         app.Post work
 
                                         let! awaited72 =
@@ -1160,7 +1160,7 @@ let tests =
 
                                         return
                                             Expect.isTrue
-                                                sawIntermediate
+                                                sawIntermediate.Value
                                                 "rendering proceeds while later work is queued"
                                     })
                                 (fun () ->

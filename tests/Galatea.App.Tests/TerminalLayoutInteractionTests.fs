@@ -52,25 +52,22 @@ let private next
     cancellation
     expected
     =
-    task {
-        let rec loop () =
-            task {
-                let! request = read reader cancellation
+    let rec loop () =
+        task {
+            let! request = read reader cancellation
 
-                match request with
-                | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
-                    do! respond writer "settings" id settings cancellation
-                    return! loop ()
-                | HistoryRequest(id, _) ->
-                    do! respond writer "history" id """{"entries":[]}""" cancellation
-                    return! loop ()
-                | WorkspaceRequest(_, body) when ClientJson.text "operation" body = expected -> return request
-                | other ->
-                    return failtestf "Expected workspace %s, got %A. Screen:\n%s" expected other presentation.Screen
-            }
+            match request with
+            | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
+                do! respond writer "settings" id settings cancellation
+                return! loop ()
+            | HistoryRequest(id, _) ->
+                do! respond writer "history" id """{"entries":[]}""" cancellation
+                return! loop ()
+            | WorkspaceRequest(_, body) when ClientJson.text "operation" body = expected -> return request
+            | other -> return failtestf "Expected workspace %s, got %A. Screen:\n%s" expected other presentation.Screen
+        }
 
-        return! loop ()
-    }
+    loop ()
 
 let private clickText (presentation: TestPresentation) (label: string) =
     let rows = presentation.Screen.Split('\n')

@@ -166,8 +166,12 @@ module internal ResponsesTransport =
                 let full = (JsonNode.Parse(body: string) |> nonNull).AsObject()
                 let mutable submitted = false
 
-                let rec attempt canRecover =
-                    task {
+                // One reconnect at most: a recovered retry runs with canRecover = false.
+                let mutable canRecover = true
+                let mutable outcome = None
+
+                try
+                    while outcome.IsNone do
                         submitted <- false
 
                         if not state.httpOnly then
@@ -216,7 +220,8 @@ module internal ResponsesTransport =
 
                         if state.httpOnly then
                             submitted <- true
-                            return! readHttp configuration authorization body onData finish cancellation
+                            let! value = readHttp configuration authorization body onData finish cancellation
+                            outcome <- Some value
                         else
                             let current = socket.Value
                             let request = properties full
@@ -243,15 +248,13 @@ module internal ResponsesTransport =
 
                             if retry then
                                 lock gate reset
-                                return! attempt false
+                                canRecover <- false
                             else
-                                let result = finish ()
+                                let value = finish ()
                                 previous <- completed () |> Option.map (fun response -> full, response)
-                                return result
-                    }
+                                outcome <- Some value
 
-                try
-                    return! attempt true
+                    return outcome.Value
                 with failure ->
                     match failure with
                     | :? WebSocketException

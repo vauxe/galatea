@@ -539,40 +539,43 @@ let private run () =
 
             let emit packet = task { return! backend.Emit packet }
 
-            let rec nextWorkRequest () =
-                task {
-                    let request = nextRequest ()
+            let nextWorkRequest =
+                let rec nextWorkRequest () =
+                    task {
+                        let request = nextRequest ()
 
-                    match requireText request "kind" with
-                    | "settings" ->
-                        do!
-                            emit (
-                                Protocol.encode (
-                                    Notification.Settings(
-                                        requireText request "id",
-                                        { SettingsFixtures.defaults with
-                                            saved =
-                                                { SettingsFixtures.defaults.saved with
-                                                    model = "fake" }
-                                            effective =
-                                                { SettingsFixtures.defaults.effective with
-                                                    model = "fake" } }
+                        match requireText request "kind" with
+                        | "settings" ->
+                            do!
+                                emit (
+                                    Protocol.encode (
+                                        Notification.Settings(
+                                            requireText request "id",
+                                            { SettingsFixtures.defaults with
+                                                saved =
+                                                    { SettingsFixtures.defaults.saved with
+                                                        model = "fake" }
+                                                effective =
+                                                    { SettingsFixtures.defaults.effective with
+                                                        model = "fake" } }
+                                        )
                                     )
                                 )
-                            )
 
-                        return! nextWorkRequest ()
-                    | "history" ->
-                        do!
-                            emit (
-                                "{\"kind\":\"history\",\"view\":\"conversation\",\"id\":"
-                                + JsonSerializer.Serialize(requireText request "id")
-                                + ",\"items\":{\"entries\":[]}}"
-                            )
+                            return! nextWorkRequest ()
+                        | "history" ->
+                            do!
+                                emit (
+                                    "{\"kind\":\"history\",\"view\":\"conversation\",\"id\":"
+                                    + JsonSerializer.Serialize(requireText request "id")
+                                    + ",\"items\":{\"entries\":[]}}"
+                                )
 
-                        return! nextWorkRequest ()
-                    | _ -> return request
-                }
+                            return! nextWorkRequest ()
+                        | _ -> return request
+                    }
+
+                nextWorkRequest
 
             until (fun () -> screen.Contains "Message Galatea" && screen.Contains "Shared") "initial render"
 
@@ -740,27 +743,33 @@ let private run () =
                     "{\"kind\":\"reply\",\"session\":\"s\",\"call\":\"reply\",\"sequence\":3,\"text\":\"committed-answer\",\"turn\":\"turn\"}"
 
 
-            let rec completionRead () =
-                task {
-                    let request = nextRequest ()
+            let completionRead =
+                let rec completionRead () =
+                    task {
+                        let request = nextRequest ()
 
-                    if
-                        (requireText request "kind" = "history"
-                         && Galatea.Tui.ClientJson.text "view" request = "record_text")
-                    then
-                        return request
-                    else
-                        Expect.equal (requireText request "kind") "history" "only history reads precede confirmation"
+                        if
+                            (requireText request "kind" = "history"
+                             && Galatea.Tui.ClientJson.text "view" request = "record_text")
+                        then
+                            return request
+                        else
+                            Expect.equal
+                                (requireText request "kind")
+                                "history"
+                                "only history reads precede confirmation"
 
-                        do!
-                            emit (
-                                "{\"kind\":\"history\",\"view\":\"conversation\",\"id\":"
-                                + JsonSerializer.Serialize(requireText request "id")
-                                + ",\"items\":{\"entries\":[]}}"
-                            )
+                            do!
+                                emit (
+                                    "{\"kind\":\"history\",\"view\":\"conversation\",\"id\":"
+                                    + JsonSerializer.Serialize(requireText request "id")
+                                    + ",\"items\":{\"entries\":[]}}"
+                                )
 
-                        return! completionRead ()
-                }
+                            return! completionRead ()
+                    }
+
+                completionRead
 
             let! confirmation = completionRead ()
             let exact = "committed-answer"
@@ -1205,26 +1214,34 @@ let private runKeyboardWorkflow () =
                     value.GetString() |> Option.ofObj |> Option.defaultValue ""
                 | _ -> ""
 
-            let rec expectRequest description matches =
-                task {
-                    let request = nextRequest description
+            let expectRequest =
+                let rec expectRequest description matches =
+                    task {
+                        let request = nextRequest description
 
-                    if matches request then
-                        return request
-                    else
-                        match text "kind" request with
-                        | "settings" when text "operation" request = "get" ->
-                            do! respond "settings" (text "id" request) settings
-                            return! expectRequest description matches
-                        | "history" ->
-                            do! respond "history" (text "id" request) """{"entries":[]}"""
-                            return! expectRequest description matches
-                        | "sessions" when sessionsResponse <> "" ->
-                            do! respond "sessions" (text "id" request) sessionsResponse
-                            return! expectRequest description matches
-                        | _ ->
-                            return failtestf "Expected %s, got %s. PTY: %s" description (request.GetRawText()) (tail ())
-                }
+                        if matches request then
+                            return request
+                        else
+                            match text "kind" request with
+                            | "settings" when text "operation" request = "get" ->
+                                do! respond "settings" (text "id" request) settings
+                                return! expectRequest description matches
+                            | "history" ->
+                                do! respond "history" (text "id" request) """{"entries":[]}"""
+                                return! expectRequest description matches
+                            | "sessions" when sessionsResponse <> "" ->
+                                do! respond "sessions" (text "id" request) sessionsResponse
+                                return! expectRequest description matches
+                            | _ ->
+                                return
+                                    failtestf
+                                        "Expected %s, got %s. PTY: %s"
+                                        description
+                                        (request.GetRawText())
+                                        (tail ())
+                    }
+
+                expectRequest
 
             until (fun () -> screen.Contains "/ commands" && screen.Contains "Shared") "initial render"
             let startupRows = screen.Rows

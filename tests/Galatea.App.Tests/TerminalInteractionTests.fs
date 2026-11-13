@@ -340,33 +340,31 @@ let private expectRequest
     expected
     accept
     =
-    task {
-        let rec loop () =
-            task {
-                let! request =
-                    task {
-                        try
-                            return! (readRequest reader cancellation)
-                        with :? OperationCanceledException ->
-                            return failtestf "Expected %s. Screen: %s" expected presentation.Screen
-                    }
+    let rec loop () =
+        task {
+            let! request =
+                task {
+                    try
+                        return! (readRequest reader cancellation)
+                    with :? OperationCanceledException ->
+                        return failtestf "Expected %s. Screen: %s" expected presentation.Screen
+                }
 
 
-                if accept request then
-                    return request
-                else
-                    match request with
-                    | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
-                        do! sendQuery writer "settings" id testSettings cancellation
-                        return! loop ()
-                    | HistoryRequest(id, _) ->
-                        do! sendQuery writer "history" id """{"entries":[]}""" cancellation
-                        return! loop ()
-                    | other -> return failtestf "Expected %s, got %A. Screen: %s" expected other presentation.Screen
-            }
+            if accept request then
+                return request
+            else
+                match request with
+                | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
+                    do! sendQuery writer "settings" id testSettings cancellation
+                    return! loop ()
+                | HistoryRequest(id, _) ->
+                    do! sendQuery writer "history" id """{"entries":[]}""" cancellation
+                    return! loop ()
+                | other -> return failtestf "Expected %s, got %A. Screen: %s" expected other presentation.Screen
+        }
 
-        return! loop ()
-    }
+    loop ()
 
 let private completionTests =
     testList

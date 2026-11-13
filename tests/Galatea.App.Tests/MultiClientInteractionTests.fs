@@ -42,24 +42,22 @@ let private settings =
         """{"version":"v1","effective":{"kind":"stub","model":"echo"},"saved":{"kind":"stub","model":"echo"}}"""
 
 let private readMessage reader writer cancellation =
-    task {
-        let rec next () =
-            task {
-                let! awaited4 = readRequest reader cancellation
+    let rec next () =
+        task {
+            let! awaited4 = readRequest reader cancellation
 
-                match awaited4 with
-                | Request.Message message when not message.context_only -> return message
-                | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
-                    do! query writer "settings" id settings cancellation
-                    return! next ()
-                | HistoryRequest(id, _) ->
-                    do! query writer "history" id """{"entries":[]}""" cancellation
-                    return! next ()
-                | request -> return failtestf "Expected a message, got %A" request
-            }
+            match awaited4 with
+            | Request.Message message when not message.context_only -> return message
+            | SettingsRequest(id, body) when ClientJson.text "operation" body = "get" ->
+                do! query writer "settings" id settings cancellation
+                return! next ()
+            | HistoryRequest(id, _) ->
+                do! query writer "history" id """{"entries":[]}""" cancellation
+                return! next ()
+            | request -> return failtestf "Expected a message, got %A" request
+        }
 
-        return! next ()
-    }
+    next ()
 
 let private occurrenceCount (needle: string) (value: string) =
     let mutable count = 0

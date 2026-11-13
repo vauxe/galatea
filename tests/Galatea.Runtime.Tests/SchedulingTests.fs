@@ -747,7 +747,7 @@ let tests =
                             let execution = Execution(store, settings [] emptyModel)
                             let host = execution.Run(stop.Token)
 
-                            let rejected drive =
+                            let rejected (drive: unit -> Task) =
                                 task {
                                     let mutable error = ""
 
