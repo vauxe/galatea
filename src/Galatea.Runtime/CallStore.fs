@@ -165,9 +165,9 @@ module CallStore =
             |> ignore
 
     type Store with
-        member internal this.BeginModelStep(request: TurnRequest, now, ?expectedCancelPosition: int64) =
+        member internal this.BeginModelStep(request: TurnRequest, now, ?expectedCancel: CancelBoundary) =
             this.TransactDispatch(fun transaction ->
-                validateCancellation transaction request.session expectedCancelPosition
+                validateCancellation transaction request.session expectedCancel
 
                 if request.purpose <> ModelPurpose.Respond then
                     Dispatch.reject "A normal turn requires a response request."

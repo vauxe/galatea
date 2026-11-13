@@ -63,3 +63,72 @@ type internal ObservationMetadata =
       completedAt: Instant option
       request_diagnostics: RequestDiagnostics option
       compaction_result: CompactionResult option }
+
+/// SQL JSON paths into stored records. `nameof` ties each path to the record member it reads,
+/// so a renamed member cannot leave a stale path in SQL.
+module internal StorePath =
+    let private path (members: string list) = "$." + String.concat "." members
+    let private approvalRecord = Unchecked.defaultof<ToolApproval>
+    let private authorizationRecord = Unchecked.defaultof<ToolAuthorization>
+    let private authorityRecord = Unchecked.defaultof<ToolAuthority>
+    let private declarationRecord = Unchecked.defaultof<ToolDeclaration>
+
+    /// `entries.metadata`
+    module Entry =
+        let private entry = Unchecked.defaultof<EntryMetadata>
+        let parent = path [ nameof entry.parent ]
+        let source = path [ nameof entry.source ]
+        let coveredThrough = path [ nameof entry.coveredThrough ]
+        let historyCount = path [ nameof entry.history_count ]
+
+    /// `calls.metadata`
+    module Call =
+        let private call = Unchecked.defaultof<CallMetadata>
+        let name = path [ nameof call.name ]
+        let purpose = path [ nameof call.purpose ]
+        let approval = path [ nameof call.approval ]
+        let approvalStatus = path [ nameof call.approval; nameof approvalRecord.status ]
+        let approvalReviewer = path [ nameof call.approval; nameof approvalRecord.reviewer ]
+
+        let approvalRationale =
+            path [ nameof call.approval; nameof approvalRecord.rationale ]
+
+        let approvalHost = path [ nameof call.approval_host ]
+        let answerEntry = path [ nameof call.answer_entry ]
+        let reviewRevision = path [ nameof call.review_revision ]
+        let reviewCall = path [ nameof call.review_call ]
+        let executionCall = path [ nameof call.execution_call ]
+        let toolAuthority = path [ nameof call.tool_authority ]
+
+        let toolAuthorityTaskScope =
+            path [ nameof call.tool_authority; nameof authorizationRecord.taskScope ]
+
+        let toolAuthorityIdentity =
+            path
+                [ nameof call.tool_authority
+                  nameof authorizationRecord.authority
+                  nameof authorityRecord.identity ]
+
+        let toolAuthorityToolName =
+            path
+                [ nameof call.tool_authority
+                  nameof authorizationRecord.authority
+                  nameof authorityRecord.declaration
+                  nameof declarationRecord.name ]
+
+        let authorizationSource = path [ nameof call.authorization_source ]
+        let hostWorkspace = path [ nameof call.host_workspace ]
+        let hostLaunch = path [ nameof call.host_launch ]
+
+    /// `observations.metadata`
+    module Observation =
+        let private observation = Unchecked.defaultof<ObservationMetadata>
+        let outcome = path [ nameof observation.outcome ]
+        let requestDiagnostics = path [ nameof observation.request_diagnostics ]
+        let compactionResult = path [ nameof observation.compaction_result ]
+
+    /// `sessions.controls`
+    module Controls =
+        let private controls = Unchecked.defaultof<ControlState>
+        let compactRequested = path [ nameof controls.compactRequested ]
+        let cancelledThrough = path [ nameof controls.cancelledThrough ]

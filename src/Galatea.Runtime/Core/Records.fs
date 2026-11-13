@@ -592,31 +592,75 @@ type SessionState =
         | Waiting -> "waiting"
         | Idle -> "idle"
 
+/// The stop request that governs dispatch. `Ended` is final.
+/// `Revoked` appears only in a child's effective controls: its parent cancelled the child's work.
+[<RequireQualifiedAccess>]
+type StopState =
+    | Clear
+    | Stopped
+    | Revoked
+    | Ended
+
+/// The Calls that belong to cancelled work: those at or before `Through`, or every Call.
+[<RequireQualifiedAccess>]
+type CancelBoundary =
+    | Through of position: int64
+    | Everything
+
+/// Persisted Session controls. A manual pause and a budget pause are independent facts:
+/// raising the budget keeps a manual pause, and Resume keeps a budget pause.
 type ControlState =
-    { compactRequested: bool
-      budgetPaused: bool
-      paused: bool
-      stopped: bool
-      ended: bool
-      cancelPosition: int64
-      budget: int64 option
-      outputRepairs: int }
+    {
+        stop: StopState
+        paused: bool
+        budgetPaused: bool
+        compactRequested: bool
+        /// Position of the latest cancellation; 0 before any cancellation.
+        cancelledThrough: int64
+        budget: int64 option
+        outputRepairs: int
+    }
 
 module ControlState =
-    /// A `cancelPosition` that cancels every call of the Session.
-    let cancelAll = System.Int64.MaxValue
+    let ended controls = controls.stop = StopState.Ended
 
-    let cancelsEverything controls = controls.cancelPosition = cancelAll
+    let stopped controls = controls.stop <> StopState.Clear
+
+    /// The cancelled Calls. Requests prepared under another boundary are stale.
+    let boundary controls =
+        match controls.stop with
+        | StopState.Ended
+        | StopState.Revoked -> CancelBoundary.Everything
+        | StopState.Clear
+        | StopState.Stopped -> CancelBoundary.Through controls.cancelledThrough
+
+    /// True when the Call at `position` belongs to cancelled work.
+    let cancels position controls =
+        match boundary controls with
+        | CancelBoundary.Everything -> true
+        | CancelBoundary.Through last -> position <= last
+
+    let cancelsEverything controls =
+        boundary controls = CancelBoundary.Everything
 
     let permitsDispatch controls =
-        not (controls.ended || controls.paused || controls.stopped || controls.budgetPaused)
+        controls.stop = StopState.Clear
+        && not controls.paused
+        && not controls.budgetPaused
+
+    /// New work or Resume clears a stop request. An ended Session stays ended.
+    let clearStop controls =
+        match controls.stop with
+        | StopState.Stopped
+        | StopState.Revoked -> { controls with stop = StopState.Clear }
+        | StopState.Clear
+        | StopState.Ended -> controls
 
     let initial =
-        { compactRequested = false
-          budgetPaused = false
+        { stop = StopState.Clear
           paused = false
-          stopped = false
-          ended = false
-          cancelPosition = 0L
+          budgetPaused = false
+          compactRequested = false
+          cancelledThrough = 0L
           budget = None
           outputRepairs = 0 }

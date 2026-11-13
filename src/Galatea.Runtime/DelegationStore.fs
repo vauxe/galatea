@@ -92,7 +92,8 @@ module internal Delegation =
         let sourceCancelled =
             callIn transaction execution |> fst |> callAuthorityCancelled transaction
 
-        let cancelled = controls.ended || own.stopped || sourceCancelled
+        let cancelled =
+            ControlState.ended controls || ControlState.stopped own || sourceCancelled
 
         let activeSample =
             query
@@ -179,10 +180,7 @@ module internal Delegation =
             && state.latest.IsNone
         then
             Some("cancelled", Some "No pending task input remains before dispatch.")
-        elif
-            not includeSuspended
-            && (state.own.paused || state.own.stopped || state.own.budgetPaused)
-        then
+        elif not includeSuspended && not (ControlState.permitsDispatch state.own) then
             None
         else
             match state.goal with
@@ -463,7 +461,7 @@ module DelegationStore =
                             transaction
                             child.id
                             { state.own with
-                                cancelPosition = boundary
+                                cancelledThrough = boundary
                                 compactRequested = false }
 
                         if cancelled then
@@ -640,7 +638,7 @@ module DelegationStore =
                 with
                 | Some receipt -> receipt
                 | None ->
-                    if (controlsIn transaction target).ended then
+                    if ControlState.ended (controlsIn transaction target) then
                         Dispatch.reject "Target Session has closed."
 
                     if not followup && goalChange.IsSome then
@@ -708,8 +706,7 @@ module DelegationStore =
                         saveControls
                             transaction
                             target
-                            { own with
-                                stopped = false
+                            { ControlState.clearStop own with
                                 outputRepairs = 0 }
 
                         goalChange |> Option.iter (updateChildGoalIn transaction limits target id)
@@ -753,8 +750,8 @@ module DelegationStore =
                    source_invocation = source
                    report = report
                    paused = controls.paused
-                   stopped = controls.stopped
-                   closed = controls.ended
+                   stopped = ControlState.stopped controls
+                   closed = ControlState.ended controls
                    goal_revision = GoalRecords.revision transaction target
                    goal =
                     GoalRecords.read transaction target

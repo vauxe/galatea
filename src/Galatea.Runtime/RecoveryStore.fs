@@ -14,7 +14,7 @@ module RecoveryStore =
                 for root in roots do
                     let controls = controlsIn transaction root
 
-                    if not controls.ended then
+                    if not (ControlState.ended controls) then
                         let position = nextPosition transaction
 
                         saveControls
@@ -123,7 +123,7 @@ module RecoveryStore =
 
                     let controls = controlsIn transaction session
 
-                    if not controls.ended then
+                    if not (ControlState.ended controls) then
                         saveControls
                             transaction
                             session

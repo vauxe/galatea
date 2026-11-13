@@ -11,7 +11,7 @@ module private Presentation =
 
         let calls =
             rows
-                "SELECT id, kind, state FROM calls WHERE session_id = @session AND position > (SELECT path_position FROM sessions WHERE id = @session) AND kind <> 'model' AND state <> 'settled' AND COALESCE(json_extract(metadata, '$.purpose'), '') <> 'host_review' ORDER BY position LIMIT 33;"
+                $"SELECT id, kind, state FROM calls WHERE session_id = @session AND position > (SELECT path_position FROM sessions WHERE id = @session) AND kind <> 'model' AND state <> 'settled' AND COALESCE(json_extract(metadata, '{StorePath.Call.purpose}'), '') <> 'host_review' ORDER BY position LIMIT 33;"
                 (fun reader ->
                     {| call = reader.GetString 0
                        kind = reader.GetString 1
@@ -40,7 +40,7 @@ module private Presentation =
         let hadQuestions =
             scalar
                 transaction
-                "SELECT EXISTS(SELECT 1 FROM calls WHERE session_id = @session AND (json_extract(metadata, '$.name') = @questionTool OR json_extract(metadata, '$.approval.reviewer') = 'user'));"
+                $"SELECT EXISTS(SELECT 1 FROM calls WHERE session_id = @session AND (json_extract(metadata, '{StorePath.Call.name}') = @questionTool OR json_extract(metadata, '{StorePath.Call.approvalReviewer}') = 'user'));"
                 [ "@session", box (SessionId.toText session)
                   "@questionTool", box UserQuestions.toolName ]
             |> unbox<int64>
@@ -76,10 +76,10 @@ module PresentationStore =
                 if presented = box epoch then None else Some epoch)
 
         member internal this.RecordPresentation
-            (limits, session, epoch, ?expectedBinding: SessionBinding, ?expectedCancelPosition: int64)
+            (limits, session, epoch, ?expectedBinding: SessionBinding, ?expectedCancel: CancelBoundary)
             =
             this.TransactDispatchWithContent(fun transaction ->
-                validateCancellation transaction session expectedCancelPosition
+                validateCancellation transaction session expectedCancel
                 expectedBinding |> Option.iter (validateBinding transaction session)
 
                 if presentationEpochIn transaction session <> epoch then
@@ -122,7 +122,7 @@ module PresentationStore =
                                   GoalRecords.presentation limits goal.revision goal.source goal.definition
                                   |> Stored.corruptOnError
                           | None -> ()
-                          let stoppedAt = (dispatchControlsIn transaction session).cancelPosition
+                          let stoppedAt = (dispatchControlsIn transaction session).cancelledThrough
 
                           if stoppedAt > 0L then
                               yield
@@ -140,7 +140,7 @@ module PresentationStore =
 
                     let controls = dispatchControlsIn transaction session
 
-                    if controls.ended then
+                    if ControlState.ended controls then
                         Dispatch.reject "Session has ended."
 
                     execute

@@ -94,14 +94,14 @@ module CompactionStore =
             scalar
                 transaction
                 (selectedHistorySql
-                 + """
+                 + $"""
                 SELECT COALESCE(MAX(covered), 0) FROM (
                     SELECT h.ordinal + 1 AS covered FROM session_context x JOIN session_history h
                       ON h.session_id = x.session_id AND (h.input_id = x.input_id OR
                          (h.observation_id = x.observation_id AND h.item_index = x.item_index))
                     WHERE x.session_id = @session AND x.ordinal < @cut
                     UNION ALL
-                    SELECT json_extract(i.metadata, '$.history_count') FROM session_context x JOIN entries i ON i.id = x.input_id
+                    SELECT json_extract(i.metadata, '{StorePath.Entry.historyCount}') FROM session_context x JOIN entries i ON i.id = x.input_id
                     WHERE x.session_id = @session AND x.ordinal < @cut AND i.kind = 'summary'
                 );
                 """)
@@ -110,7 +110,7 @@ module CompactionStore =
 
         execute
             transaction
-            "UPDATE entries SET metadata = CAST(json_set(metadata, '$.history_count', json(@count)) AS BLOB) WHERE id = @input;"
+            $"UPDATE entries SET metadata = CAST(json_set(metadata, '{StorePath.Entry.historyCount}', json(@count)) AS BLOB) WHERE id = @input;"
             [ "@count", Database.json historyCount
               "@input", box (EntryId.toText input.id) ]
         |> ignore
@@ -227,10 +227,10 @@ module CompactionStore =
                     Some compact)
 
         member internal this.BeginCompaction
-            (request: TurnRequest, now, ?expectedBinding: SessionBinding, ?expectedCancelPosition: int64)
+            (request: TurnRequest, now, ?expectedBinding: SessionBinding, ?expectedCancel: CancelBoundary)
             =
             this.TransactDispatch(fun transaction ->
-                validateCancellation transaction request.session expectedCancelPosition
+                validateCancellation transaction request.session expectedCancel
                 validateBinding transaction request.session (defaultArg expectedBinding request.binding)
 
                 SessionContext.validateRequest transaction request
@@ -376,7 +376,7 @@ module CompactionStore =
 
                 execute
                     transaction
-                    "UPDATE observations SET metadata = CAST(json_set(metadata, '$.compaction_result', json(@details)) AS BLOB) WHERE id = @id;"
+                    $"UPDATE observations SET metadata = CAST(json_set(metadata, '{StorePath.Observation.compactionResult}', json(@details)) AS BLOB) WHERE id = @id;"
                     [ "@id", box (CallId.toText observationId)
                       "@details", Database.json diagnostics ]
                 |> ignore

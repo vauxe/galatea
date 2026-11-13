@@ -220,7 +220,7 @@ let tests =
                                                                 entered.Task.IsCompleted)
 
                                                         Expect.isFalse
-                                                            (store.Controls child |> ok).ended
+                                                            (store.Controls child |> ok |> ControlState.ended)
                                                             "no success before cleanup"
 
                                                         Expect.isTrue
@@ -288,7 +288,7 @@ let tests =
                         Expect.equal (store.AdvanceChildren(limits, Instant 7L) |> ok) 1 "one final notification"
 
                     finishWith "first result"
-                    Expect.isFalse (store.Controls child |> ok).ended "Session remains open"
+                    Expect.isFalse (store.Controls child |> ok |> ControlState.ended) "Session remains open"
                     store.StartTool(calls[1].id, Instant 8L) |> ok |> ignore
 
                     let sent =
@@ -581,7 +581,7 @@ let tests =
                             ctrlAt reopened parent "resume" 9L SessionControl.Resume
 
                             Expect.isFalse
-                                (reopened.Controls child |> ok).stopped
+                                (reopened.Controls child |> ok |> ControlState.stopped)
                                 "interrupted source does not revoke child authority"
 
                             Expect.isOk
@@ -705,7 +705,9 @@ let tests =
                         ))
                         "source validation shares the cancellation transaction"
 
-                    Expect.isFalse (store.Controls child |> ok).stopped "the newer work remains authorized"
+                    Expect.isFalse
+                        (store.Controls child |> ok |> ControlState.stopped)
+                        "the newer work remains authorized"
 
                 testCase "child messages prevent stale waiting and wake an existing waiting Goal without clearing pause"
                 <| fun () ->
@@ -849,7 +851,7 @@ let tests =
                                                     .paused)
 
                                         Expect.isFalse
-                                            (store.Controls child |> ok).ended
+                                            (store.Controls child |> ok |> ControlState.ended)
                                             "unknown cleanup does not close the assignment"
 
                                         Expect.isFalse
@@ -934,7 +936,7 @@ let tests =
                                                 "bounded shutdown reports unfinished cleanup"
 
                                         Expect.isFalse
-                                            (store.Controls child |> ok).ended
+                                            (store.Controls child |> ok |> ControlState.ended)
                                             "shutdown cannot manufacture successful closure"
 
                                         Expect.isTrue
@@ -979,7 +981,7 @@ let tests =
                     ctrlAt store parent "resume" 6L SessionControl.Resume
 
                     Expect.isTrue
-                        (store.Controls child |> ok).stopped
+                        (store.Controls child |> ok |> ControlState.stopped)
                         "parent resume cannot revive the cancelled assignment"
 
                 testCase "pending final or cancellation reports suspend their parent on restart"
@@ -1020,7 +1022,9 @@ let tests =
                                 1
                                 "local report insertion can finish"
 
-                            Expect.isFalse (store.Controls child |> ok).ended "final reporting keeps the child open"
+                            Expect.isFalse
+                                (store.Controls child |> ok |> ControlState.ended)
+                                "final reporting keeps the child open"
 
                             Expect.isTrue
                                 (store.Controls parent |> ok).paused
@@ -1056,7 +1060,7 @@ let tests =
                         before
                         "clearing no goal cannot cancel or revise its assignment"
 
-                    Expect.isFalse (store.Controls child |> ok).ended "the child remains available"
+                    Expect.isFalse (store.Controls child |> ok |> ControlState.ended) "the child remains available"
 
                 storeCase "child cancellation reports bound unresolved handles without hiding additional work"
                 <| fun store root ->
@@ -1312,7 +1316,10 @@ let tests =
                                 (reopened.HasPendingChildReport() |> ok)
                                 "provider failure does not invent task failure"
 
-                            Expect.isFalse (reopened.Controls child |> ok).ended "assignment is still available"
+                            Expect.isFalse
+                                (reopened.Controls child |> ok |> ControlState.ended)
+                                "assignment is still available"
+
                             Expect.isTrue (reopened.Controls parent |> ok).paused "restart suspends the root"
                             Expect.isNonEmpty (reopened.PendingInputs child |> ok) "child guidance remains available")
 
@@ -1352,7 +1359,10 @@ let tests =
                                 0
                                 "the assignment remains available for recovery"
 
-                            Expect.isFalse (store.Controls child |> ok).ended "recovery can still resume the child"
+                            Expect.isFalse
+                                (store.Controls child |> ok |> ControlState.ended)
+                                "recovery can still resume the child"
+
                             Expect.isEmpty (observationReports store parent) "no false failure reaches the parent")
 
                 storeCase "bounded child scans reach later reports and revisit earlier work"
@@ -1721,12 +1731,12 @@ let tests =
                     |> ignore
 
                     Expect.isTrue
-                        (store.Controls child |> ok).stopped
+                        (store.Controls child |> ok |> ControlState.stopped)
                         "the cancelled delegation source stops child dispatch immediately"
 
                     Expect.equal
-                        (store.Controls parent |> ok).cancelPosition
-                        0L
+                        (store.Controls parent |> ok |> ControlState.boundary)
+                        (CancelBoundary.Through 0L)
                         "parent conversation remains open without a global cancellation boundary"
 
                     Expect.equal
@@ -1769,11 +1779,11 @@ let tests =
                         0
                         "unfinished assignments remain open"
 
-                    Expect.isFalse (store.Controls second |> ok).ended "ordinary child stays open"
+                    Expect.isFalse (store.Controls second |> ok |> ControlState.ended) "ordinary child stays open"
                     ctrlAt store parent "cancel" 6L SessionControl.Cancel
 
                     Expect.isTrue
-                        (store.Controls cancelled |> ok).stopped
+                        (store.Controls cancelled |> ok |> ControlState.stopped)
                         "cancel prevents further child dispatch immediately"
 
                     Expect.isTrue

@@ -11,7 +11,6 @@ let main argv =
             "Galatea.Runtime"
             [ SerializationTests.tests
               StrictJsonTests.tests
-              MetadataPathTests.tests
               SessionListTests.tests
               MessageAdmissionTests.tests
               ChangeSignalTests.tests

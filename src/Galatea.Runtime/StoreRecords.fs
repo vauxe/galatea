@@ -105,11 +105,11 @@ module internal StoreRecords =
         |> List.tryHead
 
     let unfinishedRootsIn transaction =
-        query transaction """
+        query transaction $"""
             SELECT DISTINCT s.root_id FROM sessions s WHERE (s.execution_call IS NOT NULL AND s.report_input IS NULL) OR (s.ended = 0 AND (
                 EXISTS(SELECT 1 FROM calls c WHERE c.session_id = s.id AND c.state <> 'settled')
                 OR EXISTS(SELECT 1 FROM entries i WHERE i.session_id = s.id AND i.consumed_by IS NULL AND i.retired = 0 AND i.useful = 1)
-                OR json_extract(s.controls, '$.compactRequested') = 1
+                OR json_extract(s.controls, '{StorePath.Controls.compactRequested}') = 1
                 OR EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id AND g.state IN ('active', 'waiting'))
             ));
             """ [] (fun reader ->
@@ -143,7 +143,7 @@ module internal StoreRecords =
             "UPDATE sessions SET controls = @controls, ended = @ended WHERE id = @id;"
             [ "@id", box (SessionId.toText id)
               "@controls", Database.blob controls
-              "@ended", box (if controls.ended then 1 else 0) ]
+              "@ended", box (if ControlState.ended controls then 1 else 0) ]
         |> ignore
 
     let rootSessionIn transaction id =
@@ -178,17 +178,20 @@ module internal StoreRecords =
                         CallCancellation.ofCode (reader.GetInt64 1) = CallCancellation.AuthorityRevoked)
                 |> List.exactlyOne
 
+            let stop =
+                match own.stop, parent.stop with
+                | StopState.Ended, _
+                | _, StopState.Ended -> StopState.Ended
+                | _ when cancelled || ControlState.cancels admitted parent -> StopState.Revoked
+                | StopState.Clear, StopState.Clear -> StopState.Clear
+                | _ -> StopState.Stopped
+
             { own with
-                stopped = own.stopped || parent.stopped || cancelled || admitted < parent.cancelPosition
+                stop = stop
                 paused = own.paused || parent.paused
                 budgetPaused = own.budgetPaused || parent.budgetPaused
                 budget = parent.budget
-                ended = own.ended || parent.ended
-                cancelPosition =
-                    if cancelled || admitted < parent.cancelPosition then
-                        ControlState.cancelAll
-                    else
-                        max own.cancelPosition parent.cancelPosition }
+                cancelledThrough = max own.cancelledThrough parent.cancelledThrough }
 
     let callIn transaction id =
         query
@@ -206,7 +209,7 @@ module internal StoreRecords =
 
     let private outsideCancellationBoundary transaction (call: Call) =
         let controls = dispatchControlsIn transaction call.session
-        controls.ended || call.position < controls.cancelPosition
+        ControlState.cancels call.position controls
 
     let private cancellationIn transaction (call: Call) =
         scalar transaction "SELECT cancelled FROM calls WHERE id = @id;" [ "@id", box (CallId.toText call.id) ]
@@ -474,7 +477,7 @@ module internal StoreRecords =
     let setToolApprovalIn transaction call (approval: ToolApproval) =
         execute
             transaction
-            "UPDATE calls SET metadata = CAST(json_set(metadata, '$.approval', json(@approval)) AS BLOB) WHERE id = @id;"
+            $"UPDATE calls SET metadata = CAST(json_set(metadata, '{StorePath.Call.approval}', json(@approval)) AS BLOB) WHERE id = @id;"
             [ "@id", box (CallId.toText call); "@approval", Database.json approval ]
         |> ignore
 
@@ -527,28 +530,24 @@ module internal StoreRecords =
         | None -> AuthorizationAction.Host(hostActionIn transaction id)
 
     let pendingQuestionDataIn transaction session maximum =
-        let controls = dispatchControlsIn transaction session
+        match ControlState.boundary (dispatchControlsIn transaction session) with
+        | CancelBoundary.Everything -> []
+        | CancelBoundary.Through stopped ->
 
-        query
-            transaction
-            "SELECT c.payload FROM calls c JOIN observations a ON a.id = c.id WHERE c.session_id = @session AND c.position > @stopped AND ((c.state = 'settled' AND json_extract(c.metadata, '$.name') = @questionTool AND json_extract(a.metadata, '$.outcome') = 'returned') OR (c.state = 'running' AND json_extract(c.metadata, '$.approval.status') = 'awaiting_user')) AND json_extract(c.metadata, '$.answer_entry') IS NULL AND c.payload IS NOT NULL ORDER BY c.position LIMIT @limit;"
-            [ "@questionTool", box UserQuestions.toolName
-              "@limit", box maximum
-              "@session", box (SessionId.toText session)
-              "@stopped",
-              box (
-                  if controls.ended then
-                      ControlState.cancelAll
-                  else
-                      controls.cancelPosition
-              ) ]
-            (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0))
-        |> List.map (fun call ->
-            match call.target with
-            | CallTarget.Tool _ when toolApprovalIn transaction call.id |> Option.isSome ->
-                AuthorizationAction.question call.id (authorizationActionIn transaction call.id)
-            | CallTarget.Tool(tool, _) -> UserQuestions.decodeTool call.id tool |> Stored.corruptOnError
-            | _ -> invalidOp "Invalid retained question.")
+            query
+                transaction
+                $"SELECT c.payload FROM calls c JOIN observations a ON a.id = c.id WHERE c.session_id = @session AND c.position > @stopped AND ((c.state = 'settled' AND json_extract(c.metadata, '{StorePath.Call.name}') = @questionTool AND json_extract(a.metadata, '{StorePath.Observation.outcome}') = 'returned') OR (c.state = 'running' AND json_extract(c.metadata, '{StorePath.Call.approvalStatus}') = 'awaiting_user')) AND json_extract(c.metadata, '{StorePath.Call.answerEntry}') IS NULL AND c.payload IS NOT NULL ORDER BY c.position LIMIT @limit;"
+                [ "@questionTool", box UserQuestions.toolName
+                  "@limit", box maximum
+                  "@session", box (SessionId.toText session)
+                  "@stopped", box stopped ]
+                (fun reader -> Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0))
+            |> List.map (fun call ->
+                match call.target with
+                | CallTarget.Tool _ when toolApprovalIn transaction call.id |> Option.isSome ->
+                    AuthorizationAction.question call.id (authorizationActionIn transaction call.id)
+                | CallTarget.Tool(tool, _) -> UserQuestions.decodeTool call.id tool |> Stored.corruptOnError
+                | _ -> invalidOp "Invalid retained question.")
 
     let pendingQuestionsIn transaction session =
         pendingQuestionDataIn transaction session UserQuestions.maximumPending
@@ -601,7 +600,7 @@ module internal StoreRecords =
                 + ":binding:"
                 + bindingDigest
                 + ":stop:"
-                + string ((dispatchControlsIn transaction session).cancelPosition)
+                + string (ControlState.boundary (dispatchControlsIn transaction session))
 
         let epoch =
             match sessionIn transaction session |> Option.bind _.assignment with
@@ -628,7 +627,7 @@ module internal StoreRecords =
 
         expected
         |> Option.iter (fun position ->
-            if (dispatchControlsIn transaction session).cancelPosition <> position then
+            if ControlState.boundary (dispatchControlsIn transaction session) <> position then
                 raise (DispatchException DispatchError.StaleRequest))
 
     let validatePresentation transaction session =
@@ -835,7 +834,7 @@ module internal StoreRecords =
 
         execute
             transaction
-            "UPDATE observations SET metadata = CAST(json_set(metadata, '$.request_diagnostics', json(@details)) AS BLOB) WHERE id = @id;"
+            $"UPDATE observations SET metadata = CAST(json_set(metadata, '{StorePath.Observation.requestDiagnostics}', json(@details)) AS BLOB) WHERE id = @id;"
             [ "@id", box (CallId.toText call.id); "@details", Database.json details ]
         |> ignore
 
@@ -1099,7 +1098,8 @@ module internal StoreRecords =
         if callAuthorityCancelled transaction call then
             let sql =
                 match kind with
-                | InputKind.ToolResult _ when not controls.ended -> "UPDATE entries SET useful = 0 WHERE id = @id;"
+                | InputKind.ToolResult _ when not (ControlState.ended controls) ->
+                    "UPDATE entries SET useful = 0 WHERE id = @id;"
                 | _ -> "UPDATE entries SET retired = 1 WHERE id = @id;"
 
             execute transaction sql [ "@id", box (EntryId.toText input.id) ] |> ignore
@@ -1154,7 +1154,7 @@ module internal StoreRecords =
     let settleCancelledCalls transaction contentLimits sessionId now =
         execute
             transaction
-            "UPDATE entries SET useful = 0, retired = CASE WHEN kind IN ('result', 'presentation') THEN retired ELSE 1 END WHERE session_id = @session AND consumed_by IS NULL AND json_extract(metadata, '$.parent') IN (SELECT id FROM calls WHERE cancelled = @revoked);"
+            $"UPDATE entries SET useful = 0, retired = CASE WHEN kind IN ('result', 'presentation') THEN retired ELSE 1 END WHERE session_id = @session AND consumed_by IS NULL AND json_extract(metadata, '{StorePath.Entry.parent}') IN (SELECT id FROM calls WHERE cancelled = @revoked);"
             [ "@session", box (SessionId.toText sessionId)
               "@revoked", box (CallCancellation.code CallCancellation.AuthorityRevoked) ]
         |> ignore
@@ -1261,7 +1261,7 @@ module internal StoreRecords =
             [ "@session", box (SessionId.toText sessionId)
               "@ended",
               box (
-                  if (dispatchControlsIn transaction sessionId).ended then
+                  if ControlState.ended (dispatchControlsIn transaction sessionId) then
                       1
                   else
                       0

@@ -1,5 +1,6 @@
 namespace Galatea.Core
 
+open System
 open Expecto
 
 [<AutoOpen>]
@@ -67,7 +68,52 @@ module DomainTests =
             "Galatea.Core.DomainTests"
             [ testList
                   "unit"
-                  [ testCase "record identities cannot be parsed as another record kind" (fun () ->
+                  [ testCase "control state names its stop request and cancellation boundary" (fun () ->
+                        let stopped =
+                            { ControlState.initial with
+                                stop = StopState.Stopped
+                                cancelledThrough = 7L }
+
+                        Expect.isTrue (ControlState.permitsDispatch ControlState.initial) "a clear Session dispatches"
+                        Expect.isFalse (ControlState.permitsDispatch stopped) "a stop request holds dispatch"
+
+                        Expect.equal
+                            (ControlState.boundary stopped)
+                            (CancelBoundary.Through 7L)
+                            "stop keeps its position"
+
+                        Expect.isTrue (ControlState.cancels 7L stopped) "work at the boundary is cancelled"
+                        Expect.isFalse (ControlState.cancels 8L stopped) "later work remains authorized"
+
+                        for final in [ StopState.Revoked; StopState.Ended ] do
+                            let controls = { stopped with stop = final }
+
+                            Expect.equal
+                                (ControlState.boundary controls)
+                                CancelBoundary.Everything
+                                "every Call is cancelled"
+
+                            Expect.isTrue (ControlState.cancels Int64.MaxValue controls) "no later work survives"
+
+                        Expect.equal (ControlState.clearStop stopped).stop StopState.Clear "Resume clears a stop"
+
+                        Expect.equal
+                            (ControlState.clearStop { stopped with stop = StopState.Ended }).stop
+                            StopState.Ended
+                            "an ended Session stays ended"
+
+                        let paused =
+                            { ControlState.initial with
+                                paused = true }
+
+                        Expect.isFalse (ControlState.permitsDispatch paused) "a manual pause holds dispatch"
+
+                        Expect.isFalse
+                            (ControlState.permitsDispatch
+                                { ControlState.initial with
+                                    budgetPaused = true })
+                            "a budget pause holds dispatch")
+                    testCase "record identities cannot be parsed as another record kind" (fun () ->
                         let session = SessionId.derive [ "a"; "bc" ] |> ok
 
                         Expect.notEqual

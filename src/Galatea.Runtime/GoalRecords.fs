@@ -22,7 +22,7 @@ module internal GoalRecords =
         | Some _ ->
             let controls = dispatchControlsIn transaction session.id
 
-            if controls.ended || ControlState.cancelsEverything controls then
+            if ControlState.cancelsEverything controls then
                 Dispatch.reject "This child Session has closed."
 
     let revision transaction session =

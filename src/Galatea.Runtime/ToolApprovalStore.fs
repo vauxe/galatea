@@ -37,7 +37,7 @@ module ToolApprovalStore =
                     let source =
                         scalar
                             transaction
-                            "SELECT json_extract(metadata, '$.source') FROM entries WHERE id = @id;"
+                            $"SELECT json_extract(metadata, '{StorePath.Entry.source}') FROM entries WHERE id = @id;"
                             [ "@id", box (EntryId.toText goal.source) ]
                         |> function
                             | :? string as source -> source
@@ -52,7 +52,7 @@ module ToolApprovalStore =
         let guidance =
             query
                 transaction
-                "SELECT payload FROM entries WHERE session_id IN (SELECT value FROM json_each(@sessions)) AND retired = 0 AND (json_extract(metadata, '$.source') = 'user' OR json_extract(metadata, '$.source') LIKE 'session:%') AND id NOT IN (SELECT json_extract(metadata, '$.answer_entry') FROM calls WHERE id = @approval AND json_extract(metadata, '$.answer_entry') IS NOT NULL) ORDER BY position;"
+                $"SELECT payload FROM entries WHERE session_id IN (SELECT value FROM json_each(@sessions)) AND retired = 0 AND (json_extract(metadata, '{StorePath.Entry.source}') = 'user' OR json_extract(metadata, '{StorePath.Entry.source}') LIKE 'session:%%') AND id NOT IN (SELECT json_extract(metadata, '{StorePath.Call.answerEntry}') FROM calls WHERE id = @approval AND json_extract(metadata, '{StorePath.Call.answerEntry}') IS NOT NULL) ORDER BY position;"
                 [ "@approval", box (CallId.toText approval)
                   "@sessions",
                   box (
@@ -80,7 +80,7 @@ module ToolApprovalStore =
 
     let private executionBlocked transaction session =
         let controls = dispatchControlsIn transaction session
-        controls.paused || controls.stopped || controls.budgetPaused
+        not (ControlState.permitsDispatch controls)
 
     let private awaitReady (store: Store) (cancellation: CancellationToken) sample =
         store.WaitUntil(
@@ -117,7 +117,7 @@ module ToolApprovalStore =
 
         execute
             transaction
-            "UPDATE calls SET metadata = CAST(json_set(metadata, '$.approval_host', json(@host)) AS BLOB) WHERE id = @id;"
+            $"UPDATE calls SET metadata = CAST(json_set(metadata, '{StorePath.Call.approvalHost}', json(@host)) AS BLOB) WHERE id = @id;"
             [ "@id", box (CallId.toText request); "@host", Database.json hostInstance ]
         |> ignore
 
@@ -137,16 +137,15 @@ module ToolApprovalStore =
 
     let private taskGrant transaction session hostInstance (authority: ToolAuthority) =
         let root = rootSessionIn transaction session
-        let controls = dispatchControlsIn transaction root
 
-        if controls.ended then
-            None
-        else
+        match ControlState.boundary (dispatchControlsIn transaction root) with
+        | CancelBoundary.Everything -> None
+        | CancelBoundary.Through cancelled ->
             query
                 transaction
-                "SELECT id FROM calls WHERE session_id = @root AND position > @cancel AND payload IS NOT NULL AND cancelled = 0 AND json_extract(metadata, '$.tool_authority.taskScope') = 1 AND json_extract(metadata, '$.tool_authority.authority.identity') = @identity AND json_extract(metadata, '$.tool_authority.authority.declaration.name') = @tool AND json_extract(metadata, '$.authorization_source') IS NULL AND json_extract(metadata, '$.execution_call') = id AND json_extract(metadata, '$.approval_host') = @host AND json_extract(metadata, '$.approval.status') = 'approved' ORDER BY position DESC LIMIT 1;"
+                $"SELECT id FROM calls WHERE session_id = @root AND position > @cancel AND payload IS NOT NULL AND cancelled = 0 AND json_extract(metadata, '{StorePath.Call.toolAuthorityTaskScope}') = 1 AND json_extract(metadata, '{StorePath.Call.toolAuthorityIdentity}') = @identity AND json_extract(metadata, '{StorePath.Call.toolAuthorityToolName}') = @tool AND json_extract(metadata, '{StorePath.Call.authorizationSource}') IS NULL AND json_extract(metadata, '{StorePath.Call.executionCall}') = id AND json_extract(metadata, '{StorePath.Call.approvalHost}') = @host AND json_extract(metadata, '{StorePath.Call.approvalStatus}') = 'approved' ORDER BY position DESC LIMIT 1;"
                 [ "@root", box (SessionId.toText root)
-                  "@cancel", box controls.cancelPosition
+                  "@cancel", box cancelled
                   "@identity", box authority.identity
                   "@tool", box authority.declaration.name
                   "@host", box hostInstance ]
@@ -214,14 +213,14 @@ module ToolApprovalStore =
 
         execute
             transaction
-            "UPDATE calls SET metadata = CAST(json_set(metadata, '$.purpose', json(@purpose)) AS BLOB) WHERE id = @id;"
+            $"UPDATE calls SET metadata = CAST(json_set(metadata, '{StorePath.Call.purpose}', json(@purpose)) AS BLOB) WHERE id = @id;"
             [ "@id", box (CallId.toText call.id)
               "@purpose", Database.json (CallPurpose.key CallPurpose.HostReview) ]
         |> ignore
 
         execute
             transaction
-            "UPDATE calls SET metadata = CAST(json_set(metadata, '$.review_call', json(@review)) AS BLOB) WHERE id = @id;"
+            $"UPDATE calls SET metadata = CAST(json_set(metadata, '{StorePath.Call.reviewCall}', json(@review)) AS BLOB) WHERE id = @id;"
             [ "@id", box (CallId.toText approval); "@review", Database.json call.id ]
         |> ignore
 
@@ -255,7 +254,7 @@ module ToolApprovalStore =
                         let issued =
                             scalar
                                 transaction
-                                "SELECT json_extract(metadata, '$.approval_host') FROM calls WHERE id = @id AND json_extract(metadata, '$.execution_call') = @id;"
+                                $"SELECT json_extract(metadata, '{StorePath.Call.approvalHost}') FROM calls WHERE id = @id AND json_extract(metadata, '{StorePath.Call.executionCall}') = @id;"
                                 [ "@id", box (CallId.toText launch) ]
 
                         if issued <> box hostInstance then
@@ -285,13 +284,13 @@ module ToolApprovalStore =
                 | HostExecutionAction.Run(_, workspace) ->
                     execute
                         transaction
-                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.host_workspace', json(@value)) AS BLOB) WHERE id = @id;"
+                        $"UPDATE calls SET metadata = CAST(json_set(metadata, '{StorePath.Call.hostWorkspace}', json(@value)) AS BLOB) WHERE id = @id;"
                         [ "@id", box (CallId.toText request); "@value", Database.json workspace ]
                     |> ignore
                 | HostExecutionAction.Input(launch, _, _, _) ->
                     execute
                         transaction
-                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.host_launch', json(@value)) AS BLOB) WHERE id = @id;"
+                        $"UPDATE calls SET metadata = CAST(json_set(metadata, '{StorePath.Call.hostLaunch}', json(@value)) AS BLOB) WHERE id = @id;"
                         [ "@id", box (CallId.toText request); "@value", Database.json launch ]
                     |> ignore
 
@@ -341,7 +340,7 @@ module ToolApprovalStore =
 
                 execute
                     transaction
-                    "UPDATE calls SET metadata = CAST(json_set(metadata, '$.tool_authority', json(@scope)) AS BLOB) WHERE id = @id;"
+                    $"UPDATE calls SET metadata = CAST(json_set(metadata, '{StorePath.Call.toolAuthority}', json(@scope)) AS BLOB) WHERE id = @id;"
                     [ "@id", box (CallId.toText request); "@scope", Database.json scope ]
                 |> ignore
 
@@ -352,7 +351,7 @@ module ToolApprovalStore =
 
                     execute
                         transaction
-                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.authorization_source', json(@source)) AS BLOB) WHERE id = @id;"
+                        $"UPDATE calls SET metadata = CAST(json_set(metadata, '{StorePath.Call.authorizationSource}', json(@source)) AS BLOB) WHERE id = @id;"
                         [ "@id", box (CallId.toText request); "@source", Database.json source ]
                     |> ignore
 
@@ -398,7 +397,7 @@ module ToolApprovalStore =
                     let issued =
                         scalar
                             transaction
-                            "SELECT json_extract(metadata, '$.approval_host') FROM calls WHERE id = @id AND json_extract(metadata, '$.approval.reviewer') = 'model';"
+                            $"SELECT json_extract(metadata, '{StorePath.Call.approvalHost}') FROM calls WHERE id = @id AND json_extract(metadata, '{StorePath.Call.approvalReviewer}') = 'model';"
                             [ "@id", box (CallId.toText approval) ]
 
                     if issued <> box hostInstance then
@@ -410,7 +409,7 @@ module ToolApprovalStore =
                     let registered =
                         scalar
                             transaction
-                            "SELECT json_extract(metadata, '$.review_revision') FROM calls WHERE id = @id;"
+                            $"SELECT json_extract(metadata, '{StorePath.Call.reviewRevision}') FROM calls WHERE id = @id;"
                             [ "@id", box (CallId.toText approval) ]
 
                     let refreshed = registered <> box revision
@@ -422,7 +421,7 @@ module ToolApprovalStore =
 
                     execute
                         transaction
-                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.review_revision', json(@revision)) AS BLOB) WHERE id = @id;"
+                        $"UPDATE calls SET metadata = CAST(json_set(metadata, '{StorePath.Call.reviewRevision}', json(@revision)) AS BLOB) WHERE id = @id;"
                         [ "@id", box (CallId.toText approval); "@revision", Database.json revision ]
                     |> ignore
 
@@ -531,7 +530,7 @@ module ToolApprovalStore =
                 let expected =
                     scalar
                         transaction
-                        "SELECT json_extract(metadata, '$.review_call') FROM calls WHERE id = @id;"
+                        $"SELECT json_extract(metadata, '{StorePath.Call.reviewCall}') FROM calls WHERE id = @id;"
                         [ "@id", box (CallId.toText parent) ]
 
                 if expected <> box (CallId.toText review) then
@@ -578,7 +577,7 @@ module ToolApprovalStore =
                                 let recorded =
                                     scalar
                                         transaction
-                                        "SELECT json_extract(metadata, '$.review_revision') FROM calls WHERE id = @id;"
+                                        $"SELECT json_extract(metadata, '{StorePath.Call.reviewRevision}') FROM calls WHERE id = @id;"
                                         [ "@id", box (CallId.toText parent) ]
 
                                 Some(recorded = box revision)
@@ -635,7 +634,7 @@ module ToolApprovalStore =
                 let expected =
                     scalar
                         tx
-                        "SELECT json_extract(metadata, '$.review_revision') FROM calls WHERE id = @id;"
+                        $"SELECT json_extract(metadata, '{StorePath.Call.reviewRevision}') FROM calls WHERE id = @id;"
                         [ "@id", box (CallId.toText parent) ]
 
                 if expected <> box revision then
@@ -668,7 +667,7 @@ module ToolApprovalStore =
 
                 execute
                     tx
-                    "UPDATE calls SET metadata = CAST(json_set(metadata, '$.purpose', json(@purpose)) AS BLOB) WHERE id = @id;"
+                    $"UPDATE calls SET metadata = CAST(json_set(metadata, '{StorePath.Call.purpose}', json(@purpose)) AS BLOB) WHERE id = @id;"
                     [ "@id", box (CallId.toText call.id)
                       "@purpose", Database.json (CallPurpose.key CallPurpose.HostReview) ]
                 |> ignore
@@ -699,7 +698,7 @@ module ToolApprovalStore =
                 let unconsumed =
                     scalar
                         tx
-                        "SELECT json_extract(metadata, '$.execution_call') IS NULL FROM calls WHERE id = @id;"
+                        $"SELECT json_extract(metadata, '{StorePath.Call.executionCall}') IS NULL FROM calls WHERE id = @id;"
                         [ "@id", box (CallId.toText call) ]
                     |> fun value -> value = box 1L
 
@@ -731,7 +730,7 @@ module ToolApprovalStore =
                             let answer =
                                 scalar
                                     tx
-                                    "SELECT json_extract(metadata, '$.answer_entry') FROM calls WHERE id = @id;"
+                                    $"SELECT json_extract(metadata, '{StorePath.Call.answerEntry}') FROM calls WHERE id = @id;"
                                     [ "@id", box (CallId.toText call) ]
 
                             if answer <> null && answer <> box DBNull.Value then
@@ -753,8 +752,7 @@ module ToolApprovalStore =
                 if
                     request.session <> session
                     || state <> CallState.Running
-                    || controls.ended
-                    || request.position <= controls.cancelPosition
+                    || ControlState.cancels request.position controls
                     || callCancelled transaction request
                 then
                     Dispatch.reject "Tool action is unavailable or cancelled."
@@ -771,7 +769,7 @@ module ToolApprovalStore =
                 let used, answer, issuedBy, revision =
                     query
                         transaction
-                        "SELECT json_extract(metadata, '$.execution_call'), json_extract(metadata, '$.answer_entry'), json_extract(metadata, '$.approval_host'), json_extract(metadata, '$.review_revision') FROM calls WHERE id = @id;"
+                        $"SELECT json_extract(metadata, '{StorePath.Call.executionCall}'), json_extract(metadata, '{StorePath.Call.answerEntry}'), json_extract(metadata, '{StorePath.Call.approvalHost}'), json_extract(metadata, '{StorePath.Call.reviewRevision}') FROM calls WHERE id = @id;"
                         [ "@id", box (CallId.toText action) ]
                         (fun reader ->
                             not (reader.IsDBNull 0),
@@ -793,7 +791,7 @@ module ToolApprovalStore =
                 let inherited =
                     scalar
                         transaction
-                        "SELECT json_extract(metadata, '$.authorization_source') FROM calls WHERE id = @id;"
+                        $"SELECT json_extract(metadata, '{StorePath.Call.authorizationSource}') FROM calls WHERE id = @id;"
                         [ "@id", box (CallId.toText action) ]
 
                 match inherited, command with
@@ -857,7 +855,7 @@ module ToolApprovalStore =
 
                     execute
                         transaction
-                        "UPDATE calls SET metadata = CAST(json_set(metadata, '$.execution_call', json(@execution)) AS BLOB) WHERE id = @id;"
+                        $"UPDATE calls SET metadata = CAST(json_set(metadata, '{StorePath.Call.executionCall}', json(@execution)) AS BLOB) WHERE id = @id;"
                         [ "@id", box (CallId.toText action); "@execution", Database.json action ]
                     |> ignore
 

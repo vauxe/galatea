@@ -1152,7 +1152,7 @@ let tests =
                             |> ignore)
                         "state and command history commit together"
 
-                    Expect.isFalse (store.Controls receipt.session |> ok).stopped "stop rolled back"
+                    Expect.isFalse (store.Controls receipt.session |> ok |> ControlState.stopped) "stop rolled back"
 
                     Expect.equal
                         (store.PendingInputs receipt.session |> ok |> List.map _.id)
@@ -1180,7 +1180,11 @@ let tests =
                     control store admitted.session "cancel-owner" SessionControl.Cancel
                     Expect.equal (store.CallOwnerStopped call.id) (Ok true) "Stop invalidates a settled launch"
                     control store admitted.session "resume-owner" SessionControl.Resume
-                    Expect.isFalse (store.Controls admitted.session |> ok).ended "the Session remains open"
+
+                    Expect.isFalse
+                        (store.Controls admitted.session |> ok |> ControlState.ended)
+                        "the Session remains open"
+
                     Expect.equal (store.CallOwnerStopped call.id) (Ok true) "Resume cannot revive the old launch"
 
                     store.Transact(fun tx ->
@@ -1248,7 +1252,7 @@ let tests =
                                 store.AdvanceChildren(limits, now ()) |> ok |> ignore
 
                                 Expect.isFalse
-                                    (store.Controls child |> ok).ended
+                                    (store.Controls child |> ok |> ControlState.ended)
                                     "normal reporting keeps the Session open"
                             | "parent-cancel" -> control store admitted.session ending SessionControl.Cancel
                             | "parent-close" -> control store admitted.session ending SessionControl.Close
@@ -1260,7 +1264,9 @@ let tests =
 
                             if ending <> "complete" then
                                 Expect.isFalse
-                                    (store.Transact(fun tx -> StoreRecords.controlsIn tx child) |> ok).ended
+                                    (store.Transact(fun tx -> StoreRecords.controlsIn tx child)
+                                     |> ok
+                                     |> ControlState.ended)
                                     "the observer must follow inherited controls"
 
                             Expect.equal (store.CallOwnerStopped call.id) (Ok true) ending)
@@ -1282,12 +1288,12 @@ let tests =
                 storeCase "cancelled source preparation cannot claim a turn with newer guidance"
                 <| fun store root ->
                     let first = admit store root "first" []
-                    let beforeCancel = (store.Controls first.session |> ok).cancelPosition
+                    let beforeCancel = (store.Controls first.session |> ok |> ControlState.boundary)
                     control store first.session "cancel" SessionControl.Cancel
                     let fresh = admit store root "fresh" []
                     let session = store.Session first.session |> ok |> Option.get
                     let epoch = store.PresentationEpoch session.id |> ok |> Option.get
-                    let afterCancel = (store.Controls session.id |> ok).cancelPosition
+                    let afterCancel = (store.Controls session.id |> ok |> ControlState.boundary)
 
                     Expect.equal
                         (store.RecordPresentation(
@@ -1295,7 +1301,7 @@ let tests =
                             session.id,
                             epoch,
                             expectedBinding = session.binding,
-                            expectedCancelPosition = beforeCancel
+                            expectedCancel = beforeCancel
                         ))
                         (Error DispatchError.StaleRequest)
                         "an old source generation cannot publish its presentation"
@@ -1322,7 +1328,7 @@ let tests =
                     Expect.contains request.inputs fresh.entry "the request contains ready post-cancel guidance"
 
                     Expect.equal
-                        (store.BeginModelStep(request, now (), expectedCancelPosition = beforeCancel))
+                        (store.BeginModelStep(request, now (), expectedCancel = beforeCancel))
                         (Error DispatchError.StaleRequest)
                         "ready new input does not authorize reusing pre-cancel sources"
 
@@ -1340,8 +1346,7 @@ let tests =
                                 prefixDigest = "current-prefix" })
 
                     let _, observation =
-                        store.BeginModelStep(current, now (), expectedCancelPosition = afterCancel)
-                        |> ok
+                        store.BeginModelStep(current, now (), expectedCancel = afterCancel) |> ok
 
                     Expect.equal
                         observation.request
@@ -1370,7 +1375,7 @@ let tests =
 
                                         control store first.session "stop" SessionControl.Cancel
                                         let stopped = store.Controls first.session |> ok
-                                        Expect.isTrue stopped.stopped "cancellation holds queued work"
+                                        Expect.isTrue (ControlState.stopped stopped) "cancellation holds queued work"
                                         let pending = store.PendingInputs first.session |> ok |> List.map _.id
                                         Expect.contains pending first.entry "first message is held"
                                         Expect.contains pending second.entry "second message is held"
@@ -1432,7 +1437,7 @@ let tests =
 
                                         Expect.stringContains
                                             (text resumed)
-                                            ("Execution stopped at history position " + string stopped.cancelPosition)
+                                            ("Execution stopped at history position " + string stopped.cancelledThrough)
                                             "stop boundary comes from owning state"
 
                                         let goal = store.Goal first.session |> ok |> Option.get

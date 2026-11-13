@@ -508,7 +508,7 @@ let tests =
                                 Expect.isFalse state.ownershipComplete "remote uncertainty remains explicit"
 
                             Expect.isFalse
-                                (fixture.store.Controls child.ownerSession |> ok).ended
+                                (fixture.store.Controls child.ownerSession |> ok |> ControlState.ended)
                                 "adapter cleanup does not close Runtime state"
 
                             let! parentState = poll fixture parentCommand
@@ -587,7 +587,7 @@ let tests =
                                                 "final notification requires conclusive cleanup"
 
                                             Expect.isFalse
-                                                (fixture.store.Controls child.ownerSession |> ok).ended
+                                                (fixture.store.Controls child.ownerSession |> ok |> ControlState.ended)
                                                 "completion preserves the child Session"
 
                                             let! state = poll fixture command
@@ -646,7 +646,11 @@ let tests =
                         settleOwnerTurn fixture
                         applyOwnerControl fixture fixture.ownerSession "cancel-root" SessionControl.Cancel
                         applyOwnerControl fixture fixture.ownerSession "resume-root" SessionControl.Resume
-                        Expect.isFalse (fixture.store.Controls fixture.ownerSession |> ok).ended "root remains open"
+
+                        Expect.isFalse
+                            (fixture.store.Controls fixture.ownerSession |> ok |> ControlState.ended)
+                            "root remains open"
+
                         let! state = awaitStopped fixture session
 
                         match state.commandState with

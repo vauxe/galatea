@@ -27,7 +27,6 @@
     <Compile Include="SessionListTests.fs" />
     <Compile Include="SerializationTests.fs" />
     <Compile Include="StrictJsonTests.fs" />
-    <Compile Include="MetadataPathTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

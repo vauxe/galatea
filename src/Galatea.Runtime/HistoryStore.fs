@@ -179,21 +179,21 @@ module HistoryStore =
 
     let private conversationRecordsSql =
         selectedHistorySql
-        + """
+        + $"""
         , records AS (
             SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, NULL AS owner FROM entries i
-            WHERE (i.session_id = @session AND (@audit = 1 OR i.kind = 'control' OR (i.position > @path AND (@path = 0 OR i.retired = 0 OR json_extract(i.metadata, '$.source') = 'user'))))
+            WHERE (i.session_id = @session AND (@audit = 1 OR i.kind = 'control' OR (i.position > @path AND (@path = 0 OR i.retired = 0 OR json_extract(i.metadata, '{StorePath.Entry.source}') = 'user'))))
                OR EXISTS(SELECT 1 FROM session_history h WHERE h.session_id = @session AND h.input_id = i.id)
             UNION ALL
             SELECT 'call', c.id, c.position, c.parent_id FROM calls c
             WHERE (c.session_id = @session AND (@audit = 1 OR c.position > @path))
                OR EXISTS(SELECT 1 FROM session_history h LEFT JOIN entries i ON i.id = h.input_id
-                         WHERE h.session_id = @session AND (h.observation_id = c.id OR json_extract(i.metadata, '$.parent') = c.id))
+                         WHERE h.session_id = @session AND (h.observation_id = c.id OR json_extract(i.metadata, '{StorePath.Entry.parent}') = c.id))
             UNION ALL
             SELECT 'observation', a.id, a.position, a.id FROM observations a JOIN calls c ON c.id = a.id
             WHERE a.completed = 1 AND ((c.session_id = @session AND (@audit = 1 OR c.position > @path))
                OR EXISTS(SELECT 1 FROM session_history h LEFT JOIN entries i ON i.id = h.input_id
-                         WHERE h.session_id = @session AND (h.observation_id = c.id OR json_extract(i.metadata, '$.parent') = c.id)))
+                         WHERE h.session_id = @session AND (h.observation_id = c.id OR json_extract(i.metadata, '{StorePath.Entry.parent}') = c.id)))
         )
         """
 
@@ -249,7 +249,7 @@ module HistoryStore =
         =
         let sql =
             records
-            + """
+            + $"""
             , page AS MATERIALIZED (
                 SELECT kind, id, position FROM records
                 WHERE position < @before AND position <= @snapshot AND position > @after
@@ -259,7 +259,7 @@ module HistoryStore =
             SELECT p.kind, p.id, p.position, COALESCE(i.recorded_at, a.recorded_at, c.recorded_at),
                    CASE WHEN p.kind IN ('input', 'control') THEN i.payload WHEN p.kind = 'call' THEN c.payload ELSE a.payload END,
                    CASE WHEN p.kind = 'call' THEN c.state WHEN p.kind = 'observation' THEN '' WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END,
-                   c.payload, json_extract(c.metadata, '$.purpose'), json_extract(c.metadata, '$.approval'),
+                   c.payload, json_extract(c.metadata, '{StorePath.Call.purpose}'), json_extract(c.metadata, '{StorePath.Call.approval}'),
                    EXISTS(SELECT 1 FROM session_history h WHERE h.input_id = p.id AND h.turn_start IS NOT NULL)
             FROM page p
             LEFT JOIN entries i ON p.kind IN ('input', 'control') AND i.id = p.id
@@ -335,19 +335,19 @@ module HistoryStore =
                 query
                     transaction
                     (selectedHistorySql
-                     + """
+                     + $"""
                     SELECT kind, id, position, recorded_at, payload, state, call_payload, purpose, approval,
                            EXISTS(SELECT 1 FROM session_history h WHERE h.input_id = records.id AND h.turn_start IS NOT NULL)
                     FROM (
                         SELECT CASE WHEN i.kind = 'control' THEN 'control' ELSE 'input' END AS kind, i.id, i.position, i.recorded_at, i.payload, CASE WHEN i.retired = 1 THEN 'withdrawn' WHEN i.dispatched_by IS NOT NULL THEN 'included' ELSE 'pending' END AS state, NULL AS call_payload, NULL AS purpose, NULL AS approval FROM entries i WHERE (@session IS NULL OR i.session_id = @session) OR EXISTS(SELECT 1 FROM session_history h WHERE h.input_id = i.id)
                         UNION ALL
-                        SELECT 'call', c.id, c.position, c.recorded_at, c.payload, c.state, c.payload, json_extract(c.metadata, '$.purpose'), json_extract(c.metadata, '$.approval') FROM calls c WHERE (@session IS NULL OR c.session_id = @session
+                        SELECT 'call', c.id, c.position, c.recorded_at, c.payload, c.state, c.payload, json_extract(c.metadata, '{StorePath.Call.purpose}'), json_extract(c.metadata, '{StorePath.Call.approval}') FROM calls c WHERE (@session IS NULL OR c.session_id = @session
                           OR EXISTS(SELECT 1 FROM session_history h LEFT JOIN entries i ON i.id = h.input_id
-                                    WHERE h.observation_id = c.id OR json_extract(i.metadata, '$.parent') = c.id))
+                                    WHERE h.observation_id = c.id OR json_extract(i.metadata, '{StorePath.Entry.parent}') = c.id))
                         UNION ALL
-                        SELECT 'observation', a.id, a.position, a.recorded_at, a.payload, '', c.payload, json_extract(c.metadata, '$.purpose'), json_extract(c.metadata, '$.approval') FROM observations a JOIN calls c ON c.id = a.id WHERE (@session IS NULL OR c.session_id = @session
+                        SELECT 'observation', a.id, a.position, a.recorded_at, a.payload, '', c.payload, json_extract(c.metadata, '{StorePath.Call.purpose}'), json_extract(c.metadata, '{StorePath.Call.approval}') FROM observations a JOIN calls c ON c.id = a.id WHERE (@session IS NULL OR c.session_id = @session
                           OR EXISTS(SELECT 1 FROM session_history h LEFT JOIN entries i ON i.id = h.input_id
-                                    WHERE h.observation_id = c.id OR json_extract(i.metadata, '$.parent') = c.id)) AND a.completed = 1
+                                    WHERE h.observation_id = c.id OR json_extract(i.metadata, '{StorePath.Entry.parent}') = c.id)) AND a.completed = 1
                     ) records WHERE id = @id AND (@kind = '' OR kind = @kind) ORDER BY position DESC LIMIT 1;
                     """)
                     [ "@session", session |> Option.map SessionId.toText |> Database.optionalText
@@ -533,7 +533,7 @@ module HistoryStore =
                         |> Option.defaultWith (fun () -> invalidOp "Call owner is unavailable: Call not found.")
 
                     let controls = dispatchControlsIn transaction owner
-                    controls.ended || cancelled || position < controls.cancelPosition)
+                    cancelled || ControlState.cancels position controls)
             with failure ->
                 Error failure.Message
 
@@ -658,7 +658,7 @@ module HistoryStore =
                        included_inputs_more = request |> Option.exists (fun value -> value.inputs.Length > 32)
                        current_controls =
                         {| paused = controls.paused
-                           stopped = controls.stopped
+                           stopped = ControlState.stopped controls
                            budget_paused = controls.budgetPaused
                            compact_requested = controls.compactRequested |}
                        note =

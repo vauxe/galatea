@@ -270,7 +270,7 @@ module internal GoalTransitions =
         match GoalRecords.read transaction session with
         | Some work when Goal.isOpen work ->
             let outcome =
-                if (dispatchControlsIn transaction session).ended then
+                if ControlState.ended (dispatchControlsIn transaction session) then
                     Some(GoalState.Cancelled, "Goal authority ended.")
                 else
                     None

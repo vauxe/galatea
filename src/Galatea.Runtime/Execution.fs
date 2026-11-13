@@ -185,7 +185,7 @@ type internal VisibleReasoningCapture(maximumChars: int) =
 type private PreparationKey =
     { binding: SessionBinding
       epoch: string option
-      cancelPosition: int64 }
+      cancel: CancelBoundary }
 
 type private PendingPreparation =
     { key: PreparationKey
@@ -200,7 +200,7 @@ type private OperationResult =
 /// The outcome of preparing a new model request for a Session.
 type private TurnStep =
     | Idle of progressed: bool
-    | Ready of TurnRequest * cancelPosition: int64
+    | Ready of TurnRequest * cancel: CancelBoundary
     | Failed of DispatchError
 
 type private CommittedResult =
@@ -297,7 +297,7 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
     let preparationKey (session: Session) =
         { binding = session.binding
           epoch = store.PresentationEpoch session.id |> Stored.corruptOnError
-          cancelPosition = (store.Controls session.id |> Stored.corruptOnError).cancelPosition }
+          cancel = ControlState.boundary (store.Controls session.id |> Stored.corruptOnError) }
 
     member _.TryRequest(session: Session) =
         let key = preparationKey session
@@ -321,7 +321,7 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
                     session.id,
                     epoch,
                     expectedBinding = session.binding,
-                    expectedCancelPosition = key.cancelPosition
+                    expectedCancel = key.cancel
                 )
                 |> Dispatch.propagate
             | None -> ()
@@ -335,7 +335,7 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
                 { key = estimateKey
                   tokens = estimated }
 
-            Some(request, estimated, key.cancelPosition)
+            Some(request, estimated, key.cancel)
         | _ ->
             let work =
                 Task.Run(fun () ->
@@ -361,7 +361,7 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
     member _.Prune() =
         for pair in estimates.ToArray() do
             match store.Session pair.Key |> Stored.corruptOnError with
-            | Some session when not (store.Controls session.id |> Stored.corruptOnError).ended -> ()
+            | Some session when not (ControlState.ended (store.Controls session.id |> Stored.corruptOnError)) -> ()
             | _ -> estimates.TryRemove pair.Key |> ignore
 
         for pair in preparations.ToArray() do
@@ -387,7 +387,7 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
             try
                 match store.Session sessionId |> Stored.corruptOnError with
                 | Some session when
-                    not (store.Controls sessionId |> Stored.corruptOnError).ended
+                    not (ControlState.ended (store.Controls sessionId |> Stored.corruptOnError))
                     && preparationKey session = estimate.key
                     ->
                     Some estimate.tokens
@@ -588,7 +588,7 @@ type Execution
                             ) }
 
             for session in closedChildResources.Keys do
-                if (store.Controls session |> Stored.corruptOnError).ended then
+                if ControlState.ended (store.Controls session |> Stored.corruptOnError) then
                     closedChildResources.TryRemove session |> ignore
 
     let toolResources id (call: ToolRequest) =
@@ -990,7 +990,7 @@ type Execution
             else
                 false)
 
-    let fitPending (session: Session) (request: TurnRequest) cancelPosition =
+    let fitPending (session: Session) (request: TurnRequest) cancel =
         let included = Set.ofList request.inputs
 
         let pending =
@@ -1004,13 +1004,13 @@ type Execution
             if fitted.inputs.IsEmpty then
                 Idle false
             else
-                Ready(fitted, cancelPosition)
+                Ready(fitted, cancel)
 
     let planTurn (session: Session) (controls: ControlState) rejected =
         try
             match preparation.TryRequest session with
             | None -> Idle true
-            | Some(request, estimated, cancelPosition) ->
+            | Some(request, estimated, cancel) ->
                 let maxOutput = settings.limits.maxOutputTokens
 
                 let compaction =
@@ -1037,12 +1037,12 @@ type Execution
                         estimated
                         compaction.IsSome
                 with
-                | TurnPlan.Send -> Ready(request, cancelPosition)
+                | TurnPlan.Send -> Ready(request, cancel)
                 | TurnPlan.Compact ->
                     let compact = compaction.Value
 
-                    Ready(compact, cancelPosition)
-                | TurnPlan.FitPending -> fitPending session request cancelPosition
+                    Ready(compact, cancel)
+                | TurnPlan.FitPending -> fitPending session request cancel
                 | TurnPlan.Unchanged ->
                     store.RecordContextNotice(
                         settings.contentLimits,
@@ -1072,18 +1072,17 @@ type Execution
         | Failed reason ->
             pauseForContext session.id (DispatchError.message reason)
             false
-        | Ready(request, cancelPosition) ->
+        | Ready(request, cancel) ->
 
             let claimed =
                 match request.purpose with
-                | ModelPurpose.Respond ->
-                    store.BeginModelStep(request, settings.clock (), expectedCancelPosition = cancelPosition)
+                | ModelPurpose.Respond -> store.BeginModelStep(request, settings.clock (), expectedCancel = cancel)
                 | ModelPurpose.Compact _ ->
                     store.BeginCompaction(
                         request,
                         settings.clock (),
                         expectedBinding = session.binding,
-                        expectedCancelPosition = cancelPosition
+                        expectedCancel = cancel
                     )
 
             if Result.isOk claimed then

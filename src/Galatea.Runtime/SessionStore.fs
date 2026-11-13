@@ -166,13 +166,13 @@ module SessionStore =
             |> List.tryHead
 
         let activity =
-            if controls.ended then
+            if ControlState.ended controls then
                 Ended
             else
                 match active with
                 | Some(Blocked _ as activity) -> activity
                 | _ when controls.paused || controls.budgetPaused -> Paused
-                | _ when controls.stopped -> Stopped
+                | _ when ControlState.stopped controls -> Stopped
                 | Some(Running _ as activity) -> activity
                 | _ ->
                     let pending =
@@ -208,7 +208,7 @@ module SessionStore =
     let internal schedulingSessionsIn transaction =
         // Keep this a conservative candidate query. Dispatch owns readiness,
         // authority, cancellation, and capacity checks.
-        query transaction """
+        query transaction $"""
             SELECT s.id FROM sessions s
             WHERE EXISTS(SELECT 1 FROM calls c WHERE c.session_id = s.id
                          AND (c.state IN ('admitted', 'running', 'blocked')
@@ -216,7 +216,7 @@ module SessionStore =
                OR (s.ended = 0 AND (
                    EXISTS(SELECT 1 FROM entries i WHERE i.session_id = s.id
                           AND i.consumed_by IS NULL AND i.retired = 0 AND i.useful = 1)
-                   OR json_extract(s.controls, '$.compactRequested') = 1
+                   OR json_extract(s.controls, '{StorePath.Controls.compactRequested}') = 1
                    OR EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id
                              AND g.state IN ('active', 'waiting'))
                    OR EXISTS(SELECT 1 FROM sessions child JOIN calls source ON source.id = child.execution_call
@@ -463,8 +463,8 @@ module SessionStore =
         | SessionControl.Rewind _ ->
             Ok
                 { controls with
-                    cancelPosition = position
-                    stopped = true
+                    cancelledThrough = position
+                    stop = StopState.Stopped
                     compactRequested = false
                     outputRepairs = 0 }
         | SessionControl.Compact ->
@@ -474,25 +474,23 @@ module SessionStore =
         | SessionControl.Pause -> Ok { controls with paused = true }
         | SessionControl.Resume ->
             Ok
-                { controls with
+                { ControlState.clearStop controls with
                     paused = false
-                    stopped = false
                     outputRepairs = 0 }
         | SessionControl.Cancel ->
             Ok
                 { controls with
-                    cancelPosition = position
-                    stopped = true
+                    cancelledThrough = position
+                    stop = StopState.Stopped
                     compactRequested = false }
         | SessionControl.Close ->
             Ok
                 { controls with
-                    cancelPosition = position
-                    stopped = true
-                    ended = true
+                    cancelledThrough = position
+                    stop = StopState.Ended
                     compactRequested = false }
         | SessionControl.Budget amount -> budgetChange session amount controls
-        | SessionControl.Goal(_, Some _) -> Ok { controls with stopped = false }
+        | SessionControl.Goal(_, Some _) -> Ok(ControlState.clearStop controls)
         | SessionControl.Fork _
         | SessionControl.WithdrawInput _
         | SessionControl.Goal(_, None)
@@ -527,7 +525,7 @@ module SessionStore =
         let call, state = callIn transaction id
         let controls = dispatchControlsIn transaction sessionId
 
-        if call.session <> sessionId || call.position <= controls.cancelPosition then
+        if call.session <> sessionId || ControlState.cancels call.position controls then
             Dispatch.reject
                 "Question is unavailable or predates the current stop boundary. Submit a new message instead."
 
@@ -547,7 +545,7 @@ module SessionStore =
         let answered =
             scalar
                 transaction
-                "SELECT json_extract(metadata, '$.answer_entry') FROM calls WHERE id = @id;"
+                $"SELECT json_extract(metadata, '{StorePath.Call.answerEntry}') FROM calls WHERE id = @id;"
                 [ "@id", box (CallId.toText id) ]
 
         if answered <> null && answered <> box System.DBNull.Value then
@@ -561,7 +559,7 @@ module SessionStore =
         (contextOnly: string option)
         =
         match sessionIn transaction sessionId with
-        | Some _ when (controlsIn transaction sessionId).ended -> Dispatch.reject "Session has ended."
+        | Some _ when ControlState.ended (controlsIn transaction sessionId) -> Dispatch.reject "Session has ended."
         | Some _ when admission.requestedWorkdir.IsSome ->
             Dispatch.reject "workdir is accepted only when creating a Session."
         | Some session ->
@@ -584,7 +582,7 @@ module SessionStore =
             let active =
                 query transaction "SELECT controls FROM sessions WHERE id = root_id;" [] (fun reader ->
                     Serialization.decode<ControlState> (reader.GetFieldValue<byte[]> 0))
-                |> List.filter (fun control -> not control.ended)
+                |> List.filter (ControlState.ended >> not)
 
             if active.Length >= transaction.limits.maxRootSessions then
                 Dispatch.reject "Root Session capacity is full."
@@ -783,13 +781,13 @@ module SessionStore =
                     |> Option.iter (fun id ->
                         execute
                             transaction
-                            "UPDATE calls SET metadata = CAST(json_set(metadata, '$.answer_entry', json(@answer)) AS BLOB) WHERE id = @id;"
+                            $"UPDATE calls SET metadata = CAST(json_set(metadata, '{StorePath.Call.answerEntry}', json(@answer)) AS BLOB) WHERE id = @id;"
                             [ "@id", box (CallId.toText id); "@answer", Database.json input.id ]
                         |> ignore)
 
                     if contextOnly.IsNone then
                         let controls = controlsIn transaction input.session
-                        saveControls transaction input.session { controls with stopped = false }
+                        saveControls transaction input.session (ControlState.clearStop controls)
                         GoalRecords.resume transaction input.session
 
                     { entry = input.id
@@ -885,7 +883,7 @@ module SessionStore =
                     let active =
                         query
                             transaction
-                            "SELECT c.payload, c.state, (SELECT a.payload FROM observations a WHERE a.id = c.id ORDER BY a.position DESC LIMIT 1) FROM calls c WHERE c.session_id = @session AND c.position > (SELECT path_position FROM sessions WHERE id = @session) AND c.state <> 'settled' AND COALESCE(json_extract(c.metadata, '$.purpose'), '') <> 'host_review' ORDER BY c.position;"
+                            $"SELECT c.payload, c.state, (SELECT a.payload FROM observations a WHERE a.id = c.id ORDER BY a.position DESC LIMIT 1) FROM calls c WHERE c.session_id = @session AND c.position > (SELECT path_position FROM sessions WHERE id = @session) AND c.state <> 'settled' AND COALESCE(json_extract(c.metadata, '{StorePath.Call.purpose}'), '') <> 'host_review' ORDER BY c.position;"
                             [ "@session", box (SessionId.toText id) ]
                             (fun reader ->
                                 let call = Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)
@@ -1181,7 +1179,7 @@ module SessionStore =
 
                     let controls = controlsIn transaction sessionId
 
-                    if controls.ended then
+                    if ControlState.ended controls then
                         Dispatch.reject "Session has ended."
 
                     match control with
@@ -1200,7 +1198,7 @@ module SessionStore =
                     applyControlEffectsIn transaction session control position preparedBinding
                     saveControls transaction sessionId updated
 
-                    if updated.cancelPosition = position then
+                    if updated.cancelledThrough = position then
                         cancelSessionWork transaction contentLimits sessionId now
 
                     match control with
