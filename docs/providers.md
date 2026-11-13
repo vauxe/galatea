@@ -352,7 +352,7 @@ An explicitly selected compatible dialect is also valid.
 
 The subscription adapter uses Sign in with ChatGPT (SIWC) with explicit ChatGPT plan permission.
 It sends namespaced tools and instructions as developer input items.
-It uses the public Responses endpoint and defaults to HTTP streaming.
+It uses HTTP streaming on the public Responses endpoint.
 The [SIWC contract](https://developers.openai.com/siwc/token-sharing-open-source) defines registration, permission, and inference requirements.
 
 App configures each adapter's native capabilities.
@@ -470,8 +470,8 @@ The [stop-reason contract](https://platform.claude.com/docs/en/build-with-claude
 
 ### Responses connection lifetime
 
-The host owns and closes one Responses connection pool for public and subscription adapters.
-Connections belong to the provider kind, endpoint, credential selector, and durable Session identity.
+The host owns and closes one Responses connection pool across response and compaction adapters.
+WebSocket connections belong to the endpoint, credential selector, and durable Session identity; subscription and DeepSeek Responses requests use HTTP streaming directly.
 Concurrent requests lease separate connections. They cannot interleave frames on one socket.
 Idle connections are retained up to the host's concurrent model request limit, with the least recently used connection evicted first.
 An ended Session releases its cached connection and fallback decision.

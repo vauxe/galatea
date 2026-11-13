@@ -18,8 +18,9 @@ module internal ChatGptCredentials =
     let private mode = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
 
     let private plainFile (path: string) =
-        if File.GetAttributes path &&& FileAttributes.ReparsePoint <> enum 0 then
-            fail "ChatGPT credential paths must not be symbolic links."
+        ensure
+            (File.GetAttributes path &&& FileAttributes.ReparsePoint = enum 0)
+            "ChatGPT credential paths must not be symbolic links."
 
     let private protectWindows (security: FileSystemSecurity) inheritance =
         use identity = WindowsIdentity.GetCurrent()
@@ -58,13 +59,11 @@ module internal ChatGptCredentials =
                 && rule.FileSystemRights &&& forbidden <> enum 0
                 && not (trusted rule.IdentityReference))
 
-        if
-            isNull descriptor.DiscretionaryAcl
-            || not (trusted (security.GetOwner typeof<SecurityIdentifier> |> nonNull))
-            || exposed
-        then
-            fail
-                "ChatGPT credential permissions allow another user access. Use a private authentication directory and file."
+        ensure
+            (not (isNull descriptor.DiscretionaryAcl)
+             && trusted (security.GetOwner typeof<SecurityIdentifier> |> nonNull)
+             && not exposed)
+            "ChatGPT credential permissions allow another user access. Use a private authentication directory and file."
 
     let private directory (path: string) =
         let parent = Path.GetDirectoryName(Path.GetFullPath path) |> nonNull
@@ -84,12 +83,10 @@ module internal ChatGptCredentials =
         else
             Directory.CreateDirectory(parent, mode ||| UnixFileMode.UserExecute) |> ignore
 
-            if
-                File.GetUnixFileMode parent
-                &&& (UnixFileMode.GroupWrite ||| UnixFileMode.OtherWrite)
-                <> enum 0
-            then
-                fail "Store ChatGPT credentials in a directory writable only by its owner."
+            ensure
+                (File.GetUnixFileMode parent
+                 &&& (UnixFileMode.GroupWrite ||| UnixFileMode.OtherWrite) = enum 0)
+                "Store ChatGPT credentials in a directory writable only by its owner."
 
     let private openFile path fileMode share =
         if OperatingSystem.IsWindows() then
@@ -127,23 +124,22 @@ module internal ChatGptCredentials =
     let readText path =
         plainFile path
 
+        let otherAccess =
+            UnixFileMode.GroupRead
+            ||| UnixFileMode.GroupWrite
+            ||| UnixFileMode.GroupExecute
+            ||| UnixFileMode.OtherRead
+            ||| UnixFileMode.OtherWrite
+            ||| UnixFileMode.OtherExecute
+
         if OperatingSystem.IsWindows() then
             checkWindows (FileInfo(path).GetAccessControl()) FileSystemRights.FullControl
-        elif
-            File.GetUnixFileMode path
-            &&& (UnixFileMode.GroupRead
-                 ||| UnixFileMode.GroupWrite
-                 ||| UnixFileMode.GroupExecute
-                 ||| UnixFileMode.OtherRead
-                 ||| UnixFileMode.OtherWrite
-                 ||| UnixFileMode.OtherExecute)
-            <> enum 0
-        then
-            fail "ChatGPT credential file must be private (chmod 600)."
+        else
+            ensure
+                (File.GetUnixFileMode path &&& otherAccess = enum 0)
+                "ChatGPT credential file must be private (chmod 600)."
 
-        if FileInfo(path).Length > int64 limit then
-            fail "ChatGPT credential file exceeds its size limit."
-
+        ensure (FileInfo(path).Length <= int64 limit) "ChatGPT credential file exceeds its size limit."
         File.ReadAllText path
 
     let read path =
@@ -152,31 +148,25 @@ module internal ChatGptCredentials =
         else
             let root = readText path |> objectOf
 
-            if
-                optional "issuer" root <> Some issuer
-                || (root.TryGetProperty "auth_mode" |> fst)
-            then
-                fail
-                    "This is not a Galatea ChatGPT registration. Run galatea auth login with a new file; Codex auth.json is not supported."
+            ensure
+                (optional "issuer" root = Some issuer
+                 && not (fst (root.TryGetProperty "auth_mode")))
+                "This is not a Galatea ChatGPT registration. Run galatea auth login with a new file; Codex auth.json is not supported."
 
             let client = required "client_id" root
-
-            if client = dynamicClient then
-                fail "ChatGPT registration has no issued client ID."
+            ensure (client <> dynamicClient) "ChatGPT registration has no issued client ID."
 
             let credentials =
-                match optional "access_token" root with
-                | None -> None
-                | Some access ->
-                    Some
-                        { accessToken = access
-                          refreshToken = optional "refresh_token" root
-                          idToken = required "id_token" root
-                          expiresAt = DateTimeOffset.FromUnixTimeSeconds(root.GetProperty("expires_at").GetInt64())
-                          scopes =
-                            root.GetProperty("scopes").EnumerateArray()
-                            |> Seq.map (fun item -> item.GetString() |> nonNull)
-                            |> Seq.toList }
+                optional "access_token" root
+                |> Option.map (fun access ->
+                    { accessToken = access
+                      refreshToken = optional "refresh_token" root
+                      idToken = required "id_token" root
+                      expiresAt = DateTimeOffset.FromUnixTimeSeconds(root.GetProperty("expires_at").GetInt64())
+                      scopes =
+                        root.GetProperty("scopes").EnumerateArray()
+                        |> Seq.map (fun item -> item.GetString() |> nonNull)
+                        |> Seq.toList })
 
             Some
                 { clientId = client
@@ -195,29 +185,29 @@ module internal ChatGptCredentials =
         try
             do
                 use output = openFile temporary FileMode.CreateNew FileShare.None
-                let bytes = Utf8.encode value
-                output.Write bytes
+                output.Write(Utf8.encode value)
                 output.Flush true
 
             File.Move(temporary, path, true)
         finally
-            if File.Exists temporary then
-                File.Delete temporary
+            File.Delete temporary
 
     let write path (registration: Registration) =
+        let tokens = registration.tokens
+
         let value =
             {| issuer = issuer
                client_id = registration.clientId
                subject = registration.subject
-               email = registration.email |> Option.toObj
-               access_token = registration.tokens |> Option.map _.accessToken |> Option.toObj
-               refresh_token = registration.tokens |> Option.bind _.refreshToken |> Option.toObj
-               id_token = registration.tokens |> Option.map _.idToken |> Option.toObj
+               email = Option.toObj registration.email
+               access_token = tokens |> Option.map _.accessToken |> Option.toObj
+               refresh_token = tokens |> Option.bind _.refreshToken |> Option.toObj
+               id_token = tokens |> Option.map _.idToken |> Option.toObj
                expires_at =
-                registration.tokens
-                |> Option.map (fun token -> token.expiresAt.ToUnixTimeSeconds())
+                tokens
+                |> Option.map (fun t -> t.expiresAt.ToUnixTimeSeconds())
                 |> Option.defaultValue 0L
-               scopes = registration.tokens |> Option.map _.scopes |> Option.defaultValue [] |}
+               scopes = tokens |> Option.map _.scopes |> Option.defaultValue [] |}
 
         writeText path (JsonSerializer.Serialize value)
 
@@ -254,11 +244,10 @@ module internal ChatGptCredentials =
             if File.Exists path then
                 let value = readText path
 
-                if
-                    not (value.StartsWith("urn:uuid:", StringComparison.Ordinal))
-                    || not (Guid.TryParse(value.Substring 9) |> fst)
-                then
-                    fail "Invalid ChatGPT host identifier."
+                ensure
+                    (value.StartsWith("urn:uuid:", StringComparison.Ordinal)
+                     && fst (Guid.TryParse(value.Substring 9)))
+                    "Invalid ChatGPT host identifier."
 
                 return value
             else

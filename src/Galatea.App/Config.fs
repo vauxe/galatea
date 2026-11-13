@@ -6,78 +6,6 @@ open System.Text
 open Galatea.Core
 open Galatea.Runtime
 
-/// Shape of `model` in config.json.
-type ModelDto =
-    { kind: string
-      model: string option
-      base_url: string option
-      key_env: string option
-      auth_file: string option
-      max_tokens: int64 option
-      context_window: int64 option
-      reasoning_effort: string option }
-
-/// Shape of `limits` in config.json.
-type LimitsDto =
-    { max_history_bytes: int64 option
-      max_content_bytes: int64 option }
-
-/// Shape of `tools.local` in config.json.
-type LocalDto =
-    { enabled: bool option
-      root: string option
-      excluded: string list option
-      notes: string option }
-
-/// Shape of `tools` in config.json.
-type ToolsDto =
-    { local: LocalDto option
-      host_execution: bool option
-      approval: string option
-      authorization: Map<string, string> option }
-
-/// Shape of `sandbox` in config.json.
-type SandboxDto =
-    { cli: string
-      name: string
-      workspace: string }
-
-/// Shape of `mcp[].auth` in config.json.
-type McpAuthDto =
-    { env: string option
-      file: string option }
-
-/// Shape of one `mcp` mount in config.json.
-type McpMountDto =
-    { prefix: string
-      required: bool option
-      auth: McpAuthDto option
-      command: string option
-      args: string list option
-      url: string option }
-
-/// Shape of one `presets` entry in config.json.
-type PresetDto =
-    { model: string option
-      reasoning_effort: string option
-      tools: string list option
-      workdir: string option }
-
-/// Shape of config.json.
-type ConfigDto =
-    { model: ModelDto
-      limits: LimitsDto option
-      tools: ToolsDto option
-      mcp: McpMountDto list option
-      sandbox: SandboxDto option
-      plugins: string list option
-      presets: Map<string, PresetDto> option }
-
-/// Shape of a project `.galatea/config.json`.
-type ProjectConfigDto =
-    { model: string option
-      reasoning_effort: string option }
-
 type DelegationPreset =
     { model: string option
       reasoningEffort: string option
@@ -108,14 +36,79 @@ type HostConfiguration =
 
 /// Fixed host bounds. They protect memory, storage, and responsiveness and are not user configuration.
 module HostLimits =
+    // Bound simultaneous local clients.
     let maxClients = 32
+    // Limit one ordinary external operation.
     let operationTimeout = TimeSpan.FromMinutes 2.
+    // Keep ordinary inline tool results within context bounds.
     let inlineResultBytes = 16_384L
+    // Bound buffered provider responses.
     let providerResponseBytes = 4_194_304
+    // Bound retained native replay data.
     let modelEnvelopeBytes = 262_144
+    // Bound each MCP protocol message.
     let mcpMessageBytes = 4_194_304
+    // Limit optional server activation latency.
     let mcpDiscoveryTimeout = TimeSpan.FromSeconds 30.
+    // Limit one MCP invocation.
     let mcpCallTimeout = TimeSpan.FromMinutes 2.
+
+type ModelDto =
+    { kind: string
+      model: string option
+      base_url: string option
+      key_env: string option
+      auth_file: string option
+      max_tokens: int64 option
+      context_window: int64 option
+      reasoning_effort: string option }
+
+type LimitsDto =
+    { max_history_bytes: int64 option
+      max_content_bytes: int64 option }
+
+type LocalDto =
+    { enabled: bool option
+      root: string option
+      excluded: string list option
+      notes: string option }
+
+type ToolsDto =
+    { local: LocalDto option
+      host_execution: bool option
+      approval: string option
+      authorization: Map<string, string> option }
+
+type McpAuthDto =
+    { env: string option
+      file: string option }
+
+type McpMountDto =
+    { prefix: string
+      required: bool option
+      auth: McpAuthDto option
+      command: string option
+      args: string list option
+      url: string option }
+
+type PresetDto =
+    { model: string option
+      reasoning_effort: string option
+      tools: string list option
+      workdir: string option }
+
+type ConfigDto =
+    { model: ModelDto
+      limits: LimitsDto option
+      tools: ToolsDto option
+      mcp: McpMountDto list option
+      sandbox: DockerSandboxConfig option
+      plugins: string list option
+      presets: Map<string, PresetDto> option }
+
+type ProjectConfigDto =
+    { model: string option
+      reasoning_effort: string option }
 
 module Config =
     open ResultWorkflow
@@ -154,6 +147,13 @@ module Config =
         | Some bytes when bytes < 0L -> fail path "must be nonnegative."
         | other -> Ok other
 
+    let private validateMap entries check =
+        entries
+        |> Option.defaultValue Map.empty
+        |> Map.toList
+        |> traverse check
+        |> Result.map Map.ofList
+
     let private validateModel (model: ModelDto) =
         result {
             let! kind =
@@ -164,29 +164,30 @@ module Config =
             let keyless = kind = ProviderKind.Stub || subscription
 
             let! key =
-                match model.key_env with
-                | Some _ when keyless -> fail "$.model.key_env" "is not used by this model."
-                | Some name ->
-                    require "$.model.key_env" "must name an environment variable." (isName name)
-                    |> Result.map (fun () -> Some name)
-                | None when keyless -> Ok None
-                | None -> fail "$.model.key_env" "is required."
+                match keyless, model.key_env with
+                | true, Some _ -> fail "$.model.key_env" "is not used by this model."
+                | true, None -> Ok None
+                | false, Some name when isName name -> Ok(Some name)
+                | false, Some _ -> fail "$.model.key_env" "must name an environment variable."
+                | false, None -> fail "$.model.key_env" "is required."
 
             let! auth =
-                match model.auth_file, subscription with
-                | Some _, false -> fail "$.model.auth_file" "is not used by this model."
-                | None, false -> Ok None
-                | file, true ->
-                    let path = file |> Option.defaultWith ChatGptCredentials.defaultAuthPath
+                match subscription, model.auth_file with
+                | false, Some _ -> fail "$.model.auth_file" "is not used by this model."
+                | false, None -> Ok None
+                | true, file ->
+                    let path = Option.defaultWith ChatGptCredentials.defaultAuthPath file
                     absolute "$.model.auth_file" path |> Result.map (fun () -> Some path)
 
             let baseUrl =
                 model.base_url |> Option.defaultValue (ProviderKind.defaultBaseUrl kind)
 
-            match httpUri baseUrl with
-            | Some uri when uri.UserInfo = "" && uri.Query = "" && uri.Fragment = "" -> ()
-            | _ ->
-                return! fail "$.model.base_url" "must be an HTTP(S) endpoint without credentials, query, or fragment."
+            do!
+                require
+                    "$.model.base_url"
+                    "must be an HTTP(S) endpoint without credentials, query, or fragment."
+                    (httpUri baseUrl
+                     |> Option.exists (fun uri -> uri.UserInfo = "" && uri.Query = "" && uri.Fragment = ""))
 
             let baseUrl = baseUrl.TrimEnd('/')
 
@@ -224,11 +225,8 @@ module Config =
                   maxEnvelopeBytes = HostLimits.modelEnvelopeBytes }
         }
 
-    let private validateAuthorization (entries: Map<string, string> option) =
-        entries
-        |> Option.defaultValue Map.empty
-        |> Map.toList
-        |> traverse (fun (name, value) ->
+    let private validateAuthorization entries =
+        validateMap entries (fun (name, value) ->
             let path = "$.tools.authorization." + name
 
             result {
@@ -252,47 +250,9 @@ module Config =
 
                 return name, mode
             })
-        |> Result.map Map.ofList
-
-    let private validateApproval =
-        function
-        | None
-        | Some "model" -> Ok ApprovalMode.Model
-        | Some "user" -> Ok ApprovalMode.User
-        | Some _ -> fail "$.tools.approval" "must be model or user."
-
-    let private validateLocal (local: LocalDto option) =
-        result {
-            let notes = local |> Option.bind _.notes
-            let root = local |> Option.bind _.root
-            let excluded = local |> Option.bind _.excluded |> Option.defaultValue []
-            do! optionalAbsolute "$.tools.local.notes" notes
-            do! optionalAbsolute "$.tools.local.root" root
-
-            for index, path in List.indexed excluded do
-                do! absolute (sprintf "$.tools.local.excluded[%d]" index) path
-
-            return local |> Option.bind _.enabled |> Option.defaultValue true, notes, root, excluded
-        }
-
-    let private validateSandbox =
-        traverseOption (fun (value: SandboxDto) ->
-            result {
-                do! nonBlank "$.sandbox.cli" value.cli
-                do! nonBlank "$.sandbox.name" value.name
-                do! nonBlank "$.sandbox.workspace" value.workspace
-                do! absolute "$.sandbox.cli" value.cli
-                do! absolute "$.sandbox.workspace" value.workspace
-
-                return
-                    ({ cli = value.cli
-                       name = value.name
-                       workspace = value.workspace }
-                    : DockerSandboxConfig)
-            })
 
     let private validateMount (index: int) (mount: McpMountDto) =
-        let path = sprintf "$.mcp[%d]" index
+        let path = $"$.mcp[%d{index}]"
 
         result {
             do!
@@ -301,48 +261,35 @@ module Config =
                     "must use 1 to 32 ASCII letters, digits, or underscores."
                     (isName mount.prefix && mount.prefix.Length <= 32)
 
-            let! transport =
+            let! transport, auth =
                 match mount.command, mount.url with
                 | Some command, None ->
-                    Ok(
-                        McpMountTransport.Stdio(
-                            HostLimits.mcpMessageBytes,
-                            command,
-                            mount.args |> Option.defaultValue []
-                        )
-                    )
+                    require (path + ".auth") "is only supported for HTTP MCP." mount.auth.IsNone
+                    |> Result.map (fun () ->
+                        McpMountTransport.Stdio(HostLimits.mcpMessageBytes, command, Option.defaultValue [] mount.args),
+                        None)
                 | None, Some url ->
                     result {
                         do! require (path + ".args") "is not accepted by HTTP MCP." mount.args.IsNone
 
-                        match httpUri url with
-                        | Some uri when uri.UserInfo = "" && uri.Fragment = "" -> ()
-                        | _ ->
-                            return! fail (path + ".url") "must be HTTP(S) without embedded credentials or a fragment."
-
-                        return McpMountTransport.Http(HostLimits.mcpMessageBytes, url)
-                    }
-                | _ -> fail path "needs exactly one of command or url."
-
-            let! auth =
-                mount.auth
-                |> traverseOption (fun value ->
-                    let authPath = path + ".auth"
-
-                    result {
                         do!
                             require
-                                authPath
-                                "is only supported for HTTP MCP."
-                                (match transport with
-                                 | McpMountTransport.Stdio _ -> false
-                                 | McpMountTransport.Http _ -> true)
+                                (path + ".url")
+                                "must be HTTP(S) without embedded credentials or a fragment."
+                                (httpUri url |> Option.exists (fun uri -> uri.UserInfo = "" && uri.Fragment = ""))
 
-                        match value.env, value.file with
-                        | Some name, None when not (String.IsNullOrWhiteSpace name) -> return McpAuth.Environment name
-                        | None, Some file when Path.IsPathFullyQualified file -> return McpAuth.File file
-                        | _ -> return! fail authPath "needs one environment name or absolute token-file path."
-                    })
+                        let! auth =
+                            mount.auth
+                            |> traverseOption (fun value ->
+                                match value.env, value.file with
+                                | Some name, None when not (String.IsNullOrWhiteSpace name) ->
+                                    Ok(McpAuth.Environment name)
+                                | None, Some file when Path.IsPathFullyQualified file -> Ok(McpAuth.File file)
+                                | _ -> fail (path + ".auth") "needs one environment name or absolute token-file path.")
+
+                        return McpMountTransport.Http(HostLimits.mcpMessageBytes, url), auth
+                    }
+                | _ -> fail path "needs exactly one of command or url."
 
             return
                 { prefix = mount.prefix
@@ -353,26 +300,8 @@ module Config =
                   callTimeout = HostLimits.mcpCallTimeout }
         }
 
-    let private validateMcp (mounts: McpMountDto list option) =
-        result {
-            let mounts = mounts |> Option.defaultValue []
-            do! require "$.mcp" "must activate at most 32 MCP mounts." (mounts.Length <= 32)
-            let! validated = mounts |> List.indexed |> traverse (fun (i, m) -> validateMount i m)
-
-            do!
-                require
-                    "$.mcp"
-                    "must use unique prefixes."
-                    ((validated |> List.map _.prefix |> Set.ofList |> Set.count) = validated.Length)
-
-            return validated
-        }
-
-    let private validatePresets (provider: ProviderConfiguration) (presets: Map<string, PresetDto> option) =
-        presets
-        |> Option.defaultValue Map.empty
-        |> Map.toList
-        |> traverse (fun (name, preset) ->
+    let private validatePresets (provider: ProviderConfiguration) presets =
+        validateMap presets (fun (name, preset: PresetDto) ->
             let path = "$.presets." + name
 
             result {
@@ -396,7 +325,6 @@ module Config =
                       tools = preset.tools
                       workingDirectory = preset.workdir }
             })
-        |> Result.map Map.ofList
 
     let private validate (dto: ConfigDto) : Result<HostConfiguration, string> =
         result {
@@ -404,10 +332,46 @@ module Config =
             let! historyBytes = nonnegative "$.limits.max_history_bytes" (dto.limits |> Option.bind _.max_history_bytes)
             let! contentBytes = nonnegative "$.limits.max_content_bytes" (dto.limits |> Option.bind _.max_content_bytes)
             let! access = validateAuthorization (dto.tools |> Option.bind _.authorization)
-            let! approval = validateApproval (dto.tools |> Option.bind _.approval)
-            let! localEnabled, notesRoot, localRoot, excluded = validateLocal (dto.tools |> Option.bind _.local)
-            let! sandbox = validateSandbox dto.sandbox
-            let! mounts = validateMcp dto.mcp
+
+            let! approval =
+                match dto.tools |> Option.bind _.approval with
+                | None
+                | Some "model" -> Ok ApprovalMode.Model
+                | Some "user" -> Ok ApprovalMode.User
+                | Some _ -> fail "$.tools.approval" "must be model or user."
+
+            let local = dto.tools |> Option.bind _.local
+            let notesRoot = local |> Option.bind _.notes
+            let localRoot = local |> Option.bind _.root
+            let excluded = local |> Option.bind _.excluded |> Option.defaultValue []
+            do! optionalAbsolute "$.tools.local.notes" notesRoot
+            do! optionalAbsolute "$.tools.local.root" localRoot
+
+            for index, path in List.indexed excluded do
+                do! absolute $"$.tools.local.excluded[%d{index}]" path
+
+            let! sandbox =
+                dto.sandbox
+                |> traverseOption (fun value ->
+                    result {
+                        do! nonBlank "$.sandbox.cli" value.cli
+                        do! nonBlank "$.sandbox.name" value.name
+                        do! nonBlank "$.sandbox.workspace" value.workspace
+                        do! absolute "$.sandbox.cli" value.cli
+                        do! absolute "$.sandbox.workspace" value.workspace
+                        return value
+                    })
+
+            let mountDtos = dto.mcp |> Option.defaultValue []
+            do! require "$.mcp" "must activate at most 32 MCP mounts." (mountDtos.Length <= 32)
+            let! mounts = mountDtos |> List.indexed |> traverse (fun (i, m) -> validateMount i m)
+
+            do!
+                require
+                    "$.mcp"
+                    "must use unique prefixes."
+                    ((mounts |> List.map _.prefix |> Set.ofList |> Set.count) = mounts.Length)
+
             let plugins = dto.plugins |> Option.defaultValue []
             do! require "$.plugins" "must select at most 64 plugins." (plugins.Length <= 64)
             let! presets = validatePresets provider dto.presets
@@ -434,7 +398,7 @@ module Config =
                   mcp = mounts
                   notesRoot = notesRoot
                   localRoot = localRoot
-                  localEnabled = localEnabled
+                  localEnabled = local |> Option.bind _.enabled |> Option.defaultValue true
                   localExcluded = excluded
                   historyBytes = historyBytes
                   contentBytes = contentBytes
@@ -462,7 +426,7 @@ module Config =
         readText (fun () -> BoundedIO.readFile 1_048_576 "configuration" path)
         |> Result.bind parse
         |> Result.mapError (fun detail ->
-            sprintf "Cannot load configuration at %s: %s Fix this file, then restart Galatea." path detail)
+            $"Cannot load configuration at %s{path}: %s{detail} Fix this file, then restart Galatea.")
 
     let private validateSetting name =
         function
@@ -471,9 +435,13 @@ module Config =
         | other -> Ok other
 
     let projectModel (applicationDirectory: string) (workingDirectory: string) (fallback: ProviderConfiguration) =
-        if not (Path.IsPathFullyQualified workingDirectory && Directory.Exists workingDirectory) then
-            Error "Project workdir must be an existing absolute directory."
-        else
+        result {
+            do!
+                require
+                    "Project workdir"
+                    "must be an existing absolute directory."
+                    (Path.IsPathFullyQualified workingDirectory && Directory.Exists workingDirectory)
+
             let projectDirectory = Path.Combine(Path.GetFullPath workingDirectory, ".galatea")
             let path = Path.Combine(projectDirectory, "config.json")
 
@@ -482,9 +450,9 @@ module Config =
                     (Path.TrimEndingDirectorySeparator(Path.GetFullPath applicationDirectory))
                     (Path.TrimEndingDirectorySeparator projectDirectory)
             then
-                Ok fallback
+                return fallback
             elif HostFileAuthority.containsLink path then
-                Error "Project configuration must not use links."
+                return! Error "Project configuration must not use links."
             else
                 let attributes =
                     try
@@ -494,19 +462,17 @@ module Config =
                     | :? DirectoryNotFoundException -> None
 
                 match attributes with
-                | None -> Ok fallback
+                | None -> return fallback
                 | Some attributes when attributes.HasFlag FileAttributes.Directory ->
-                    Error "Project configuration must be a regular file."
+                    return! Error "Project configuration must be a regular file."
                 | Some _ ->
-                    readText (fun () -> BoundedIO.readDirectFile 65_536 "project configuration" path)
-                    |> Result.bind StrictJson.decode<ProjectConfigDto>
-                    |> Result.bind (fun dto ->
-                        result {
-                            let! model = validateSetting "model" dto.model
-                            let! effort = validateSetting "reasoning_effort" dto.reasoning_effort
+                    let! raw = readText (fun () -> BoundedIO.readDirectFile 65_536 "project configuration" path)
+                    let! dto = StrictJson.decode<ProjectConfigDto> raw
+                    let! model = validateSetting "model" dto.model
+                    let! effort = validateSetting "reasoning_effort" dto.reasoning_effort
 
-                            return
-                                { fallback with
-                                    model = model |> Option.defaultValue fallback.model
-                                    reasoningEffort = effort |> Option.orElse fallback.reasoningEffort }
-                        })
+                    return
+                        { fallback with
+                            model = Option.defaultValue fallback.model model
+                            reasoningEffort = Option.orElse fallback.reasoningEffort effort }
+        }

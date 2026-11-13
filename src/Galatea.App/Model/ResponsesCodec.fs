@@ -58,16 +58,12 @@ module internal ResponsesCodec =
                     envelope.startIndex + entry.GetProperty("offset").GetInt32(),
                     (entry.GetProperty("item").Clone(), int (count entry "length" |> Option.defaultValue 0L)))
                 |> Seq.toList)
-            |> List.groupBy fst
-            |> List.map (fun (index, entries) -> index, List.map snd entries)
-            |> Map.ofList
+            |> groupByIndex
 
         // Native messages replace the neutral spans they produced. Reasoning
         // inserts at a boundary without consuming a neutral item.
         let continuity index =
-            native
-            |> Map.tryFind index
-            |> Option.defaultValue []
+            native index
             |> List.sumBy (fun (saved, length) ->
                 transcript.Add(JsonSerializer.SerializeToNode saved |> nonNull)
                 length)
@@ -136,21 +132,6 @@ module internal ResponsesCodec =
             |> array
 
         let session = SessionId.toText request.session
-
-        let root =
-            node
-                [ "model", text configuration.model
-                  "input", transcript
-                  "stream", boolean true
-                  "tool_choice", text "auto" ]
-
-        if not deepSeek then
-            root["store"] <- boolean false
-            root["parallel_tool_calls"] <- boolean true
-            // The API limits cache keys to 64 characters; derived Session IDs are longer.
-            root["prompt_cache_key"] <- text (digest session)
-            root["include"] <- array [ text "reasoning.encrypted_content" ]
-
         let instructions = Content.preview request.prefix
 
         let prefixId kind value =
@@ -158,32 +139,27 @@ module internal ResponsesCodec =
 
         let mutable prefixLength = 0
 
-        if subscription then
-            if tools.Count > 0 then
-                let declarations =
-                    array
-                        [ node
-                              [ "type", text "namespace"
-                                "name", text "functions"
-                                "description", text ""
-                                "tools", tools ] ]
+        if subscription && tools.Count > 0 then
+            let declarations =
+                array
+                    [ node
+                          [ "type", text "namespace"
+                            "name", text "functions"
+                            "description", text ""
+                            "tools", tools ] ]
 
-                transcript.Insert(
-                    0,
-                    node
-                        [ "type", text "additional_tools"
-                          "id", prefixId "at" (declarations.ToJsonString())
-                          "role", text "developer"
-                          "tools", declarations ]
-                )
+            transcript.Insert(
+                0,
+                node
+                    [ "type", text "additional_tools"
+                      "id", prefixId "at" (declarations.ToJsonString())
+                      "role", text "developer"
+                      "tools", declarations ]
+            )
 
-                prefixLength <- 1
-        else
-            root["tools"] <- tools
+            prefixLength <- 1
 
-        if deepSeek then
-            root["instructions"] <- text instructions
-        elif not (String.IsNullOrEmpty instructions) then
+        if not deepSeek && not (String.IsNullOrEmpty instructions) then
             transcript.Insert(
                 prefixLength,
                 node
@@ -193,26 +169,34 @@ module internal ResponsesCodec =
                       "content", array [ node [ "type", text "input_text"; "text", text instructions ] ] ]
             )
 
-        if not subscription then
-            root["max_output_tokens"] <- number configuration.maxOutputTokens
+        let reasoning =
+            [ match configuration.reasoningEffort with
+              | Some effort -> "effort", text effort
+              | None -> ()
+              if not deepSeek then
+                  "summary", text "auto" ]
 
-        let reasoning = JsonObject()
+        (node
+            [ "model", text configuration.model
+              "input", transcript
+              "stream", boolean true
+              "tool_choice", text "auto"
+              if not deepSeek then
+                  "store", boolean false
+                  "parallel_tool_calls", boolean true
+                  // The API limits cache keys to 64 characters; derived Session IDs are longer.
+                  "prompt_cache_key", text (digest session)
+                  "include", array [ text "reasoning.encrypted_content" ]
+              if not subscription then
+                  "tools", tools
+                  "max_output_tokens", number configuration.maxOutputTokens
+              if deepSeek then
+                  "instructions", text instructions
+              if not reasoning.IsEmpty then
+                  "reasoning", node reasoning ])
+            .ToJsonString()
 
-        configuration.reasoningEffort
-        |> Option.iter (fun effort -> reasoning["effort"] <- text effort)
-
-        if not deepSeek then
-            reasoning["summary"] <- text "auto"
-
-        if reasoning.Count > 0 then
-            root["reasoning"] <- reasoning
-
-        root.ToJsonString()
-
-    /// A non-streaming reply arrives as one complete response object with its output.
-    let isComplete (value: JsonElement) = (field value "output").IsSome
-
-    let usage root =
+    let private usage root =
         match optionalObject root "usage" with
         | Some value ->
             let details = optionalObject value "input_tokens_details"
@@ -249,16 +233,12 @@ module internal ResponsesCodec =
                         | "refusal" -> result.Add(ModelItem.Text(content limits (stringField part "refusal")))
                         | _ -> result.Add(ModelItem.Invalid "Unsupported response content item.")
                 | "function_call" ->
-                    let expectedNamespace =
-                        if ProviderKind.isSubscription configuration.kind then
-                            Some "functions"
-                        else
-                            None
-
-                    match optionalString item "namespace" with
-                    | Some name when Some name <> expectedNamespace ->
+                    if
+                        optionalString item "namespace"
+                        |> Option.exists (fun ns ->
+                            not (ProviderKind.isSubscription configuration.kind && ns = "functions"))
+                    then
                         raise (JsonValue.InvalidJson "Unsupported tool namespace.")
-                    | _ -> ()
 
                     if
                         optionalString item "status"
@@ -266,17 +246,12 @@ module internal ResponsesCodec =
                     then
                         raise (JsonValue.InvalidJson "Incomplete tool call was discarded.")
 
-                    let arguments = stringField item "arguments"
-                    parse arguments |> ignore
-
                     result.Add(
-                        ModelItem.ToolCall
-                            { providerCallId = stringField item "call_id"
-                              name = stringField item "name"
-                              arguments =
-                                ExactText.tryCreate limits.maxInlineUtf8Bytes arguments
-                                |> Result.mapError _.Message
-                                |> require }
+                        toolCall
+                            limits
+                            (stringField item "call_id")
+                            (stringField item "name")
+                            (stringField item "arguments")
                     )
 
                     hasTools <- true
@@ -300,7 +275,7 @@ module internal ResponsesCodec =
                 if replayable item then
                     continuity.Add saved
             with
-            | JsonValue.InvalidJson detail -> result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
+            | JsonValue.InvalidJson detail -> result.Add(invalidItem detail)
             | :? JsonException -> result.Add(ModelItem.Invalid "Malformed provider item.")
 
         let stop =
@@ -330,106 +305,114 @@ module internal ResponsesCodec =
 
     type Stream(limits, configuration: ProviderConfiguration, request, context: OperationContext) =
         let mutable terminal = None
+        let mutable complete = None
         let mutable lastResponse = None
         let completed = SortedDictionary<int, JsonElement>()
         let summary = StringBuilder()
 
-        let emit reasoning delta =
-            context.stream
-                { session = context.session
-                  turn = context.callId
-                  reasoning = reasoning
-                  text = delta }
-
         member _.Receive raw =
             let event = parse raw
 
-            match optionalString event "type" with
-            | Some "response.completed"
-            | Some "response.incomplete"
-            | Some "response.failed" -> optionalObject event "response" |> Option.iter (usage >> context.observeUsage)
-            | _ -> ()
-
-            ProviderErrors.checkResponseError event
-
-            match stringField event "type" with
-            | "response.output_text.delta"
-            | "response.refusal.delta" -> emit false (stringField event "delta")
-            | "response.reasoning_summary_text.delta"
-            | "response.reasoning_text.delta" as kind when
-                kind = "response.reasoning_summary_text.delta"
-                || configuration.kind = ProviderKind.DeepSeekResponses
-                ->
-                let delta = stringField event "delta"
-                summary.Append delta |> ignore
-                emit true delta
-            | "response.output_item.done" ->
-                let index = requiredField event "output_index" |> asInt32
-
-                if index < 0 || completed.ContainsKey index then
-                    raise (JsonValue.InvalidJson "Invalid or repeated response output index.")
-
-                completed.Add(index, (requiredField event "item").Clone())
-            | "response.completed"
-            | "response.incomplete" as terminalEvent ->
-                let response = requiredField event "response" |> asObject
+            if (field event "output").IsSome then
+                context.observeUsage (usage event)
 
                 if ProviderKind.isSubscription configuration.kind then
-                    if terminalEvent <> "response.completed" then
-                        raise (
-                            JsonValue.InvalidJson
-                                "ChatGPT plan inference was incomplete; no completed response was received."
-                        )
+                    raise (JsonValue.InvalidJson "ChatGPT plan requests require a response.completed stream event.")
 
-                    if optionalString response "status" |> Option.exists ((<>) "completed") then
-                        raise (JsonValue.InvalidJson "ChatGPT completion event has a conflicting status.")
+                complete <- Some(decode limits configuration request event)
+                lastResponse <- continuation event
+                false
+            else
+                match optionalString event "type" with
+                | Some "response.completed"
+                | Some "response.incomplete"
+                | Some "response.failed" ->
+                    optionalObject event "response" |> Option.iter (usage >> context.observeUsage)
+                | _ -> ()
 
-                let root = objectNode response
-                let assembled = SortedDictionary<int, JsonElement>()
+                ProviderErrors.checkResponseError event
 
-                match field response "output" with
-                | Some output -> output |> items |> List.iteri (fun index item -> assembled[index] <- item)
-                | None -> ()
+                match stringField event "type" with
+                | "response.output_text.delta"
+                | "response.refusal.delta" -> emitDelta context false (stringField event "delta")
+                | "response.reasoning_summary_text.delta"
+                | "response.reasoning_text.delta" as kind when
+                    kind = "response.reasoning_summary_text.delta"
+                    || configuration.kind = ProviderKind.DeepSeekResponses
+                    ->
+                    let delta = stringField event "delta"
+                    summary.Append delta |> ignore
+                    emitDelta context true delta
+                | "response.output_item.done" ->
+                    let index = requiredField event "output_index" |> asInt32
 
-                // Done items carry the final encrypted reasoning; a Responses terminal
-                // event may contain only response metadata rather than repeat output.
-                for pair in completed do
-                    assembled[pair.Key] <- pair.Value
+                    if index < 0 || completed.ContainsKey index then
+                        raise (JsonValue.InvalidJson "Invalid or repeated response output index.")
 
-                if assembled.Keys |> Seq.mapi (fun index key -> index = key) |> Seq.exists not then
-                    raise (JsonValue.InvalidJson "Response output has missing items.")
+                    completed.Add(index, (requiredField event "item").Clone())
+                | "response.completed"
+                | "response.incomplete" as terminalEvent ->
+                    let response = requiredField event "response" |> asObject
 
-                root["output"] <- assembled.Values |> Seq.map JsonSerializer.SerializeToNode |> array
+                    if ProviderKind.isSubscription configuration.kind then
+                        if terminalEvent <> "response.completed" then
+                            raise (
+                                JsonValue.InvalidJson
+                                    "ChatGPT plan inference was incomplete; no completed response was received."
+                            )
 
-                if isNull root["status"] then
-                    root["status"] <-
-                        text (
-                            if terminalEvent = "response.completed" then
-                                "completed"
-                            else
-                                "incomplete"
-                        )
+                        if optionalString response "status" |> Option.exists ((<>) "completed") then
+                            raise (JsonValue.InvalidJson "ChatGPT completion event has a conflicting status.")
 
-                use document = JsonDocument.Parse(root.ToJsonString())
-                terminal <- Some(decode limits configuration request document.RootElement)
+                    let root = objectNode response
+                    let assembled = SortedDictionary<int, JsonElement>()
 
-                if terminalEvent = "response.completed" then
-                    lastResponse <- continuation document.RootElement
-            | "response.failed"
-            | "error" -> raise (JsonValue.InvalidJson "Provider returned a failed response.")
-            | _ -> ()
+                    match field response "output" with
+                    | Some output -> output |> items |> List.iteri (fun index item -> assembled[index] <- item)
+                    | None -> ()
 
-            terminal.IsNone
+                    // Done items carry the final encrypted reasoning; a Responses terminal
+                    // event may contain only response metadata rather than repeat output.
+                    for pair in completed do
+                        assembled[pair.Key] <- pair.Value
+
+                    if assembled.Keys |> Seq.mapi (fun index key -> index = key) |> Seq.exists not then
+                        raise (JsonValue.InvalidJson "Response output has missing items.")
+
+                    root["output"] <- assembled.Values |> Seq.map JsonSerializer.SerializeToNode |> array
+
+                    if isNull root["status"] then
+                        root["status"] <-
+                            text (
+                                if terminalEvent = "response.completed" then
+                                    "completed"
+                                else
+                                    "incomplete"
+                            )
+
+                    use document = JsonDocument.Parse(root.ToJsonString())
+                    terminal <- Some(decode limits configuration request document.RootElement)
+
+                    if terminalEvent = "response.completed" then
+                        lastResponse <- continuation document.RootElement
+                | "response.failed"
+                | "error" -> raise (JsonValue.InvalidJson "Provider returned a failed response.")
+                | _ -> ()
+
+                terminal.IsNone
 
         member _.Continuation = lastResponse
 
         member _.Finish() =
-            let response =
-                terminal
-                |> Option.defaultWith (fun () ->
-                    raise (JsonValue.InvalidJson "Stream ended without a terminal response."))
+            match complete with
+            | Some reply -> reply
+            | None ->
+                let response =
+                    terminal
+                    |> Option.defaultWith (fun () ->
+                        raise (JsonValue.InvalidJson "Stream ended without a terminal response."))
 
-            { response with
-                visibleReasoning =
-                    response.visibleReasoning
-                    |> Option.orElseWith (fun () -> visibleReasoning [ summary.ToString() ]) }
+                { response with
+                    visibleReasoning =
+                        response.visibleReasoning
+                        |> Option.orElseWith (fun () -> visibleReasoning [ summary.ToString() ]) }

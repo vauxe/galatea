@@ -51,8 +51,8 @@ module ProviderHttp =
 
                     match authorization.onUnauthorized with
                     | Some recover ->
-                        let action = if canRecover then RecoverRejection else RecordRejection
-                        let! recovered = recover action cancellation
+                        let! recovered = recover (if canRecover then RecoverRejection else RecordRejection) cancellation
+
                         cancellation.ThrowIfCancellationRequested()
 
                         if canRecover && recovered then
@@ -84,33 +84,30 @@ module ProviderHttp =
         body
         (cancellation: Threading.CancellationToken)
         =
-        let content = new ByteArrayContent(Utf8.encode body)
-        content.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
-
         task {
             try
-                use request = new HttpRequestMessage(HttpMethod.Post, url)
-                request.Content <- content
+                let content = new ByteArrayContent(Utf8.encode body)
+                content.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", "utf-8")
+                use request = new HttpRequestMessage(HttpMethod.Post, url, Content = content)
 
                 for name, value in authorization.headers do
+                    let valid = value |> Seq.forall (fun c -> c >= '\u0020' && c <= '\u007e')
+
                     if
                         String.IsNullOrWhiteSpace name
-                        || value
-                           |> Seq.exists (fun character -> character < '\u0020' || character > '\u007e')
+                        || not valid
                         || not (request.Headers.TryAddWithoutValidation(name, value))
                     then
-                        invalidOp (sprintf "provider authorization produced an invalid HTTP header '%s'" name)
+                        invalidOp $"provider authorization produced an invalid HTTP header '%s{name}'"
 
                 let! response = http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
 
                 if response.IsSuccessStatusCode then
                     return response
                 else
-                    use failedResponse = response
-
-                    let! details = failureDetails maxResponseBytes failedResponse.Content cancellation
-
-                    return raise (ProviderErrors.statusFailure failedResponse details)
+                    use failed = response
+                    let! details = failureDetails maxResponseBytes failed.Content cancellation
+                    return raise (ProviderErrors.statusFailure failed details)
             with :? TaskCanceledException when cancellation.IsCancellationRequested ->
                 return raise (OperationCanceledException cancellation)
         }

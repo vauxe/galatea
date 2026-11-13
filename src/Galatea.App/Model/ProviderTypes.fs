@@ -92,31 +92,59 @@ module internal ProviderJson =
         (JsonSerializer.SerializeToNode(JsonValue.asObject value) |> nonNull).AsObject()
 
     let count value name =
-        JsonValue.field value name
-        |> Option.bind (fun value ->
-            if value.ValueKind <> JsonValueKind.Number then
-                None
-            else
-                match value.TryGetInt64() with
-                | true, count when count >= 0L -> Some count
-                | _ -> None)
+        match JsonValue.field value name with
+        | Some field when field.ValueKind = JsonValueKind.Number ->
+            match field.TryGetInt64() with
+            | true, count when count >= 0L -> Some count
+            | _ -> None
+        | _ -> None
 
-    let parse value =
+    let parse (value: string) =
         MachineJson.parseObject "Provider JSON" value |> require
 
     let content limits value = Content.text limits value |> require
 
+    let invalidItem detail =
+        ModelItem.Invalid(UnicodeText.prefixScalars 300 detail)
+
+    let toolCall (limits: ContentLimits) id name arguments =
+        parse arguments |> ignore
+
+        ModelItem.ToolCall
+            { providerCallId = id
+              name = name
+              arguments =
+                ExactText.tryCreate limits.maxInlineUtf8Bytes arguments
+                |> Result.mapError _.Message
+                |> require }
+
+    let emitDelta (context: OperationContext) reasoning value =
+        context.stream
+            { session = context.session
+              turn = context.callId
+              reasoning = reasoning
+              text = value }
+
+    let groupByIndex entries =
+        let grouped =
+            entries
+            |> Seq.groupBy fst
+            |> Seq.map (fun (index, items) -> index, items |> Seq.map snd |> Seq.toList)
+            |> Map.ofSeq
+
+        fun index -> Map.tryFind index grouped |> Option.defaultValue []
+
     let visibleReasoning values =
         let value = String.concat "" values
-        let count = min 65_536 value.Length
+        let n = min 65_536 value.Length
 
-        let count =
-            if count > 0 && Char.IsHighSurrogate value[count - 1] then
-                count - 1
+        let n =
+            if n > 0 && Char.IsHighSurrogate value[n - 1] then
+                n - 1
             else
-                count
+                n
 
-        if count = 0 then None else Some(value.Substring(0, count))
+        if n = 0 then None else Some(value.Substring(0, n))
 
     let sourceText source body =
         InputSource.header source + "\n" + Content.preview body
@@ -166,6 +194,12 @@ module internal ProviderJson =
             | _ -> None
         | _ -> None
 
+    let private arrayForAll allowNull check (node: JsonNode | null) =
+        match node with
+        | null -> allowNull
+        | :? JsonArray as values -> Seq.forall check values
+        | _ -> false
+
     // Strict mode may only constrain generation when it preserves the declared contract.
     // In particular, do not invent null semantics for optional fields on external tools.
     let rec private strictNode dialect (schema: JsonNode | null) =
@@ -178,22 +212,19 @@ module internal ProviderJson =
                         match value["required"] with
                         | null -> Some Set.empty
                         | :? JsonArray as values ->
-                            let names = values |> Seq.choose tryString |> Seq.toList
+                            let names = values |> Seq.choose tryString |> Seq.toArray
 
                             if names.Length = values.Count then
-                                Some(Set.ofList names)
+                                Some(Set.ofArray names)
                             else
                                 None
                         | _ -> None
 
-                    let closed =
-                        match value["additionalProperties"] with
-                        | :? JsonValue as flag -> flag.ToJsonString() = "false"
-                        | _ -> false
-
                     let names = properties |> Seq.map _.Key |> Set.ofSeq
 
-                    closed
+                    (match value["additionalProperties"] with
+                     | :? JsonValue as flag -> flag.ToJsonString() = "false"
+                     | _ -> false)
                     && (match required with
                         | Some req when dialect = ProviderDialect.Messages -> Set.isSubset req names
                         | Some req -> req = names
@@ -206,19 +237,13 @@ module internal ProviderJson =
                        | _ -> true
 
             objects
-            && (match value["anyOf"] with
-                | null -> true
-                | :? JsonArray as values -> values |> Seq.forall (strictNode dialect)
-                | _ -> false)
+            && arrayForAll true (strictNode dialect) value["anyOf"]
             && value
                |> Seq.forall (fun property ->
                    Set.contains property.Key strictKeywords
                    || (dialect <> ProviderDialect.Messages
                        && Set.contains property.Key strictOpenAiKeywords))
-            && (match value["enum"] with
-                | null -> true
-                | :? JsonArray as values -> values |> Seq.forall (fun item -> isNull item || item :? JsonValue)
-                | _ -> false)
+            && arrayForAll true (fun item -> isNull item || item :? JsonValue) value["enum"]
             && (isNull value["const"] || value["const"] :? JsonValue)
             && (isNull value["format"]
                 || match tryString value["format"] with
@@ -246,21 +271,18 @@ module internal ProviderJson =
             match schema with
             | :? JsonObject as value ->
                 let objectDepth =
-                    if value["properties"] :? JsonObject then
+                    match value["properties"] with
+                    | :? JsonObject as fields ->
+                        properties <- properties + fields.Count
+
+                        for field in fields do
+                            characters <- characters + field.Key.Length
+                            visit (depth + 1) field.Value
+
                         depth + 1
-                    else
-                        depth
+                    | _ -> depth
 
                 allowed <- allowed && objectDepth <= 10
-
-                match value["properties"] with
-                | :? JsonObject as fields ->
-                    properties <- properties + fields.Count
-
-                    for field in fields do
-                        characters <- characters + field.Key.Length
-                        visit objectDepth field.Value
-                | _ -> ()
 
                 match value["enum"] with
                 | :? JsonArray as values ->

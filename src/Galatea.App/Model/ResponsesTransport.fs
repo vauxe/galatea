@@ -20,14 +20,17 @@ module internal ResponsesTransport =
 
         for pair in request do
             if pair.Key <> "input" then
-                value[pair.Key] <- pair.Value |> Option.ofObj |> Option.map _.DeepClone() |> Option.toObj
+                value[pair.Key] <-
+                    match pair.Value with
+                    | null -> null
+                    | node -> node.DeepClone()
 
         value
 
     let private incremental (previous: JsonObject) (responseId, output: JsonNode list) (request: JsonObject) =
         let baseline =
-            Seq.append ((previous["input"] |> nonNull).AsArray() |> Seq.map nonNull) output
-            |> Seq.toArray
+            [| yield! (previous["input"] |> nonNull).AsArray() |> Seq.map nonNull
+               yield! output |]
 
         let current = (request["input"] |> nonNull).AsArray()
 
@@ -35,18 +38,22 @@ module internal ResponsesTransport =
             JsonNode.DeepEquals(properties previous, properties request)
             && current.Count >= baseline.Length
             && (baseline
-                |> Array.mapi (fun index item -> JsonNode.DeepEquals(item, current[index]))
-                |> Array.forall id)
+                |> Array.indexed
+                |> Array.forall (fun (i, item) -> JsonNode.DeepEquals(item, current[i])))
         then
-            Some(
-                responseId,
-                current
-                |> Seq.skip baseline.Length
-                |> Seq.map (fun item -> (nonNull item).DeepClone())
-                |> Seq.toArray
-            )
+            Some(responseId, [| for i in baseline.Length .. current.Count - 1 -> (nonNull current[i]).DeepClone() |])
         else
             None
+
+    let private readHttp (configuration: ProviderConfiguration) authorization body onData finish cancellation =
+        ProviderHttp.readSse
+            configuration.maxResponseBytes
+            (configuration.baseUrl.TrimEnd('/') + "/responses")
+            authorization
+            body
+            onData
+            finish
+            cancellation
 
     let private readFrames maximumBytes canRecover onData (current: ClientWebSocket) cancellation =
         task {
@@ -136,16 +143,15 @@ module internal ResponsesTransport =
             socket <- None
 
         member _.Read
-            (
-                configuration: ProviderConfiguration,
-                authorization: ProviderHttp.RequestAuthorization,
-                state: SessionState,
-                body: string,
-                onData: string -> bool,
-                finish: unit -> 'response,
-                completed: unit -> Continuation option,
-                cancellation: CancellationToken
-            ) =
+            (configuration: ProviderConfiguration)
+            (authorization: ProviderHttp.RequestAuthorization)
+            (state: SessionState)
+            body
+            onData
+            finish
+            completed
+            (cancellation: CancellationToken)
+            =
             task {
                 cancellation.ThrowIfCancellationRequested()
 
@@ -157,7 +163,7 @@ module internal ResponsesTransport =
                         headers <- authorization.headers)
 
                 let endpoint = configuration.baseUrl.TrimEnd('/') + "/responses"
-                let full = (JsonNode.Parse(body) |> nonNull).AsObject()
+                let full = (JsonNode.Parse(body: string) |> nonNull).AsObject()
                 let mutable submitted = false
 
                 let rec attempt canRecover =
@@ -189,37 +195,28 @@ module internal ResponsesTransport =
                                 try
                                     do! current.ConnectAsync(builder.Uri, ProviderHttp.http, cancellation)
                                 with :? WebSocketException as failure ->
-                                    if
-                                        current.HttpStatusCode = HttpStatusCode.UpgradeRequired
-                                        || current.HttpStatusCode = HttpStatusCode.NotFound
-                                        || current.HttpStatusCode = HttpStatusCode.MethodNotAllowed
-                                    then
+                                    match current.HttpStatusCode with
+                                    | HttpStatusCode.UpgradeRequired
+                                    | HttpStatusCode.NotFound
+                                    | HttpStatusCode.MethodNotAllowed ->
                                         lock gate reset
                                         state.httpOnly <- true
-                                    elif int current.HttpStatusCode >= 300 then
-                                        use response = new HttpResponseMessage(current.HttpStatusCode)
+                                    | code when int code >= 300 ->
+                                        use response = new HttpResponseMessage(code)
 
-                                        for values in current.HttpResponseHeaders |> Option.ofObj |> Option.toList do
-                                            for header in values do
+                                        match current.HttpResponseHeaders with
+                                        | null -> ()
+                                        | headers ->
+                                            for header in headers do
                                                 response.Headers.TryAddWithoutValidation(header.Key, header.Value)
                                                 |> ignore
 
                                         raise (ProviderErrors.statusFailure response "")
-                                    else
-                                        raise failure
+                                    | _ -> raise failure
 
                         if state.httpOnly then
                             submitted <- true
-
-                            return!
-                                ProviderHttp.readSse
-                                    configuration.maxResponseBytes
-                                    endpoint
-                                    authorization
-                                    body
-                                    onData
-                                    finish
-                                    cancellation
+                            return! readHttp configuration authorization body onData finish cancellation
                         else
                             let current = socket.Value
                             let request = properties full
@@ -285,6 +282,11 @@ module internal ResponsesTransport =
         let active = HashSet<Session>()
         let mutable disposed = false
 
+        let removeIdle predicate =
+            for pair in idle |> Seq.filter predicate |> Seq.toArray do
+                idle.Remove pair |> ignore
+                (snd pair :> IDisposable).Dispose()
+
         do
             if maximumIdle < 0 then
                 invalidArg (nameof maximumIdle) "Idle connection capacity must not be negative."
@@ -294,9 +296,7 @@ module internal ResponsesTransport =
                 for key in states.Keys |> Seq.filter (fun (_, _, owner) -> owner = session) |> Seq.toArray do
                     states.Remove key |> ignore
 
-                for pair in idle |> Seq.filter (fun ((_, _, owner), _) -> owner = session) |> Seq.toArray do
-                    idle.Remove pair |> ignore
-                    (snd pair :> IDisposable).Dispose())
+                removeIdle (fun ((_, _, owner), _) -> owner = session))
 
         member _.Read
             (
@@ -314,16 +314,7 @@ module internal ResponsesTransport =
 
                 if configuration.kind <> ProviderKind.Responses then
                     lock gate (fun () -> ObjectDisposedException.ThrowIf(disposed, typeof<Pool>))
-
-                    return!
-                        ProviderHttp.readSse
-                            configuration.maxResponseBytes
-                            (configuration.baseUrl.TrimEnd('/') + "/responses")
-                            authorization
-                            body
-                            onData
-                            finish
-                            cancellation
+                    return! readHttp configuration authorization body onData finish cancellation
                 else
                     let key = configuration.baseUrl, configuration.keyEnvironment, session
 
@@ -356,16 +347,7 @@ module internal ResponsesTransport =
 
                     try
                         return!
-                            connection.Read(
-                                configuration,
-                                authorization,
-                                state,
-                                body,
-                                onData,
-                                finish,
-                                completed,
-                                cancellation
-                            )
+                            connection.Read configuration authorization state body onData finish completed cancellation
                     finally
                         lock gate (fun () ->
                             active.Remove connection |> ignore
@@ -378,12 +360,7 @@ module internal ResponsesTransport =
                             if disposed || not retained then
                                 (connection :> IDisposable).Dispose()
                             else
-                                match idle |> Seq.tryFind (fun (owner, _) -> owner = key) with
-                                | Some pair ->
-                                    idle.Remove pair |> ignore
-                                    (snd pair :> IDisposable).Dispose()
-                                | None -> ()
-
+                                removeIdle (fun (owner, _) -> owner = key)
                                 idle.AddLast((key, connection)) |> ignore
 
                                 while idle.Count > maximumIdle do

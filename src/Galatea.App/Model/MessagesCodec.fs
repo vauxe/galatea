@@ -136,11 +136,7 @@ module internal MessagesCodec =
         let prefixDigest = digest (prefix.ToJsonString())
 
         let native =
-            thinkingHistory configuration request prefixDigest
-            |> fst
-            |> List.groupBy fst
-            |> List.map (fun (index, entries) -> index, List.map snd entries)
-            |> Map.ofList
+            thinkingHistory configuration request prefixDigest |> fst |> groupByIndex
 
         let add role (block: JsonNode) =
             if role <> previousRole then
@@ -151,10 +147,8 @@ module internal MessagesCodec =
             blocks.Add block
 
         let continuity index =
-            native
-            |> Map.tryFind index
-            |> Option.defaultValue []
-            |> List.iter (fun item -> add "assistant" (JsonSerializer.SerializeToNode item |> nonNull))
+            for item in native index do
+                add "assistant" (JsonSerializer.SerializeToNode item |> nonNull)
 
         request.conversation
         |> List.iteri (fun index item ->
@@ -221,7 +215,7 @@ module internal MessagesCodec =
 
         prefix.ToJsonString()
 
-    let usage root =
+    let private usage root =
         match optionalObject root "usage" with
         | None -> ModelUsage.unknown
         | Some value ->
@@ -241,10 +235,6 @@ module internal MessagesCodec =
               cacheReadTokens = cached
               cacheWriteTokens = created }
 
-    /// A non-streaming reply arrives as one complete message object.
-    let isComplete (value: JsonElement) =
-        optionalString value "type" = Some "message"
-
     let decode limits configuration request (root: JsonElement) =
         ProviderErrors.checkResponseError root
         let result = ResizeArray<ModelItem>()
@@ -256,17 +246,12 @@ module internal MessagesCodec =
                 match stringField item "type" with
                 | "text" -> result.Add(ModelItem.Text(content limits (stringField item "text")))
                 | "tool_use" ->
-                    let arguments = (requiredField item "input").GetRawText()
-                    parse arguments |> ignore
-
                     result.Add(
-                        ModelItem.ToolCall
-                            { providerCallId = stringField item "id"
-                              name = stringField item "name"
-                              arguments =
-                                ExactText.tryCreate limits.maxInlineUtf8Bytes arguments
-                                |> Result.mapError _.Message
-                                |> require }
+                        toolCall
+                            limits
+                            (stringField item "id")
+                            (stringField item "name")
+                            ((requiredField item "input").GetRawText())
                     )
                 | "thinking"
                 | "redacted_thinking" as kind ->
@@ -280,7 +265,7 @@ module internal MessagesCodec =
                     )
                 | _ -> result.Add(ModelItem.Invalid "Unsupported or incomplete Messages content block.")
             with JsonValue.InvalidJson detail ->
-                result.Add(ModelItem.Invalid(UnicodeText.prefixScalars 300 detail))
+                result.Add(invalidItem detail)
 
         let stop =
             match stringField root "stop_reason" with
@@ -318,11 +303,17 @@ module internal MessagesCodec =
     type Stream(limits, configuration, request, context: OperationContext) =
         let blocks = SortedDictionary<int, Block>()
         let mutable message: JsonObject option = None
+        let mutable complete = None
         let mutable terminal = false
 
         let current () =
             message
             |> Option.defaultWith (fun () -> raise (JsonValue.InvalidJson "Messages stream has not started."))
+
+        let openBlock verb event =
+            match blocks.TryGetValue(requiredField event "index" |> asInt32) with
+            | true, block when not block.closed -> block
+            | _ -> raise (JsonValue.InvalidJson(verb + " does not name an open content block."))
 
         member _.Receive raw =
             let event = parse raw
@@ -330,6 +321,9 @@ module internal MessagesCodec =
             let eventType = stringField event "type"
 
             match eventType with
+            | "message" ->
+                context.observeUsage (usage event)
+                complete <- Some(decode limits configuration request event)
             | "message_start" ->
                 if message.IsSome then
                     raise (JsonValue.InvalidJson "Duplicate message_start.")
@@ -351,56 +345,39 @@ module internal MessagesCodec =
                       fragments = Dictionary<string, StringBuilder>()
                       closed = false }
             | "content_block_delta" ->
-                let block =
-                    match blocks.TryGetValue(requiredField event "index" |> asInt32) with
-                    | true, block when not block.closed -> block
-                    | _ -> raise (JsonValue.InvalidJson "Delta does not name an open content block.")
-
+                let block = openBlock "Delta" event
                 let delta = requiredField event "delta" |> asObject
 
                 let append (name: string) (value: string) =
                     let builder =
                         match block.fragments.TryGetValue name with
-                        | true, builder -> builder
+                        | true, b -> b
                         | _ ->
                             let prior =
-                                match block.value[name] with
-                                | null -> ""
-                                | nodeValue -> JsonSerializer.SerializeToElement nodeValue |> asString
+                                block.value[name]
+                                |> Option.ofObj
+                                |> Option.map (fun v -> JsonSerializer.SerializeToElement v |> asString)
+                                |> Option.defaultValue ""
 
-                            let builder = StringBuilder prior
-                            block.fragments[name] <- builder
-                            builder
+                            let b = StringBuilder prior
+                            block.fragments[name] <- b
+                            b
 
                     builder.Append value |> ignore
 
                 match stringField delta "type" with
-                | "text_delta" ->
-                    let value = stringField delta "text"
-                    append "text" value
-
-                    context.stream
-                        { session = context.session
-                          turn = context.callId
-                          reasoning = false
-                          text = value }
-                | "thinking_delta" ->
-                    let value = stringField delta "thinking"
-                    append "thinking" value
-
-                    context.stream
-                        { session = context.session
-                          turn = context.callId
-                          reasoning = true
-                          text = value }
+                | "text_delta"
+                | "thinking_delta" as kind ->
+                    let isThinking = kind = "thinking_delta"
+                    let name = if isThinking then "thinking" else "text"
+                    let value = stringField delta name
+                    append name value
+                    emitDelta context isThinking value
                 | "signature_delta" -> append "signature" (stringField delta "signature")
                 | "input_json_delta" -> block.arguments.Append(stringField delta "partial_json") |> ignore
                 | _ -> ()
             | "content_block_stop" ->
-                let block =
-                    match blocks.TryGetValue(requiredField event "index" |> asInt32) with
-                    | true, block when not block.closed -> block
-                    | _ -> raise (JsonValue.InvalidJson "Stop does not name an open content block.")
+                let block = openBlock "Stop" event
 
                 if block.arguments.Length > 0 then
                     match MachineJson.parseObject "tool arguments" (block.arguments.ToString()) with
@@ -411,11 +388,14 @@ module internal MessagesCodec =
             | "message_delta" ->
                 let root = current ()
 
-                for property in (requiredField event "delta" |> asObject).EnumerateObject() do
-                    root[property.Name] <- JsonSerializer.SerializeToNode property.Value
+                let copy (target: JsonObject) (source: JsonElement) =
+                    for property in source.EnumerateObject() do
+                        target[property.Name] <- JsonSerializer.SerializeToNode property.Value
 
-                match optionalObject event "usage" with
-                | Some usageValue ->
+                copy root (requiredField event "delta" |> asObject)
+
+                optionalObject event "usage"
+                |> Option.iter (fun usageValue ->
                     let saved =
                         match root["usage"] with
                         | null ->
@@ -425,9 +405,7 @@ module internal MessagesCodec =
                         | :? JsonObject as value -> value
                         | _ -> raise (JsonValue.InvalidJson "Expected a usage object.")
 
-                    for property in usageValue.EnumerateObject() do
-                        saved[property.Name] <- JsonSerializer.SerializeToNode property.Value
-                | None -> ()
+                    copy saved usageValue)
             | "message_stop" -> terminal <- true
             | "error" -> raise (JsonValue.InvalidJson "Messages provider returned an error event.")
             | _ -> ()
@@ -438,41 +416,44 @@ module internal MessagesCodec =
                 context.observeUsage (usage document.RootElement)
             | _ -> ()
 
-            not terminal
+            not terminal && complete.IsNone
 
         member _.Finish() =
-            if not terminal then
-                raise (JsonValue.InvalidJson "Messages stream ended before message_stop.")
+            match complete with
+            | Some reply -> reply
+            | None ->
+                if not terminal then
+                    raise (JsonValue.InvalidJson "Messages stream ended before message_stop.")
 
-            let root = current ()
-            let lastBlock = blocks.Values |> Seq.tryLast
+                let root = current ()
+                let lastBlock = blocks.Values |> Seq.tryLast
 
-            let atLimit =
-                root["stop_reason"]
-                |> Option.ofObj
-                |> Option.exists (fun reason ->
-                    let raw = reason.ToJsonString()
-                    raw = "\"max_tokens\"" || raw = "\"model_context_window_exceeded\"")
+                let stop =
+                    match root["stop_reason"] with
+                    | null -> ""
+                    | reason -> reason.ToJsonString()
 
-            root["content"] <-
-                blocks.Values
-                |> Seq.map (fun block ->
-                    for fragment in block.fragments do
-                        block.value[fragment.Key] <- text (fragment.Value.ToString())
+                let atLimit = stop = "\"max_tokens\"" || stop = "\"model_context_window_exceeded\""
 
-                    let kind = (nonNull block.value["type"]).GetValue<string>()
+                root["content"] <-
+                    blocks.Values
+                    |> Seq.map (fun block ->
+                        for fragment in block.fragments do
+                            block.value[fragment.Key] <- text (fragment.Value.ToString())
 
-                    let truncatedPlaceholder =
-                        kind = "tool_use"
-                        && block.arguments.Length = 0
-                        && (lastBlock |> Option.exists (fun last -> Object.ReferenceEquals(block, last)))
-                        && atLimit
+                        let kind = (nonNull block.value["type"]).GetValue<string>()
 
-                    if truncatedPlaceholder || (not block.closed && kind <> "text") then
-                        node [ "type", text "invalid" ] :> JsonNode
-                    else
-                        block.value :> JsonNode)
-                |> array
+                        let truncatedPlaceholder =
+                            kind = "tool_use"
+                            && block.arguments.Length = 0
+                            && (lastBlock |> Option.exists (fun last -> Object.ReferenceEquals(block, last)))
+                            && atLimit
 
-            use document = JsonDocument.Parse(root.ToJsonString())
-            decode limits configuration request document.RootElement
+                        if truncatedPlaceholder || (not block.closed && kind <> "text") then
+                            node [ "type", text "invalid" ] :> JsonNode
+                        else
+                            block.value :> JsonNode)
+                    |> array
+
+                use document = JsonDocument.Parse(root.ToJsonString())
+                decode limits configuration request document.RootElement

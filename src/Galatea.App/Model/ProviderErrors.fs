@@ -14,14 +14,14 @@ module internal ProviderErrors =
     exception Failure of ProviderError * ExecutionEvidence * string
 
     let private bounded error =
-        let field limit =
+        let cap limit =
             Option.map (UnicodeText.prefixScalars limit)
 
         { error with
-            code = field 128 error.code
-            errorType = field 128 error.errorType
-            parameter = field 128 error.parameter
-            requestId = field 100 error.requestId }
+            code = cap 128 error.code
+            errorType = cap 128 error.errorType
+            parameter = cap 128 error.parameter
+            requestId = cap 100 error.requestId }
 
     let private failure error execution detail =
         Failure(bounded error, execution, UnicodeText.prefixScalars 300 detail)
@@ -32,36 +32,76 @@ module internal ProviderErrors =
     let responseStatus root =
         ProviderJson.count root "status"
         |> Option.orElseWith (fun () -> ProviderJson.count root "status_code")
-        |> Option.filter (fun value -> value >= 100L && value <= 599L)
+        |> Option.filter (fun v -> v >= 100L && v <= 599L)
         |> Option.map int
 
-    let private requestId root =
-        JsonValue.field root "request_id"
-        |> Option.filter (fun value -> value.ValueKind = JsonValueKind.String)
-        |> Option.map (fun value -> value.GetString() |> nonNull)
-        |> Option.filter (String.IsNullOrWhiteSpace >> not)
+    let private requestId (root: JsonElement) =
+        if root.ValueKind = JsonValueKind.Object then
+            JsonValue.field root "request_id"
+            |> Option.bind JsonValue.tryString
+            |> Option.filter (String.IsNullOrWhiteSpace >> not)
+        else
+            None
 
     let private errorObject (root: JsonElement) =
-        let field name (value: JsonElement) =
-            if value.ValueKind = JsonValueKind.Object then
+        if root.ValueKind <> JsonValueKind.Object then
+            None
+        else
+            let sub name (value: JsonElement) =
                 match value.TryGetProperty(name: string) with
                 | true, found when found.ValueKind = JsonValueKind.Object -> Some found
                 | _ -> None
-            else
-                None
 
-        field "error" root
-        |> Option.orElseWith (fun () -> field "response" root |> Option.bind (field "error"))
-        |> Option.orElseWith (fun () ->
-            if JsonValue.optionalString root "type" = Some "error" then
-                Some root
-            else
-                None)
+            sub "error" root
+            |> Option.orElseWith (fun () -> sub "response" root |> Option.bind (sub "error"))
+            |> Option.orElseWith (fun () ->
+                if JsonValue.optionalString root "type" = Some "error" then
+                    Some root
+                else
+                    None)
+
+    let private grantCodes =
+        [| "invalid_grant"
+           "invalid_refresh_token"
+           "token_expired"
+           "refresh_token_expired"
+           "refresh_token_invalidated"
+           "refresh_token_reused" |]
+
+    let isInvalidGrant code = Array.contains code grantCodes
+
+    let private quotaCodes =
+        [| "subscription_sharing_usage_limit_exceeded"
+           "credit_balance_exhausted"
+           "organization_spend_limit_exceeded"
+           "project_spend_limit_exceeded"
+           "organization_usage_limit_exceeded"
+           "insufficient_quota" |]
+
+    let private permissionCodes =
+        [| "subscription_sharing_user_not_eligible"
+           "subscription_sharing_route_not_supported"
+           "chatpass_v2_scope_not_authorized"
+           "chatpass_v2_invalid_authorization_context" |]
+
+    let private unavailableKinds =
+        [| "overloaded_error"
+           "api_error"
+           "server_error"
+           "timeout_error"
+           "service_unavailable_error" |]
+
+    let private unavailableCodes =
+        [| "server_error"
+           "server_is_overloaded"
+           "subscription_sharing_usage_unavailable"
+           "subscription_sharing_user_unavailable"
+           "temporarily_unavailable" |]
+
+    let private anyOf values =
+        Option.exists (fun v -> Array.contains v values)
 
     let private classify status code kind (message: string) =
-        let has values value =
-            value |> Option.exists (fun value -> List.contains value values)
-
         if
             code = Some "context_length_exceeded"
             || (kind = Some "invalid_request_error"
@@ -72,78 +112,48 @@ module internal ProviderErrors =
         elif status = Some 413 || kind = Some "request_too_large" then
             ProviderErrorKind.RequestTooLarge
         elif
-            has
-                [ "subscription_sharing_usage_limit_exceeded"
-                  "credit_balance_exhausted"
-                  "organization_spend_limit_exceeded"
-                  "project_spend_limit_exceeded"
-                  "organization_usage_limit_exceeded"
-                  "insufficient_quota" ]
-                code
-            || has [ "insufficient_quota"; "billing_error" ] kind
+            anyOf quotaCodes code
+            || kind = Some "insufficient_quota"
+            || kind = Some "billing_error"
         then
             ProviderErrorKind.Quota
         elif
             status = Some 401
             || kind = Some "authentication_error"
-            || has
-                [ "subscription_sharing_invalid_user"
-                  "invalid_grant"
-                  "invalid_refresh_token"
-                  "token_expired"
-                  "refresh_token_expired"
-                  "refresh_token_invalidated"
-                  "refresh_token_reused" ]
-                code
+            || code = Some "subscription_sharing_invalid_user"
+            || anyOf grantCodes code
         then
             ProviderErrorKind.Authentication
         elif
             status = Some 403
             || kind = Some "permission_error"
-            || has
-                [ "subscription_sharing_user_not_eligible"
-                  "subscription_sharing_route_not_supported"
-                  "chatpass_v2_scope_not_authorized"
-                  "chatpass_v2_invalid_authorization_context" ]
-                code
+            || anyOf permissionCodes code
         then
             ProviderErrorKind.Permission
         elif
-            has
-                [ "subscription_sharing_unsupported_capability"
-                  "invalid_client"
-                  "invalid_scope" ]
-                code
+            code = Some "subscription_sharing_unsupported_capability"
+            || code = Some "invalid_client"
+            || code = Some "invalid_scope"
         then
             ProviderErrorKind.InvalidRequest
         elif
             status = Some 429
             || kind = Some "rate_limit_error"
-            || has [ "rate_limit_exceeded"; "slow_down" ] code
+            || code = Some "rate_limit_exceeded"
+            || code = Some "slow_down"
         then
             ProviderErrorKind.RateLimit
         elif
-            (status
-             |> Option.exists (fun value -> value = 408 || value = 425 || value >= 500))
-            || has
-                [ "overloaded_error"
-                  "api_error"
-                  "server_error"
-                  "timeout_error"
-                  "service_unavailable_error" ]
-                kind
-            || has
-                [ "server_error"
-                  "server_is_overloaded"
-                  "subscription_sharing_usage_unavailable"
-                  "subscription_sharing_user_unavailable"
-                  "temporarily_unavailable" ]
-                code
+            Option.exists (fun s -> s = 408 || s = 425 || s >= 500) status
+            || anyOf unavailableKinds kind
+            || anyOf unavailableCodes code
         then
             ProviderErrorKind.Unavailable
         elif
-            (status |> Option.exists (fun value -> value >= 400 && value < 500))
-            || has [ "invalid_request_error"; "not_found_error"; "conflict_error" ] kind
+            Option.exists (fun s -> s >= 400 && s < 500) status
+            || kind = Some "invalid_request_error"
+            || kind = Some "not_found_error"
+            || kind = Some "conflict_error"
         then
             ProviderErrorKind.InvalidRequest
         else
@@ -155,16 +165,16 @@ module internal ProviderErrors =
             let code = JsonValue.optionalString value "code"
             let kind = JsonValue.optionalString value "type"
             let message = JsonValue.optionalString value "message"
+            let blank = Option.forall String.IsNullOrWhiteSpace
 
             if
-                code |> Option.forall String.IsNullOrWhiteSpace
-                && (kind
-                    |> Option.forall (fun value -> String.IsNullOrWhiteSpace value || value = "error"))
-                && (message |> Option.forall String.IsNullOrWhiteSpace)
+                blank code
+                && blank message
+                && Option.forall (fun k -> String.IsNullOrWhiteSpace k || k = "error") kind
             then
                 raise (JsonValue.InvalidJson "Provider error has no type, code, or message.")
 
-            let detail = message |> Option.defaultValue "Provider returned an error."
+            let detail = Option.defaultValue "Provider returned an error." message
 
             { ProviderError.create (classify status code kind detail) with
                 status = status
@@ -185,51 +195,47 @@ module internal ProviderErrors =
 
             raise (failure error execution detail))
 
-    let private headerRequestId (response: HttpResponseMessage) =
-        [ "request-id"; "x-request-id" ]
-        |> List.tryPick (fun name ->
-            match response.Headers.TryGetValues name with
-            | true, values -> nonNull values |> Seq.tryFind (String.IsNullOrWhiteSpace >> not)
-            | _ -> None)
-
-    let private retryAfter (response: HttpResponseMessage) =
-        match response.Headers.RetryAfter |> Option.ofObj with
-        | Some retry when retry.Delta.HasValue -> Some(max TimeSpan.Zero retry.Delta.Value)
-        | Some retry when retry.Date.HasValue -> Some(max TimeSpan.Zero (retry.Date.Value - DateTimeOffset.UtcNow))
-        | _ -> None
-
     let private headers preferHeader (response: HttpResponseMessage) error =
-        let identity = headerRequestId response
+        let identity =
+            [ "request-id"; "x-request-id" ]
+            |> List.tryPick (fun name ->
+                match response.Headers.TryGetValues name with
+                | true, values -> nonNull values |> Seq.tryFind (String.IsNullOrWhiteSpace >> not)
+                | _ -> None)
+
+        let retry =
+            match response.Headers.RetryAfter |> Option.ofObj with
+            | Some r when r.Delta.HasValue -> Some(max TimeSpan.Zero r.Delta.Value)
+            | Some r when r.Date.HasValue -> Some(max TimeSpan.Zero (r.Date.Value - DateTimeOffset.UtcNow))
+            | _ -> None
 
         { error with
             requestId =
                 if preferHeader then
-                    identity |> Option.orElse error.requestId
+                    Option.orElse error.requestId identity
                 else
-                    error.requestId |> Option.orElse identity
-            retryAfter = error.retryAfter |> Option.orElseWith (fun () -> retryAfter response) }
+                    Option.orElse identity error.requestId
+            retryAfter = Option.orElse retry error.retryAfter }
 
     let statusFailure (response: HttpResponseMessage) details =
         let status = int response.StatusCode
 
-        let fallback () =
+        let fallback reqId =
             { ProviderError.create (classify (Some status) None None "") with
-                status = Some status },
+                status = Some status
+                requestId = reqId },
             details
 
         let error, detail =
             try
                 use document = JsonDocument.Parse(details: string)
+                let root = document.RootElement
 
-                let error, detail =
-                    decode (Some status) document.RootElement |> Option.defaultWith fallback
-
-                { error with
-                    requestId = error.requestId |> Option.orElseWith (fun () -> requestId document.RootElement) },
-                detail
+                decode (Some status) root
+                |> Option.defaultWith (fun () -> fallback (requestId root))
             with
             | :? JsonException
-            | JsonValue.InvalidJson _ -> fallback ()
+            | JsonValue.InvalidJson _ -> fallback None
 
         let execution =
             if status >= 400 && status < 500 && status <> 408 then
@@ -241,9 +247,7 @@ module internal ProviderErrors =
 
     // OAuth exposes a string code and may echo secrets in descriptions. Normalize only the safe code.
     let oauthError response code =
-        let body = JsonSerializer.Serialize {| error = {| code = code |} |}
-
-        match statusFailure response body with
+        match statusFailure response (JsonSerializer.Serialize {| error = {| code = code |} |}) with
         | Failure(error, _, _) -> error
         | _ -> invalidOp "OAuth classification did not return a provider error."
 
@@ -275,13 +279,10 @@ module internal ProviderErrors =
 
     /// Inspect evidence without validating unrelated fields or masking usage and protocol errors.
     let rec generated (value: JsonElement) =
-        if value.ValueKind <> JsonValueKind.Object then
-            false
-        else
-            let kind =
+        value.ValueKind = JsonValueKind.Object
+        && (let kind =
                 JsonValue.field value "type"
-                |> Option.filter (fun field -> field.ValueKind = JsonValueKind.String)
-                |> Option.map (fun field -> field.GetString() |> nonNull)
+                |> Option.bind JsonValue.tryString
                 |> Option.defaultValue ""
 
             kind.StartsWith("response.output", StringComparison.Ordinal)
@@ -290,36 +291,29 @@ module internal ProviderErrors =
             || kind.StartsWith("response.function_call", StringComparison.Ordinal)
             || kind = "content_block_start"
             || kind = "content_block_delta"
-            || (JsonValue.field value "response" |> Option.exists generated)
-            || ([ "output"; "content"; "choices" ]
-                |> List.exists (fun name ->
-                    JsonValue.field value name
-                    |> Option.exists (fun field -> field.ValueKind = JsonValueKind.Array && field.GetArrayLength() > 0)))
+            || Option.exists generated (JsonValue.field value "response")
+            || [ "output"; "content"; "choices" ]
+               |> List.exists (fun name ->
+                   JsonValue.field value name
+                   |> Option.exists (fun f -> f.ValueKind = JsonValueKind.Array && f.GetArrayLength() > 0)))
 
     let private describe (error: ProviderError) message =
-        String.concat
-            " "
-            [ yield!
-                  error.requestId
-                  |> Option.map (fun value -> "request_id=" + value)
-                  |> Option.toList
-              yield!
-                  error.status
-                  |> Option.map (fun value -> sprintf "provider HTTP %d:" value)
-                  |> Option.toList
-              yield! error.code |> Option.map (fun value -> "code=" + value) |> Option.toList
-              yield! error.errorType |> Option.map (fun value -> "type=" + value) |> Option.toList
-              yield! error.parameter |> Option.map (fun value -> "param=" + value) |> Option.toList
-              if
-                  error.kind = ProviderErrorKind.RateLimit
-                  || error.kind = ProviderErrorKind.Unavailable
-              then
-                  match error.retryAfter with
-                  | Some delay -> yield $"Suggested retry delay: %g{delay.TotalSeconds} seconds."
-                  | None -> ()
-              if error.code = Some "subscription_sharing_usage_limit_exceeded" then
-                  yield "Manage usage: https://chatgpt.com/settings/usage."
-              yield UnicodeText.prefixScalars 300 message ]
+        [ error.requestId |> Option.map ((+) "request_id=")
+          error.status |> Option.map (sprintf "provider HTTP %d:")
+          error.code |> Option.map ((+) "code=")
+          error.errorType |> Option.map ((+) "type=")
+          error.parameter |> Option.map ((+) "param=")
+          match error.kind, error.retryAfter with
+          | (ProviderErrorKind.RateLimit | ProviderErrorKind.Unavailable), Some delay ->
+              Some $"Suggested retry delay: %g{delay.TotalSeconds} seconds."
+          | _ -> None
+          if error.code = Some "subscription_sharing_usage_limit_exceeded" then
+              Some "Manage usage: https://chatgpt.com/settings/usage."
+          else
+              None
+          Some(UnicodeText.prefixScalars 300 message) ]
+        |> List.choose id
+        |> String.concat " "
 
     let describeException (error: exn) =
         match error with
@@ -332,28 +326,6 @@ module internal ProviderErrors =
         evidence
         (call: unit -> Task<TurnResponse>)
         =
-        let failed error execution detail =
-            let execution =
-                match evidence (), execution with
-                | ExecutionEvidence.Started, _
-                | _, ExecutionEvidence.Started -> ExecutionEvidence.Started
-                | ExecutionEvidence.NotStarted, _ -> ExecutionEvidence.NotStarted
-                | _, value -> value
-
-            let error = bounded error
-
-            let problem =
-                Problem.provider
-                    error
-                    execution
-                    (ProviderJson.content limits (UnicodeText.prefixScalars 1024 (describe error detail)))
-
-            match error.kind with
-            | ProviderErrorKind.Transport -> CallOutcome.Indeterminate problem
-            | ProviderErrorKind.InvalidResponse -> CallOutcome.Failed problem
-            | _ when execution = ExecutionEvidence.Started -> CallOutcome.Failed problem
-            | _ -> CallOutcome.Refused problem
-
         task {
             try
                 let! result = call ()
@@ -363,6 +335,27 @@ module internal ProviderErrors =
                 return raise (OperationCanceledException cancellation)
             | error ->
                 match normalize error with
-                | Some(error, execution, detail) -> return failed error execution detail
                 | None -> return raise error
+                | Some(error, execution, detail) ->
+                    let execution =
+                        match evidence (), execution with
+                        | ExecutionEvidence.Started, _
+                        | _, ExecutionEvidence.Started -> ExecutionEvidence.Started
+                        | ExecutionEvidence.NotStarted, _ -> ExecutionEvidence.NotStarted
+                        | _, value -> value
+
+                    let error = bounded error
+
+                    let problem =
+                        Problem.provider
+                            error
+                            execution
+                            (ProviderJson.content limits (UnicodeText.prefixScalars 1024 (describe error detail)))
+
+                    return
+                        match error.kind with
+                        | ProviderErrorKind.Transport -> CallOutcome.Indeterminate problem
+                        | ProviderErrorKind.InvalidResponse -> CallOutcome.Failed problem
+                        | _ when execution = ExecutionEvidence.Started -> CallOutcome.Failed problem
+                        | _ -> CallOutcome.Refused problem
         }

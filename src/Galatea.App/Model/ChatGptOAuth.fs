@@ -5,9 +5,7 @@ open System.Collections.Generic
 open System.Net.Http
 open System.Security.Cryptography
 open System.Text.Json
-open System.Threading
 open Galatea.Core
-open Galatea.Runtime
 
 /// SIWC wire contracts. Tokens are opaque except for the verified OIDC identity.
 module internal ChatGptOAuth =
@@ -22,28 +20,12 @@ module internal ChatGptOAuth =
     let fail message =
         raise (ProviderErrors.local ProviderErrorKind.Authentication message)
 
+    let ensure condition message =
+        if not condition then
+            fail message
+
     let objectOf (raw: string) =
-        use document = JsonDocument.Parse raw
-        let root = document.RootElement
-
-        if root.ValueKind <> JsonValueKind.Object then
-            fail "Invalid ChatGPT authentication object."
-
-        let rec unique (value: JsonElement) =
-            if value.ValueKind = JsonValueKind.Object then
-                let names = HashSet<string>(StringComparer.Ordinal)
-
-                for property in value.EnumerateObject() do
-                    if not (names.Add property.Name) then
-                        fail "Duplicate ChatGPT authentication field."
-
-                    unique property.Value
-            elif value.ValueKind = JsonValueKind.Array then
-                for item in value.EnumerateArray() do
-                    unique item
-
-        unique root
-        root.Clone()
+        MachineJson.parseObject "ChatGPT authentication" raw |> Result.defaultWith fail
 
     let optional name (value: JsonElement) = JsonValue.optionalString value name
 
@@ -94,11 +76,13 @@ module internal ChatGptOAuth =
           existing = existing }
 
     let form pairs =
-        new FormUrlEncodedContent(pairs |> List.map (fun (key, value) -> KeyValuePair(key, value)))
+        new FormUrlEncodedContent(pairs |> List.map (fun (k, v) -> KeyValuePair(k, v)))
 
     let authorizationUrl host consent attempt =
+        let existing = attempt.existing
+
         let pairs =
-            [ "client_id", attempt.existing |> Option.map _.clientId |> Option.defaultValue dynamicClient
+            [ "client_id", existing |> Option.map _.clientId |> Option.defaultValue dynamicClient
               "redirect_uri", attempt.redirectUri
               "response_type", "code"
               "scope", scopes
@@ -108,14 +92,14 @@ module internal ChatGptOAuth =
               "code_challenge_method", "S256"
               "code_challenge", SHA256.HashData(Utf8.encode attempt.verifier) |> base64
               "ext_agent_host_id", host
-              if attempt.existing.IsNone then
+              if existing.IsNone then
                   "agent_name_hint", "Galatea"
               if consent then
                   "prompt", "consent"
-              match attempt.existing |> Option.bind _.tokens with
-              | Some tokens -> "id_token_hint", tokens.idToken
+              match existing |> Option.bind _.tokens with
+              | Some t -> "id_token_hint", t.idToken
               | None -> ()
-              match attempt.existing |> Option.bind _.email with
+              match existing |> Option.bind _.email with
               | Some email -> "login_hint", email
               | None -> () ]
 
@@ -130,25 +114,20 @@ module internal ChatGptOAuth =
     let callback attempt (query: string) =
         let fields = Dictionary<string, string>(StringComparer.Ordinal)
 
+        let decode (value: string) =
+            Uri.UnescapeDataString(value.Replace('+', ' '))
+
         for field in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries) do
             let pair = field.Split('=', 2)
-
-            let decode (value: string) =
-                Uri.UnescapeDataString(value.Replace('+', ' '))
-
-            let key = decode pair[0]
             let value = if pair.Length = 2 then decode pair[1] else ""
-
-            if not (fields.TryAdd(key, value)) then
-                fail "Duplicate OAuth callback field."
+            ensure (fields.TryAdd(decode pair[0], value)) "Duplicate OAuth callback field."
 
         let get key =
             match fields.TryGetValue key with
             | true, value -> Some value
             | _ -> None
 
-        if get "state" <> Some attempt.state then
-            fail "ChatGPT sign-in state did not match."
+        ensure (get "state" = Some attempt.state) "ChatGPT sign-in state did not match."
 
         if (get "error").IsSome then
             raise ConsentDenied
@@ -169,18 +148,12 @@ module internal ChatGptOAuth =
 
     // The BCL performs signature verification. Only these asymmetric JOSE algorithms are accepted.
     let verifyIdentity (keys: JsonElement) client nonce (now: DateTimeOffset) (token: string) =
-        let parts = token.Split('.')
-
-        if parts.Length <> 3 || token.Length > 131072 then
-            fail "Invalid ChatGPT ID token."
-
+        let parts = token.Split '.'
+        ensure (parts.Length = 3 && token.Length <= 131072) "Invalid ChatGPT ID token."
         let header = parts[0] |> decode64 |> Utf8.decode |> objectOf
         let claims = parts[1] |> decode64 |> Utf8.decode |> objectOf
         let algorithm = required "alg" header
-
-        if header.TryGetProperty("crit") |> fst then
-            fail "Unsupported critical ID-token header."
-
+        ensure (not (fst (header.TryGetProperty "crit"))) "Unsupported critical ID-token header."
         let kid = required "kid" header
 
         let matches =
@@ -188,17 +161,10 @@ module internal ChatGptOAuth =
             |> Seq.filter (fun key -> optional "kid" key = Some kid)
             |> Seq.toArray
 
-        if matches.Length <> 1 then
-            fail "ChatGPT signing key was not found or was ambiguous."
-
+        ensure (matches.Length = 1) "ChatGPT signing key was not found or was ambiguous."
         let key = matches[0]
-
-        if optional "use" key |> Option.exists ((<>) "sig") then
-            fail "Invalid ID-token signing key use."
-
-        if optional "alg" key |> Option.exists ((<>) algorithm) then
-            fail "ID-token signing algorithm mismatch."
-
+        ensure (optional "use" key |> Option.forall ((=) "sig")) "Invalid ID-token signing key use."
+        ensure (optional "alg" key |> Option.forall ((=) algorithm)) "ID-token signing algorithm mismatch."
         let data = Utf8.encode (parts[0] + "." + parts[1])
         let signature = decode64 parts[2]
 
@@ -230,14 +196,11 @@ module internal ChatGptOAuth =
                 )
             | _ -> false
 
-        if not valid then
-            fail "ChatGPT ID-token signature was rejected."
-
-        if required "iss" claims <> issuer then
-            fail "ChatGPT ID-token issuer did not match."
+        ensure valid "ChatGPT ID-token signature was rejected."
+        ensure (required "iss" claims = issuer) "ChatGPT ID-token issuer did not match."
 
         let audiences =
-            match claims.GetProperty("aud") with
+            match claims.GetProperty "aud" with
             | value when value.ValueKind = JsonValueKind.String -> [ value.GetString() |> nonNull ]
             | value when value.ValueKind = JsonValueKind.Array ->
                 value.EnumerateArray()
@@ -245,61 +208,58 @@ module internal ChatGptOAuth =
                 |> Seq.toList
             | _ -> []
 
-        if not (List.contains client audiences) then
-            fail "ChatGPT ID-token audience did not match."
+        ensure (List.contains client audiences) "ChatGPT ID-token audience did not match."
 
-        if
-            (audiences.Length > 1 && optional "azp" claims <> Some client)
-            || (optional "azp" claims |> Option.exists ((<>) client))
-        then
-            fail "ChatGPT ID-token authorized party did not match."
+        ensure
+            (match optional "azp" claims with
+             | Some party -> party = client
+             | None -> audiences.Length <= 1)
+            "ChatGPT ID-token authorized party did not match."
 
         let seconds = now.ToUnixTimeSeconds()
 
-        if
-            claims.GetProperty("exp").GetInt64() <= seconds - 5L
-            || claims.GetProperty("iat").GetInt64() > seconds + 5L
-        then
-            fail "ChatGPT ID token is expired or not yet valid."
+        ensure
+            (claims.GetProperty("exp").GetInt64() > seconds - 5L
+             && claims.GetProperty("iat").GetInt64() <= seconds + 5L)
+            "ChatGPT ID token is expired or not yet valid."
 
         match claims.TryGetProperty "nbf" with
-        | true, value when value.GetInt64() > seconds + 5L -> fail "ChatGPT ID token is not yet valid."
+        | true, value -> ensure (value.GetInt64() <= seconds + 5L) "ChatGPT ID token is not yet valid."
         | _ -> ()
 
         nonce
         |> Option.iter (fun expected ->
-            if optional "nonce" claims <> Some expected then
-                fail "ChatGPT ID-token nonce did not match.")
+            ensure (optional "nonce" claims = Some expected) "ChatGPT ID-token nonce did not match.")
 
         { subject = required "sub" claims
           email = optional "email" claims }
 
     let tokens (now: DateTimeOffset) (previous: Tokens option) root =
-        if not ((required "token_type" root).Equals("Bearer", StringComparison.OrdinalIgnoreCase)) then
-            fail "Unsupported ChatGPT token type."
+        ensure
+            ((required "token_type" root).Equals("Bearer", StringComparison.OrdinalIgnoreCase))
+            "Unsupported ChatGPT token type."
 
         let lifetime = root.GetProperty("expires_in").GetInt64()
-
-        if lifetime <= 0L || lifetime > 86400L then
-            fail "Invalid ChatGPT access-token lifetime."
+        ensure (lifetime > 0L && lifetime <= 86400L) "Invalid ChatGPT access-token lifetime."
 
         let idToken =
             optional "id_token" root
-            |> Option.orElseWith (fun () -> previous |> Option.map _.idToken)
+            |> Option.orElse (Option.map _.idToken previous)
             |> Option.defaultWith (fun () -> fail "Missing ChatGPT ID token.")
 
         let granted =
             optional "scope" root
             |> Option.map (fun value -> value.Split(' ', StringSplitOptions.RemoveEmptyEntries) |> Array.toList)
-            |> Option.orElseWith (fun () -> previous |> Option.map _.scopes)
+            |> Option.orElse (Option.map _.scopes previous)
             |> Option.defaultValue []
 
         let refresh =
             optional "refresh_token" root
             |> Option.filter (String.IsNullOrWhiteSpace >> not)
 
-        if previous.IsSome && refresh.IsNone then
-            fail "ChatGPT refresh omitted its replacement refresh token. Sign in again."
+        ensure
+            (previous.IsNone || refresh.IsSome)
+            "ChatGPT refresh omitted its replacement refresh token. Sign in again."
 
         { accessToken = required "access_token" root
           refreshToken = refresh
@@ -307,17 +267,29 @@ module internal ChatGptOAuth =
           expiresAt = now.AddSeconds(float lifetime)
           scopes = granted }
 
-    let getJson (url: string) cancellation =
+    let getJsonWith (headers: (string * string) list) defaultFailure (url: string) cancellation =
         task {
             use request = new HttpRequestMessage(HttpMethod.Get, url)
+
+            for name, value in headers do
+                request.Headers.Add(name, value)
+
             use! response = ProviderHttp.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
 
             if not response.IsSuccessStatusCode then
-                raise (ProviderErrors.statusFailure response "ChatGPT authentication discovery failed.")
+                let! body =
+                    match defaultFailure with
+                    | Some text -> System.Threading.Tasks.Task.FromResult text
+                    | None -> HttpBody.readUtf8 limit response.Content cancellation
+
+                raise (ProviderErrors.statusFailure response body)
 
             let! body = HttpBody.readUtf8 limit response.Content cancellation
             return objectOf body
         }
+
+    let getJson url cancellation =
+        getJsonWith [] (Some "ChatGPT authentication discovery failed.") url cancellation
 
     let signingKeys cancellation =
         getJson (issuer + "/.well-known/jwks.json") cancellation
@@ -329,9 +301,8 @@ module internal ChatGptOAuth =
     let grant pairs cancellation =
         task {
             use request =
-                new HttpRequestMessage(HttpMethod.Post, issuer + "/api/accounts/oauth/token")
+                new HttpRequestMessage(HttpMethod.Post, issuer + "/api/accounts/oauth/token", Content = form pairs)
 
-            request.Content <- form pairs
             use! response = ProviderHttp.http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellation)
             let! body = HttpBody.readUtf8 limit response.Content cancellation
 
@@ -340,22 +311,15 @@ module internal ChatGptOAuth =
             else
                 // Do not echo descriptions or response bodies: OAuth servers can echo credentials.
                 let code =
-                    try
-                        optional "error" (objectOf body) |> Option.defaultValue "unknown_error"
-                    // An unparseable or malformed error body is reported only as unknown_error.
-                    with
-                    | :? JsonException
-                    | JsonValue.InvalidJson _
-                    | ProviderErrors.Failure _ -> "unknown_error"
+                    (try
+                        optional "error" (objectOf body)
+                     with
+                     | JsonValue.InvalidJson _
+                     | ProviderErrors.Failure _ -> None)
+                    |> Option.filter (fun c ->
+                        c.Length <= 80
+                        && Seq.forall (fun ch -> Char.IsAsciiLetterOrDigit ch || ch = '_') c)
+                    |> Option.defaultValue "unknown_error"
 
-                let safe =
-                    if
-                        code.Length <= 80
-                        && code |> Seq.forall (fun c -> Char.IsAsciiLetterOrDigit c || c = '_')
-                    then
-                        code
-                    else
-                        "unknown_error"
-
-                return Rejected(ProviderErrors.oauthError response safe)
+                return Rejected(ProviderErrors.oauthError response code)
         }
