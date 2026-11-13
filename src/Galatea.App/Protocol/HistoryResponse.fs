@@ -1,7 +1,7 @@
 namespace Galatea.Protocol
 
-open System
 open System.Text.Json
+open System.Text.Json.Nodes
 open Galatea.App.ResultWorkflow
 open Galatea.Runtime
 
@@ -24,7 +24,6 @@ type HistoryReply =
     | ContentBytes of ContentSlice
 
 /// Shapes of the `input_draft` and `conversation` replies. Field names are the JSON member names.
-/// The host omits `snapshot` and `cursor` when they have no value.
 module HistoryReplyWire =
     type InputDraft =
         { input: string
@@ -57,16 +56,16 @@ module HistoryReply =
     let encode =
         function
         | HistoryReply.InputDraft value ->
-            let root = System.Text.Json.Nodes.JsonObject()
-            root["input"] <- System.Text.Json.Nodes.JsonValue.Create value.input
-            root["text"] <- System.Text.Json.Nodes.JsonValue.Create value.text
-            let references = System.Text.Json.Nodes.JsonArray()
+            let root = JsonObject()
+            JsonOut.text root "input" value.input
+            JsonOut.text root "text" value.text
+            let references = JsonArray()
 
             for reference in value.references do
                 references.Add(WorkspaceReply.toJson (WorkspaceReply.Capture reference))
 
             root["references"] <- references
-            root :> System.Text.Json.Nodes.JsonNode
+            root :> JsonNode
         | HistoryReply.Conversation value -> HostJson.serializeToNode value |> nonNull
         | HistoryReply.RecordText value -> HostJson.serializeToNode value |> nonNull
         | HistoryReply.ContentBytes value -> HostJson.serializeToNode value |> nonNull

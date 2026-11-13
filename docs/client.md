@@ -378,7 +378,8 @@ Requests omit absent optional members.
 A request accepts null only where its field documents it: settings edits and `bind` `reasoning_effort`.
 Host messages omit absent members the same way, and clients reject `null` members.
 A member the host always writes is required, so a client rejects a message that lacks it.
-Free-form payloads, such as a `diagnostics` `data` object and an item's `metadata`, keep their content as written.
+Retained items carry typed `ItemMetadata` (`starts_turn`, `withdrawn_input`, `included_inputs`, `approval`, and `shell`); `context_only` message submissions carry typed `ShellCapture` in `capture`.
+Only a `diagnostics` `data` object remains a free-form JSON payload whose content stays as written.
 Host approval questions permit 32,768 UTF-8 bytes; ordinary `ask_user` text remains limited to 4,096 bytes.
 One invocation ID associates its operation, saved result, and stream; no separate Attempt ID crosses this interface.
 

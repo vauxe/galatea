@@ -186,26 +186,21 @@ module internal BackendRequests =
 
             do! check (backend.config.localEnabled || textCapture) "Workspace access is disabled."
 
-            let! selected =
+            let! selected, workdir =
                 match request.target with
                 | WorkspaceTarget.Session value ->
                     result {
                         let! target = session value
                         let! selected = backend.store.Session target
                         let! selected = selected |> ofOption "Session is unavailable."
-                        return Some selected
+                        return Some selected, selected.binding.workingDirectory
                     }
-                | WorkspaceTarget.Directory _ -> Ok None
-
-            let! workdir =
-                match selected, request.target with
-                | Some selected, _ -> Ok selected.binding.workingDirectory
-                | None, WorkspaceTarget.Directory directory ->
+                | WorkspaceTarget.Directory directory ->
                     result {
                         do! check (Path.IsPathFullyQualified directory) "Workspace workdir must be absolute."
-                        return! HostFilePath.fullPath directory
+                        let! full = HostFilePath.fullPath directory
+                        return None, full
                     }
-                | _ -> Error "Session is unavailable."
 
             do! check (Directory.Exists workdir) "Workspace directory is unavailable."
             // User reads follow the configured root, or the requested directory without one.

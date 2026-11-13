@@ -81,30 +81,23 @@ module CaptureSourceWire =
 module CaptureSource =
     let toJson source =
         let root = JsonObject()
-        root["kind"] <- JsonValue.Create source.kind.key
-        root["id"] <- JsonValue.Create source.id
-
-        for name, value in
-            [ "version", source.version
-              "path", source.path
-              "base", source.baseVersion
-              "target", source.target ] do
-            value |> Option.iter (fun value -> root[name] <- JsonValue.Create value)
-
-        for name, value in [ "range_start", source.rangeStart; "range_end", source.rangeEnd ] do
-            value |> Option.iter (fun value -> root[name] <- JsonValue.Create value)
-
+        JsonOut.text root "kind" source.kind.key
+        JsonOut.text root "id" source.id
+        JsonOut.optText root "version" source.version
+        JsonOut.optText root "path" source.path
+        JsonOut.optText root "base" source.baseVersion
+        JsonOut.optText root "target" source.target
+        JsonOut.optInt64 root "range_start" source.rangeStart
+        JsonOut.optInt64 root "range_end" source.rangeEnd
         root
 
     let validate source =
         let invalidIdentity =
             [ "id", source.id
-              match source.version with
-              | Some version -> "version", version
-              | None -> ()
+              yield! source.version |> Option.map (fun v -> "version", v) |> Option.toList
               if source.kind = CaptureKind.Diff then
-                  "base", source.baseVersion |> Option.defaultValue ""
-                  "target", source.target |> Option.defaultValue "" ]
+                  "base", defaultArg source.baseVersion ""
+                  "target", defaultArg source.target "" ]
             |> List.tryFind (fun (_, value) ->
                 String.IsNullOrWhiteSpace value || Encoding.UTF8.GetByteCount value > 256)
 
@@ -130,11 +123,10 @@ module CaptureSource =
             let bounded =
                 root.ValueKind = JsonValueKind.Object
                 && (RequestChecks.utf8Length (root.GetRawText())
-                    |> Option.exists (fun length -> length <= 4096))
+                    |> Option.exists (fun n -> n <= 4096))
 
             do! check bounded "$ must be an object of at most 4096 UTF-8 bytes."
             let! wire = Galatea.Runtime.StrictJson.decodeElement<CaptureSourceWire.Source> root
-
             let! kind = CaptureKind.tryOfKey wire.kind |> ofOption "$.kind is not a known capture kind."
 
             let source =
@@ -147,10 +139,7 @@ module CaptureSource =
                   rangeStart = wire.range_start
                   rangeEnd = wire.range_end }
 
-            do!
-                validate source
-                |> Result.mapError (fun reason -> "$ is not a valid capture source. " + reason)
-
+            do! validate source |> Result.mapError ((+) "$ is not a valid capture source. ")
             return source
         }
 
@@ -166,7 +155,6 @@ type WorkspaceAction =
     | CaptureText of text: string * source: CaptureSource
 
 /// Shapes of the `workspace` requests, one per operation. Field names are the JSON member names.
-/// Every shape names its target members, `session_id` and `workdir`.
 module WorkspaceWire =
     type List =
         { kind: string
@@ -275,56 +263,48 @@ module WorkspaceAction =
         | WorkspaceAction.CaptureFile(path, _, _, _) -> path
         | WorkspaceAction.CaptureText _ -> ""
 
-    /// The target members a request names, with the action they accompany.
-    type Parts =
-        { session_id: string option
-          workdir: string option
-          action: WorkspaceAction }
-
-    let private parts (sessionId: string option) (workdir: string option) action =
-        Ok(
-            { session_id = sessionId
-              workdir = workdir
-              action = action }
-            : Parts
-        )
-
     let private list root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.List> root
-            let path = wire.path
-            let cursor = RequestChecks.blankToNone wire.cursor
             let! size = RequestChecks.size "$.page_size" 128 128 wire.page_size
 
-            return!
-                WorkspaceAction.List(defaultArg path ".", cursor, size, defaultArg wire.show_ignored false)
-                |> parts wire.session_id wire.workdir
+            return
+                wire.session_id,
+                wire.workdir,
+                WorkspaceAction.List(
+                    defaultArg wire.path ".",
+                    RequestChecks.blankToNone wire.cursor,
+                    size,
+                    defaultArg wire.show_ignored false
+                )
         }
 
     let private search root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.Search> root
-            let path = wire.path
-            let query = wire.query
-            let mode = wire.mode
-            let continuation = RequestChecks.blankToNone wire.continuation
             let! size = RequestChecks.size "$.page_size" 50 128 wire.page_size
 
             let! mode =
-                match defaultArg mode "paths" with
+                match defaultArg wire.mode "paths" with
                 | "paths" -> Ok WorkspaceSearchMode.Paths
                 | "text" -> Ok WorkspaceSearchMode.Text
                 | _ -> Error "$.mode must be paths or text."
 
-            return!
-                WorkspaceAction.Search(defaultArg path ".", defaultArg query "", mode, continuation, size)
-                |> parts wire.session_id wire.workdir
+            return
+                wire.session_id,
+                wire.workdir,
+                WorkspaceAction.Search(
+                    defaultArg wire.path ".",
+                    defaultArg wire.query "",
+                    mode,
+                    RequestChecks.blankToNone wire.continuation,
+                    size
+                )
         }
 
     let private preview root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.Preview> root
-            let path = wire.path
 
             let! position =
                 match wire.line, wire.offset with
@@ -337,59 +317,57 @@ module WorkspaceAction =
                     |> Result.map PreviewPosition.Offset
 
             let! maximum = RequestChecks.size "$.maximum_bytes" 8192 Int32.MaxValue wire.maximum_bytes
-
-            return!
-                WorkspaceAction.Preview(defaultArg path ".", position, maximum)
-                |> parts wire.session_id wire.workdir
+            return wire.session_id, wire.workdir, WorkspaceAction.Preview(defaultArg wire.path ".", position, maximum)
         }
 
     let private gitStatus root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.GitStatus> root
-            let path = wire.path
-            let cursor = RequestChecks.blankToNone wire.cursor
             let! size = RequestChecks.size "$.page_size" 50 128 wire.page_size
 
-            return!
-                WorkspaceAction.GitStatus(defaultArg path ".", cursor, size)
-                |> parts wire.session_id wire.workdir
+            return
+                wire.session_id,
+                wire.workdir,
+                WorkspaceAction.GitStatus(defaultArg wire.path ".", RequestChecks.blankToNone wire.cursor, size)
         }
 
     let private gitDiff root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.GitDiff> root
-            let path = wire.path
             let version = RequestChecks.blankToNone wire.expected_version
             let! offset = RequestChecks.bounded "$.offset" 0L 0L Int64.MaxValue wire.offset
             let! maximum = RequestChecks.size "$.maximum_bytes" 65536 262144 wire.maximum_bytes
-
             do! check (offset = 0L || version.IsSome) "$.expected_version is required when $.offset is positive."
 
-            return!
-                WorkspaceAction.GitDiff(defaultArg path ".", defaultArg wire.staged false, offset, maximum, version)
-                |> parts wire.session_id wire.workdir
+            return
+                wire.session_id,
+                wire.workdir,
+                WorkspaceAction.GitDiff(
+                    defaultArg wire.path ".",
+                    defaultArg wire.staged false,
+                    offset,
+                    maximum,
+                    version
+                )
         }
 
     let private mkdir root =
-        result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.Mkdir> root
-            let path = wire.path
-            return! WorkspaceAction.Mkdir(defaultArg path ".") |> parts wire.session_id wire.workdir
-        }
+        Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.Mkdir> root
+        |> Result.map (fun wire -> wire.session_id, wire.workdir, WorkspaceAction.Mkdir(defaultArg wire.path "."))
 
     let private captureFile root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.CaptureFile> root
-            let version = RequestChecks.blankToNone wire.expected_version
             let! offset = RequestChecks.bounded "$.offset" 0L 0L Int64.MaxValue wire.offset
 
             let! maximum =
                 wire.maximum_bytes
                 |> traverseOption (fun value -> RequestChecks.size "$.maximum_bytes" 1 Int32.MaxValue (Some value))
 
-            return!
-                WorkspaceAction.CaptureFile(wire.path, offset, maximum, version)
-                |> parts wire.session_id wire.workdir
+            return
+                wire.session_id,
+                wire.workdir,
+                WorkspaceAction.CaptureFile(wire.path, offset, maximum, RequestChecks.blankToNone wire.expected_version)
         }
 
     let private captureText root =
@@ -397,28 +375,23 @@ module WorkspaceAction =
             let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.CaptureText> root
 
             let! source =
-                match wire.source.ValueKind with
-                | JsonValueKind.Undefined -> Error "$.source is required"
-                | _ ->
+                if wire.source.ValueKind = JsonValueKind.Undefined then
+                    Error "$.source is required"
+                else
                     CaptureSource.decode wire.source
                     |> Result.mapError (Galatea.Runtime.StrictJson.under "$.source")
 
-            return!
-                WorkspaceAction.CaptureText(wire.text, source)
-                |> parts wire.session_id wire.workdir
+            return wire.session_id, wire.workdir, WorkspaceAction.CaptureText(wire.text, source)
         }
 
     let private capture (root: JsonElement) =
-        let has (name: string) = fst (root.TryGetProperty name)
-
-        match has "path", has "text" with
+        match fst (root.TryGetProperty "path"), fst (root.TryGetProperty "text") with
         | true, true -> Error "$.text cannot be combined with $.path. Capture a file range or supplied text."
         | false, false -> Error "$.path or $.text is required."
         | true, false -> captureFile root
         | false, true -> captureText root
 
-    /// Decodes the whole request object and returns its target members with the action.
-    let decodeParts (root: JsonElement) : Result<Parts, string> =
+    let internal decodeParts (root: JsonElement) =
         Galatea.Runtime.StrictJson.decodeTaggedElement
             "operation"
             [ "list", list
@@ -430,57 +403,49 @@ module WorkspaceAction =
               "capture", capture ]
             root
 
-    let decode (root: JsonElement) : Result<WorkspaceAction, string> = decodeParts root |> Result.map _.action
+    let decode (root: JsonElement) : Result<WorkspaceAction, string> =
+        decodeParts root |> Result.map (fun (_, _, action) -> action)
 
     let toJson action =
         let root = JsonObject()
-        let text (name: string) (value: string) = root[name] <- JsonValue.Create value
-        let number (name: string) (value: int64) = root[name] <- JsonValue.Create value
-        let optional name value = value |> Option.iter (text name)
-        let path value = text "path" value
 
         match action with
         | WorkspaceAction.List(value, cursor, size, ignored) ->
-            path value
-            optional "cursor" cursor
-            number "page_size" (int64 size)
-            root["show_ignored"] <- JsonValue.Create ignored
+            JsonOut.text root "path" value
+            JsonOut.optText root "cursor" cursor
+            JsonOut.int32 root "page_size" size
+            JsonOut.flag root "show_ignored" ignored
         | WorkspaceAction.Search(value, query, mode, continuation, size) ->
-            path value
-            text "query" query
-            optional "continuation" continuation
-            number "page_size" (int64 size)
-
-            text
-                "mode"
-                (match mode with
-                 | WorkspaceSearchMode.Paths -> "paths"
-                 | WorkspaceSearchMode.Text -> "text")
+            JsonOut.text root "path" value
+            JsonOut.text root "query" query
+            JsonOut.optText root "continuation" continuation
+            JsonOut.int32 root "page_size" size
+            JsonOut.text root "mode" (if mode = WorkspaceSearchMode.Paths then "paths" else "text")
         | WorkspaceAction.Preview(value, position, maximum) ->
-            path value
-            number "maximum_bytes" (int64 maximum)
+            JsonOut.text root "path" value
+            JsonOut.int32 root "maximum_bytes" maximum
 
             match position with
-            | PreviewPosition.Offset offset -> number "offset" offset
-            | PreviewPosition.Line line -> number "line" (int64 line)
+            | PreviewPosition.Offset offset -> JsonOut.int64 root "offset" offset
+            | PreviewPosition.Line line -> JsonOut.int32 root "line" line
         | WorkspaceAction.GitStatus(value, cursor, size) ->
-            path value
-            optional "cursor" cursor
-            number "page_size" (int64 size)
+            JsonOut.text root "path" value
+            JsonOut.optText root "cursor" cursor
+            JsonOut.int32 root "page_size" size
         | WorkspaceAction.GitDiff(value, staged, offset, maximum, version) ->
-            path value
-            number "offset" offset
-            number "maximum_bytes" (int64 maximum)
-            optional "expected_version" version
-            root["staged"] <- JsonValue.Create staged
-        | WorkspaceAction.Mkdir value -> path value
+            JsonOut.text root "path" value
+            JsonOut.int64 root "offset" offset
+            JsonOut.int32 root "maximum_bytes" maximum
+            JsonOut.optText root "expected_version" version
+            JsonOut.flag root "staged" staged
+        | WorkspaceAction.Mkdir value -> JsonOut.text root "path" value
         | WorkspaceAction.CaptureFile(value, offset, maximum, version) ->
-            path value
-            number "offset" offset
-            optional "expected_version" version
-            maximum |> Option.iter (int64 >> number "maximum_bytes")
+            JsonOut.text root "path" value
+            JsonOut.int64 root "offset" offset
+            JsonOut.optText root "expected_version" version
+            maximum |> Option.iter (JsonOut.int32 root "maximum_bytes")
         | WorkspaceAction.CaptureText(value, source) ->
-            text "text" value
+            JsonOut.text root "text" value
             root["source"] <- CaptureSource.toJson source
 
         root
@@ -490,32 +455,28 @@ type WorkspaceRequest =
       action: WorkspaceAction }
 
 module WorkspaceRequest =
-    let private target (parts: WorkspaceAction.Parts) =
-        match parts.session_id, parts.workdir with
-        | Some session, None when not (String.IsNullOrWhiteSpace session) -> Ok(WorkspaceTarget.Session session)
-        | None, Some directory when Path.IsPathFullyQualified directory -> Ok(WorkspaceTarget.Directory directory)
-        | _ -> Error "$ requires exactly one Session identity or absolute workdir."
-
     let decode (root: JsonElement) : Result<WorkspaceRequest, string> =
         result {
-            let! parts = WorkspaceAction.decodeParts root
-            let! target = target parts
+            let! sessionId, workdir, action = WorkspaceAction.decodeParts root
 
-            return
-                { target = target
-                  action = parts.action }
+            let! target =
+                match sessionId, workdir with
+                | Some session, None when not (String.IsNullOrWhiteSpace session) -> Ok(WorkspaceTarget.Session session)
+                | None, Some directory when Path.IsPathFullyQualified directory ->
+                    Ok(WorkspaceTarget.Directory directory)
+                | _ -> Error "$ requires exactly one Session identity or absolute workdir."
+
+            return { target = target; action = action }
         }
 
     let toJson id request =
         let root = WorkspaceAction.toJson request.action
-
-        root["kind"] <- JsonValue.Create "workspace"
-        root["id"] <- JsonValue.Create(id: string)
-
-        root["operation"] <- JsonValue.Create(WorkspaceAction.operation request.action |> WorkspaceOperation.name)
+        JsonOut.text root "kind" "workspace"
+        JsonOut.text root "id" id
+        JsonOut.text root "operation" (WorkspaceAction.operation request.action |> WorkspaceOperation.name)
 
         match request.target with
-        | WorkspaceTarget.Session session -> root["session_id"] <- JsonValue.Create session
-        | WorkspaceTarget.Directory directory -> root["workdir"] <- JsonValue.Create directory
+        | WorkspaceTarget.Session session -> JsonOut.text root "session_id" session
+        | WorkspaceTarget.Directory directory -> JsonOut.text root "workdir" directory
 
         root

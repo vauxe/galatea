@@ -4,75 +4,64 @@ open System
 open Galatea.Core
 open Galatea.Protocol
 open Galatea.Runtime
+open ResultWorkflow
 
 module internal ClientControl =
-    let resolveSession (store: Store) (selected: string) =
-        let identity =
-            match SessionId.tryParse selected with
-            | Ok id -> Ok id
-            | Error _ -> SessionId.ofSelector selected
+    let private entry value =
+        EntryId.tryParse value |> Result.mapError _.Message
 
-        identity
-        |> Result.mapError _.Message
-        |> Result.bind store.Session
-        |> Result.bind (function
-            | Some session -> Ok session
-            | None -> Error "Session is unavailable.")
+    let resolveSession (store: Store) (selected: string) =
+        result {
+            let! id =
+                match SessionId.tryParse selected with
+                | Ok id -> Ok id
+                | Error _ -> SessionId.ofSelector selected
+                |> Result.mapError _.Message
+
+            let! session = store.Session id
+            return! session |> ofOption "Session is unavailable."
+        }
 
     let admit limits (store: Store) validateBinding id request =
-        let parsed =
-            match request with
-            | ControlRequest.Pause session -> Ok(session, SessionControl.Pause)
-            | ControlRequest.Resume session -> Ok(session, SessionControl.Resume)
-            | ControlRequest.Cancel session -> Ok(session, SessionControl.Cancel)
-            | ControlRequest.Close session -> Ok(session, SessionControl.Close)
-            | ControlRequest.Compact session -> Ok(session, SessionControl.Compact)
-            | ControlRequest.WithdrawInput(session, input) ->
-                EntryId.tryParse input
-                |> Result.mapError _.Message
-                |> Result.map (fun entry -> session, SessionControl.WithdrawInput entry)
-            | ControlRequest.Rewind(session, before) ->
-                EntryId.tryParse before
-                |> Result.mapError _.Message
-                |> Result.map (fun before -> session, SessionControl.Rewind before)
-            | ControlRequest.Fork(session, selector, before) ->
-                let parsed =
-                    match before with
-                    | None -> Ok None
-                    | Some value -> EntryId.tryParse value |> Result.mapError _.Message |> Result.map Some
+        result {
+            let! selected, control =
+                match request with
+                | ControlRequest.Pause session -> Ok(session, SessionControl.Pause)
+                | ControlRequest.Resume session -> Ok(session, SessionControl.Resume)
+                | ControlRequest.Cancel session -> Ok(session, SessionControl.Cancel)
+                | ControlRequest.Close session -> Ok(session, SessionControl.Close)
+                | ControlRequest.Compact session -> Ok(session, SessionControl.Compact)
+                | ControlRequest.WithdrawInput(session, input) ->
+                    entry input
+                    |> Result.map (fun value -> session, SessionControl.WithdrawInput value)
+                | ControlRequest.Rewind(session, before) ->
+                    entry before |> Result.map (fun value -> session, SessionControl.Rewind value)
+                | ControlRequest.Fork(session, selector, before) ->
+                    traverseOption entry before
+                    |> Result.map (fun value -> session, SessionControl.Fork(selector, value))
+                | ControlRequest.Budget(session, tokens) -> Ok(session, SessionControl.Budget tokens)
+                | ControlRequest.Bind(session, binding) ->
+                    let change =
+                        { model = binding.model
+                          reasoningEffort = binding.reasoning_effort
+                          workingDirectory = binding.workdir
+                          tools = binding.tools |> Option.map Set.ofList }
 
-                parsed
-                |> Result.map (fun before -> session, SessionControl.Fork(selector, before))
-            | ControlRequest.Budget(session, tokens) -> Ok(session, SessionControl.Budget tokens)
-            | ControlRequest.Bind(session, binding) ->
-                let change =
-                    { model = binding.model
-                      reasoningEffort = binding.reasoning_effort
-                      workingDirectory = binding.workdir
-                      tools = binding.tools |> Option.map Set.ofList }
+                    if change = BindingChange.empty then
+                        Error "bind requires an execution setting to change."
+                    else
+                        Ok(session, SessionControl.Bind change)
+                | ControlRequest.Goal goal ->
+                    goal.definition
+                    |> traverseOption (fun d ->
+                        ExactText.tryCreate limits.maxInlineUtf8Bytes d.objective
+                        |> Result.mapError _.Message)
+                    |> Result.map (fun d -> goal.session, SessionControl.Goal(goal.expected_revision, d))
 
-                if change = BindingChange.empty then
-                    Error "bind requires an execution setting to change."
-                else
-                    Ok(session, SessionControl.Bind change)
-            | ControlRequest.Goal goal ->
-                let definition: Result<ExactText option, string> =
-                    match goal.definition with
-                    | None -> Ok None
-                    | Some definition ->
-                        ExactText.tryCreate limits.maxInlineUtf8Bytes definition.objective
-                        |> Result.mapError _.Message
-                        |> Result.map Some
+            let! session = resolveSession store selected
+            let now = Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
 
-                definition
-                |> Result.map (fun definition -> goal.session, SessionControl.Goal(goal.expected_revision, definition))
-
-        parsed
-        |> Result.bind (fun (selected, control) ->
-            resolveSession store selected
-            |> Result.bind (fun session ->
-                let now = Instant(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
-
+            return!
                 store.ApplyControl(
                     limits,
                     session.id,
@@ -81,4 +70,5 @@ module internal ClientControl =
                     control,
                     now,
                     validateBinding = validateBinding
-                )))
+                )
+        }

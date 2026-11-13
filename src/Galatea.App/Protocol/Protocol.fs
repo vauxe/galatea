@@ -146,64 +146,41 @@ module Response =
 
     let matches request notification =
         match key notification with
+        | None -> false
         | Some(id, kind) ->
-            let settingsMatch =
+            let bodyMatches =
                 match request, notification with
-                | Request.Settings _, Notification.Problem _ -> true
+                | _, Notification.Problem _ -> true
                 | Request.Settings(_, SettingsRequest.Capabilities _), Notification.Capabilities _ -> true
                 | Request.Settings(_, (SettingsRequest.Get _ | SettingsRequest.SetDefaults _)), Notification.Settings _ ->
                     true
                 | Request.Settings _, _
                 | _, Notification.Settings _ -> false
-                | _ -> true
-
-            let workspaceMatch =
-                match request, notification with
-                | Request.Workspace _, Notification.Problem _ -> true
-                | Request.Workspace(_, request), Notification.Workspace(_, reply) ->
-                    WorkspaceAction.operation request.action = WorkspaceReply.operation reply
+                | Request.Workspace(_, req), Notification.Workspace(_, reply) ->
+                    WorkspaceAction.operation req.action = WorkspaceReply.operation reply
                 | Request.Workspace _, _
                 | _, Notification.Workspace _ -> false
-                | _ -> true
-
-            let historyMatch =
-                match request, notification with
-                | Request.ReadHistory(_, request), Notification.History(_, reply) ->
-                    HistoryReply.matches request.view reply
-                | Request.ReadHistory _, Notification.Problem _ -> true
+                | Request.ReadHistory(_, req), Notification.History(_, reply) -> HistoryReply.matches req.view reply
                 | Request.ReadHistory _, _
                 | _, Notification.History _ -> false
-                | _ -> true
-
-            let renameMatch =
-                match request, notification with
-                | Request.Rename(_, request), Notification.Renamed(_, session) -> request.session_id = session
-                | _ -> true
-
-            let scopedMatch =
-                match request, notification with
+                | Request.Rename(_, req), Notification.Renamed(_, session) -> req.session_id = session
                 | Request.Answer(_, session, _, _), Notification.Accepted(_, target, _, _) -> session = target
                 | Request.Diagnostics(_, session, call), Notification.Diagnostics(_, data) ->
-                    let text name =
-                        if data.ValueKind <> JsonValueKind.Object then
-                            None
-                        else
-                            match data.TryGetProperty(name: string) with
+                    let text (name: string) =
+                        if data.ValueKind = JsonValueKind.Object then
+                            match data.TryGetProperty name with
                             | true, value when value.ValueKind = JsonValueKind.String ->
                                 value.GetString() |> Option.ofObj
                             | _ -> None
+                        else
+                            None
 
                     text "session_id" = Some session && (call.IsNone || text "call_id" = call)
                 | _ -> true
 
             id = Request.id request
             && (kind.IsNone || kind = Some(Request.responseKind request))
-            && settingsMatch
-            && workspaceMatch
-            && historyMatch
-            && renameMatch
-            && scopedMatch
-        | None -> false
+            && bodyMatches
 
 type IClientConnection =
     abstract Read: CancellationToken -> Task<Result<Notification, string> option>
@@ -276,10 +253,6 @@ module Protocol =
             return Request.Answer(id, session, question, wire.text)
         }
 
-    let private quit id root =
-        Galatea.Runtime.StrictJson.decodeElement<RequestWire.Quit> root
-        |> Result.map (fun _ -> Request.QuitAgent id)
-
     let private rename id root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<RequestWire.Rename> root
@@ -311,22 +284,22 @@ module Protocol =
             | _ -> return! Error "$ requires exactly one of session and session_id."
         }
 
-    let private messageCapture (wire: RequestWire.Submit) =
-        match wire.capture with
-        | Some capture when
-            RequestChecks.utf8Length (HostJson.serialize capture)
-            |> Option.forall (fun length -> length > 16_384)
-            ->
-            Error "$.capture metadata exceeds 16 KiB."
-        | capture -> Ok capture
-
     let private message id root =
         result {
             let! wire = Galatea.Runtime.StrictJson.decodeElement<RequestWire.Submit> root
             let! target = messageTarget wire
-            let! capture = messageCapture wire
+
+            do!
+                match wire.capture with
+                | Some capture when
+                    RequestChecks.utf8Length (HostJson.serialize capture)
+                    |> Option.forall (fun length -> length > 16_384)
+                    ->
+                    Error "$.capture metadata exceeds 16 KiB."
+                | _ -> Ok()
+
             let contextOnly = defaultArg wire.context_only false
-            do! check (capture.IsNone || contextOnly) "$.capture requires context_only."
+            do! check (wire.capture.IsNone || contextOnly) "$.capture requires context_only."
 
             return
                 Request.Message
@@ -336,13 +309,16 @@ module Protocol =
                       attachments = defaultArg wire.attachments []
                       captures = defaultArg wire.captures []
                       context_only = contextOnly
-                      capture = capture }
+                      capture = wire.capture }
         }
 
     let private requestCases id =
         [ "diagnostics", diagnostics id
           "answer", answer id
-          "quit_agent", quit id
+          "quit_agent",
+          (fun root ->
+              Galatea.Runtime.StrictJson.decodeElement<RequestWire.Quit> root
+              |> Result.map (fun _ -> Request.QuitAgent id))
           "message", message id
           "sessions", SessionsQuery.decode >> Result.map (fun query -> Request.Sessions(id, query))
           "control",
@@ -402,9 +378,9 @@ module Protocol =
             | Notification.Call snapshot -> (HostJson.serializeToNode snapshot |> nonNull).AsObject()
             | _ -> JsonObject()
 
-        let text name (value: string) = root.Add(name, JsonValue.Create value)
-        let number name (value: int64) = root.Add(name, JsonValue.Create value)
-        let optional name value = value |> Option.iter (text name)
+        let text = JsonOut.text root
+        let number = JsonOut.int64 root
+        let optional = JsonOut.optText root
 
         match notification with
         | Notification.Diagnostics(id, data) ->
@@ -421,9 +397,10 @@ module Protocol =
 
             text
                 "mode"
-                (match host.mode with
-                 | HostMode.Standalone -> "standalone"
-                 | HostMode.Shared -> "shared")
+                (if host.mode = HostMode.Standalone then
+                     "standalone"
+                 else
+                     "shared")
         | Notification.Accepted(id, session, input, sequence) ->
             text "kind" "accepted"
             text "id" id
@@ -484,8 +461,7 @@ module Protocol =
             text "text" problem.text
         | Notification.HistoryLimit retainedBytes ->
             text "kind" "history_limit"
-
-            retainedBytes |> Option.iter (number "retained_bytes")
+            JsonOut.optInt64 root "retained_bytes" retainedBytes
 
         root.ToJsonString()
 

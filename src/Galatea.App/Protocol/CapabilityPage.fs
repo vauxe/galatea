@@ -43,7 +43,7 @@ module CapabilityWire =
     type Page =
         { session_id: string
           version: string
-          binding: SnapshotWire.Binding
+          binding: BindingSnapshot
           entries: Entry list
           cursor: string option }
 
@@ -70,23 +70,12 @@ module CapabilityPage =
                   shortened = wire.shortened }
         }
 
-    let private binding (wire: SnapshotWire.Binding) : Result<BindingSnapshot, string> =
-        result {
-            let! model = nonBlank "$.binding" "model" wire.model
-            let! workdir = nonBlank "$.binding" "workdir" wire.workdir
-
-            return
-                { model = model
-                  reasoning_effort = wire.reasoning_effort
-                  workdir = workdir
-                  tools = wire.tools }
-        }
-
     let private page (wire: CapabilityWire.Page) : Result<CapabilityPage, string> =
         result {
             let! sessionId = nonBlank "$" "session_id" wire.session_id
             let! version = nonBlank "$" "version" wire.version
-            let! binding = binding wire.binding
+            let! model = nonBlank "$.binding" "model" wire.binding.model
+            let! workdir = nonBlank "$.binding" "workdir" wire.binding.workdir
             do! check (wire.entries.Length <= 100) "$.entries exceeds its entry limit."
             let! entries = traverseAt "$" "entries" entry wire.entries
 
@@ -101,7 +90,10 @@ module CapabilityPage =
             return
                 { session_id = sessionId
                   version = version
-                  binding = binding
+                  binding =
+                    { wire.binding with
+                        model = model
+                        workdir = workdir }
                   entries = entries
                   cursor = cursor }
         }

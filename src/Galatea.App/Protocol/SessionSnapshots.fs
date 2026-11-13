@@ -32,8 +32,12 @@ type ContextSnapshot =
     { estimated_tokens: int64 option
       window_tokens: int64 }
 
+type QuestionSnapshot =
+    { id: string
+      text: string
+      options: string list }
+
 /// Shapes of the Session snapshot objects. Field names are the JSON member names.
-/// The host omits a member that has no value, so those members are `option` fields.
 module SnapshotWire =
     /// The `kind` member appears only on a Call notification.
     type Call =
@@ -57,21 +61,6 @@ module SnapshotWire =
           reason: string
           evidence: string list }
 
-    type Question =
-        { id: string
-          text: string
-          options: string list }
-
-    type Binding =
-        { model: string
-          reasoning_effort: string option
-          workdir: string
-          tools: string list }
-
-    type Context =
-        { estimated_tokens: int64 option
-          window_tokens: int64 }
-
     /// `kind` appears only on a Session notification; the last three members appear only on a list entry.
     type Snapshot =
         { kind: string option
@@ -84,8 +73,8 @@ module SnapshotWire =
           parent: string option
           state: string
           goal: Goal option
-          question: Question option
-          binding: Binding
+          question: QuestionSnapshot option
+          binding: BindingSnapshot
           budget_owner: string
           budget_limit: int64 option
           balance: int64 option
@@ -95,7 +84,7 @@ module SnapshotWire =
           tokens_charged: int64
           blocked_calls: string list
           running_calls: int
-          context: Context
+          context: ContextSnapshot
           activity: string option
           priority: int64 option
           last_activity: int64 option }
@@ -170,7 +159,7 @@ and CallSnapshotDecoder private () =
         wire.approval
         |> traverseOption (ApprovalSnapshot.validate (ReplyChecks.at path "approval"))
 
-    static member decode (path: string) (wire: SnapshotWire.Call) : Result<CallSnapshot, string> =
+    static member internal decode (path: string) (wire: SnapshotWire.Call) : Result<CallSnapshot, string> =
         result {
             let! target = CallSnapshotDecoder.target path wire
             let! approval = CallSnapshotDecoder.approval path wire
@@ -187,11 +176,6 @@ and CallSnapshotDecoder private () =
                   summary = wire.summary
                   approval = approval }
         }
-
-type QuestionSnapshot =
-    { id: string
-      text: string
-      options: string list }
 
 type SessionSnapshot =
     { instance: string
@@ -236,38 +220,15 @@ module SessionSnapshot =
               reason = wire.reason
               evidence = evidence })
 
-    let private question (path: string) (wire: SnapshotWire.Question) : Result<QuestionSnapshot, string> =
+    let private question (path: string) (question: QuestionSnapshot) : Result<QuestionSnapshot, string> =
         check
-            (validText 256 wire.id
-             && validText Galatea.Runtime.HostExecutionAction.maximumQuestionBytes wire.text
-             && wire.options.Length <= 6
-             && List.distinct wire.options = wire.options
-             && wire.options |> List.forall (validText 256))
+            (validText 256 question.id
+             && validText Galatea.Runtime.HostExecutionAction.maximumQuestionBytes question.text
+             && question.options.Length <= 6
+             && List.distinct question.options = question.options
+             && question.options |> List.forall (validText 256))
             (path + " is invalid.")
-        |> Result.map (fun () ->
-            { id = wire.id
-              text = wire.text
-              options = wire.options })
-
-    let private binding (path: string) (wire: SnapshotWire.Binding) : Result<BindingSnapshot, string> =
-        result {
-            let! workdir = nonBlank path "workdir" wire.workdir
-
-            return
-                { model = wire.model
-                  reasoning_effort = wire.reasoning_effort
-                  workdir = workdir
-                  tools = wire.tools }
-        }
-
-    let private context (path: string) (wire: SnapshotWire.Context) : Result<ContextSnapshot, string> =
-        result {
-            let! window = nonnegative path "window_tokens" wire.window_tokens
-
-            return
-                { estimated_tokens = wire.estimated_tokens
-                  window_tokens = window }
-        }
+        |> Result.map (fun () -> question)
 
     let private activeCall (snapshot: string) (position: int64) (path: string) (wire: SnapshotWire.Call) =
         result {
@@ -289,7 +250,8 @@ module SessionSnapshot =
             return call
         }
 
-    let private counters (path: string) (wire: SnapshotWire.Snapshot) =
+    /// Builds a snapshot from its wire object. Error paths start at `path`.
+    let internal fromWire (path: string) (wire: SnapshotWire.Snapshot) : Result<SessionSnapshot, string> =
         result {
             let! _ = nonnegative path "history_position" wire.history_position
             let! _ = nonnegative path "path_position" wire.path_position
@@ -297,22 +259,12 @@ module SessionSnapshot =
             let! _ = nonnegative path "tokens_charged" wire.tokens_charged
             let! _ = nonnegative path "running_calls" (int64 wire.running_calls)
             do! check (wire.path_position <= wire.history_position) "$.path_position cannot exceed $.history_position."
-        }
-
-    let private identity (path: string) (wire: SnapshotWire.Snapshot) =
-        result {
             let! _ = nonBlank path "session" wire.session
             let! _ = nonBlank path "instance" wire.instance
-            return ()
-        }
-
-    let private nested (path: string) (wire: SnapshotWire.Snapshot) =
-        result {
             let! goal = wire.goal |> traverseOption (goal (at path "goal"))
             let! question = wire.question |> traverseOption (question (at path "question"))
-
-            let! binding = binding (at path "binding") wire.binding
-            let! context = context (at path "context") wire.context
+            let! _ = nonBlank (at path "binding") "workdir" wire.binding.workdir
+            let! _ = nonnegative (at path "context") "window_tokens" wire.context.window_tokens
 
             let! calls =
                 traverseAt path "active_calls" (activeCall wire.session wire.history_position) wire.active_calls
@@ -321,16 +273,6 @@ module SessionSnapshot =
                 check
                     ((calls |> List.map _.call |> Set.ofList).Count = calls.Length)
                     (at path "active_calls" + " repeats a Call.")
-
-            return goal, question, binding, context, calls
-        }
-
-    /// Builds a snapshot from its wire object. Error paths start at `path`.
-    let fromWire (path: string) (wire: SnapshotWire.Snapshot) : Result<SessionSnapshot, string> =
-        result {
-            do! counters path wire
-            do! identity path wire
-            let! goal, question, binding, context, calls = nested path wire
 
             return
                 { instance = wire.instance
@@ -343,7 +285,7 @@ module SessionSnapshot =
                   state = SessionRunState.ofKey wire.state
                   goal = goal
                   question = question
-                  binding = binding
+                  binding = wire.binding
                   budget_owner = wire.budget_owner
                   budget_limit = wire.budget_limit
                   balance = wire.balance
@@ -353,36 +295,28 @@ module SessionSnapshot =
                   tokens_charged = wire.tokens_charged
                   blocked_calls = wire.blocked_calls
                   running_calls = wire.running_calls
-                  context = context }
+                  context = wire.context }
         }
 
-    let private forbid (path: string) (members: (string * bool) list) =
-        match members |> List.tryFind snd with
-        | Some(name, _) -> Error(at path name + " is not a known field")
-        | None -> Ok()
-
-    /// Decodes a Session notification, whose `kind` member the caller has already checked.
-    let decodeNotification (root: JsonElement) =
+    let private decodeWith includeKind (root: JsonElement) =
         wire<SnapshotWire.Snapshot> "$" root
         |> Result.bind (fun wire ->
-            forbid
-                "$"
-                [ "activity", wire.activity.IsSome
-                  "priority", wire.priority.IsSome
-                  "last_activity", wire.last_activity.IsSome ]
-            |> Result.bind (fun () -> fromWire "$" wire))
-
-    /// Decodes a plain snapshot. Snapshot queries and notifications share the same synchronization contract.
-    let decode (root: JsonElement) =
-        wire<SnapshotWire.Snapshot> "$" root
-        |> Result.bind (fun wire ->
-            forbid
-                "$"
-                [ "kind", wire.kind.IsSome
+            let forbidden =
+                [ if not includeKind then
+                      "kind", wire.kind.IsSome
                   "activity", wire.activity.IsSome
                   "priority", wire.priority.IsSome
                   "last_activity", wire.last_activity.IsSome ]
-            |> Result.bind (fun () -> fromWire "$" wire))
+
+            match forbidden |> List.tryFind snd with
+            | Some(name, _) -> Error(at "$" name + " is not a known field")
+            | None -> fromWire "$" wire)
+
+    /// Decodes a Session notification, whose `kind` member the caller has already checked.
+    let decodeNotification (root: JsonElement) = decodeWith true root
+
+    /// Decodes a plain snapshot. Snapshot queries and notifications share the same synchronization contract.
+    let decode (root: JsonElement) = decodeWith false root
 
 /// The accepted list ordering remains stable while later Session snapshots update its display.
 type SessionListEntry =
@@ -395,31 +329,26 @@ type SessionPage =
     { entries: SessionListEntry list
       cursor: string option }
 
-/// Shape of a Session page. Field names are the JSON member names.
-module SessionPageWire =
-    type Page =
-        { entries: SnapshotWire.Snapshot list
-          cursor: string option }
-
 module SessionPage =
     open ReplyChecks
+
+    type Wire =
+        { entries: SnapshotWire.Snapshot list
+          cursor: string option }
 
     let encode (page: SessionPage) =
         let entries = JsonArray()
 
         for entry in page.entries do
             let item = (HostJson.serializeToNode entry.snapshot |> nonNull).AsObject()
-            item["activity"] <- JsonValue.Create entry.activity
-            item["priority"] <- JsonValue.Create entry.priority
-            item["last_activity"] <- JsonValue.Create entry.last_activity
+            JsonOut.text item "activity" entry.activity
+            JsonOut.int64 item "priority" entry.priority
+            JsonOut.int64 item "last_activity" entry.last_activity
             entries.Add item
 
         let root = JsonObject()
         root["entries"] <- entries
-
-        page.cursor
-        |> Option.iter (fun cursor -> root["cursor"] <- JsonValue.Create cursor)
-
+        JsonOut.optText root "cursor" page.cursor
         root
 
     let private entry (path: string) (wire: SnapshotWire.Snapshot) : Result<SessionListEntry, string> =
@@ -429,9 +358,7 @@ module SessionPage =
             let! priority = wire.priority |> ofOption (at path "priority" + " is required")
             let! lastActivity = wire.last_activity |> ofOption (at path "last_activity" + " is required")
             let! snapshot = SessionSnapshot.fromWire path wire
-
             do! check (priority >= 0L && priority <= 2L) (at path "priority" + " must be between 0 and 2.")
-
             do! check (lastActivity >= 0L) (at path "last_activity" + " must be a nonnegative integer.")
 
             return
@@ -447,26 +374,21 @@ module SessionPage =
            | Some parent -> hasCycle parents (Set.add id visited) parent
            | None -> false
 
-    let private hierarchy (entries: SessionListEntry list) =
-        let ids = entries |> List.map _.snapshot.session |> Set.ofList
-
-        let parents =
-            entries
-            |> List.map (fun entry -> entry.snapshot.session, entry.snapshot.parent)
-            |> Map.ofList
-
-        result {
-            do! check (ids.Count = entries.Length) "$.entries repeats a Session."
-            do! check (not (ids |> Set.exists (hasCycle parents Set.empty))) "$.entries contains a parent cycle."
-        }
-
     /// Decodes a Session page. Error paths start at `$`.
     let decode (root: JsonElement) : Result<SessionPage, string> =
         result {
-            let! wire = wire<SessionPageWire.Page> "$" root
+            let! wire = wire<Wire> "$" root
             do! check (wire.entries.Length <= 100) "$.entries has more than 100 items."
             let! entries = traverseAt "$" "entries" entry wire.entries
-            do! hierarchy entries
+            let ids = entries |> List.map _.snapshot.session |> Set.ofList
+
+            let parents =
+                entries
+                |> List.map (fun item -> item.snapshot.session, item.snapshot.parent)
+                |> Map.ofList
+
+            do! check (ids.Count = entries.Length) "$.entries repeats a Session."
+            do! check (not (ids |> Set.exists (hasCycle parents Set.empty))) "$.entries contains a parent cycle."
 
             return
                 { entries = entries
