@@ -13,7 +13,10 @@ open Galatea.Protocol
 module internal InProcessTransport =
     type private StandaloneTransport
         (runClient:
-            IClientConnection -> (CancellationToken -> Task<Result<unit, string>>) -> CancellationToken -> Task<unit>) =
+            IClientConnection
+                -> (CancellationToken -> Task<Result<unit, string>>)
+                -> CancellationToken
+                -> Task<Result<unit, string>>) =
         let gate = obj ()
         let instance = Guid.NewGuid().ToString("N")
         let notifications = Channel.CreateUnbounded<Notification * int64>()
@@ -150,7 +153,7 @@ module internal InProcessTransport =
                         }
 
                     try
-                        do! runClient connection finishInput linked.Token
+                        return! runClient connection finishInput linked.Token
                     with :? OperationCanceledException when linked.IsCancellationRequested ->
                         return raise (OperationCanceledException(cancellation))
                 }

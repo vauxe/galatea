@@ -88,6 +88,8 @@ module internal BackendFixture =
                     | :? ObjectDisposedException
                     | :? IOException when cancellation.IsCancellationRequested ->
                         cancellation.ThrowIfCancellationRequested()
+
+                    return Ok()
                 }
 
             member _.Complete() = writer.Complete()

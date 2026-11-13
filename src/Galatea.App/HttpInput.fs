@@ -338,6 +338,7 @@ module internal HttpInput =
                         raise fatal.Task.Result
 
                     failure |> Option.iter raise
+                    return Ok()
                 }
 
             member _.Complete() = complete ()

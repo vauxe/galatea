@@ -15,8 +15,16 @@ let private input (text: string) =
 let private wait (work: Task<'a>) =
     task { return! work.WaitAsync(TimeSpan.FromSeconds 3.) }
 
-let private waitUnit (work: Task) =
-    task { return! work.WaitAsync(TimeSpan.FromSeconds 3.) }
+/// The relay failure: an unsuccessful outcome or an exception.
+let private failureOf (running: Task<Result<unit, string>>) =
+    task {
+        try
+            match! running |> wait with
+            | Ok() -> return None
+            | Error detail -> return Some detail
+        with error ->
+            return Some error.Message
+    }
 
 let tests =
     testList
@@ -97,7 +105,8 @@ let tests =
                       let awaited5 = awaited5
                       awaited5
 
-                  do! running |> waitUnit
+                  let! outcome = running |> wait
+                  Expect.equal outcome (Ok()) "receipts complete the relay"
 
                   Expect.equal
                       (output.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries).Length)
@@ -144,7 +153,8 @@ let tests =
                   | requests -> failtestf "Expected messages, got %A" requests
 
                   do! peer.Notify(Notification.Accepted(Request.id second, "s", "i", 1L), stop.Token)
-                  do! running |> waitUnit
+                  let! outcome = running |> wait
+                  Expect.equal outcome (Ok()) "the accepted retry completes the relay"
               }
           testCaseTask "mismatched response types and identities leave a query unconfirmed"
           <| fun () ->
@@ -170,14 +180,7 @@ let tests =
                       do! peer.Notify(notification, stop.Token)
                       peer.Disconnect()
 
-                      let! failure =
-                          task {
-                              try
-                                  do! running |> waitUnit
-                                  return None
-                              with error ->
-                                  return Some error.Message
-                          }
+                      let! failure = failureOf running
 
                       Expect.isSome failure "only the matching query response can complete admission before disconnect"
               }
@@ -236,14 +239,7 @@ let tests =
                               )
 
 
-                          let! reported =
-                              task {
-                                  try
-                                      do! running |> waitUnit
-                                      return None
-                                  with error ->
-                                      return Some error.Message
-                              }
+                          let! reported = failureOf running
 
                           Expect.equal reported (Some failure.Message) "output failure remains the reported cause"
                           let! awaited20 = cancelled.Task |> wait
@@ -284,7 +280,7 @@ let tests =
                   let running =
                       ScriptClient.relayAndDrain finish "/selected" peer.Connection source output stop.Token
 
-                  do! entered.Task |> waitUnit
+                  do! entered.Task.WaitAsync(TimeSpan.FromSeconds 3.)
 
                   do!
                       peer.Notify(
@@ -296,14 +292,7 @@ let tests =
                       )
 
 
-                  let! failure =
-                      task {
-                          try
-                              do! running |> waitUnit
-                              return None
-                          with error ->
-                              return Some error.Message
-                      }
+                  let! failure = failureOf running
 
                   Expect.equal failure (Some "Output closed during drain.") "output failure reaches the owner"
                   let! awaited25 = cancelled.Task |> wait
@@ -324,14 +313,7 @@ let tests =
                   awaited26 |> ignore
                   peer.Disconnect()
 
-                  let! failure =
-                      task {
-                          try
-                              do! running |> waitUnit
-                              return None
-                          with error ->
-                              return Some error.Message
-                      }
+                  let! failure = failureOf running
 
                   Expect.isSome failure "EOF cannot confirm a missing admission"
                   Expect.equal peer.PendingRequests 0 "the client never resent the action"

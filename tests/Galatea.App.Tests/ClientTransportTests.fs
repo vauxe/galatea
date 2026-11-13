@@ -1589,7 +1589,7 @@ let tests =
                         stop.Cancel()
 
                         try
-                            do! running.WaitAsync(TimeSpan.FromSeconds 2.)
+                            let! _ = running.WaitAsync(TimeSpan.FromSeconds 2.)
                             failtest "stdio should observe its Run cancellation"
                         with :? OperationCanceledException as failure ->
                             Expect.equal

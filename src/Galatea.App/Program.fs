@@ -15,8 +15,8 @@ let private runClient directory connection finishInput cancellation =
             use input = Console.OpenStandardInput()
 
             match finishInput with
-            | Some finish -> do! ScriptClient.relayAndDrain finish workdir connection input Console.Out cancellation
-            | None -> do! ScriptClient.relay workdir connection input Console.Out cancellation
+            | Some finish -> return! ScriptClient.relayAndDrain finish workdir connection input Console.Out cancellation
+            | None -> return! ScriptClient.relay workdir connection input Console.Out cancellation
         else
             do!
                 TerminalClient.run
@@ -25,21 +25,25 @@ let private runClient directory connection finishInput cancellation =
                     ("session-" + Guid.NewGuid().ToString("N"))
                     connection
                     cancellation
+
+            return Ok()
     }
 
 let private attach () =
     task {
         let directory = AgentDirectory.defaultPath ()
         let! connection = HttpClientConnection.Attach(directory, CancellationToken.None)
-        let mutable failure = None
 
-        try
-            do! runClient directory connection None CancellationToken.None
-        with error ->
-            failure <- Some error.Message
+        let! outcome =
+            task {
+                try
+                    return! runClient directory connection None CancellationToken.None
+                with error ->
+                    return Error error.Message
+            }
 
         do! connection.Close()
-        return failure |> Option.map Error |> Option.defaultValue (Ok())
+        return outcome
     }
 
 let private host shared =

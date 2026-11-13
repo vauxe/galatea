@@ -1,12 +1,14 @@
 namespace Galatea.App
 
 open System
-open System.Collections.Generic
 open System.IO
 open System.Threading
 open System.Threading.Tasks
+open System.Runtime.ExceptionServices
 open Galatea.Protocol
 
+/// Relays script input to a backend connection and writes every notification as one output line.
+/// One loop owns the relay state. It waits for the next notification and for its current step.
 module internal ScriptClient =
     let private parseInput workdir selector plainSessionCreated line =
         line
@@ -33,88 +35,74 @@ module internal ScriptClient =
                           capture = None }
                 ))
 
-    let private receiveNotifications
-        (connection: IClientConnection)
-        (stop: CancellationTokenSource)
-        emit
-        hasPending
-        acknowledge
-        confirmQuit
-        =
-        task {
-            let mutable reading = true
+    /// Responses each request still expects, by request ID.
+    let private expect (request: Request) pending =
+        let id = Request.id request
+        let kinds = Map.tryFind id pending |> Option.defaultValue []
+        Map.add id (kinds @ [ Request.responseKind request ]) pending
 
-            while reading do
-                let! packet = connection.Read stop.Token
+    /// A response settles the expectation of its kind; a problem response settles the oldest one.
+    let private settle id (kind: string option) pending =
+        match Map.tryFind id pending with
+        | None -> pending
+        | Some kinds ->
+            let remaining =
+                match kind with
+                | None -> List.tail kinds
+                | Some kind ->
+                    match List.tryFindIndex ((=) kind) kinds with
+                    | Some index -> List.removeAt index kinds
+                    | None -> kinds
 
-                match packet with
-                | None ->
-                    reading <- false
+            if remaining.IsEmpty then
+                Map.remove id pending
+            else
+                Map.add id remaining pending
 
-                    if hasPending () then
-                        invalidOp "Backend disconnected before acknowledging input."
-                | Some(Error detail) -> invalidOp detail
-                | Some(Ok notification) ->
-                    do! emit notification
-
-                    match notification with
-                    | Notification.Quitting _ -> confirmQuit ()
-                    | _ -> ()
-
-                    match Response.key notification with
-                    | Some(id, kind) -> acknowledge id kind
-                    | None -> ()
+    type private Relay =
+        {
+            pending: Map<string, string list>
+            /// The plain message that waits for its receipt, and the receipt once it arrived.
+            receipt: (string * bool option) option
+            plainSessionCreated: bool
+            quitRequested: bool
+            quitConfirmed: bool
         }
 
-    let private finishRelay
-        finishInput
-        quitRequested
-        waitPending
-        (stop: CancellationTokenSource)
-        (receive: Task<unit>)
-        =
-        task {
-            // Both launch modes finish receipts before applying their EOF policy.
-            let acknowledged =
-                task {
-                    let pending: Task<unit> = waitPending stop.Token
-                    let! _ = Task.WhenAny(pending :> Task, receive :> Task)
+    let private observe notification relay =
+        let relay =
+            match notification with
+            | Notification.Quitting _ -> { relay with quitConfirmed = true }
+            | _ -> relay
 
-                    if receive.IsCompleted then
-                        do! receive
+        match Response.key notification with
+        | None -> relay
+        | Some(id, kind) ->
+            { relay with
+                pending = settle id kind relay.pending
+                receipt =
+                    match relay.receipt with
+                    | Some(expected, None) when expected = id && (kind.IsNone || kind = Some "accepted") ->
+                        Some(expected, Some(kind = Some "accepted"))
+                    | receipt -> receipt }
 
-                    do! pending
-                }
+    [<RequireQualifiedAccess>]
+    type private Step =
+        | Reading of Task<Result<string, string> option>
+        | Sending of Request * Task<Result<unit, ProtocolProblem>>
+        /// A plain message waits for its receipt: the next plain line creates the Session only if this one did not.
+        | AwaitingReceipt
+        | Draining of deadline: Task
+        | Finishing of Task<Result<unit, string>>
+        /// Standalone work finished; the relay still emits notifications until the backend closes.
+        | Closing of Result<unit, string>
 
-            do! acknowledged.WaitAsync(TimeSpan.FromSeconds 15., stop.Token)
-
-            match (if quitRequested then None else finishInput) with
-            | Some finish ->
-                let finishing = finish stop.Token
-                let! _ = Task.WhenAny(finishing :> Task, receive :> Task)
-
-                if receive.IsFaulted || receive.IsCanceled then
-                    stop.Cancel()
-
-                    try
-                        let! _ = finishing
-                        ()
-                    with :? OperationCanceledException ->
-                        ()
-
-                    do! receive
-
-                let! outcome = finishing
-                do! receive
-
-                match outcome with
-                | Ok() -> ()
-                | Error detail -> invalidOp detail
-            | None -> ()
-
-            if receive.IsCompleted then
-                do! receive
-        }
+    let private disconnected relay step =
+        match step with
+        | Step.Sending _ when relay.quitRequested -> "Backend disconnected before confirming agent shutdown."
+        | Step.Sending _ -> "Backend disconnected."
+        | _ when not relay.pending.IsEmpty || relay.receipt.IsSome -> "Backend disconnected before acknowledging input."
+        | _ -> "Backend disconnected."
 
     let private relayCore
         (finishInput: (CancellationToken -> Task<Result<unit, string>>) option)
@@ -126,176 +114,166 @@ module internal ScriptClient =
         =
         task {
             use stop = CancellationTokenSource.CreateLinkedTokenSource cancellation
-            use outputGate = new SemaphoreSlim(1, 1)
-            let pendingGate = obj ()
-            let pending = Dictionary<string, ResizeArray<string>>()
+            let reader = LineReader(input, ClientLimits.maxObjectUtf8Bytes)
             let selector = Guid.NewGuid().ToString("N")
-            let mutable plainSessionCreated = false
-            let mutable quitRequested = false
-            let mutable quitConfirmed = false
-            let mutable plainReceipt: (string * TaskCompletionSource<bool>) option = None
+            let read () = reader.Read stop.Token
+            let receive () = connection.Read stop.Token
 
-            let mutable pendingCompletion =
-                TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-            do pendingCompletion.SetResult()
-
-            let addPending request =
-                lock pendingGate (fun () ->
-                    if pending.Count = 0 then
-                        pendingCompletion <-
-                            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
-
-                    let id = Request.id request
-
-                    let kinds =
-                        match pending.TryGetValue id with
-                        | true, kinds -> kinds
-                        | _ ->
-                            let kinds = ResizeArray()
-                            pending[id] <- kinds
-                            kinds
-
-                    kinds.Add(Request.responseKind request))
-
-            let acknowledge id (kind: string option) =
-                lock pendingGate (fun () ->
-                    match plainReceipt with
-                    | Some(expected, receipt) when expected = id && (kind.IsNone || kind = Some "accepted") ->
-                        receipt.TrySetResult((kind = Some "accepted")) |> ignore
-                    | _ -> ()
-
-                    match pending.TryGetValue id with
-                    | true, kinds ->
-                        let index =
-                            match kind with
-                            | Some kind -> kinds.IndexOf kind
-                            | None -> 0
-
-                        if index >= 0 then
-                            kinds.RemoveAt index
-
-                            if kinds.Count = 0 then
-                                pending.Remove id |> ignore
-
-                            if pending.Count = 0 then
-                                pendingCompletion.TrySetResult() |> ignore
-                    | _ -> ())
-
-            let hasPending () =
-                lock pendingGate (fun () -> pending.Count > 0)
-
-            let waitPending (cancellation: CancellationToken) =
-                let complete = lock pendingGate (fun () -> pendingCompletion.Task)
-                complete.WaitAsync cancellation
+            let acknowledgements () =
+                Task.Delay(TimeSpan.FromSeconds 15., stop.Token)
 
             let emit notification =
                 task {
-                    do! outputGate.WaitAsync stop.Token
-
-                    try
-                        do! output.WriteLineAsync((Protocol.encode notification).AsMemory(), stop.Token)
-                        do! output.FlushAsync(stop.Token)
-                    finally
-                        outputGate.Release() |> ignore
+                    do! output.WriteLineAsync((Protocol.encode notification).AsMemory(), stop.Token)
+                    do! output.FlushAsync(stop.Token)
                 }
 
-            let receive =
-                receiveNotifications connection stop emit hasPending acknowledge (fun () ->
-                    lock pendingGate (fun () -> quitConfirmed <- true))
+            let mutable relay =
+                { pending = Map.empty
+                  receipt = None
+                  plainSessionCreated = false
+                  quitRequested = false
+                  quitConfirmed = false }
 
-            try
-                let reader = LineReader(input, ClientLimits.maxObjectUtf8Bytes)
-                let mutable reading = true
+            let mutable step = Step.Reading(read ())
+            let mutable receiving = Some(receive ())
+            let mutable outcome = None
 
-                while reading do
-                    let next = reader.Read stop.Token
-                    let! _ = Task.WhenAny(next :> Task, receive :> Task)
+            // Relay boundary: any failure is rethrown after the owned work below stops.
+            let! failure =
+                task {
+                    try
+                        while outcome.IsNone do
+                            let current: Task list =
+                                match step with
+                                | Step.Reading work -> [ work ]
+                                | Step.Sending(_, work) -> [ work ]
+                                | Step.Draining deadline -> [ deadline ]
+                                | Step.Finishing work -> [ work ]
+                                | Step.AwaitingReceipt
+                                | Step.Closing _ -> []
 
-                    if receive.IsCompleted then
-                        do! receive
-                        raise (IOException "Backend disconnected.")
+                            let notifications: Task list =
+                                match receiving with
+                                | Some work -> [ work ]
+                                | None -> []
 
-                    let! packet = next
+                            let! _ = Task.WhenAny(current @ notifications)
+                            cancellation.ThrowIfCancellationRequested()
 
-                    match packet with
-                    | None -> reading <- false
-                    | Some line ->
-                        let request = parseInput workdir selector plainSessionCreated line
+                            match receiving with
+                            | Some work when work.IsCompleted ->
+                                match! work with
+                                | Some(Ok notification) ->
+                                    do! emit notification
+                                    relay <- observe notification relay
+                                    receiving <- Some(receive ())
+                                | Some(Error detail) -> outcome <- Some(Error detail)
+                                | None ->
+                                    receiving <- None
 
-                        match request with
-                        | Error problem -> do! emit (Notification.Problem problem)
-                        | Ok(plain, request) ->
-                            let id = Request.id request
+                                    match step with
+                                    | Step.Finishing _ -> ()
+                                    | Step.Closing result -> outcome <- Some result
+                                    | _ when relay.quitConfirmed -> ()
+                                    | _ -> outcome <- Some(Error(disconnected relay step))
+                            | _ ->
+                                match step with
+                                | Step.Reading work when work.IsCompleted ->
+                                    match! work with
+                                    | None -> step <- Step.Draining(acknowledgements ())
+                                    | Some line ->
+                                        match parseInput workdir selector relay.plainSessionCreated line with
+                                        | Error problem ->
+                                            do! emit (Notification.Problem problem)
+                                            step <- Step.Reading(read ())
+                                        | Ok(plain, request) ->
+                                            relay <-
+                                                { relay with
+                                                    pending = expect request relay.pending
+                                                    receipt = if plain then Some(Request.id request, None) else None
+                                                    quitRequested =
+                                                        relay.quitRequested
+                                                        || (match request with
+                                                            | Request.QuitAgent _ -> true
+                                                            | _ -> false) }
 
-                            let receipt =
-                                TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+                                            step <- Step.Sending(request, connection.Send(request, stop.Token))
+                                | Step.Sending(request, work) when work.IsCompleted ->
+                                    match! work with
+                                    | Ok() -> ()
+                                    | Error problem ->
+                                        relay <-
+                                            { relay with
+                                                pending =
+                                                    settle
+                                                        (Request.id request)
+                                                        (Some(Request.responseKind request))
+                                                        relay.pending
+                                                receipt = None }
 
-                            if plain then
-                                lock pendingGate (fun () -> plainReceipt <- Some(id, receipt))
+                                        do! emit (Notification.Problem problem)
 
-                            match request with
-                            | Request.QuitAgent _ ->
-                                quitRequested <- true
-                                reading <- false
+                                    step <-
+                                        match relay.receipt with
+                                        | Some _ -> Step.AwaitingReceipt
+                                        | None when relay.quitRequested -> Step.Draining(acknowledgements ())
+                                        | None -> Step.Reading(read ())
+                                | Step.Draining deadline when deadline.IsCompleted ->
+                                    outcome <- Some(Error "Input acknowledgements did not arrive within 15 seconds.")
+                                | Step.Finishing work when work.IsCompleted ->
+                                    let! result = work
+
+                                    if receiving.IsNone then
+                                        outcome <- Some result
+                                    else
+                                        step <- Step.Closing result
+                                | _ -> ()
+
+                            // Steps that wait only on the relay state.
+                            match step with
+                            | Step.AwaitingReceipt ->
+                                match relay.receipt with
+                                | Some(_, Some accepted) ->
+                                    relay <-
+                                        { relay with
+                                            receipt = None
+                                            plainSessionCreated = relay.plainSessionCreated || accepted }
+
+                                    step <- Step.Reading(read ())
+                                | _ -> ()
+                            | Step.Draining _ when relay.pending.IsEmpty && outcome.IsNone ->
+                                match (if relay.quitRequested then None else finishInput) with
+                                | Some finish -> step <- Step.Finishing(finish stop.Token)
+                                | None -> outcome <- Some(Ok())
                             | _ -> ()
 
-                            addPending request
-                            let sending = connection.Send(request, stop.Token)
-                            let! _ = Task.WhenAny(sending :> Task, receive :> Task)
+                        return None
+                    with failure ->
+                        return Some(ExceptionDispatchInfo.Capture failure)
+                }
 
-                            if receive.IsCompleted then
-                                // A failed consumer cannot drain a backpressured send.
-                                if not (lock pendingGate (fun () -> quitConfirmed)) then
-                                    stop.Cancel()
+            // A blocked send, standalone draining, and the notification read stop before the relay returns.
+            // A pending input read is not joined: standard input cannot always be cancelled.
+            stop.Cancel()
 
-                                try
-                                    let! _ = sending
-                                    ()
-                                // The transport reports a failed send; draining only needs the send to finish.
-                                with _ ->
-                                    ()
+            let owned: Task list =
+                [ match step with
+                  | Step.Sending(_, work) -> yield work
+                  | Step.Finishing work -> yield work
+                  | _ -> ()
+                  match receiving with
+                  | Some work -> yield work
+                  | None -> () ]
 
-                                do! receive
+            let! _ = Task.WhenAny(Task.WhenAll owned)
 
-                                if not (lock pendingGate (fun () -> quitConfirmed)) then
-                                    raise (
-                                        IOException(
-                                            if quitRequested then
-                                                "Backend disconnected before confirming agent shutdown."
-                                            else
-                                                "Backend disconnected."
-                                        )
-                                    )
-
-                            let! sent = sending
-
-                            match sent with
-                            | Ok() when plain ->
-                                let! _ = Task.WhenAny(receipt.Task :> Task, receive :> Task)
-
-                                if not receipt.Task.IsCompleted then
-                                    do! receive
-                                    raise (IOException "Backend disconnected before acknowledging input.")
-
-                                let! accepted = receipt.Task
-                                plainSessionCreated <- plainSessionCreated || accepted
-                            | Ok() -> ()
-                            | Error problem ->
-                                acknowledge id (Some(Request.responseKind request))
-                                do! emit (Notification.Problem problem)
-
-                            if plain then
-                                lock pendingGate (fun () -> plainReceipt <- None)
-
-                do! finishRelay finishInput quitRequested waitPending stop receive
-            finally
-                stop.Cancel()
-
-            try
-                do! receive
-            with :? OperationCanceledException ->
-                ()
+            match failure, outcome with
+            | Some failure, _ ->
+                failure.Throw()
+                return Ok()
+            | None, Some result -> return result
+            | None, None -> return Ok()
         }
 
     let relay workdir connection input output cancellation =

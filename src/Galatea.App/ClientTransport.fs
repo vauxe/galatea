@@ -38,7 +38,8 @@ type internal ClientTransport =
     abstract Mode: HostMode
     abstract PublicationGate: obj
     abstract Publish: Notification -> unit
-    abstract Run: ClientHandlers * CancellationToken -> Task<unit>
+    /// The client outcome, or Ok when a shared host stops serving.
+    abstract Run: ClientHandlers * CancellationToken -> Task<Result<unit, string>>
     abstract Complete: unit -> Task<unit>
 
 module internal NotificationLine =

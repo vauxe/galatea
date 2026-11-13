@@ -908,7 +908,8 @@ let tests =
                                         task {
                                             release.Set()
                                             stop.Cancel()
-                                            return! running.WaitAsync(TimeSpan.FromSeconds 5.)
+                                            let! outcome = running.WaitAsync(TimeSpan.FromSeconds 5.)
+                                            Expect.equal outcome (Ok()) "the shared host stops serving cleanly"
                                         }))
                         finally
                             Directory.Delete(directory, true)

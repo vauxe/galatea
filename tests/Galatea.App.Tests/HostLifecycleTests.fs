@@ -5,8 +5,18 @@ open System.Threading
 open System.Threading.Tasks
 open Expecto
 
-let private runLifecycle scheduler transport busy cleanup token =
-    AgentHost.runLifecycle scheduler (fun _ cancellation -> transport cancellation) busy cleanup token
+/// A transport that returns normally serves its client successfully.
+let private runLifecycle scheduler (transport: CancellationToken -> Task<unit>) busy cleanup token =
+    AgentHost.runLifecycle
+        scheduler
+        (fun _ cancellation ->
+            task {
+                do! transport cancellation
+                return Ok()
+            })
+        busy
+        cleanup
+        token
 
 let private tcs () =
     TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -309,6 +319,28 @@ let tests =
 
                             Expect.isTrue schedulerJoined "scheduler drainage finishes before return"
                             Expect.isTrue transportJoined "transport shutdown finishes before return"
+                    })
+                testCaseTask "a failed client outcome is the host result without waiting for idle work" (fun () ->
+                    task {
+                        let mutable waitedForIdle = false
+
+                        let! result =
+                            (AgentHost.runLifecycle
+                                (fun token -> task { do! Task.Delay(Timeout.Infinite, token) })
+                                (fun _ _ -> Task.FromResult(Error "Backend disconnected before acknowledging input."))
+                                (fun _ ->
+                                    waitedForIdle <- true
+                                    Task.FromResult())
+                                ignore
+                                CancellationToken.None)
+                                .WaitAsync(TimeSpan.FromSeconds 2.)
+
+                        Expect.equal
+                            result
+                            (Error "Backend disconnected before acknowledging input.")
+                            "the client outcome reaches the host exit"
+
+                        Expect.isFalse waitedForIdle "a failed client does not drain unrelated work"
                     })
                 testCaseTask "a pre-cancelled host never starts accepting clients" (fun () ->
                     task {

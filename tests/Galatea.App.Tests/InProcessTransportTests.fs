@@ -62,9 +62,12 @@ let tests =
                               Expect.equal outcome (Ok()) "explicit drain completion"
                               let! ended = connection.Read token
                               Expect.isNone ended "drained connection ends after its receipts"
+
+                              return Ok()
                           })
 
-                  do! transport.Run(current, CancellationToken.None) |> wait
+                  let! outcome = transport.Run(current, CancellationToken.None) |> wait
+                  Expect.equal outcome (Ok()) "the client run succeeds"
                   Expect.equal admitted 1 "one valid admission"
               }
           testCaseTask "quit agent bypasses a pending standalone request"
@@ -102,9 +105,12 @@ let tests =
                               Expect.equal quit (Ok()) "quit can enter while admission is pending"
                               let! sent = held
                               Expect.equal sent (Ok()) "held request leaves after shutdown request"
+
+                              return Ok()
                           })
 
-                  do! transport.Run(current, CancellationToken.None) |> wait
+                  let! outcome = transport.Run(current, CancellationToken.None) |> wait
+                  Expect.equal outcome (Ok()) "the client run succeeds"
               }
           testCaseTask "unexpected request faults reach the host with their original exception"
           <| fun () ->
@@ -146,9 +152,12 @@ let tests =
                                   Expect.isTrue
                                       (reported |> Option.exists (fun error -> obj.ReferenceEquals(error, failure)))
                                       "host observes unexpected handler failure"
+
+                                  return Ok()
                               })
 
-                      do! transport.Run(current, CancellationToken.None) |> wait
+                      let! outcome = transport.Run(current, CancellationToken.None) |> wait
+                      Expect.equal outcome (Ok()) "the client run succeeds"
               }
 
           testCaseTask "a full standalone observation queue reports failure instead of dropping observations"
@@ -179,7 +188,10 @@ let tests =
                                   | None -> failtest "overflow must not look like a clean completion"
 
                               Expect.isSome reported "owner receives fatal overflow before accepting more work"
+
+                              return Ok()
                           })
 
-                  do! transport.Run(current, CancellationToken.None) |> wait
+                  let! outcome = transport.Run(current, CancellationToken.None) |> wait
+                  Expect.equal outcome (Ok()) "the client run succeeds"
               } ]

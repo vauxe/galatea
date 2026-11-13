@@ -97,7 +97,7 @@ module internal AgentHost =
     // can be disposed, and stop accepting clients if scheduling fails.
     let runLifecycle
         (startScheduler: CancellationToken -> Task<unit>)
-        (startTransport: (exn -> unit) -> CancellationToken -> Task<unit>)
+        (startTransport: (exn -> unit) -> CancellationToken -> Task<Result<unit, string>>)
         (waitForIdle: CancellationToken -> Task<unit>)
         (cleanHistory: unit -> unit)
         (cancellation: CancellationToken)
@@ -106,7 +106,7 @@ module internal AgentHost =
             use schedulerStop = CancellationTokenSource.CreateLinkedTokenSource cancellation
             use transportStop = CancellationTokenSource.CreateLinkedTokenSource cancellation
             let mutable scheduler: Task<unit> option = None
-            let mutable transport: Task<unit> option = None
+            let mutable transport: Task<Result<unit, string>> option = None
             let mutable result = Ok()
 
             let fatal =
@@ -149,32 +149,38 @@ module internal AgentHost =
                         if not cancellation.IsCancellationRequested then
                             recordError "Execution stopped while accepting clients."
                     else
-                        try
-                            do! serving
-                        with :? OperationCanceledException as failure when
-                            transportStop.IsCancellationRequested
-                            && failure.CancellationToken = transportStop.Token ->
-                            ()
+                        let! served =
+                            task {
+                                try
+                                    return! serving
+                                with :? OperationCanceledException as failure when
+                                    transportStop.IsCancellationRequested
+                                    && failure.CancellationToken = transportStop.Token ->
+                                    return Ok()
+                            }
 
-                        // EOF awaits committed work changes and physical completion signals.
-                        use idleStop = CancellationTokenSource.CreateLinkedTokenSource cancellation
+                        match served with
+                        | Error detail -> recordError detail
+                        | Ok() ->
+                            // EOF awaits committed work changes and physical completion signals.
+                            use idleStop = CancellationTokenSource.CreateLinkedTokenSource cancellation
 
-                        try
-                            let waiting = waitForIdle idleStop.Token
-                            let! _ = Task.WhenAny(waiting :> Task, scheduled :> Task)
+                            try
+                                let waiting = waitForIdle idleStop.Token
+                                let! _ = Task.WhenAny(waiting :> Task, scheduled :> Task)
 
-                            if waiting.IsCompleted then
-                                do! waiting
-                        with :? OperationCanceledException when cancellation.IsCancellationRequested ->
-                            ()
+                                if waiting.IsCompleted then
+                                    do! waiting
+                            with :? OperationCanceledException when cancellation.IsCancellationRequested ->
+                                ()
 
-                        idleStop.Cancel()
+                            idleStop.Cancel()
 
-                        if scheduled.IsCompleted then
-                            do! scheduled
+                            if scheduled.IsCompleted then
+                                do! scheduled
 
-                            if not cancellation.IsCancellationRequested then
-                                recordError "Execution stopped before client work finished."
+                                if not cancellation.IsCancellationRequested then
+                                    recordError "Execution stopped before client work finished."
 
             with failure ->
                 recordFailure failure
@@ -193,7 +199,9 @@ module internal AgentHost =
             match transport with
             | Some serving ->
                 try
-                    do! serving
+                    match! serving with
+                    | Ok() -> ()
+                    | Error detail -> recordError detail
                 with
                 | :? OperationCanceledException as failure when
                     transportStop.IsCancellationRequested
