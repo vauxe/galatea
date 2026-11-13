@@ -234,6 +234,8 @@ Client fixtures cover independent history synchronization, search, and details, 
 Mailbox and client-owner fixtures cover producer backpressure, independent input capacity, preference coalescing, cancellation, and late results after shutdown.
 Runtime signal fixtures cover changes during sampling and independent waiter cancellation.
 Linux PTY checks exercise the real client with fixtures; they do not establish human visual acceptance.
+`global.json` pins SDK 10.0.403 without roll-forward: the F# compiler in SDK 10.0.404 emits invalid IL for the
+`ScriptClient` relay task, which fails at run time with `InvalidProgramException`. Verify a later SDK with the complete checks before moving the pin.
 
 | boundary | current qualification |
 |---|---|
