@@ -120,6 +120,7 @@ Context helpers use the same records.
 | [ContentState.fs](ContentState.fs) | Owns pending capture bounds and tokens, the verified read cache, and the incremental content-file enumerator under Store's existing locks. |
 | [Schema.fs](Schema.fs) | Defines, creates, and validates SQLite tables and indexes. |
 | [Serialization.fs](Serialization.fs) | Encodes and decodes stored F# values as JSON bytes. |
+| [StoreMetadata.fs](StoreMetadata.fs) | Defines the typed record metadata and `StorePath`, the SQL JSON paths that `nameof` ties to those records. |
 | [StoreRecords.fs](StoreRecords.fs) | Provides shared SQL for records, history positions, request validation, invocation observations, budgets, and cancellation. |
 | [Execution.fs](Execution.fs) | Defines adapter interfaces and settings. Coordinates request composition, scheduling, asynchronous execution, cancellation, and notifications. Models and tools share deadline handling. |
 | [SchedulingStore.fs](SchedulingStore.fs) | Reads dispatch snapshots and pending execution facts in single transactions. Keeps scheduling independent of display state. |

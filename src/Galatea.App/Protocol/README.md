@@ -9,6 +9,8 @@ Wire snapshots carry client data without exposing database records.
 
 | file | responsibility |
 |---|---|
+| [WireValue.fs](WireValue.fs) | Define `IWireValue` and the one JSON converter for protocol values written as their key. |
+| [ClientValues.fs](ClientValues.fs) | Define protocol value types, their keys and parsing, and host JSON options. |
 | [ClientContracts.fs](ClientContracts.fs) | Define typed controls, history reads, Session-query filters, retained conversation items, and their codecs. |
 | [SessionSnapshots.fs](SessionSnapshots.fs) | Define Session snapshots and list pages; validate synchronization, ordering, and parent relationships. |
 | [HistoryResponse.fs](HistoryResponse.fs) | Define history result variants, request matching, and codecs. |
