@@ -25,7 +25,6 @@ This file defines development workflow. [CONTRIBUTING.md](CONTRIBUTING.md) defin
 | test organization, runner, and process fixtures | [Testing](docs/testing.md) |
 | client regression tests and terminal acceptance | [Client testing and acceptance](docs/client-acceptance.md) |
 | the gap between design and code | [Implementation status](docs/status.md) |
-| task evaluation and strategy comparisons | [Evaluation](docs/evaluation.md) |
 | process, network, and deployment authority | [Process and network boundary](docs/sandbox.md) |
 
 [Architecture](ARCHITECTURE.md#responsibilities-and-dependencies) owns module boundaries.
@@ -43,7 +42,6 @@ The [source maps](README.md#documentation) identify implementation files.
 ## Complete multi-step changes
 
 Keep the agreed deliverables and acceptance criteria under stable identifiers.
-For the current refactor, use the [acceptance inventory](docs/status.md#refactor-acceptance).
 Read the complete inventory when starting or resuming work. A conversation summary or a successful build does not replace it.
 
 Track implementation and acceptance separately. Record the implementation location, reviewed code revision,
