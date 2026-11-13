@@ -506,5 +506,4 @@ Prefer an existing provider, tool, or execution environment capability before ad
 Evaluate new model versions with simpler prompts and fewer special paths.
 Delete strategies and switches that no longer improve measured task outcomes.
 
-[Evaluation](docs/evaluation.md) defines task comparisons and boundary tests.
 [Implementation status](docs/status.md) records compatibility limits, implementation gaps, and verification boundaries.

@@ -2,8 +2,8 @@
 
 This document defines test organization, runner behavior, and test-process ownership.
 [AGENTS.md](../AGENTS.md#build-test-and-run) owns required checks and build commands.
-[Client acceptance](client-acceptance.md) owns terminal journeys and human acceptance;
-[Evaluation](evaluation.md) owns task-quality comparisons.
+[Client acceptance](client-acceptance.md) owns terminal journeys and human acceptance.
+These suites do not measure task quality.
 
 ## Test kinds and execution
 
@@ -59,4 +59,3 @@ Keep specific interruption and recovery cases as example tests.
 Tests for Unix behavior are skipped elsewhere; shell resolution remains platform-aware.
 Full App tests bind loopback fake servers.
 If sandbox restrictions cause `TcpListener` to report `SocketException (13)`, rerun those tests with the required permissions.
-Optional tools under ignored `eval/` are outside the solution and CI.

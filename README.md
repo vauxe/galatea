@@ -43,8 +43,7 @@ It is disabled by default and requires user-supplied model assets and a compatib
 
 - Start here: [operations](docs/operations.md),
   [configuration](docs/layout-and-config.md), [security](SECURITY.md).
-- Design: [architecture](ARCHITECTURE.md), [implementation status](docs/status.md),
-  [evaluation](docs/evaluation.md).
+- Design: [architecture](ARCHITECTURE.md), [implementation status](docs/status.md).
 - Model loop: [context and memory](docs/memory.md),
   [providers](docs/providers.md), [tools](docs/tool-interface.md).
 - Execution: [delegation](docs/subagents.md), [shell](docs/shell.md),

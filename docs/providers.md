@@ -555,7 +555,7 @@ Persona instructions can shape the model's voice.
 They cannot change claims about actual capabilities or results.
 The instruction's digest contributes to the prefix digest recorded with each turn.
 
-[Strategy comparisons](evaluation.md#strategy-comparisons) evaluates replacement wording and work strategies.
+Change instruction wording or work strategies only when measured task outcomes improve.
 Guidance does not implement authority, recovery, goal continuation, or task correctness.
 The task determines team structure and planning effort.
 

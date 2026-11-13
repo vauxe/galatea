@@ -2,7 +2,6 @@
 
 This document defines automated checks and complete interaction journeys.
 It also defines responsiveness measurements and acceptance in real terminal windows.
-It records the sources used for interaction design.
 Verification follows the [terminal scope](terminal-client.md#scope).
 [Implementation status](status.md#verification) records verification boundaries and outstanding acceptance.
 
@@ -197,55 +196,9 @@ A faster machine, different sample workload, or relaxed assertion does not by
 itself demonstrate an improvement. Keep network and model latency separate.
 For transport measurements, record receipt latency, event delivery, input response during streaming, CPU use, and memory allocations.
 
-## Design references
+## Lifecycle and multiple-client tests
 
-The local sibling Codex checkout also informs the bottom-pane boundary.
-Its `codex-rs/tui/src/bottom_pane/mod.rs` separates local input ownership from higher-level interrupt and exit decisions.
-Its `bottom_pane/footer.rs` renders explicit properties without owning resources.
-Galatea applies those responsibilities within its existing snapshot and transition architecture.
-These source comparisons do not establish terminal usability or performance measurements.
-
-The layout draws on these primary sources, reviewed on 2026-09-25. They explain
-the referenced tools, not validation of Galatea's layout or numeric thresholds.
-
-| source | lesson used here |
-|---|---|
-| [Codex IDE](https://learn.chatgpt.com/docs/codex/ide) and [review pane](https://learn.chatgpt.com/docs/code-review?surface=app) | Keep source, diff, and discussion connected. Line-specific feedback can guide later work. Repository changes are not necessarily agent changes. |
-| [Cursor Agents Window](https://cursor.com/docs/agent/agents-window) and [fullscreen tabs](https://cursor.com/changelog/3-4) | A work surface can coexist with chat or occupy the work area while input remains available. |
-| [VS Code Agents window (Preview)](https://code.visualstudio.com/docs/agents/run/agents-window) | The active Session owns the chat, files, changes, and working directory. Files and diffs can open beside chat. |
-| [Zed Agent Panel](https://zed.dev/docs/ai/agent-panel) and [parallel agents](https://zed.dev/docs/ai/parallel-agents) | Link conversation to change review; organize threads by project and status. Following agent file navigation is optional. |
-| [Claude Code IDE integration](https://code.claude.com/docs/en/ide-integrations) | Connect selected code to input. Distinguish permission for proposed edits from inspection of applied edits. |
-| [Neovim windows](https://neovim.io/doc/user/windows/) | A view is separate from its content; changing visible windows need not discard the document or reading state. |
-| [Helix pickers](https://docs.helix-editor.com/master/pickers.html) and [keymap](https://docs.helix-editor.com/keymap.html#picker) | Reuse searchable selection and explicit accept/dismiss interactions across objects. |
-| [Lazygit layout configuration](https://github.com/jesseduffield/lazygit/blob/master/docs/Config.md) | Width and height both matter; list and detail can stack, and focused content can receive more space. |
-
-The shared interaction rules also draw on these sources, reviewed on 2026-09-26:
-
-| source | lesson used here |
-|---|---|
-| [Spectrum design tokens](https://opensource.adobe.com/spectrum-design-data/tokens/) | Name visual roles centrally so components share meaning across themes. |
-| [VS Code Quick Picks](https://code.visualstudio.com/api/ux-guidelines/quick-picks) | Give choices brief context and a clear scope. Reuse selection behavior without making every picker an identical form. |
-| [Game Accessibility Guidelines](https://gameaccessibilityguidelines.com/basic/) | Keep controls consistent, avoid distracting repetition, and communicate essential information through more than color. |
-| [W3C non-text contrast](https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast.html) and [focus visibility](https://www.w3.org/WAI/WCAG22/Understanding/focus-not-obscured-minimum.html) | Check necessary control cues against adjacent surfaces and keep the focused control visible. |
-| [WCAG2ICT](https://www.w3.org/TR/wcag2ict-22/) and [status messages](https://www.w3.org/WAI/WCAG22/Understanding/status-messages.html) | Adapt accessibility principles to non-web software. Qualify how users perceive state. Do not assume that a terminal provides web accessibility semantics. |
-
-Galatea borrows the conversation-to-review workflow, not desktop pane density.
-Its file context remains explicit, and separate Sessions do not imply separate
-working copies. This layout retains ordinary text input and the existing
-interruption contract. It adds no worktree automation, arbitrary splits,
-embedded editor, or new execution mode. These references are documentation and
-source evidence, not hands-on acceptance of those products or this terminal
-layout.
-
-The [terminal interaction contract](terminal-client.md) and [client
-protocol](client.md) are authoritative. References to other clients do not
-introduce their queueing, permission, or approval models. Implementation and
-acceptance gaps stay in [Status](status.md).
-
-## Simplified harness transition
-
-This refactor covers existing TUI and script clients.
-A new WebUI is not an acceptance requirement.
+These tests cover the TUI and script clients.
 
 Test standalone quit, terminal closure, and supported termination signals during model requests, tools, and child execution.
 Verify that no new work starts after shutdown begins and no agent process detaches to continue execution.
@@ -271,7 +224,7 @@ Test attached-client closure and signals with local user commands; clean up thos
 Test messages committed immediately before and after cancellation, explicit pause, and restart suspension.
 Distinguish Session resume from Goal reactivation in controls, labels, and resulting state.
 Test snapshot subscription while commits arrive and after bounded-queue overflow.
-Test the target command modes and rejection of removed hosting and compaction options.
+Test the command modes and rejection of unknown options.
 
 Test multiple TUI windows and script clients submitting to one Session.
 Verify ordered messages, synchronized committed results, local drafts, and one execution loop.
