@@ -644,6 +644,13 @@ type CancelBoundary =
     | Through of position: int64
     | Everything
 
+module CancelBoundary =
+    /// Text for stored tokens that change with the boundary.
+    let key =
+        function
+        | CancelBoundary.Through position -> string position
+        | CancelBoundary.Everything -> "all"
+
 /// Persisted Session controls. A manual pause and a budget pause are independent facts:
 /// raising the budget keeps a manual pause, and Resume keeps a budget pause.
 type ControlState =

@@ -109,7 +109,7 @@ module internal StoreRecords =
             SELECT DISTINCT s.root_id FROM sessions s WHERE (s.execution_call IS NOT NULL AND s.report_input IS NULL) OR (s.ended = 0 AND (
                 EXISTS(SELECT 1 FROM calls c WHERE c.session_id = s.id AND c.state <> 'settled')
                 OR EXISTS(SELECT 1 FROM entries i WHERE i.session_id = s.id AND i.consumed_by IS NULL AND i.retired = 0 AND i.useful = 1)
-                OR json_extract(s.controls, '{StorePath.Controls.compactRequested}') = 1
+                OR json_extract(s.controls, '%s{StorePath.Controls.compactRequested}') = 1
                 OR EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id AND g.state IN ('active', 'waiting'))
             ));
             """ [] (fun reader ->
@@ -483,7 +483,7 @@ module internal StoreRecords =
     let setToolApprovalIn transaction call (approval: ToolApproval) =
         execute
             transaction
-            $"UPDATE calls SET metadata = CAST(json_set(metadata, '{StorePath.Call.approval}', json(@approval)) AS BLOB) WHERE id = @id;"
+            $"UPDATE calls SET metadata = CAST(json_set(metadata, '%s{StorePath.Call.approval}', json(@approval)) AS BLOB) WHERE id = @id;"
             [ "@id", box (CallId.toText call); "@approval", Database.json approval ]
         |> ignore
 
@@ -539,10 +539,9 @@ module internal StoreRecords =
         match ControlState.boundary (dispatchControlsIn transaction session) with
         | CancelBoundary.Everything -> []
         | CancelBoundary.Through stopped ->
-
             query
                 transaction
-                $"SELECT c.payload FROM calls c JOIN observations a ON a.id = c.id WHERE c.session_id = @session AND c.position > @stopped AND ((c.state = 'settled' AND json_extract(c.metadata, '{StorePath.Call.name}') = @questionTool AND json_extract(a.metadata, '{StorePath.Observation.outcome}') = 'returned') OR (c.state = 'running' AND json_extract(c.metadata, '{StorePath.Call.approvalStatus}') = 'awaiting_user')) AND json_extract(c.metadata, '{StorePath.Call.answerEntry}') IS NULL AND c.payload IS NOT NULL ORDER BY c.position LIMIT @limit;"
+                $"SELECT c.payload FROM calls c JOIN observations a ON a.id = c.id WHERE c.session_id = @session AND c.position > @stopped AND ((c.state = 'settled' AND json_extract(c.metadata, '%s{StorePath.Call.name}') = @questionTool AND json_extract(a.metadata, '%s{StorePath.Observation.outcome}') = 'returned') OR (c.state = 'running' AND json_extract(c.metadata, '%s{StorePath.Call.approvalStatus}') = 'awaiting_user')) AND json_extract(c.metadata, '%s{StorePath.Call.answerEntry}') IS NULL AND c.payload IS NOT NULL ORDER BY c.position LIMIT @limit;"
                 [ "@questionTool", box UserQuestions.toolName
                   "@limit", box maximum
                   "@session", box (SessionId.toText session)
@@ -606,7 +605,7 @@ module internal StoreRecords =
                 + ":binding:"
                 + bindingDigest
                 + ":stop:"
-                + string (ControlState.boundary (dispatchControlsIn transaction session))
+                + CancelBoundary.key (ControlState.boundary (dispatchControlsIn transaction session))
 
         let epoch =
             match sessionIn transaction session |> Option.bind _.assignment with
@@ -840,7 +839,7 @@ module internal StoreRecords =
 
         execute
             transaction
-            $"UPDATE observations SET metadata = CAST(json_set(metadata, '{StorePath.Observation.requestDiagnostics}', json(@details)) AS BLOB) WHERE id = @id;"
+            $"UPDATE observations SET metadata = CAST(json_set(metadata, '%s{StorePath.Observation.requestDiagnostics}', json(@details)) AS BLOB) WHERE id = @id;"
             [ "@id", box (CallId.toText call.id); "@details", Database.json details ]
         |> ignore
 
@@ -1160,7 +1159,7 @@ module internal StoreRecords =
     let settleCancelledCalls transaction contentLimits sessionId now =
         execute
             transaction
-            $"UPDATE entries SET useful = 0, retired = CASE WHEN kind IN ('result', 'presentation') THEN retired ELSE 1 END WHERE session_id = @session AND consumed_by IS NULL AND json_extract(metadata, '{StorePath.Entry.parent}') IN (SELECT id FROM calls WHERE cancelled = @revoked);"
+            $"UPDATE entries SET useful = 0, retired = CASE WHEN kind IN ('result', 'presentation') THEN retired ELSE 1 END WHERE session_id = @session AND consumed_by IS NULL AND json_extract(metadata, '%s{StorePath.Entry.parent}') IN (SELECT id FROM calls WHERE cancelled = @revoked);"
             [ "@session", box (SessionId.toText sessionId)
               "@revoked", box (CallCancellation.key CallCancellation.AuthorityRevoked) ]
         |> ignore

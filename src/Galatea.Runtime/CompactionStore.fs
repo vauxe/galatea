@@ -101,7 +101,7 @@ module CompactionStore =
                          (h.observation_id = x.observation_id AND h.item_index = x.item_index))
                     WHERE x.session_id = @session AND x.ordinal < @cut
                     UNION ALL
-                    SELECT json_extract(i.metadata, '{StorePath.Entry.historyCount}') FROM session_context x JOIN entries i ON i.id = x.input_id
+                    SELECT json_extract(i.metadata, '%s{StorePath.Entry.historyCount}') FROM session_context x JOIN entries i ON i.id = x.input_id
                     WHERE x.session_id = @session AND x.ordinal < @cut AND i.kind = 'summary'
                 );
                 """)
@@ -110,7 +110,7 @@ module CompactionStore =
 
         execute
             transaction
-            $"UPDATE entries SET metadata = CAST(json_set(metadata, '{StorePath.Entry.historyCount}', json(@count)) AS BLOB) WHERE id = @input;"
+            $"UPDATE entries SET metadata = CAST(json_set(metadata, '%s{StorePath.Entry.historyCount}', json(@count)) AS BLOB) WHERE id = @input;"
             [ "@count", Database.json historyCount
               "@input", box (EntryId.toText input.id) ]
         |> ignore
@@ -376,7 +376,7 @@ module CompactionStore =
 
                 execute
                     transaction
-                    $"UPDATE observations SET metadata = CAST(json_set(metadata, '{StorePath.Observation.compactionResult}', json(@details)) AS BLOB) WHERE id = @id;"
+                    $"UPDATE observations SET metadata = CAST(json_set(metadata, '%s{StorePath.Observation.compactionResult}', json(@details)) AS BLOB) WHERE id = @id;"
                     [ "@id", box (CallId.toText observationId)
                       "@details", Database.json diagnostics ]
                 |> ignore

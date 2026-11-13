@@ -127,7 +127,7 @@ module internal SessionContext =
     let userMessageIndices transaction session count =
         query
             transaction
-            $"SELECT x.ordinal FROM session_context x JOIN entries i ON i.id = x.input_id WHERE x.session_id = @session AND x.ordinal < @count AND i.kind = 'message' AND json_extract(i.metadata, '{StorePath.Entry.source}') = 'user' ORDER BY x.ordinal;"
+            $"SELECT x.ordinal FROM session_context x JOIN entries i ON i.id = x.input_id WHERE x.session_id = @session AND x.ordinal < @count AND i.kind = 'message' AND json_extract(i.metadata, '%s{StorePath.Entry.source}') = 'user' ORDER BY x.ordinal;"
             [ "@session", box (SessionId.toText session); "@count", box count ]
             (fun reader -> reader.GetInt32 0)
 
@@ -287,9 +287,9 @@ module internal SessionContext =
     let selectPrefix transaction source count =
         let summary =
             query transaction $"""
-                SELECT i.id, json_extract(i.metadata, '{StorePath.Entry.historyCount}') FROM session_context x JOIN entries i ON i.id = x.input_id
+                SELECT i.id, json_extract(i.metadata, '%s{StorePath.Entry.historyCount}') FROM session_context x JOIN entries i ON i.id = x.input_id
                 WHERE x.session_id = @session AND x.ordinal = 0 AND i.kind = 'summary'
-                  AND i.payload IS NOT NULL AND json_extract(i.metadata, '{StorePath.Entry.historyCount}') <= @count;
+                  AND i.payload IS NOT NULL AND json_extract(i.metadata, '%s{StorePath.Entry.historyCount}') <= @count;
                 """ [ "@session", box (SessionId.toText source); "@count", box count ] (fun reader ->
                 (EntryId.tryParse (reader.GetString 0)
                  |> Result.mapError _.Message

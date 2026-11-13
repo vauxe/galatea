@@ -90,7 +90,7 @@ module internal ConversationPath =
                  + $"""
                 SELECT t.turn_start FROM session_history t JOIN entries i ON i.id = t.input_id
                 WHERE t.session_id = @session AND t.input_id = @input AND t.turn_start IS NOT NULL AND i.kind = 'message'
-                  AND json_extract(i.metadata, '{StorePath.Entry.source}') = 'user';
+                  AND json_extract(i.metadata, '%s{StorePath.Entry.source}') = 'user';
                 """)
                 [ "@session", box (SessionId.toText session)
                   "@input", box (EntryId.toText input) ]

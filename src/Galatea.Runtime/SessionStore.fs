@@ -216,7 +216,7 @@ module SessionStore =
                OR (s.ended = 0 AND (
                    EXISTS(SELECT 1 FROM entries i WHERE i.session_id = s.id
                           AND i.consumed_by IS NULL AND i.retired = 0 AND i.useful = 1)
-                   OR json_extract(s.controls, '{StorePath.Controls.compactRequested}') = 1
+                   OR json_extract(s.controls, '%s{StorePath.Controls.compactRequested}') = 1
                    OR EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id
                              AND g.state IN ('active', 'waiting'))
                    OR EXISTS(SELECT 1 FROM sessions child JOIN calls source ON source.id = child.execution_call
@@ -545,7 +545,7 @@ module SessionStore =
         let answered =
             scalar
                 transaction
-                $"SELECT json_extract(metadata, '{StorePath.Call.answerEntry}') FROM calls WHERE id = @id;"
+                $"SELECT json_extract(metadata, '%s{StorePath.Call.answerEntry}') FROM calls WHERE id = @id;"
                 [ "@id", box (CallId.toText id) ]
 
         if answered <> null && answered <> box System.DBNull.Value then
@@ -781,7 +781,7 @@ module SessionStore =
                     |> Option.iter (fun id ->
                         execute
                             transaction
-                            $"UPDATE calls SET metadata = CAST(json_set(metadata, '{StorePath.Call.answerEntry}', json(@answer)) AS BLOB) WHERE id = @id;"
+                            $"UPDATE calls SET metadata = CAST(json_set(metadata, '%s{StorePath.Call.answerEntry}', json(@answer)) AS BLOB) WHERE id = @id;"
                             [ "@id", box (CallId.toText id); "@answer", Database.json input.id ]
                         |> ignore)
 
@@ -883,7 +883,7 @@ module SessionStore =
                     let active =
                         query
                             transaction
-                            $"SELECT c.payload, c.state, (SELECT a.payload FROM observations a WHERE a.id = c.id ORDER BY a.position DESC LIMIT 1) FROM calls c WHERE c.session_id = @session AND c.position > (SELECT path_position FROM sessions WHERE id = @session) AND c.state <> 'settled' AND COALESCE(json_extract(c.metadata, '{StorePath.Call.purpose}'), '') <> 'host_review' ORDER BY c.position;"
+                            $"SELECT c.payload, c.state, (SELECT a.payload FROM observations a WHERE a.id = c.id ORDER BY a.position DESC LIMIT 1) FROM calls c WHERE c.session_id = @session AND c.position > (SELECT path_position FROM sessions WHERE id = @session) AND c.state <> 'settled' AND COALESCE(json_extract(c.metadata, '%s{StorePath.Call.purpose}'), '') <> 'host_review' ORDER BY c.position;"
                             [ "@session", box (SessionId.toText id) ]
                             (fun reader ->
                                 let call = Serialization.decode<Call> (reader.GetFieldValue<byte[]> 0)

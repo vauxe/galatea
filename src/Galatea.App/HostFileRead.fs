@@ -88,7 +88,7 @@ module internal HostFileRead =
                             Ok
                                 { pathValue = path
                                   digestValue = ContentDigest.compute bytes
-                                  mediaTypeValue = ContentMedia.detectWithText bytes text
+                                  mediaTypeValue = ContentMedia.detect bytes text
                                   fileByteLengthValue = fileLength
                                   rangeStartValue = offset
                                   bytesValue = bytes

@@ -11,7 +11,7 @@ module private Presentation =
 
         let calls =
             rows
-                $"SELECT id, kind, state FROM calls WHERE session_id = @session AND position > (SELECT path_position FROM sessions WHERE id = @session) AND kind <> 'model' AND state <> 'settled' AND COALESCE(json_extract(metadata, '{StorePath.Call.purpose}'), '') <> 'host_review' ORDER BY position LIMIT 33;"
+                $"SELECT id, kind, state FROM calls WHERE session_id = @session AND position > (SELECT path_position FROM sessions WHERE id = @session) AND kind <> 'model' AND state <> 'settled' AND COALESCE(json_extract(metadata, '%s{StorePath.Call.purpose}'), '') <> 'host_review' ORDER BY position LIMIT 33;"
                 (fun reader ->
                     {| call = reader.GetString 0
                        kind = reader.GetString 1
@@ -40,7 +40,7 @@ module private Presentation =
         let hadQuestions =
             scalar
                 transaction
-                $"SELECT EXISTS(SELECT 1 FROM calls WHERE session_id = @session AND (json_extract(metadata, '{StorePath.Call.name}') = @questionTool OR json_extract(metadata, '{StorePath.Call.approvalReviewer}') = 'user'));"
+                $"SELECT EXISTS(SELECT 1 FROM calls WHERE session_id = @session AND (json_extract(metadata, '%s{StorePath.Call.name}') = @questionTool OR json_extract(metadata, '%s{StorePath.Call.approvalReviewer}') = 'user'));"
                 [ "@session", box (SessionId.toText session)
                   "@questionTool", box UserQuestions.toolName ]
             |> unbox<int64>

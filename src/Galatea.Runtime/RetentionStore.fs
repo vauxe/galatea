@@ -16,7 +16,7 @@ module RetentionStore =
     let private retainedBytes transaction =
         scalar
             transaction
-            $"SELECT COALESCE(SUM(size), 0) FROM (SELECT length(payload) AS size FROM entries UNION ALL SELECT COALESCE(length(payload), 0) + COALESCE(length(CAST(json_extract(metadata, '{StorePath.Call.approvalRationale}') AS BLOB)), 0) + COALESCE(length(CAST(json_extract(metadata, '{StorePath.Call.toolAuthority}') AS BLOB)), 0) FROM calls UNION ALL SELECT length(payload) FROM observations);"
+            $"SELECT COALESCE(SUM(size), 0) FROM (SELECT length(payload) AS size FROM entries UNION ALL SELECT COALESCE(length(payload), 0) + COALESCE(length(CAST(json_extract(metadata, '%s{StorePath.Call.approvalRationale}') AS BLOB)), 0) + COALESCE(length(CAST(json_extract(metadata, '%s{StorePath.Call.toolAuthority}') AS BLOB)), 0) FROM calls UNION ALL SELECT length(payload) FROM observations);"
             []
         |> unbox<int64>
 
@@ -25,7 +25,7 @@ module RetentionStore =
             WITH RECURSIVE
             boundaries AS (
                 SELECT s.id AS session_id, s.ended,
-                    CASE WHEN s.ended = 1 THEN 9223372036854775807 ELSE json_extract(i.metadata, '{StorePath.Entry.coveredThrough}') END AS cut,
+                    CASE WHEN s.ended = 1 THEN 9223372036854775807 ELSE json_extract(i.metadata, '%s{StorePath.Entry.coveredThrough}') END AS cut,
                     CASE WHEN s.ended = 0 THEN i.id END AS summary
                 FROM sessions s LEFT JOIN entries i ON i.session_id = s.id AND i.kind = 'summary'
                 AND i.position = (SELECT MAX(latest.position) FROM entries latest WHERE latest.session_id = s.id AND latest.kind = 'summary')
@@ -34,19 +34,19 @@ module RetentionStore =
                 SELECT id FROM calls WHERE state <> 'settled'
                 UNION
                 SELECT c.id FROM calls c JOIN sessions s ON s.id = c.session_id
-                WHERE s.ended = 0 AND json_extract(c.metadata, '{StorePath.Call.executionCall}') = c.id
-                AND json_extract(c.metadata, '{StorePath.Call.hostWorkspace}') IS NOT NULL
+                WHERE s.ended = 0 AND json_extract(c.metadata, '%s{StorePath.Call.executionCall}') = c.id
+                AND json_extract(c.metadata, '%s{StorePath.Call.hostWorkspace}') IS NOT NULL
                 UNION
                 SELECT c.id FROM calls c JOIN sessions s ON s.id = c.session_id
-                WHERE s.ended = 0 AND c.cancelled = 0 AND c.position > COALESCE(json_extract(s.controls, '{StorePath.Controls.cancelledThrough}'), 0)
-                AND json_extract(c.metadata, '{StorePath.Call.toolAuthorityTaskScope}') = 1
-                AND json_extract(c.metadata, '{StorePath.Call.authorizationSource}') IS NULL
-                AND json_extract(c.metadata, '{StorePath.Call.executionCall}') = c.id
+                WHERE s.ended = 0 AND c.cancelled = 0 AND c.position > COALESCE(json_extract(s.controls, '%s{StorePath.Controls.cancelledThrough}'), 0)
+                AND json_extract(c.metadata, '%s{StorePath.Call.toolAuthorityTaskScope}') = 1
+                AND json_extract(c.metadata, '%s{StorePath.Call.authorizationSource}') IS NULL
+                AND json_extract(c.metadata, '%s{StorePath.Call.executionCall}') = c.id
                 UNION
                 SELECT c.id FROM calls c JOIN sessions s ON s.id = c.session_id JOIN observations a ON a.id = c.id
-                WHERE s.ended = 0 AND c.position > COALESCE(json_extract(s.controls, '{StorePath.Controls.cancelledThrough}'), 0)
-                AND json_extract(c.metadata, '{StorePath.Call.name}') = @questionTool AND json_extract(c.metadata, '{StorePath.Call.answerEntry}') IS NULL
-                AND json_extract(a.metadata, '{StorePath.Observation.outcome}') = 'returned'
+                WHERE s.ended = 0 AND c.position > COALESCE(json_extract(s.controls, '%s{StorePath.Controls.cancelledThrough}'), 0)
+                AND json_extract(c.metadata, '%s{StorePath.Call.name}') = @questionTool AND json_extract(c.metadata, '%s{StorePath.Call.answerEntry}') IS NULL
+                AND json_extract(a.metadata, '%s{StorePath.Observation.outcome}') = 'returned'
                 UNION
                 SELECT a.id FROM observations a JOIN session_context x ON x.observation_id = a.id
                 UNION
@@ -68,22 +68,22 @@ module RetentionStore =
                 WHERE s.assignment_call IS NOT NULL AND s.ended = 0 AND a.purpose = 'respond' AND a.context_committed = 1
                 AND a.position = (SELECT MAX(x.position) FROM observations x JOIN calls y ON y.id = x.id WHERE y.session_id = s.id AND x.purpose = 'respond' AND x.context_committed = 1)
                 UNION
-                SELECT json_extract(metadata, '{StorePath.Entry.parent}') FROM entries WHERE consumed_by IS NULL AND retired = 0
+                SELECT json_extract(metadata, '%s{StorePath.Entry.parent}') FROM entries WHERE consumed_by IS NULL AND retired = 0
                 UNION
                 SELECT c.parent_id FROM calls c JOIN protected p ON c.id = p.id WHERE c.parent_id IS NOT NULL
                 UNION
-                SELECT json_extract(c.metadata, '{StorePath.Call.hostLaunch}') FROM calls c JOIN protected p ON p.id = c.id
-                WHERE json_extract(c.metadata, '{StorePath.Call.hostLaunch}') IS NOT NULL
+                SELECT json_extract(c.metadata, '%s{StorePath.Call.hostLaunch}') FROM calls c JOIN protected p ON p.id = c.id
+                WHERE json_extract(c.metadata, '%s{StorePath.Call.hostLaunch}') IS NOT NULL
             ), candidates AS (
                 SELECT 'input' AS kind, i.id, i.position, length(i.payload) AS size FROM entries i JOIN boundaries b ON b.session_id = i.session_id
                 WHERE i.payload IS NOT NULL AND i.position <= b.cut AND (b.summary IS NULL OR i.id <> b.summary)
                 AND (b.ended = 1 OR i.consumed_by IS NOT NULL OR i.retired = 1)
                 AND NOT EXISTS (SELECT 1 FROM session_context x WHERE x.input_id = i.id)
                 AND NOT EXISTS (SELECT 1 FROM goals g WHERE g.source_entry = i.id AND g.state IN ('active', 'waiting'))
-                AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id = i.consumed_by OR p.id = json_extract(i.metadata, '{StorePath.Entry.parent}'))
+                AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id = i.consumed_by OR p.id = json_extract(i.metadata, '%s{StorePath.Entry.parent}'))
                 UNION ALL
-                SELECT 'call', c.id, c.position, COALESCE(length(c.payload), 0) + COALESCE(length(CAST(json_extract(c.metadata, '{StorePath.Call.approvalRationale}') AS BLOB)), 0) + COALESCE(length(CAST(json_extract(c.metadata, '{StorePath.Call.toolAuthority}') AS BLOB)), 0) FROM calls c JOIN boundaries b ON b.session_id = c.session_id
-                WHERE (c.payload IS NOT NULL OR length(CAST(json_extract(c.metadata, '{StorePath.Call.approvalRationale}') AS BLOB)) > 0 OR json_extract(c.metadata, '{StorePath.Call.toolAuthority}') IS NOT NULL) AND c.position <= b.cut AND c.state = 'settled'
+                SELECT 'call', c.id, c.position, COALESCE(length(c.payload), 0) + COALESCE(length(CAST(json_extract(c.metadata, '%s{StorePath.Call.approvalRationale}') AS BLOB)), 0) + COALESCE(length(CAST(json_extract(c.metadata, '%s{StorePath.Call.toolAuthority}') AS BLOB)), 0) FROM calls c JOIN boundaries b ON b.session_id = c.session_id
+                WHERE (c.payload IS NOT NULL OR length(CAST(json_extract(c.metadata, '%s{StorePath.Call.approvalRationale}') AS BLOB)) > 0 OR json_extract(c.metadata, '%s{StorePath.Call.toolAuthority}') IS NOT NULL) AND c.position <= b.cut AND c.state = 'settled'
                 AND NOT EXISTS (SELECT 1 FROM protected p WHERE p.id = c.id)
                 UNION ALL
                 SELECT 'observation', a.id, a.position, length(a.payload) FROM observations a JOIN calls c ON c.id = a.id JOIN boundaries b ON b.session_id = c.session_id
@@ -109,7 +109,7 @@ module RetentionStore =
                 match kind with
                 | ConversationKind.Input -> "UPDATE entries SET payload = NULL WHERE id = @id;"
                 | ConversationKind.Call ->
-                    $"UPDATE calls SET payload = NULL, metadata = CAST(CASE WHEN json_type(metadata, '{StorePath.Call.approval}') = 'object' THEN json_set(metadata, '{StorePath.Call.toolAuthority}', NULL, '{StorePath.Call.authorizationSource}', NULL, '{StorePath.Call.approvalRationale}', '') ELSE json_set(metadata, '{StorePath.Call.toolAuthority}', NULL, '{StorePath.Call.authorizationSource}', NULL) END AS BLOB) WHERE id = @id;"
+                    $"UPDATE calls SET payload = NULL, metadata = CAST(CASE WHEN json_type(metadata, '%s{StorePath.Call.approval}') = 'object' THEN json_set(metadata, '%s{StorePath.Call.toolAuthority}', NULL, '%s{StorePath.Call.authorizationSource}', NULL, '%s{StorePath.Call.approvalRationale}', '') ELSE json_set(metadata, '%s{StorePath.Call.toolAuthority}', NULL, '%s{StorePath.Call.authorizationSource}', NULL) END AS BLOB) WHERE id = @id;"
                 | ConversationKind.Observation ->
                     "UPDATE observations SET payload = NULL, purpose = NULL, context_committed = 0 WHERE id = @id;"
                 | ConversationKind.Control -> invalidOp "Control records retain no payload."
@@ -129,7 +129,7 @@ module RetentionStore =
         let active =
             scalar
                 transaction
-                $"SELECT (SELECT COUNT(*) FROM calls WHERE state <> 'settled') + (SELECT COUNT(*) FROM entries i JOIN sessions s ON s.id = i.session_id WHERE i.consumed_by IS NULL AND i.retired = 0 AND i.useful = 1 AND s.ended = 0) + (SELECT COUNT(*) FROM sessions WHERE json_extract(controls, '{StorePath.Controls.compactRequested}') = 1);"
+                $"SELECT (SELECT COUNT(*) FROM calls WHERE state <> 'settled') + (SELECT COUNT(*) FROM entries i JOIN sessions s ON s.id = i.session_id WHERE i.consumed_by IS NULL AND i.retired = 0 AND i.useful = 1 AND s.ended = 0) + (SELECT COUNT(*) FROM sessions WHERE json_extract(controls, '%s{StorePath.Controls.compactRequested}') = 1);"
                 []
             |> unbox<int64>
 

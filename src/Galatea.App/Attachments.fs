@@ -51,7 +51,7 @@ module internal Attachments =
                         with :? DecoderFallbackException ->
                             None
 
-                    let media = ContentMedia.detectWithText bytes text
+                    let media = ContentMedia.detect bytes text
 
                     let summary =
                         text
