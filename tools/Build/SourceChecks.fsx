@@ -49,8 +49,6 @@ let boundaries =
       (1, "The provider invocation boundary preserves error evidence and classifies failed calls.")
       "src/Galatea.App/Model/ProviderHttp.fs",
       (1, "The HTTP response boundary enriches the original exception before rethrowing.")
-      "src/Galatea.App/Model/ProviderMedia.fs",
-      (1, "Media loading reports a local provider request failure at its file boundary.")
       "src/Galatea.App/Model/ResponsesTransport.fs",
       (1, "A failed subscription request releases its connection before rethrowing.")
       "src/Galatea.App/OwnedProcess.fs",

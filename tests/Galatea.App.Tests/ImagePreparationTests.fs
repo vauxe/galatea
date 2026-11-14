@@ -1,6 +1,7 @@
 module Galatea.App.ImagePreparationTests
 
 open System
+open System.IO
 open Expecto
 open SkiaSharp
 open Galatea.Core
@@ -109,13 +110,30 @@ let tests =
               let bytes = encoded SKEncodedImageFormat.Png 128 96
 
               for bad in [ bytes[..7]; bytes[..32]; [| 0uy; 1uy; 2uy |] ] do
-                  Expect.throws
+                  Expect.throwsT<InvalidDataException>
                       (fun () -> ImagePreparation.validate bad |> ignore)
                       "header alone cannot pass as an image"
 
-                  Expect.throws
+                  Expect.throwsT<InvalidDataException>
                       (fun () -> ImagePreparation.prepare ImageDetail.High bad |> ignore)
                       "metadata fallback cannot hide invalid image pixels"
+
+                  Expect.isError
+                      (ImagePreparation.tryPrepare ImageDetail.High bad)
+                      "provider preparation receives a decoder refusal"
+
+                  try
+                      blocks configuration (fun _ -> Ok bad) None (content ImageDetail.High bad)
+                      |> ignore
+
+                      failtest "invalid image was accepted by the provider"
+                  with ProviderErrors.Failure(error, evidence, _) ->
+                      Expect.equal
+                          error.kind
+                          ProviderErrorKind.InvalidRequest
+                          "malformed pixels remain an input refusal"
+
+                      Expect.equal evidence ExecutionEvidence.NotStarted "no provider request started"
 
           testCase "high resizes large images while original preserves an image within its budget"
           <| fun () ->

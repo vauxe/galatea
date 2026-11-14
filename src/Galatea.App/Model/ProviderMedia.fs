@@ -51,11 +51,10 @@ module internal ProviderMedia =
 
         let detail = ImageDetailPolicy.resolve policy requestedDetail
 
-        try
-            ImagePreparation.prepare detail bytes, detail
-        with
-        | ImagePreparation.SizeLimitExceeded detail -> failLocal ProviderErrorKind.RequestTooLarge detail
-        | failure -> failLocal ProviderErrorKind.InvalidRequest failure.Message
+        match ImagePreparation.tryPrepare detail bytes with
+        | Ok prepared -> prepared, detail
+        | Error(ImagePreparation.DecodeFailure.TooLarge reason) -> failLocal ProviderErrorKind.RequestTooLarge reason
+        | Error(ImagePreparation.DecodeFailure.Invalid reason) -> failLocal ProviderErrorKind.InvalidRequest reason
 
     let blocks (configuration: ProviderConfiguration) policy resolve attribution content =
         let dialect = ProviderKind.dialect configuration.kind

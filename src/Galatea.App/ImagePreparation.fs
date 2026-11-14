@@ -1,6 +1,7 @@
 namespace Galatea.App
 
 open System
+open System.IO
 open Galatea.Core
 open SkiaSharp
 
@@ -50,7 +51,7 @@ module internal ImagePreparation =
                 max 1 (int (floor (float w * scale))), max 1 (int (floor (float h * scale)))
 
     [<RequireQualifiedAccess>]
-    type private DecodeFailure =
+    type internal DecodeFailure =
         | Invalid of string
         | TooLarge of string
 
@@ -92,10 +93,10 @@ module internal ImagePreparation =
                 else
                     Ok(action codec.EncodedOrigin media bitmap)
 
-    let private decode bytes action =
-        match tryDecode bytes action with
+    let private decoded =
+        function
         | Ok value -> value
-        | Error(DecodeFailure.Invalid reason) -> invalidOp reason
+        | Error(DecodeFailure.Invalid reason) -> raise (InvalidDataException reason)
         | Error(DecodeFailure.TooLarge reason) -> raise (SizeLimitExceeded reason)
 
     /// The media type of a decodable image, or the reason it cannot be processed.
@@ -105,7 +106,8 @@ module internal ImagePreparation =
             | DecodeFailure.Invalid reason
             | DecodeFailure.TooLarge reason -> reason)
 
-    let validate bytes = decode bytes (fun _ media _ -> media)
+    let validate bytes =
+        tryDecode bytes (fun _ media _ -> media) |> decoded
 
     // Let Skia perform resampling and EXIF orientation in one draw.
     let private render origin width height (source: SKBitmap) =
@@ -136,8 +138,8 @@ module internal ImagePreparation =
             output.Dispose()
             reraise ()
 
-    let prepare detail bytes =
-        decode bytes (fun origin media bitmap ->
+    let tryPrepare detail bytes =
+        tryDecode bytes (fun origin media bitmap ->
             let width, height = dimensions detail bitmap.Width bitmap.Height
             let unchanged = width = bitmap.Width && height = bitmap.Height
 
@@ -177,3 +179,5 @@ module internal ImagePreparation =
                   sourceHeight = if swapped then bitmap.Width else bitmap.Height
                   width = output.Width
                   height = output.Height })
+
+    let prepare detail bytes = tryPrepare detail bytes |> decoded
