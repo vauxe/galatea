@@ -183,6 +183,71 @@ let tests =
                             Expect.isFalse executed "restart does not execute an interrupted operation"
                         })
                 backupCase
+                    "path refusals leave existing destinations and source data unchanged"
+                    (fun root notes store _ _ ->
+                        let archive = Path.Combine(root, "backup")
+                        let existing = Path.Combine(root, "existing")
+                        File.WriteAllText(existing, "keep")
+
+                        for notePath, destination in
+                            [ "relative-notes", archive
+                              notes, "relative-backup"
+                              notes, Path.Combine(store.Directory, "backup")
+                              notes, Path.Combine(notes, "backup")
+                              notes, existing ] do
+                            Expect.isError
+                                (Backup.create store notePath destination)
+                                "invalid backup paths are refused"
+
+                        Backup.create store notes archive |> ok
+
+                        for source, destination in
+                            [ "relative-backup", Path.Combine(root, "restored")
+                              archive, "relative-restored"
+                              archive, Path.Combine(archive, "restored")
+                              archive, existing ] do
+                            Expect.isError
+                                (Backup.restore limits source destination)
+                                "invalid restore paths are refused"
+
+                        Expect.equal (File.ReadAllText existing) "keep" "a destination file is never replaced"
+
+                        Expect.equal
+                            (File.ReadAllText(Path.Combine(notes, "index.md")))
+                            "original notes"
+                            "refusals preserve source notes")
+                backupCase
+                    "malformed manifest is an operation failure without publishing a restore"
+                    (fun root notes store _ _ ->
+                        let archive = Path.Combine(root, "backup")
+                        Backup.create store notes archive |> ok
+                        File.WriteAllText(Path.Combine(archive, "manifest.json"), "{")
+                        let destination = Path.Combine(root, "restored")
+
+                        Expect.equal
+                            (Backup.restore limits archive destination)
+                            (Error "Backup manifest is malformed.")
+                            "external backup data fails at the restore boundary"
+
+                        Expect.isFalse (Directory.Exists destination) "malformed data is never published"
+                        Expect.isEmpty (Directory.GetDirectories(root, "restored.*.tmp")) "staging is removed")
+                backupCase
+                    "source Store corruption stays fatal and removes unpublished staging"
+                    (fun root notes store _ _ ->
+                        store.WithConnection(fun connection ->
+                            use command = connection.CreateCommand()
+                            command.CommandText <- "UPDATE content_objects SET digest = 'invalid';"
+                            command.ExecuteNonQuery() |> ignore)
+
+                        let archive = Path.Combine(root, "backup")
+
+                        Expect.throwsT<StoreFailure>
+                            (fun () -> Backup.create store notes archive |> ignore)
+                            "a corrupt live Store is not an ordinary failed backup"
+
+                        Expect.isFalse (Directory.Exists archive) "fatal corruption is never published"
+                        Expect.isEmpty (Directory.GetDirectories(root, "backup.*.tmp")) "staging is removed")
+                backupCase
                     "corrupt bytes and existing destinations fail without publishing partial data"
                     (fun root notes store _ _ ->
                         let archive = Path.Combine(root, "backup")

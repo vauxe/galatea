@@ -415,15 +415,9 @@ let tests =
                         "reasoning-only usage contributes without hiding a neutral item" ]
           testList
               "integration"
-              [ storeCase "result presentation preserves content identity when registration fails"
+              [ storeCase "result presentation preserves content identity when retention is refused"
                 <| fun store _ ->
-                    store.Transact(fun transaction ->
-                        StoreRecords.execute
-                            transaction
-                            "CREATE TEMP TRIGGER refuse_content BEFORE INSERT ON content_objects BEGIN SELECT RAISE(ABORT, 'injected registration failure'); END;"
-                            []
-                        |> ignore)
-                    |> ok
+                    store.ConfigureContent(Some 0L)
 
                     let text = String.replicate 1000 "result"
                     let presented = store.PresentContent(limits, 10L, Content.resultText text) |> ok
@@ -795,6 +789,30 @@ let tests =
 
                     File.Delete file
                     Expect.isError (store.ReadContent(reference, 0L, 1, 1024)) "missing detail is unavailable"
+                for presenting in [ false; true ] do
+                    storeCase (
+                        if presenting then
+                            "presented content preserves fatal store failures"
+                        else
+                            "captured content preserves fatal store failures"
+                    )
+                    <| fun store _ ->
+                        store.Transact(fun tx ->
+                            StoreRecords.execute
+                                tx
+                                "CREATE TEMP TRIGGER refuse_content BEFORE INSERT ON content_objects BEGIN SELECT RAISE(ABORT, 'injected content failure'); END;"
+                                []
+                            |> ignore)
+                        |> ok
+
+                        Expect.throwsT<StoreFailure>
+                            (fun () ->
+                                if presenting then
+                                    store.PresentContent(limits, 1L, body "retained result") |> ignore
+                                else
+                                    store.CaptureContent(limits, "text/plain", Utf8.encode "retained result")
+                                    |> ignore)
+                            "database failure cannot become an unavailable reference"
                 storeCase "result retention failure preserves each reference at the part limit"
                 <| fun store path ->
                     let values = [ String.replicate 2000 "汉"; String.replicate 2000 "字" ]

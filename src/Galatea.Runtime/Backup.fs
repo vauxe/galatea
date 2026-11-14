@@ -3,6 +3,7 @@ namespace Galatea.Runtime
 open System
 open System.IO
 open System.Security.Cryptography
+open System.Text.Json
 open Microsoft.Data.Sqlite
 open Galatea.Core
 open StoreRecords
@@ -18,14 +19,19 @@ type private BackupManifest =
 
 module Backup =
     let private manifestLimit = 33_554_432L
-    /// Backup input is outside the store, so failures stay ordinary invalid operations.
-    let private invalidOnError (result: Result<_, string>) = Result.defaultWith invalidOp result
+
+    let private invalidData detail = raise (InvalidDataException detail)
 
     let private fullPath path =
-        if not (Path.IsPathFullyQualified(path: string)) then
-            invalidOp "Backup paths must be absolute."
-
-        Path.GetFullPath path
+        try
+            if not (Path.IsPathFullyQualified(path: string)) then
+                Error "Backup paths must be absolute."
+            else
+                Ok(Path.GetFullPath path)
+        with
+        | :? ArgumentException
+        | :? NotSupportedException
+        | :? PathTooLongException as failure -> Error failure.Message
 
     let private directory path =
         if OperatingSystem.IsWindows() then
@@ -44,18 +50,18 @@ module Backup =
             attributes.HasFlag FileAttributes.ReparsePoint
             || attributes.HasFlag FileAttributes.Device
         then
-            invalidOp "Backup paths cannot be links or devices."
+            invalidData "Backup paths cannot be links or devices."
 
         attributes
 
     let private copyFile (source: string) (target: string) (relative: string) =
         if (direct source).HasFlag FileAttributes.Directory then
-            invalidOp "Expected a backup file."
+            invalidData "Expected a backup file."
 
         let parent =
             Path.GetDirectoryName target
             |> Option.ofObj
-            |> Option.defaultWith (fun () -> invalidOp "Invalid backup path.")
+            |> Option.defaultWith (fun () -> invalidData "Invalid backup path.")
 
         directory parent
         use input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read)
@@ -79,13 +85,13 @@ module Backup =
                     copied <- copied + int64 count
 
                     if copied > length then
-                        invalidOp "A source file changed during backup."
+                        raise (IOException "A source file changed during backup.")
 
                     hash.AppendData(buffer, 0, count)
                     output.Write(buffer, 0, count)
 
             if copied <> length then
-                invalidOp "A source file changed during backup."
+                raise (IOException "A source file changed during backup.")
 
             output.Flush true
             Convert.ToHexStringLower(hash.GetHashAndReset())
@@ -97,7 +103,7 @@ module Backup =
             input.Length <> length
             || Convert.ToHexStringLower(SHA256.HashData input) <> digest
         then
-            invalidOp "A source file changed during backup."
+            raise (IOException "A source file changed during backup.")
 
         { path = relative
           byteLength = length
@@ -105,7 +111,7 @@ module Backup =
 
     let private hashFile (path: string) (relative: string) =
         if (direct path).HasFlag FileAttributes.Directory then
-            invalidOp "Expected a backup file."
+            invalidData "Expected a backup file."
 
         use input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
 
@@ -121,11 +127,6 @@ module Backup =
         && not (relative.StartsWith(".." + string Path.DirectorySeparatorChar, StringComparison.Ordinal))
 
     let private publish target action =
-        let target = fullPath target
-
-        if Directory.Exists target || File.Exists target then
-            invalidOp "Backup destination already exists."
-
         let staging = target + "." + Guid.NewGuid().ToString("N") + ".tmp"
 
         try
@@ -138,16 +139,16 @@ module Backup =
 
     let rec private copyNotes staging add source relative depth =
         if depth > 128 then
-            invalidOp "Notes directory is too deep for a portable backup."
+            invalidData "Notes directory is too deep for a portable backup."
 
         if not ((direct source).HasFlag FileAttributes.Directory) then
-            invalidOp "Notes root must be a directory."
+            invalidData "Notes root must be a directory."
 
         for path in Directory.EnumerateFileSystemEntries source do
             let name =
                 Path.GetFileName path
                 |> Option.ofObj
-                |> Option.defaultWith (fun () -> invalidOp "Invalid notes path.")
+                |> Option.defaultWith (fun () -> invalidData "Invalid notes path.")
 
             let relative = relative + "/" + name
 
@@ -156,14 +157,8 @@ module Backup =
             else
                 add (copyFile path (Path.Combine(staging, relative.Replace('/', Path.DirectorySeparatorChar))) relative)
 
-    let create (store: Store) notesRoot destination =
+    let private createSnapshot (store: Store) notesRoot destination =
         try
-            let notesRoot = fullPath notesRoot
-            let destination = fullPath destination
-
-            if within store.Directory destination || within notesRoot destination then
-                invalidOp "Backup destination must be outside the store and notes directories."
-
             store.WithContentLock(fun () ->
                 store.WithConnection(fun connection ->
                     publish destination (fun staging ->
@@ -186,12 +181,12 @@ module Backup =
 
                         let add file =
                             if file.path.Contains('\\') then
-                                invalidOp "Portable backup names cannot contain backslashes."
+                                invalidData "Portable backup names cannot contain backslashes."
 
                             manifestBytes <- manifestBytes + int64 (Utf8.byteCount file.path) + 128L
 
                             if manifestBytes > manifestLimit then
-                                invalidOp "Backup manifest exceeds 32 MiB."
+                                invalidData "Backup manifest exceeds 32 MiB."
 
                             files.Add file
 
@@ -212,7 +207,7 @@ module Backup =
                             let digest =
                                 ContentDigest.tryParse (reader.GetString 0)
                                 |> Result.mapError _.Message
-                                |> invalidOnError
+                                |> Stored.corruptOnError
                                 |> ContentDigest.toText
 
                             let relative = "store/content/" + digest
@@ -224,7 +219,7 @@ module Backup =
                                     relative
 
                             if file.digest <> digest || file.byteLength <> reader.GetInt64 1 then
-                                invalidOp "Retained content does not match its database metadata."
+                                invalidData "Retained content does not match its database metadata."
 
                             add file
 
@@ -243,7 +238,7 @@ module Backup =
                         let bytes = Serialization.encode manifest
 
                         if int64 bytes.Length > manifestLimit then
-                            invalidOp "Backup manifest exceeds 32 MiB."
+                            invalidData "Backup manifest exceeds 32 MiB."
 
                         use output =
                             new FileStream(
@@ -257,8 +252,21 @@ module Backup =
                         output.Flush true)))
 
             Ok()
-        with failure ->
-            Error failure.Message
+        with
+        | :? StoreFailure -> reraise ()
+        | failure -> Error failure.Message
+
+    let create (store: Store) notesRoot destination =
+        fullPath notesRoot
+        |> Result.bind (fun notesRoot ->
+            fullPath destination
+            |> Result.bind (fun destination ->
+                if within store.Directory destination || within notesRoot destination then
+                    Error "Backup destination must be outside the store and notes directories."
+                elif Directory.Exists destination || File.Exists destination then
+                    Error "Backup destination already exists."
+                else
+                    createSnapshot store notesRoot destination))
 
     let private readManifest source =
         let path = Path.Combine(source, "manifest.json")
@@ -267,14 +275,19 @@ module Backup =
         use input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read)
 
         if input.Length > manifestLimit then
-            invalidOp "Backup manifest exceeds 32 MiB."
+            invalidData "Backup manifest exceeds 32 MiB."
 
         let bytes = Array.zeroCreate<byte> (int input.Length)
         input.ReadExactly bytes
-        let manifest = Serialization.decode<BackupManifest> bytes
+
+        let manifest =
+            try
+                Serialization.decode<BackupManifest> bytes
+            with :? JsonException as failure ->
+                raise (InvalidDataException("Backup manifest is malformed.", failure))
 
         if not (Path.IsPathFullyQualified manifest.notesRoot) then
-            invalidOp "Backup notes root must be an absolute path."
+            invalidData "Backup notes root must be an absolute path."
 
         manifest
 
@@ -284,20 +297,20 @@ module Backup =
             || relative.Contains('\\')
             || relative.Contains('\u0000')
         then
-            invalidOp "Invalid backup entry path."
+            invalidData "Invalid backup entry path."
 
         let parts = relative.Split('/')
 
         if parts |> Array.exists (fun part -> part = "" || part = "." || part = "..") then
-            invalidOp "Invalid backup entry path."
+            invalidData "Invalid backup entry path."
 
         if relative.StartsWith("store/content/", StringComparison.Ordinal) then
             if parts.Length <> 3 then
-                invalidOp "Invalid content entry path."
+                invalidData "Invalid content entry path."
 
             ContentDigest.tryParse parts[2]
             |> Result.mapError _.Message
-            |> invalidOnError
+            |> Result.defaultWith invalidData
             |> ignore
 
         if
@@ -306,13 +319,13 @@ module Backup =
             && not (relative.StartsWith("notes/", StringComparison.Ordinal))
             && not (relative.StartsWith("store/evidence/", StringComparison.Ordinal))
         then
-            invalidOp "Unknown backup entry."
+            invalidData "Unknown backup entry."
 
         let path =
             Path.GetFullPath(Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar)))
 
         if not (within root path) then
-            invalidOp "Backup entry escapes its directory."
+            invalidData "Backup entry escapes its directory."
 
         let mutable current = root
 
@@ -328,17 +341,17 @@ module Backup =
         let integrity =
             match scalar transaction "PRAGMA quick_check;" [] with
             | :? string as value -> value
-            | _ -> invalidOp "Backup integrity result is missing."
+            | _ -> invalidData "Backup integrity result is missing."
 
         if integrity <> "ok" then
-            invalidOp "Backup database failed integrity verification."
+            invalidData "Backup database failed integrity verification."
 
         if
             query transaction "PRAGMA foreign_key_check;" [] (fun _ -> true)
             |> List.isEmpty
             |> not
         then
-            invalidOp "Backup database has broken record references."
+            invalidData "Backup database has broken record references."
 
         for digest, length in
             query transaction "SELECT digest, byte_length FROM content_objects WHERE available = 1;" [] (fun reader ->
@@ -351,16 +364,10 @@ module Backup =
                 |> Option.exists (fun entry -> entry.digest = digest && entry.byteLength = length)
                 |> not
             then
-                invalidOp "Backup is missing retained content."
+                invalidData "Backup is missing retained content."
 
-    let restore limits source destination =
+    let private restoreSnapshot limits source destination =
         try
-            let source = fullPath source
-            let destination = fullPath destination
-
-            if within source destination then
-                invalidOp "Restore destination must be outside the backup."
-
             let manifest = readManifest source
 
             let comparer =
@@ -377,7 +384,7 @@ module Backup =
                 |> List.length
                 <> 1
             then
-                invalidOp "Backup must contain one database."
+                invalidData "Backup must contain one database."
 
             publish destination (fun staging ->
                 directory (Path.Combine(staging, "notes"))
@@ -387,23 +394,24 @@ module Backup =
                     let targetPath = entryPath staging entry.path
 
                     if not (identities.Add targetPath) || entry.byteLength < 0L then
-                        invalidOp "Duplicate or invalid backup entry."
+                        invalidData "Duplicate or invalid backup entry."
 
                     ContentDigest.tryParse entry.digest
                     |> Result.mapError _.Message
-                    |> invalidOnError
+                    |> Result.defaultWith invalidData
                     |> ignore
 
                     let copied = copyFile sourcePath targetPath entry.path
 
                     if copied.byteLength <> entry.byteLength || copied.digest <> entry.digest then
-                        invalidOp "Backup file failed integrity verification."
+                        invalidData "Backup file failed integrity verification."
 
                 let filesByPath =
                     manifest.files |> List.map (fun entry -> entry.path, entry) |> Map.ofList
 
                 use restored =
-                    Store.openDirectory (Path.Combine(staging, "store")) |> invalidOnError
+                    Store.openDirectory (Path.Combine(staging, "store"))
+                    |> Result.defaultWith invalidData
 
                 let notes = Path.Combine(destination, "notes")
 
@@ -453,7 +461,7 @@ module Backup =
                                       string position
                                       Guid.NewGuid().ToString("N") ]
                                 |> Result.mapError _.Message
-                                |> invalidOnError
+                                |> Invariant.hold
                               session = session.id
                               position = position
                               source = InputSource.Runtime "restore"
@@ -464,8 +472,22 @@ module Backup =
                                     "Restored from a verified backup. This Session is paused. Notes paths refer to the restored notes directory; existing Call bindings are unchanged." }
 
                         appendInput transaction input "restore")
-                |> invalidOnError)
+                |> Result.defaultWith invalidData)
 
             Ok()
+        // Restore owns an untrusted backup and its unpublished staging Store.
+        // A staged StoreFailure rejects this operation; it is not a live Store fault.
         with failure ->
             Error failure.Message
+
+    let restore limits source destination =
+        fullPath source
+        |> Result.bind (fun source ->
+            fullPath destination
+            |> Result.bind (fun destination ->
+                if within source destination then
+                    Error "Restore destination must be outside the backup."
+                elif Directory.Exists destination || File.Exists destination then
+                    Error "Backup destination already exists."
+                else
+                    restoreSnapshot limits source destination))
