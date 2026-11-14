@@ -617,6 +617,8 @@ Stdio starts the configured executable.
 It exchanges newline-delimited JSON-RPC 2.0 messages over pipes.
 The transport serializes writes, and one reader routes responses by identity.
 A separate reader drains stderr.
+An oversized message closes the connection as soon as it exceeds the byte limit,
+without waiting for a newline or end of stream.
 
 When a failed transport closes, it releases pending calls and requests process-tree termination.
 The call retains its original failure. Explicit disposal also reports any cleanup failure.

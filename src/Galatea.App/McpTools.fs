@@ -2,6 +2,7 @@ namespace Galatea.App
 
 open System
 open System.Globalization
+open System.IO
 open System.Text
 open System.Text.Json
 open System.Threading
@@ -243,7 +244,7 @@ module McpTools =
         (declaration: McpDiscovery.MountedDeclaration)
         =
         let definition =
-            ToolContracts.declaration declaration.publicName declaration.description declaration.schema
+            ToolDeclaration.create declaration.publicName declaration.description declaration.schema
 
         { declaration = definition
           prepare =
@@ -350,6 +351,22 @@ module McpTools =
                   close = connection.Close }
         }
 
+    let private credential auth =
+        match auth with
+        | None -> Ok None
+        | Some(McpAuth.Environment name) ->
+            Environment.GetEnvironmentVariable name
+            |> Option.ofObj
+            |> ResultWorkflow.ofOption "MCP credential environment variable is missing."
+            |> Result.map Some
+        | Some(McpAuth.File path) ->
+            BoundedIO.readFile 16_384 "MCP credential file" path
+            |> Utf8.decode
+            |> _.Trim()
+            |> Some
+            |> Ok
+        |> Result.bind McpHttpClient.validateCredential
+
     let private connect (options: McpMountOptions) () =
         match options.transport with
         | McpMountTransport.Stdio(maximum, command, arguments) ->
@@ -357,14 +374,7 @@ module McpTools =
             |> McpJsonRpcClient.connect options.callTimeout
         | McpMountTransport.Http(maximum, url) ->
             McpHttpClient.connectHttp options.callTimeout maximum url (fun () ->
-                options.auth
-                |> Option.map (function
-                    | McpAuth.Environment name ->
-                        Environment.GetEnvironmentVariable name
-                        |> Option.ofObj
-                        |> Option.defaultWith (fun () -> invalidOp "MCP credential environment variable is missing.")
-                    | McpAuth.File path ->
-                        BoundedIO.readFile 16_384 "MCP credential file" path |> Utf8.decode |> _.Trim()))
+                credential options.auth |> Result.defaultWith (InvalidDataException >> raise))
 
     let mount
         limits
@@ -374,8 +384,18 @@ module McpTools =
         : Task<Result<MountedTools, string>> =
         task {
             try
-                let! mounted = mountClient limits store options (connect options) cancellation
-                return Ok mounted
+                cancellation.ThrowIfCancellationRequested()
+
+                let authorization =
+                    match options.transport with
+                    | McpMountTransport.Stdio _ -> Ok None
+                    | McpMountTransport.Http _ -> credential options.auth
+
+                match authorization with
+                | Error reason -> return Error reason
+                | Ok _ ->
+                    let! mounted = mountClient limits store options (connect options) cancellation
+                    return Ok mounted
             with
             | :? OperationCanceledException as failure when
                 cancellation.IsCancellationRequested && failure.CancellationToken = cancellation

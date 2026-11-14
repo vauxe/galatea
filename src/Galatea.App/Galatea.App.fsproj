@@ -161,9 +161,9 @@
     <Compile Include="McpJsonRpcClient.fs" />
     <Compile Include="McpHandshake.fs" />
     <Compile Include="McpHttpClient.fs" />
+    <Compile Include="ToolContracts.fs" />
     <Compile Include="McpDiscovery.fs" />
     <Compile Include="GoalPresentation.fs" />
-    <Compile Include="ToolContracts.fs" />
     <Compile Include="DockerSandbox.fs" />
     <Compile Include="ExecutionEnvironment.fs" />
     <Compile Include="ShellContracts.fs" />

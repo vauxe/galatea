@@ -465,11 +465,14 @@ module Protocol =
 
         root.ToJsonString()
 
-type LineReader(stream: Stream, maximumBytes: int) =
+/// Oversized lines drain by default so the next read starts at a frame boundary.
+/// With drainOversizedLine=false, the caller must stop reading after overflow.
+type LineReader(stream: Stream, maximumBytes: int, ?drainOversizedLine: bool) =
     let buffer = Array.zeroCreate<byte> 4096
     let mutable offset = 0
     let mutable available = 0
     let utf8 = UTF8Encoding(false, true)
+    let drainOversizedLine = defaultArg drainOversizedLine true
 
     do
         if maximumBytes < 1 then
@@ -502,6 +505,9 @@ type LineReader(stream: Stream, maximumBytes: int) =
                         line.WriteByte value
                     else
                         overflow <- true
+
+                        if not drainOversizedLine then
+                            finished <- true
 
             if eof && line.Length = 0L && not overflow then
                 return None

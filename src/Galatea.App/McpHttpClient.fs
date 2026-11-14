@@ -21,6 +21,16 @@ module internal McpHttpClient =
         { mutable id: string option
           mutable expired: bool }
 
+    let internal validateCredential =
+        function
+        | Some(token: string) when
+            token.Length < 1
+            || token.Length > 16_384
+            || token |> Seq.exists (fun character -> character < '!' || character > '~')
+            ->
+            Error "MCP bearer credential must be bounded visible ASCII."
+        | token -> Ok token
+
     let private validateOutboundMessage (strictUtf8: Encoding) maxResponseBytes (message: string) =
         try
             if strictUtf8.GetByteCount message > maxResponseBytes then
@@ -117,8 +127,10 @@ module internal McpHttpClient =
                                                 id
                                                 (fun requestId method ->
                                                     if reversePosts.Count >= 16 then
-                                                        invalidOp
-                                                            "mcp server exceeded 16 reverse requests in one call"
+                                                        raise (
+                                                            InvalidDataException
+                                                                "mcp server exceeded 16 reverse requests in one call"
+                                                        )
 
                                                     reversePosts.Add(
                                                         task {
@@ -243,16 +255,12 @@ module internal McpHttpClient =
                 request.Headers.TryAddWithoutValidation("MCP-Protocol-Version", protocolVersion)
                 |> ignore
 
-                match authorize () with
-                | Some token ->
-                    if
-                        token.Length < 1
-                        || token.Length > 16_384
-                        || token |> Seq.exists (fun character -> character < '!' || character > '~')
-                    then
-                        invalidOp "MCP bearer credential must be bounded visible ASCII."
-
-                    request.Headers.Authorization <- Headers.AuthenticationHeaderValue("Bearer", token)
+                match
+                    authorize ()
+                    |> validateCredential
+                    |> Result.defaultWith (InvalidDataException >> raise)
+                with
+                | Some token -> request.Headers.Authorization <- Headers.AuthenticationHeaderValue("Bearer", token)
                 | None -> ()
 
                 match session.id with
@@ -285,7 +293,7 @@ module internal McpHttpClient =
                     if expired then
                         raise (McpSessionExpiredException message)
                     else
-                        raise (Exception message)
+                        raise (HttpRequestException(message, null, response.StatusCode))
 
                 acceptSession session allowNewSession response
 
@@ -373,8 +381,11 @@ module internal McpHttpClient =
                                        ``params`` = parameters |}
 
                             match! sendRequest initializing (Some id) true initializeMessage deadline.Token with
-                            | Some result -> validateInitializeResult result |> ignore
-                            | None -> invalidOp "mcp initialize produced no response"
+                            | Some result ->
+                                validateInitializeResult result
+                                |> Result.defaultWith (InvalidDataException >> raise)
+                                |> ignore
+                            | None -> raise (InvalidDataException "mcp initialize produced no response")
 
                             let initializedMessage =
                                 JsonSerializer.Serialize

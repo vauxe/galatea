@@ -40,7 +40,7 @@ module internal McpStdioTransport =
 
                 try
                     if not (child.Start()) then
-                        invalidOp "MCP process did not start."
+                        raise (IOException "MCP process did not start.")
 
                     child
                 with _ ->
@@ -61,7 +61,7 @@ module internal McpStdioTransport =
         let strictUtf8 = UTF8Encoding(false, true)
 
         let lines =
-            Galatea.Protocol.LineReader(proc.StandardOutput.BaseStream, maxMessageBytes)
+            Galatea.Protocol.LineReader(proc.StandardOutput.BaseStream, maxMessageBytes, drainOversizedLine = false)
 
         // A malformed or oversized message ends the connection: the server broke its framing contract.
         let receive () =

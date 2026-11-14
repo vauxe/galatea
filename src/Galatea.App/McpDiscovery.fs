@@ -1,26 +1,47 @@
 namespace Galatea.App
 
 open System
+open System.IO
 open System.Runtime.ExceptionServices
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
+open Galatea.Core
 
 module internal McpDiscovery =
+
+    open ResultWorkflow
 
     type internal MountedDeclaration =
         { publicName: string
           description: string
-          schema: string
+          schema: ExactText
           serverName: string }
 
     let private nextCursor methodName (response: JsonElement) =
         match response.TryGetProperty "nextCursor" with
-        | false, _ -> None
+        | false, _ -> Ok None
         | true, cursor ->
             match JsonValue.tryString cursor with
-            | Some value -> Some value
-            | None -> invalidOp (sprintf "mcp %s response nextCursor must be a string" methodName)
+            | Some value -> Ok(Some value)
+            | None -> Error(sprintf "mcp %s response nextCursor must be a string" methodName)
+
+    let private page methodName arrayName (response: JsonElement) =
+        result {
+            do!
+                check
+                    (response.ValueKind = JsonValueKind.Object)
+                    (sprintf "mcp %s result must be a JSON object" methodName)
+
+            let! values =
+                match response.TryGetProperty(arrayName: string) with
+                | true, values when values.ValueKind = JsonValueKind.Array -> Ok(values.EnumerateArray() |> Seq.toList)
+                | false, _ -> Error(sprintf "mcp %s response is missing array '%s'" methodName arrayName)
+                | true, _ -> Error(sprintf "mcp %s response field '%s' must be an array" methodName arrayName)
+
+            let! cursor = nextCursor methodName response
+            return values, cursor
+        }
 
     [<Literal>]
     let private maxListPages = 256
@@ -51,7 +72,7 @@ module internal McpDiscovery =
                 cancellation.ThrowIfCancellationRequested()
 
                 if pages >= maxListPages then
-                    failwithf "mcp %s pagination exceeded %d pages" methodName maxListPages
+                    raise (InvalidDataException(sprintf "mcp %s pagination exceeded %d pages" methodName maxListPages))
 
                 let parameters =
                     match cursor with
@@ -63,22 +84,25 @@ module internal McpDiscovery =
                 pages <- pages + 1
                 let! response = client.call methodName parameters cancellation
 
-                if response.ValueKind <> JsonValueKind.Object then
-                    invalidOp (sprintf "mcp %s result must be a JSON object" methodName)
+                let values, next =
+                    page methodName arrayName response
+                    |> Result.defaultWith (InvalidDataException >> raise)
 
-                match response.TryGetProperty arrayName with
-                | true, values when values.ValueKind = JsonValueKind.Array ->
-                    for value in values.EnumerateArray() do
-                        if items.Count >= maxListItems then
-                            failwithf "mcp %s pagination exceeded %d items" methodName maxListItems
+                for value in values do
+                    if items.Count >= maxListItems then
+                        raise (
+                            InvalidDataException(sprintf "mcp %s pagination exceeded %d items" methodName maxListItems)
+                        )
 
-                        items.Add(value.Clone())
-                | false, _ -> invalidOp (sprintf "mcp %s response is missing array '%s'" methodName arrayName)
-                | true, _ -> invalidOp (sprintf "mcp %s response field '%s' must be an array" methodName arrayName)
+                    items.Add(value.Clone())
 
-                match nextCursor methodName response with
+                match next with
                 | Some value when Set.contains value seenCursors ->
-                    failwithf "mcp %s pagination repeated cursor '%s'" methodName (cursorForError value)
+                    raise (
+                        InvalidDataException(
+                            sprintf "mcp %s pagination repeated cursor '%s'" methodName (cursorForError value)
+                        )
+                    )
                 | Some value -> cursor <- Some value
                 | None -> more <- false
 
@@ -89,20 +113,18 @@ module internal McpDiscovery =
         let publicName = prefix + "_" + serverName
 
         if
-            not (
-                (publicName.Length > 0
-                 && publicName.Length <= 64
-                 && publicName
-                    |> Seq.forall (fun value -> Char.IsAsciiLetterOrDigit value || value = '_' || value = '-'))
-            )
+            publicName.Length > 0
+            && publicName.Length <= 64
+            && publicName
+               |> Seq.forall (fun value -> Char.IsAsciiLetterOrDigit value || value = '_' || value = '-')
         then
-            invalidOp (
+            Ok publicName
+        else
+            Error(
                 sprintf
                     "MCP tool name '%s' cannot be published: model-facing names must match [a-zA-Z0-9_-]{1,64}"
                     publicName
             )
-
-        publicName
 
     let private declaration prefix (value: JsonElement) =
         let advertisedName =
@@ -118,40 +140,58 @@ module internal McpDiscovery =
             | Some name -> sprintf "MCP tool '%s_%s' declaration" prefix name
             | None -> sprintf "MCP tool declaration under prefix '%s'" prefix
 
-        let parsed =
-            match MachineJson.parseObject label (value.GetRawText()) with
-            | Ok parsed -> parsed
-            | Error reason -> invalidOp reason
+        result {
+            let! parsed = MachineJson.parseObject label (value.GetRawText())
 
-        let serverName =
-            match parsed.TryGetProperty "name" with
-            | true, name ->
-                JsonValue.tryString name
-                |> Option.filter (String.IsNullOrWhiteSpace >> not)
-                |> Option.defaultWith (fun () ->
-                    invalidOp (sprintf "MCP prefix '%s' advertised a tool without a non-blank name" prefix))
-            | _ -> invalidOp (sprintf "MCP prefix '%s' advertised a tool without a non-blank name" prefix)
+            let serverName =
+                match parsed.TryGetProperty "name" with
+                | true, name -> JsonValue.tryString name |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                | _ -> None
 
-        let publicName = namespaced prefix serverName
+            let! serverName =
+                serverName
+                |> ofOption (sprintf "MCP prefix '%s' advertised a tool without a non-blank name" prefix)
 
-        let description =
-            match parsed.TryGetProperty "description" with
-            | true, text ->
-                JsonValue.stringOr
-                    (fun () -> invalidOp (sprintf "MCP tool '%s' description must be a string" publicName))
-                    text
-            | false, _ -> serverName
+            let! publicName = namespaced prefix serverName
 
-        let schema =
-            match parsed.TryGetProperty "inputSchema" with
-            | true, schema when schema.ValueKind = JsonValueKind.Object -> schema.GetRawText()
-            | false, _ -> invalidOp (sprintf "MCP tool '%s' is missing inputSchema" publicName)
-            | true, _ -> invalidOp (sprintf "MCP tool '%s' inputSchema must be a JSON object" publicName)
+            let! description =
+                match parsed.TryGetProperty "description" with
+                | true, text ->
+                    JsonValue.toResult (sprintf "MCP tool '%s' description must be a string" publicName) text
+                | false, _ -> Ok serverName
 
-        { publicName = publicName
-          description = description
-          schema = schema
-          serverName = serverName }
+            let! schema =
+                match parsed.TryGetProperty "inputSchema" with
+                | true, schema when schema.ValueKind = JsonValueKind.Object -> Ok(schema.GetRawText())
+                | false, _ -> Error(sprintf "MCP tool '%s' is missing inputSchema" publicName)
+                | true, _ -> Error(sprintf "MCP tool '%s' inputSchema must be a JSON object" publicName)
+
+            let! schema =
+                ExactText.tryCreate ToolContracts.schemaByteLimit schema
+                |> Result.mapError (fun error -> sprintf "MCP tool '%s' inputSchema: %s" publicName error.Message)
+
+            return
+                { publicName = publicName
+                  description = description
+                  schema = schema
+                  serverName = serverName }
+        }
+
+    let private declarations prefix values =
+        result {
+            let! declarations = traverse (declaration prefix) values
+
+            do!
+                match
+                    declarations
+                    |> List.countBy _.publicName
+                    |> List.tryFind (fun (_, count) -> count > 1)
+                with
+                | Some(name, _) -> Error(sprintf "MCP mount discovered duplicate tool '%s'" name)
+                | None -> Ok()
+
+            return declarations
+        }
 
     // A failed or expired setup disposes the client and reports the original failure.
     let private bounded
@@ -180,7 +220,7 @@ module internal McpDiscovery =
                 let! failures = ResourceCleanup.close ResourceCleanup.timeout [ "MCP setup", client.dispose ]
 
                 if not failures.IsEmpty then
-                    raise (AggregateException(error, InvalidOperationException(String.concat "\n" failures)))
+                    raise (AggregateException(error, IOException(String.concat "\n" failures)))
 
                 original.Throw()
                 return raise error
@@ -197,7 +237,11 @@ module internal McpDiscovery =
                     cancellation
 
             cancellation.ThrowIfCancellationRequested()
-            let capabilities = McpHandshake.validateInitializeResult initialized
+
+            let capabilities =
+                McpHandshake.validateInitializeResult initialized
+                |> Result.defaultWith (InvalidDataException >> raise)
+
             do! client.notify "notifications/initialized" McpJsonRpcClient.emptyObj
             return capabilities
         }
@@ -232,12 +276,5 @@ module internal McpDiscovery =
                     else
                         Task.FromResult<JsonElement list> []
 
-                let declarations = values |> List.map (declaration prefix)
-
-                declarations
-                |> List.countBy _.publicName
-                |> List.tryFind (fun (_, count) -> count > 1)
-                |> Option.iter (fun (name, _) -> invalidOp (sprintf "MCP mount discovered duplicate tool '%s'" name))
-
-                return declarations
+                return declarations prefix values |> Result.defaultWith (InvalidDataException >> raise)
             })

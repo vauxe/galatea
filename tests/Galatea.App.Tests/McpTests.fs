@@ -74,7 +74,151 @@ let ``MCP pagination rejects a repeated cursor`` () =
             }
 
         Expect.stringContains failure.Message "repeated cursor" "the cycle is explicit"
+        Expect.isTrue (failure :? InvalidDataException) "invalid pagination is a protocol failure"
         return Expect.equal calls 2 "the first repeated cursor stops discovery"
+    }
+
+let ``MCP closes oversized stdio without waiting for a newline`` () =
+    task {
+        if OperatingSystem.IsWindows() then
+            skiptest "Unix stdio fixture"
+
+        let transport =
+            McpStdioTransport.stdioTransport
+                1024
+                "/bin/sh"
+                [ "-c"; "printf '%01025d' 0; IFS= read -r request; IFS= read -r heldopen" ]
+
+        use client = McpJsonRpcClient.connect (TimeSpan.FromSeconds 30.) transport
+
+        do!
+            Galatea.TestSupport.throwsTask<InvalidDataException>
+                (fun () ->
+                    task {
+                        let! _ =
+                            (client.call "tools/list" McpJsonRpcClient.emptyObj CancellationToken.None)
+                                .WaitAsync(TimeSpan.FromSeconds 5.)
+
+                        return ()
+                    })
+                "the protocol failure precedes the call deadline while the server holds stdout open"
+
+        Expect.isTrue (client.isClosed ()) "oversized unterminated output closes the failed transport"
+    }
+
+let ``MCP handshake validation returns protocol refusals`` () =
+    for raw in
+        [ "[]"
+          "{}"
+          """{"protocolVersion":"older"}"""
+          """{"protocolVersion":"2025-11-25","capabilities":[]}"""
+          """{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{}}"""
+          """{"protocolVersion":"2025-11-25","capabilities":{"tools":true},"serverInfo":{"name":"test","version":"1"}}""" ] do
+        Expect.isError (McpHandshake.validateInitializeResult (json raw)) "malformed server data is a Result"
+
+let ``MCP rejects an oversized schema before publishing and closes the acquired client`` () =
+    task {
+        let path = directory ()
+        use store = Store.openDirectory path |> requireOk "store"
+        let mutable disposals = 0
+        let mutable published = 0
+
+        let client: McpClient =
+            { call =
+                fun method _ _ ->
+                    Task.FromResult(
+                        match method with
+                        | "initialize" ->
+                            json
+                                """{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}}"""
+                        | "tools/list" ->
+                            JsonSerializer.SerializeToElement
+                                {| tools =
+                                    [| {| name = "valid"
+                                          inputSchema = {| padding = "" |} |}
+                                       {| name = "large"
+                                          inputSchema = {| padding = String.replicate 65_537 "x" |} |} |] |}
+                        | _ -> failtest "unexpected MCP request"
+                    )
+              notify = fun _ _ -> Task.FromResult()
+              isClosed = fun () -> false
+              dispose = fun () -> disposals <- disposals + 1 }
+
+        let options: McpMountOptions =
+            { prefix = "schema"
+              required = false
+              auth = None
+              discoveryTimeout = TimeSpan.FromSeconds 2.
+              callTimeout = TimeSpan.FromSeconds 2.
+              transport = McpMountTransport.Stdio(1_048_576, "unused", []) }
+
+        let! failure =
+            task {
+                try
+                    let! mounted = McpTools.mountClient limits store options (fun () -> client) CancellationToken.None
+                    published <- mounted.registrations.Length
+                    mounted.close ()
+                    return failtest "an oversized schema unexpectedly mounted"
+                with failure ->
+                    return failure
+            }
+
+        Expect.isTrue (failure :? InvalidDataException) "the invalid declaration reports a protocol failure"
+        Expect.stringContains failure.Message "schema_large' inputSchema" "the diagnostic names the rejected schema"
+        Expect.equal published 0 "a preceding valid declaration cannot publish a partial catalog"
+        return Expect.equal disposals 1 "bounded setup retains cleanup ownership until validation succeeds"
+    }
+
+let ``failed MCP discovery retains protocol and cleanup failures`` () =
+    task {
+        let client: McpClient =
+            { call = fun _ _ _ -> Task.FromResult(json "[]")
+              notify = fun _ _ -> Task.FromResult()
+              isClosed = fun () -> false
+              dispose = fun () -> raise (TimeoutException "fixture cleanup did not finish") }
+
+        let! failure =
+            task {
+                try
+                    let! _ =
+                        McpDiscovery.discoverClient "broken" (TimeSpan.FromSeconds 2.) client CancellationToken.None
+
+                    return failtest "invalid discovery unexpectedly completed"
+                with failure ->
+                    return failure
+            }
+
+        match failure with
+        | :? AggregateException as aggregate ->
+            Expect.equal aggregate.InnerExceptions.Count 2 "setup and cleanup retain separate failures"
+            Expect.isTrue (aggregate.InnerExceptions[0] :? InvalidDataException) "protocol failure remains primary"
+
+            Expect.stringContains
+                aggregate.InnerExceptions[1].Message
+                "fixture cleanup did not finish"
+                "cleanup remains visible"
+        | _ -> failtestf "expected both discovery and cleanup failures, received %A" failure
+    }
+
+let ``an MCP mount refuses a missing credential before connecting`` () =
+    task {
+        let path = directory ()
+        use store = Store.openDirectory path |> requireOk "store"
+
+        let options: McpMountOptions =
+            { prefix = "credential"
+              required = false
+              auth = Some(McpAuth.Environment("GALATEA_MISSING_MCP_" + Guid.NewGuid().ToString("N")))
+              discoveryTimeout = TimeSpan.FromSeconds 2.
+              callTimeout = TimeSpan.FromSeconds 2.
+              transport = McpMountTransport.Http(4096, "http://127.0.0.1:1/") }
+
+        match! McpTools.mount limits store options CancellationToken.None with
+        | Ok mounted ->
+            mounted.close ()
+            return failtest "a missing credential unexpectedly mounted"
+        | Error reason ->
+            return Expect.equal reason "MCP credential environment variable is missing." "the refusal precedes HTTP I/O"
     }
 
 let ``an MCP deadline ends one call and keeps the connection`` () =
@@ -897,6 +1041,18 @@ let tests =
                     "an MCP client and its transport dispose once through IDisposable"
                     ``an MCP client and its transport dispose once through IDisposable``
                 testCaseTask "MCP pagination rejects a repeated cursor" ``MCP pagination rejects a repeated cursor``
+                testCase
+                    "MCP handshake validation returns protocol refusals"
+                    ``MCP handshake validation returns protocol refusals``
+                testCaseTask
+                    "MCP rejects an oversized schema before publishing and closes the acquired client"
+                    ``MCP rejects an oversized schema before publishing and closes the acquired client``
+                testCaseTask
+                    "an MCP mount refuses a missing credential before connecting"
+                    ``an MCP mount refuses a missing credential before connecting``
+                testCaseTask
+                    "failed MCP discovery retains protocol and cleanup failures"
+                    ``failed MCP discovery retains protocol and cleanup failures``
                 testCaseTask
                     "an MCP deadline ends one call and keeps the connection"
                     ``an MCP deadline ends one call and keeps the connection``
@@ -915,4 +1071,9 @@ let tests =
                 testCaseTask "MCP discovery publishes only server tools" ``MCP discovery publishes only server tools``
                 testCaseTask
                     "mounted MCP tools use the common capability adapter"
-                    ``mounted MCP tools use the common capability adapter`` ] ]
+                    ``mounted MCP tools use the common capability adapter`` ]
+          testList
+              "integration"
+              [ testCaseTask
+                    "MCP closes oversized stdio without waiting for a newline"
+                    ``MCP closes oversized stdio without waiting for a newline`` ] ]

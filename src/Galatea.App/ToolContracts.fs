@@ -10,6 +10,8 @@ open System.Threading.Tasks
 
 /// Shared declaration construction for built-in tools.
 module internal ToolContracts =
+    let schemaByteLimit = 65_536L
+
     type Operation =
         { name: string
           required: string list
@@ -19,7 +21,7 @@ module internal ToolContracts =
         ToolDeclaration.create
             name
             description
-            (ExactText.tryCreate 65_536L schema
+            (ExactText.tryCreate schemaByteLimit schema
              |> Result.mapError _.Message
              |> Result.defaultWith invalidOp)
 
