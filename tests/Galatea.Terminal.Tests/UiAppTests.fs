@@ -389,24 +389,31 @@ let tests =
 
                                         app.Stop()
 
-                                        let! awaited9 =
-                                            Galatea.TestSupport.TestWait.ForSignal(
-                                                entered.WaitHandle,
-                                                TimeSpan.FromSeconds 2.
-                                            )
-
-                                        Expect.isTrue (awaited9) "cleanup entered"
-                                        Expect.isFalse app.Running "stopping is not running"
-                                        Expect.isFalse (app.TryPost ignore) "cleanup refuses work"
-
+                                        // The blocked device.Stop holds the pool worker that resumes the run.
+                                        // Observe cleanup from a dedicated thread, then release the gate.
                                         do!
-                                            (Galatea.TestSupport.throwsTask<InvalidOperationException>
-                                                (fun () ->
-                                                    task {
-                                                        return! awaitRun (app.RunAsync CancellationToken.None)
+                                            Task.Factory.StartNew(
+                                                Action(fun () ->
+                                                    try
+                                                        Expect.isTrue
+                                                            (entered.Wait(TimeSpan.FromSeconds 2.))
+                                                            "cleanup entered"
 
-                                                    })
-                                                "cleanup retains ownership")
+                                                        Expect.isFalse app.Running "stopping is not running"
+                                                        Expect.isFalse (app.TryPost ignore) "cleanup refuses work"
+
+                                                        Expect.throwsT<InvalidOperationException>
+                                                            (fun () ->
+                                                                (awaitRun (app.RunAsync CancellationToken.None))
+                                                                    .GetAwaiter()
+                                                                    .GetResult())
+                                                            "cleanup retains ownership"
+                                                    finally
+                                                        release.Set()),
+                                                CancellationToken.None,
+                                                TaskCreationOptions.LongRunning,
+                                                TaskScheduler.Default
+                                            )
                                     })
                                 (fun () ->
                                     task {
