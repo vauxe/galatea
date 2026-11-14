@@ -29,7 +29,264 @@ let private failureOf (running: Task<Result<unit, string>>) =
 let tests =
     testList
         "script client/integration"
-        [ testCaseTask "relay creates one plain input Session and preserves structured message payloads"
+        [ testCaseTask "continuous notifications do not starve ready input and sends"
+          <| fun () ->
+              task {
+                  let sent =
+                      TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                  let mutable emitted = 0
+                  use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                  use source = input "{\"kind\":\"sessions\",\"id\":\"query\"}\n"
+
+                  use output =
+                      { new StringWriter() with
+                          override _.WriteLineAsync(_: ReadOnlyMemory<char>, _: CancellationToken) =
+                              task {
+                                  do! Task.Yield()
+                                  emitted <- emitted + 1
+
+                                  if emitted = 8 then
+                                      raise (IOException "notification sentinel")
+                              }
+                              :> Task }
+
+                  let connection =
+                      { new IClientConnection with
+                          member _.Read _ =
+                              Task.FromResult(
+                                  Some(
+                                      Ok(
+                                          Notification.Problem
+                                              { id = None
+                                                session = None
+                                                text = "notice" }
+                                      )
+                                  )
+                              )
+
+                          member _.Send(_, _) =
+                              sent.TrySetResult() |> ignore
+                              Task.FromResult(Ok())
+
+                          member _.Reconnect _ = Task.FromResult(Error "No reconnect.")
+                          member _.Close() = Task.CompletedTask }
+
+                  let! failure = ScriptClient.relay "/selected" connection source output stop.Token |> failureOf
+                  Expect.equal failure (Some "notification sentinel") "bounded event stream reaches its sentinel"
+                  Expect.isTrue sent.Task.IsCompletedSuccessfully "ready input sends before the event sentinel"
+              }
+          testCaseTask "next-line quit bypasses a blocked send or plain receipt and joins cancelled work"
+          <| fun () ->
+              task {
+                  for blockSend in [ true; false ] do
+                      use peer = new ClientConnectionFixture()
+                      use source = input "first\n{\"kind\":\"quit_agent\",\"id\":\"quit\"}\nignored\n"
+                      use output = new StringWriter()
+                      use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+                      let cancelled =
+                          TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                      let connection =
+                          { new IClientConnection with
+                              member _.Read token = peer.Connection.Read token
+
+                              member _.Send(request, token) =
+                                  task {
+                                      let! sent = peer.Connection.Send(request, token)
+
+                                      match request with
+                                      | Request.QuitAgent _ -> return sent
+                                      | _ when blockSend ->
+                                          try
+                                              do! Task.Delay(Timeout.Infinite, token)
+                                              return sent
+                                          finally
+                                              cancelled.TrySetResult token.IsCancellationRequested |> ignore
+                                      | _ -> return sent
+                                  }
+
+                              member _.Reconnect token = peer.Connection.Reconnect token
+                              member _.Close() = peer.Connection.Close() }
+
+                      let running = ScriptClient.relay "/selected" connection source output stop.Token
+                      let! ordinary = peer.ReadRequest stop.Token |> wait
+
+                      Expect.isFalse
+                          (match ordinary with
+                           | Request.QuitAgent _ -> true
+                           | _ -> false)
+                          "ordinary input stays first"
+
+                      let! quit = peer.ReadRequest stop.Token |> wait
+                      Expect.equal quit (Request.QuitAgent "quit") "quit reaches the backend before ordinary completion"
+                      do! peer.Notify(Notification.Quitting "quit", stop.Token)
+                      let! outcome = running |> wait
+
+                      Expect.equal
+                          outcome
+                          (Error "Agent shutdown was confirmed, but earlier input remains unacknowledged.")
+                          "shutdown does not claim admission"
+
+                      if blockSend then
+                          Expect.isTrue cancelled.Task.IsCompletedSuccessfully "blocked send has stopped before return"
+                          let! wasCancelled = cancelled.Task
+                          Expect.isTrue wasCancelled "shutdown cancels the blocked send"
+
+                      Expect.equal peer.PendingRequests 0 "input following quit is never sent"
+              }
+          testCaseTask "ordinary lookahead stops before a later quit and binds after the prior receipt"
+          <| fun () ->
+              task {
+                  use peer = new ClientConnectionFixture()
+
+                  let bytes =
+                      Encoding.UTF8.GetBytes "first\nsecond\n{\"kind\":\"quit_agent\",\"id\":\"quit\"}\n"
+
+                  let mutable reads = 0
+
+                  use source =
+                      { new MemoryStream(bytes) with
+                          override this.ReadAsync(buffer: Memory<byte>, cancellation: CancellationToken) =
+                              reads <- reads + 1
+                              let start = int this.Position
+                              let newline = Array.IndexOf(bytes, 10uy, start)
+
+                              let length =
+                                  if newline < 0 then
+                                      bytes.Length - start
+                                  else
+                                      newline - start + 1
+
+                              base.ReadAsync(buffer.Slice(0, min buffer.Length length), cancellation) }
+
+                  use output = new StringWriter()
+                  use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+                  let running =
+                      ScriptClient.relay "/selected" peer.Connection source output stop.Token
+
+                  let! first = peer.ReadRequest stop.Token |> wait
+                  Expect.equal reads 2 "one ordinary lookahead prevents scanning the later quit"
+                  Expect.equal peer.PendingRequests 0 "ordinary lookahead stays unsent before the first receipt"
+                  do! peer.Notify(Notification.Accepted(Request.id first, "s", "i1", 1L), stop.Token)
+                  let! second = peer.ReadRequest stop.Token |> wait
+
+                  match first, second with
+                  | Request.Message first, Request.Message second ->
+                      Expect.equal (Message.workdir first) (Some "/selected") "first line creates its Session"
+                      Expect.isNone (Message.workdir second) "lookahead binds only after creation is confirmed"
+
+                      Expect.equal
+                          (Message.selector second)
+                          (Message.selector first)
+                          "ordinary ordering preserves its Session"
+                  | requests -> failtestf "Expected ordered plain messages, got %A" requests
+
+                  let! quit = peer.ReadRequest stop.Token |> wait
+
+                  Expect.equal
+                      quit
+                      (Request.QuitAgent "quit")
+                      "quit is inspected only after the ordinary lookahead advances"
+
+                  do! peer.Notify(Notification.Accepted(Request.id second, "s", "i2", 2L), stop.Token)
+                  do! peer.Notify(Notification.Quitting "quit", stop.Token)
+                  let! outcome = running |> wait
+                  Expect.equal outcome (Ok()) "all prior input and this quit are confirmed"
+              }
+          testCaseTask "host cancellation during quit dispatch cannot become an elapsed timeout"
+          <| fun () ->
+              task {
+                  use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+                  use source = input "{\"kind\":\"quit_agent\",\"id\":\"quit\"}\n"
+                  use output = new StringWriter()
+
+                  let connection =
+                      { new IClientConnection with
+                          member _.Read token =
+                              task {
+                                  do! Task.Delay(Timeout.Infinite, token)
+                                  return None
+                              }
+
+                          member _.Send(_, _) =
+                              stop.Cancel()
+                              Task.FromResult(Ok())
+
+                          member _.Reconnect _ = Task.FromResult(Error "No reconnect.")
+                          member _.Close() = Task.CompletedTask }
+
+                  let mutable cancelled = false
+
+                  try
+                      let! outcome = ScriptClient.relay "/selected" connection source output stop.Token
+                      failtestf "Expected host cancellation, got %A" outcome
+                  with :? OperationCanceledException ->
+                      cancelled <- true
+
+                  Expect.isTrue cancelled "cancelled acknowledgement deadlines preserve host cancellation"
+              }
+          testCaseTask "quit requires its own confirmation and preserves explicit refusal"
+          <| fun () ->
+              task {
+                  for sendRefusal, notification in
+                      [ true, None
+                        false,
+                        Some(
+                            Notification.Problem
+                                { id = Some "quit"
+                                  session = None
+                                  text = "quit refused" }
+                        )
+                        false, Some(Notification.Quitting "another-client") ] do
+                      use peer = new ClientConnectionFixture()
+                      use source = input "{\"kind\":\"quit_agent\",\"id\":\"quit\"}\n"
+                      use output = new StringWriter()
+                      use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+                      let connection =
+                          { new IClientConnection with
+                              member _.Read token = peer.Connection.Read token
+
+                              member _.Send(request, token) =
+                                  task {
+                                      let! sent = peer.Connection.Send(request, token)
+
+                                      return
+                                          if sendRefusal then
+                                              Error
+                                                  { id = Some "quit"
+                                                    session = None
+                                                    text = "quit refused" }
+                                          else
+                                              sent
+                                  }
+
+                              member _.Reconnect token = peer.Connection.Reconnect token
+                              member _.Close() = peer.Connection.Close() }
+
+                      let running = ScriptClient.relay "/selected" connection source output stop.Token
+                      let! _ = peer.ReadRequest stop.Token |> wait
+
+                      match notification with
+                      | Some value -> do! peer.Notify(value, stop.Token)
+                      | None -> ()
+
+                      if notification = Some(Notification.Quitting "another-client") then
+                          peer.Disconnect()
+
+                      let! outcome = running |> wait
+
+                      match outcome with
+                      | Ok() -> failtest "only the matching quitting response confirms shutdown"
+                      | Error detail when sendRefusal || notification <> Some(Notification.Quitting "another-client") ->
+                          Expect.equal detail "quit refused" "the refusal reaches the caller"
+                      | Error detail ->
+                          Expect.stringContains detail "before confirming" "another client cannot confirm this quit"
+              }
+          testCaseTask "relay creates one plain input Session and preserves structured message payloads"
           <| fun () ->
               task {
                   use peer = new ClientConnectionFixture()

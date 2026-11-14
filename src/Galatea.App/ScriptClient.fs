@@ -10,7 +10,11 @@ open Galatea.Protocol
 /// Relays script input to a backend connection and writes every notification as one output line.
 /// One loop owns the relay state. It waits for the next notification and for its current step.
 module internal ScriptClient =
-    let private parseInput workdir selector plainSessionCreated line =
+    type private Input =
+        | Plain of string
+        | Structured of Request
+
+    let private decodeInput line =
         line
         |> Result.mapError (fun text ->
             { id = None
@@ -18,22 +22,37 @@ module internal ScriptClient =
               text = text })
         |> Result.bind (fun (line: string) ->
             if line.TrimStart().StartsWith("{", StringComparison.Ordinal) then
-                Protocol.decode ClientLimits.maxObjectUtf8Bytes line
-                |> Result.map (fun request -> false, request)
+                Protocol.decode ClientLimits.maxObjectUtf8Bytes line |> Result.map Structured
             else
-                let directory = if plainSessionCreated then None else Some workdir
+                Ok(Plain line))
 
-                Ok(
-                    true,
-                    Request.Message
-                        { id = Guid.NewGuid().ToString("N")
-                          target = MessageTarget.Selector(selector, directory, None, None)
-                          text = line
-                          attachments = []
-                          captures = []
-                          context_only = false
-                          capture = None }
-                ))
+    let private requestFor workdir selector plainSessionCreated =
+        function
+        | Structured request -> false, request
+        | Plain line ->
+            let directory = if plainSessionCreated then None else Some workdir
+
+            true,
+            Request.Message
+                { id = Guid.NewGuid().ToString("N")
+                  target = MessageTarget.Selector(selector, directory, None, None)
+                  text = line
+                  attachments = []
+                  captures = []
+                  context_only = false
+                  capture = None }
+
+    let private readInput (reader: LineReader) cancellation =
+        task {
+            let! packet = reader.Read cancellation
+            return packet |> Option.map decodeInput
+        }
+
+    let private emit (output: TextWriter) cancellation notification =
+        task {
+            do! output.WriteLineAsync((Protocol.encode notification).AsMemory(), cancellation)
+            do! output.FlushAsync(cancellation)
+        }
 
     /// Responses each request still expects, by request ID.
     let private expect (request: Request) pending =
@@ -65,14 +84,14 @@ module internal ScriptClient =
             /// The plain message that waits for its receipt, and the receipt once it arrived.
             receipt: (string * bool option) option
             plainSessionCreated: bool
-            quitRequested: bool
+            quitRequested: string option
             quitConfirmed: bool
         }
 
     let private observe notification relay =
         let relay =
             match notification with
-            | Notification.Quitting _ -> { relay with quitConfirmed = true }
+            | Notification.Quitting id when relay.quitRequested = Some id -> { relay with quitConfirmed = true }
             | _ -> relay
 
         match Response.key notification with
@@ -86,9 +105,22 @@ module internal ScriptClient =
                         Some(expected, Some(kind = Some "accepted"))
                     | receipt -> receipt }
 
+    let private admit plain request relay =
+        { relay with
+            pending = expect request relay.pending
+            receipt =
+                if plain then
+                    Some(Request.id request, None)
+                else
+                    relay.receipt
+            quitRequested =
+                match request with
+                | Request.QuitAgent id -> Some id
+                | _ -> relay.quitRequested }
+
     [<RequireQualifiedAccess>]
     type private Step =
-        | Reading of Task<Result<string, string> option>
+        | Reading of Task<Result<Input, ProtocolProblem> option>
         | Sending of Request * Task<Result<unit, ProtocolProblem>>
         /// A plain message waits for its receipt: the next plain line creates the Session only if this one did not.
         | AwaitingReceipt
@@ -99,10 +131,45 @@ module internal ScriptClient =
 
     let private disconnected relay step =
         match step with
-        | Step.Sending _ when relay.quitRequested -> "Backend disconnected before confirming agent shutdown."
+        | _ when relay.quitRequested.IsSome -> "Backend disconnected before confirming agent shutdown."
         | Step.Sending _ -> "Backend disconnected."
         | _ when not relay.pending.IsEmpty || relay.receipt.IsSome -> "Backend disconnected before acknowledging input."
         | _ -> "Backend disconnected."
+
+    let private waitForWork
+        step
+        (receiving: Task<_> option)
+        (lookahead: Task<_> option)
+        (urgent: Task<_> option)
+        deadline
+        =
+        let work: Task list =
+            [ match step with
+              | Step.Reading work -> yield work
+              | Step.Sending(_, work) -> yield work
+              | Step.Draining deadline -> yield deadline
+              | Step.Finishing work -> yield work
+              | Step.AwaitingReceipt
+              | Step.Closing _ -> ()
+              yield! receiving |> Option.map (fun work -> work :> Task) |> Option.toList
+              yield! lookahead |> Option.map (fun work -> work :> Task) |> Option.toList
+              yield! urgent |> Option.map (fun work -> work :> Task) |> Option.toList
+              yield! deadline |> Option.toList ]
+
+        Task.WhenAny work
+
+    let private joinOwned step (urgent: Task<_> option) (receiving: Task<_> option) =
+        // Standard input cannot always be cancelled, so a pending input read is not joined.
+        let work: Task list =
+            [ match step with
+              | Step.Sending(_, work) -> yield work
+              | Step.Finishing work -> yield work
+              | _ -> ()
+              yield! urgent |> Option.map (fun work -> work :> Task) |> Option.toList
+              yield! receiving |> Option.map (fun work -> work :> Task) |> Option.toList ]
+
+        // Wait for physical completion without replacing the original outcome with cancellation.
+        Task.WhenAny(Task.WhenAll work)
 
     let private relayCore
         (finishInput: (CancellationToken -> Task<Result<unit, string>>) option)
@@ -116,26 +183,28 @@ module internal ScriptClient =
             use stop = CancellationTokenSource.CreateLinkedTokenSource cancellation
             let reader = LineReader(input, ClientLimits.maxObjectUtf8Bytes)
             let selector = Guid.NewGuid().ToString("N")
-            let read () = reader.Read stop.Token
+            let read () = readInput reader stop.Token
             let receive () = connection.Read stop.Token
 
             let acknowledgements () =
                 Task.Delay(TimeSpan.FromSeconds 15., stop.Token)
 
-            let emit notification =
-                task {
-                    do! output.WriteLineAsync((Protocol.encode notification).AsMemory(), stop.Token)
-                    do! output.FlushAsync(stop.Token)
-                }
+            let emit = emit output stop.Token
 
             let mutable relay =
                 { pending = Map.empty
                   receipt = None
                   plainSessionCreated = false
-                  quitRequested = false
+                  quitRequested = None
                   quitConfirmed = false }
 
             let mutable step = Step.Reading(read ())
+            // One decoded lookahead packet bounds input while an ordinary send or receipt waits.
+            // Plain input gets its Session binding only when its predecessor has been acknowledged.
+            let mutable lookahead = None
+            let mutable inspected = false
+            let mutable urgent = None
+            let mutable quitDeadline = None
             let mutable receiving = Some(receive ())
             let mutable outcome = None
 
@@ -144,21 +213,13 @@ module internal ScriptClient =
             // Relay boundary: any failure is rethrown after the owned work below stops.
             try
                 while outcome.IsNone do
-                    let current: Task list =
-                        match step with
-                        | Step.Reading work -> [ work ]
-                        | Step.Sending(_, work) -> [ work ]
-                        | Step.Draining deadline -> [ deadline ]
-                        | Step.Finishing work -> [ work ]
-                        | Step.AwaitingReceipt
-                        | Step.Closing _ -> []
+                    let nextInput =
+                        if inspected || relay.quitRequested.IsSome then
+                            None
+                        else
+                            lookahead
 
-                    let notifications: Task list =
-                        match receiving with
-                        | Some work -> [ work ]
-                        | None -> []
-
-                    let! _ = Task.WhenAny(current @ notifications)
+                    let! _ = waitForWork step receiving nextInput urgent quitDeadline
                     cancellation.ThrowIfCancellationRequested()
 
                     match receiving with
@@ -168,6 +229,11 @@ module internal ScriptClient =
                             do! emit notification
                             relay <- observe notification relay
                             receiving <- Some(receive ())
+
+                            match notification with
+                            | Notification.Problem problem when problem.id.IsSome && problem.id = relay.quitRequested ->
+                                outcome <- Some(Error problem.text)
+                            | _ -> ()
                         | Some(Error detail) -> outcome <- Some(Error detail)
                         | None ->
                             receiving <- None
@@ -177,28 +243,39 @@ module internal ScriptClient =
                             | Step.Closing result -> outcome <- Some result
                             | _ when relay.quitConfirmed -> ()
                             | _ -> outcome <- Some(Error(disconnected relay step))
-                    | _ ->
+                    | _ -> ()
+
+                    if relay.quitConfirmed then
+                        outcome <-
+                            Some(
+                                if relay.pending.IsEmpty then
+                                    Ok()
+                                else
+                                    Error "Agent shutdown was confirmed, but earlier input remains unacknowledged."
+                            )
+
+                    // A ready event stream cannot starve input, send completion, or deadlines.
+                    if outcome.IsNone then
                         match step with
                         | Step.Reading work when work.IsCompleted ->
                             match! work with
                             | None -> step <- Step.Draining(acknowledgements ())
                             | Some line ->
-                                match parseInput workdir selector relay.plainSessionCreated line with
+                                match line with
                                 | Error problem ->
                                     do! emit (Notification.Problem problem)
                                     step <- Step.Reading(read ())
-                                | Ok(plain, request) ->
-                                    relay <-
-                                        { relay with
-                                            pending = expect request relay.pending
-                                            receipt = if plain then Some(Request.id request, None) else None
-                                            quitRequested =
-                                                relay.quitRequested
-                                                || (match request with
-                                                    | Request.QuitAgent _ -> true
-                                                    | _ -> false) }
+                                | Ok input ->
+                                    let plain, request = requestFor workdir selector relay.plainSessionCreated input
 
+                                    relay <- admit plain request relay
                                     step <- Step.Sending(request, connection.Send(request, stop.Token))
+
+                                    if relay.quitRequested.IsNone then
+                                        lookahead <- Some(read ())
+                                        inspected <- false
+                                    else
+                                        quitDeadline <- Some(acknowledgements ())
                         | Step.Sending(request, work) when work.IsCompleted ->
                             match! work with
                             | Ok() -> ()
@@ -214,12 +291,20 @@ module internal ScriptClient =
 
                                 do! emit (Notification.Problem problem)
 
+                                match request with
+                                | Request.QuitAgent _ -> outcome <- Some(Error problem.text)
+                                | _ -> ()
+
                             step <-
                                 match relay.receipt with
                                 | Some _ -> Step.AwaitingReceipt
-                                | None when relay.quitRequested -> Step.Draining(acknowledgements ())
-                                | None -> Step.Reading(read ())
-                        | Step.Draining deadline when deadline.IsCompleted ->
+                                | None when relay.quitRequested.IsSome -> Step.Draining(acknowledgements ())
+                                | None -> Step.Reading(lookahead |> Option.defaultWith read)
+
+                            match step with
+                            | Step.Reading _ -> lookahead <- None
+                            | _ -> ()
+                        | Step.Draining deadline when deadline.IsCompletedSuccessfully ->
                             outcome <- Some(Error "Input acknowledgements did not arrive within 15 seconds.")
                         | Step.Finishing work when work.IsCompleted ->
                             let! result = work
@@ -230,40 +315,67 @@ module internal ScriptClient =
                                 step <- Step.Closing result
                         | _ -> ()
 
-                    // Steps that wait only on the relay state.
-                    match step with
-                    | Step.AwaitingReceipt ->
-                        match relay.receipt with
-                        | Some(_, Some accepted) ->
-                            relay <-
-                                { relay with
-                                    receipt = None
-                                    plainSessionCreated = relay.plainSessionCreated || accepted }
+                    // Only the next packet may bypass an ordinary request; unread input stays ordered.
+                    if outcome.IsNone && relay.quitRequested.IsNone then
+                        match lookahead with
+                        | Some work when work.IsCompleted && not inspected ->
+                            inspected <- true
 
-                            step <- Step.Reading(read ())
+                            match! work with
+                            | Some(Ok(Structured(Request.QuitAgent _ as request))) ->
+                                relay <- admit false request relay
+                                lookahead <- None
+                                urgent <- Some(connection.Send(request, stop.Token))
+                                quitDeadline <- Some(acknowledgements ())
+                            | _ -> ()
                         | _ -> ()
-                    | Step.Draining _ when relay.pending.IsEmpty && outcome.IsNone ->
-                        match (if relay.quitRequested then None else finishInput) with
-                        | Some finish -> step <- Step.Finishing(finish stop.Token)
-                        | None -> outcome <- Some(Ok())
-                    | _ -> ()
+
+                    if outcome.IsNone then
+                        match urgent with
+                        | Some work when work.IsCompleted ->
+                            match! work with
+                            | Ok() -> ()
+                            | Error problem ->
+                                do! emit (Notification.Problem problem)
+                                outcome <- Some(Error problem.text)
+
+                            urgent <- None
+                        | _ -> ()
+
+                        match quitDeadline with
+                        | Some deadline when deadline.IsCompletedSuccessfully ->
+                            outcome <- Some(Error "Agent shutdown was not confirmed within 15 seconds.")
+                        | _ -> ()
+
+                    // Steps that wait only on the relay state.
+                    if outcome.IsNone then
+                        match step with
+                        | Step.AwaitingReceipt ->
+                            match relay.receipt with
+                            | Some(_, Some accepted) ->
+                                relay <-
+                                    { relay with
+                                        receipt = None
+                                        plainSessionCreated = relay.plainSessionCreated || accepted }
+
+                                step <-
+                                    if relay.quitRequested.IsSome then
+                                        Step.Draining(acknowledgements ())
+                                    else
+                                        Step.Reading(lookahead |> Option.defaultWith read)
+
+                                lookahead <- None
+                            | _ -> ()
+                        | Step.Draining _ when relay.pending.IsEmpty && relay.quitRequested.IsNone ->
+                            match finishInput with
+                            | Some finish -> step <- Step.Finishing(finish stop.Token)
+                            | None -> outcome <- Some(Ok())
+                        | _ -> ()
             with error ->
                 failure <- Some(ExceptionDispatchInfo.Capture error)
 
-            // A blocked send, standalone draining, and the notification read stop before the relay returns.
-            // A pending input read is not joined: standard input cannot always be cancelled.
             stop.Cancel()
-
-            let owned: Task list =
-                [ match step with
-                  | Step.Sending(_, work) -> yield work
-                  | Step.Finishing work -> yield work
-                  | _ -> ()
-                  match receiving with
-                  | Some work -> yield work
-                  | None -> () ]
-
-            let! _ = Task.WhenAny(Task.WhenAll owned)
+            let! _ = joinOwned step urgent receiving
 
             match failure, outcome with
             | Some failure, _ ->

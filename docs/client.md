@@ -140,6 +140,11 @@ It confirms requested shutdown; it does not confirm completed cleanup.
 If the connection closes before this response, the client cannot confirm acceptance.
 Quit requests bypass the client's ordinary send queue.
 A pending response must not prevent the user from requesting host shutdown.
+Scripts retain at most one input line ahead of an ordinary send or admission receipt.
+If that next line requests quit, it bypasses the pending operation.
+An ordinary lookahead line stays ordered; the client does not scan arbitrary unread input for a later quit.
+Only the matching `quitting` response confirms the request.
+Confirmed shutdown cancels and joins a blocked send; unacknowledged earlier input still produces an incomplete result.
 
 Report incomplete cleanup or save failures instead of claiming a clean stop.
 A forced kill or crash can bypass handlers and final writes.

@@ -58,7 +58,8 @@ let boundaries =
       (1, "Ordered disposal continues through every resource and retains cleanup failures.")
       "src/Galatea.App/ResultWorkflow.fs",
       (1, "The computation-expression TryWith member delegates to the caller-provided handler.")
-      "src/Galatea.App/ScriptClient.fs", (1, "The script process boundary restores its terminal before rethrowing.")
+      "src/Galatea.App/ScriptClient.fs",
+      (1, "The relay owner cancels and joins pending operations before reporting failure.")
       "src/Galatea.App/ShellCommands.fs",
       (11, "Command owners retain launch and pipe failures while completing bounded process cleanup.")
       "src/Galatea.App/Terminal/LinuxCommandProcess.fs",
