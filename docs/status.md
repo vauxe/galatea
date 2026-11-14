@@ -234,15 +234,17 @@ Client fixtures cover independent history synchronization, search, and details, 
 Mailbox and client-owner fixtures cover producer backpressure, independent input capacity, preference coalescing, cancellation, and late results after shutdown.
 Runtime signal fixtures cover changes during sampling and independent waiter cancellation.
 Linux PTY checks exercise the real client with fixtures; they do not establish human visual acceptance.
-`global.json` pins the SDK without roll-forward, so local builds and CI use the verified compiler.
-Move the pin only after the complete checks pass on the new SDK; SDK 10.0.404 once compiled the earlier script relay into invalid IL.
+`global.json` pins SDK 10.0.404 without roll-forward.
+That SDK once compiled the earlier script relay into invalid IL.
+The full macOS arm64 and Linux arm64 checks pass for the rewritten relay and current failure-boundary changes.
+The Linux check uses an Ubuntu 24.04 container with a 1 GiB .NET GC heap limit and memory-conservation level 9.
 
 | boundary | current qualification |
 |---|---|
-| Process and full-suite checks | Linux arm64 container and macOS arm64 fixtures. Windows requires execution on its own platform. |
+| Process and full-suite checks | Current macOS arm64 and Linux arm64 container fixtures pass with SDK 10.0.404. Windows requires execution on its own platform. |
 | Test process ownership | Linux covers timeout, parent exit, detached descendants, and adopted exit reaping. macOS fixtures cover cleanup of process groups on command exit and timeout. Windows Job cleanup requires platform execution. |
 | SIWC credential permissions | Unix exercised. Windows ACL creation and rejection tests require Windows execution. |
-| Discovery permissions | Linux tested; Windows and macOS paths need platform acceptance. |
+| Discovery permissions | Unix permission and link fixtures exercised on Linux and macOS. Windows ACL paths require platform execution. |
 | Terminal output cancellation | Unix exercised; Windows synchronous I/O cancellation remains unqualified. |
 | Native avatar | Local discrete GPU through WSL/D3D12. Windows and macOS execution remain unqualified. |
 | GPU checks | Fitting oracle, synthetic scenes, fixed-sequence output comparison, and native-thread cleanup on that local environment. |
