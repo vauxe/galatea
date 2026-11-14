@@ -317,7 +317,7 @@ let tests =
 
                                 use firstPeer =
                                     new ClientConnectionFixture(
-                                        reconnect = fun _ -> Task.FromResult secondPeer.Connection
+                                        reconnect = fun _ -> Task.FromResult(Ok secondPeer.Connection)
                                     )
 
                                 let firstReader = firstPeer

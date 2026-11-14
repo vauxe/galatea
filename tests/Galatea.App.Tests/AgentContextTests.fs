@@ -17,7 +17,7 @@ let private contextCase name action =
             Directory.CreateDirectory work |> ignore
             AgentDirectory.initialize data
             let workspace = HostFileAuthority.tryCreate work [] |> ok
-            let notes = AgentContext.activateNotes data None
+            let notes = AgentContext.activateNotes data None |> Result.defaultWith failtest
             use store = Store.openDirectory (Path.Combine(data, "store")) |> ok
 
             let receipt =
@@ -39,7 +39,7 @@ let private contextCase name action =
             let session = store.Session receipt.session |> ok |> Option.get
             action data work workspace notes store session))
 
-let private buildPrefix data workspace notes shellWork rootWork session =
+let private tryBuildPrefix data workspace notes shellWork rootWork session =
     AgentContext.prefix
         contextLimits
         data
@@ -49,6 +49,9 @@ let private buildPrefix data workspace notes shellWork rootWork session =
         shellWork
         rootWork
         session
+
+let private buildPrefix data workspace notes shellWork rootWork session =
+    tryBuildPrefix data workspace notes shellWork rootWork session |> ok
 
 let tests =
     testList
@@ -147,28 +150,64 @@ let tests =
                         let path = Path.Combine(data, "AGENTS.md")
 
                         let prefix () =
-                            buildPrefix data (WorkspaceAccess.Root workspace) notes (Some work) work session
-                            |> ignore
+                            tryBuildPrefix data (WorkspaceAccess.Root workspace) notes (Some work) work session
 
                         for bytes in [ [| 0xFFuy |]; Array.create 65_537 (byte 'x') ] do
                             File.WriteAllBytes(path, bytes)
-                            Expect.throws prefix "malformed or oversized instructions are refused"
+                            Expect.isError (prefix ()) "malformed or oversized instructions are refused"
 
                         File.Delete path
                         Directory.CreateDirectory path |> ignore
-                        Expect.throws prefix "a directory is not silently treated as a missing file"
+                        Expect.isError (prefix ()) "a directory is not silently treated as a missing file"
 
                         if not (OperatingSystem.IsWindows()) then
                             Directory.Delete path
                             let source = Path.Combine(data, "other-instructions.md")
                             File.WriteAllText(source, "Linked instructions.")
                             File.CreateSymbolicLink(path, source) |> ignore
-                            Expect.throws prefix "linked user instructions are refused")
+                            Expect.isError (prefix ()) "linked user instructions are refused")
+                contextCase
+                    "prefix refuses invalid authority, excessive depth, and aggregate instruction size"
+                    (fun data work workspace notes _ session ->
+                        Expect.isError
+                            (tryBuildPrefix
+                                data
+                                WorkspaceAccess.WorkingDirectory
+                                notes
+                                None
+                                (Path.Combine(work, "missing"))
+                                session)
+                            "an unavailable instruction authority is refused"
+
+                        let nested = [ 1..128 ] |> List.fold (fun path _ -> Path.Combine(path, "d")) work
+
+                        Directory.CreateDirectory nested |> ignore
+
+                        let child =
+                            { session with
+                                binding =
+                                    { session.binding with
+                                        workingDirectory = nested } }
+
+                        Expect.equal
+                            (tryBuildPrefix data (WorkspaceAccess.Root workspace) notes None work child)
+                            (Error "Workspace instruction path is too deep.")
+                            "ancestor traversal is bounded before instruction reads"
+
+                        File.WriteAllText(Path.Combine(data, "AGENTS.md"), String.replicate 60000 "u")
+                        File.WriteAllText(Path.Combine(work, "AGENTS.md"), String.replicate 60000 "w")
+
+                        Expect.isError
+                            (tryBuildPrefix data (WorkspaceAccess.Root workspace) notes None work session)
+                            "individually bounded files cannot exceed the combined content limit")
                 contextCase
                     "prefix advertises only sandbox notes without reading or creating note files"
                     (fun data work workspace notes _ session ->
                         let root = Path.Combine(work, "notes")
-                        let sandboxNotes = AgentContext.activateNotes data (Some root)
+
+                        let sandboxNotes =
+                            AgentContext.activateNotes data (Some root) |> Result.defaultWith failtest
+
                         let plan = Path.Combine(root, "plan-" + SessionId.toText session.id + ".md")
                         let index = Path.Combine(root, "index.md")
                         File.WriteAllText(index, "private note body")

@@ -66,7 +66,7 @@ module internal LinuxChildProcesses =
         match RuntimeInformation.ProcessArchitecture with
         | Architecture.X64
         | Architecture.Arm64 -> ()
-        | _ -> invalidOp "Owned processes require Linux x64 or arm64 with pidfd support."
+        | _ -> raise (PlatformNotSupportedException "Owned processes require Linux x64 or arm64 with pidfd support.")
 
         let handle = openProcess child.Id
 
@@ -83,7 +83,7 @@ module internal LinuxChildProcesses =
         match RuntimeInformation.ProcessArchitecture with
         | Architecture.X64
         | Architecture.Arm64 -> ()
-        | _ -> invalidOp "Owned processes require Linux x64 or arm64 with pidfd support."
+        | _ -> raise (PlatformNotSupportedException "Owned processes require Linux x64 or arm64 with pidfd support.")
 
         let procIdentity = File.ReadAllText("/proc/self/stat").Split(' ', 2)[0]
 
@@ -91,7 +91,7 @@ module internal LinuxChildProcesses =
             Int32.Parse(procIdentity, NumberStyles.None, CultureInfo.InvariantCulture)
             <> Environment.ProcessId
         then
-            invalidOp "Process ownership requires procfs in the helper's PID namespace."
+            raise (PlatformNotSupportedException "Process ownership requires procfs in the helper's PID namespace.")
 
         File.ReadAllText(sprintf "/proc/self/task/%d/children" Environment.ProcessId)
         |> ignore
@@ -153,7 +153,7 @@ module internal LinuxChildProcesses =
             let ending = stat.LastIndexOf(')')
 
             if ending < 0 || ending + 2 >= stat.Length then
-                invalidOp "Cannot inspect owned process identity."
+                raise (InvalidDataException "Cannot inspect owned process identity.")
 
             let fields =
                 stat.Substring(ending + 2).Split(' ', StringSplitOptions.RemoveEmptyEntries)

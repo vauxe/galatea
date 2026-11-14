@@ -8,6 +8,8 @@ open System.Text
 open Expecto
 open Galatea.App.Fixtures
 
+let private ok value = Result.defaultWith failtest value
+
 let private createOwnedDirectory path =
     let directory = Directory.CreateDirectory path
 
@@ -43,15 +45,35 @@ let tests =
         "backend discovery"
         [ testList
               "unit"
-              [ testCase "discovery replacement and removal preserve instance ownership" (fun () ->
+              [ testCase "invalid application paths return discovery refusals" (fun () ->
+                    Expect.isError (BackendDiscovery.read "relative") "relative discovery path is refused"
+
+                    fixture (fun root ->
+                        let file = Path.Combine(root, "file")
+                        File.WriteAllText(file, "retained")
+
+                        Expect.isError
+                            (BackendDiscovery.read file)
+                            "a regular file cannot be an application directory"
+
+                        Expect.isError
+                            (BackendDiscovery.publish file (endpoint ()))
+                            "publication refuses a regular file"
+
+                        Expect.equal (File.ReadAllText file) "retained" "refusal preserves the existing file"))
+                testCase "discovery replacement and removal preserve instance ownership" (fun () ->
                     fixture (fun root ->
                         let directory = Path.Combine(root, "app")
-                        Expect.isNone (BackendDiscovery.read directory) "first launch has no record"
+                        Expect.isNone (BackendDiscovery.read directory |> ok) "first launch has no record"
                         createOwnedDirectory directory
-                        Expect.isNone (BackendDiscovery.read directory) "an existing directory needs no record"
+                        Expect.isNone (BackendDiscovery.read directory |> ok) "an existing directory needs no record"
                         let first = endpoint ()
-                        BackendDiscovery.publish directory first
-                        Expect.equal (BackendDiscovery.read directory) (Some first) "published instance roundtrips"
+                        BackendDiscovery.publish directory first |> ok
+
+                        Expect.equal
+                            (BackendDiscovery.read directory |> ok)
+                            (Some first)
+                            "published instance roundtrips"
 
                         if not (OperatingSystem.IsWindows()) then
                             Expect.equal
@@ -68,23 +90,23 @@ let tests =
                             { endpoint () with
                                 endpoint = "http://[::1]:7342/" }
 
-                        BackendDiscovery.publish directory second
+                        BackendDiscovery.publish directory second |> ok
                         BackendDiscovery.remove directory first.instance
 
                         Expect.equal
-                            (BackendDiscovery.read directory)
+                            (BackendDiscovery.read directory |> ok)
                             (Some second)
                             "old owner cannot remove the new record"
 
                         BackendDiscovery.remove directory second.instance
-                        Expect.isNone (BackendDiscovery.read directory) "current owner removes its own record"
+                        Expect.isNone (BackendDiscovery.read directory |> ok) "current owner removes its own record"
                         Expect.isEmpty (Directory.GetFiles directory) "atomic staging files are cleaned"))
                 testCase
                     "discovery refuses remote endpoints and malformed records without echoing credentials"
                     (fun () ->
                         fixture (fun root ->
                             let valid = endpoint ()
-                            BackendDiscovery.publish root valid
+                            BackendDiscovery.publish root valid |> ok
                             let path = Path.Combine(root, "backend.json")
 
                             let invalid =
@@ -137,8 +159,8 @@ let tests =
                     for flags in [ ControlFlags.None; ControlFlags.DiscretionaryAclPresent ] do
                         let descriptor = RawSecurityDescriptor(flags, null, null, null, null)
 
-                        Expect.throws
-                            (fun () -> BackendDiscovery.requireDacl descriptor)
+                        Expect.isError
+                            (BackendDiscovery.requireDacl descriptor)
                             "absent and null DACLs allow unrestricted access"
 
                     BackendDiscovery.requireDacl (
@@ -149,7 +171,8 @@ let tests =
                             null,
                             RawAcl(GenericAcl.AclRevision, 0)
                         )
-                    ))
+                    )
+                    |> ok)
                 testCase "discovery rejects shared permissions and symbolic links" (fun () ->
                     if OperatingSystem.IsWindows() then
                         Tests.skiptest "Unix permission and link checks"
@@ -157,14 +180,12 @@ let tests =
                     fixture (fun root ->
                         let directory = Path.Combine(root, "app")
                         let value = endpoint ()
-                        BackendDiscovery.publish directory value
+                        BackendDiscovery.publish directory value |> ok
                         let path = Path.Combine(directory, "backend.json")
                         let owner = UnixFileMode.UserRead ||| UnixFileMode.UserWrite
                         File.SetUnixFileMode(path, owner ||| UnixFileMode.GroupRead)
 
-                        Expect.throws
-                            (fun () -> BackendDiscovery.read directory |> ignore)
-                            "shared key files are refused"
+                        Expect.isError (BackendDiscovery.read directory) "shared key files are refused"
 
                         File.SetUnixFileMode(path, owner)
 
@@ -173,20 +194,16 @@ let tests =
                             owner ||| UnixFileMode.UserExecute ||| UnixFileMode.GroupExecute
                         )
 
-                        Expect.throws
-                            (fun () -> BackendDiscovery.read directory |> ignore)
-                            "shared directories are refused"
+                        Expect.isError (BackendDiscovery.read directory) "shared directories are refused"
 
-                        BackendDiscovery.publish directory value
+                        BackendDiscovery.publish directory value |> ok
                         let link = Path.Combine(root, "linked-app")
                         Directory.CreateSymbolicLink(link, directory) |> ignore
 
-                        Expect.throws
-                            (fun () -> BackendDiscovery.read link |> ignore)
-                            "linked application directory is refused"
+                        Expect.isError (BackendDiscovery.read link) "linked application directory is refused"
 
-                        Expect.throws
-                            (fun () -> BackendDiscovery.publish link value)
+                        Expect.isError
+                            (BackendDiscovery.publish link value)
                             "publication does not follow a directory link"
 
                         Directory.Delete link
@@ -195,17 +212,15 @@ let tests =
                         File.Delete path
                         File.CreateSymbolicLink(path, target) |> ignore
 
-                        Expect.throws
-                            (fun () -> BackendDiscovery.read directory |> ignore)
-                            "linked records are refused"
+                        Expect.isError (BackendDiscovery.read directory) "linked records are refused"
 
-                        Expect.throws
-                            (fun () -> BackendDiscovery.publish directory value)
+                        Expect.isError
+                            (BackendDiscovery.publish directory value)
                             "publication rejects existing record links"
 
                         Expect.equal (File.ReadAllText target) "keep" "link targets remain unchanged"
                         File.Delete target
 
-                        Expect.throws
-                            (fun () -> BackendDiscovery.publish directory value)
+                        Expect.isError
+                            (BackendDiscovery.publish directory value)
                             "dangling record links are also refused")) ] ]

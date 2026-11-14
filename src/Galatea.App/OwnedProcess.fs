@@ -69,7 +69,7 @@ module internal OwnedProcess =
                         started <- LinuxChildProcesses.startCommand child
 
                         if not started then
-                            invalidOp "Owned command did not start."
+                            raise (IOException "Owned command did not start.")
 
 
                         while not child.HasExited && not stopping.IsCompleted do
@@ -85,7 +85,7 @@ module internal OwnedProcess =
                             status <- 1
                             detail <- "Owned process cleanup did not finish; effects remain unknown."
                 elif request[0] <> 0uy then
-                    invalidOp "Unknown process-owner request."
+                    raise (InvalidDataException "Unknown process-owner request.")
             // Process-owner boundary: any failure becomes the status and detail reported to the host.
             with failure ->
                 status <- if commandRequested then 2 else 3
@@ -163,7 +163,7 @@ module internal OwnedProcess =
 
         try
             if not (child.Start()) then
-                invalidOp "Process owner did not start."
+                raise (IOException "Process owner did not start.")
         with _ ->
             control.Dispose()
             startup.Dispose()

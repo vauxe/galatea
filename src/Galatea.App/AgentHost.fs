@@ -10,6 +10,7 @@ open System.Text.Json.Nodes
 open Galatea.Core
 open Galatea.Runtime
 open Galatea.Protocol
+open ResultWorkflow
 
 module internal AgentHost =
     type private HostEvent =
@@ -282,81 +283,80 @@ module internal AgentHost =
         notify
 
     let private fileBoundary directory (config: HostConfiguration) =
-        let excluded = directory :: config.localExcluded
-        let notes = AgentContext.activateNotes directory config.notesRoot
+        result {
+            let excluded = directory :: config.localExcluded
+            let! notes = AgentContext.activateNotes directory config.notesRoot
 
-        let fileAccess =
-            { workspace =
+            let! workspace =
                 match config.localRoot with
                 | Some root ->
                     HostFileAuthority.tryCreate root excluded
                     |> Result.mapError _.Message
-                    |> Result.defaultWith invalidOp
-                    |> WorkspaceAccess.Root
-                | None -> WorkspaceAccess.WorkingDirectory
-              excluded = excluded
-              notes = notes }
+                    |> Result.map WorkspaceAccess.Root
+                | None -> Ok WorkspaceAccess.WorkingDirectory
 
-        fileAccess
+            return
+                { workspace = workspace
+                  excluded = excluded
+                  notes = notes }
+        }
 
     let private activatePlugins directory (config: HostConfiguration) publish =
-        let plugins =
-            AgentPlugins.activate (Path.Combine(directory, "plugins")) config.plugins
-            |> Result.mapError _.Message
-            |> Result.defaultWith invalidOp
+        AgentPlugins.activate (Path.Combine(directory, "plugins")) config.plugins
+        |> Result.mapError _.Message
+        |> Result.map (fun plugins ->
+            for notice in plugins.notices do
+                publish (
+                    Notification.Problem
+                        { id = None
+                          session = None
+                          text = notice.selection + "/" + notice.subject + ": " + notice.reason }
+                )
 
-        for notice in plugins.notices do
-            publish (
-                Notification.Problem
-                    { id = None
-                      session = None
-                      text = notice.selection + "/" + notice.subject + ": " + notice.reason }
-            )
-
-        plugins
+            plugins)
 
     let private activateSkills directory (plugins: PluginActivation) (store: Store) publish =
-        let skills =
-            Skills.activate
-                (Path.Combine(directory, "skills")
-                 :: (plugins.plugins |> List.choose _.skillsDirectory))
-                limits
-                store
-            |> Result.mapError _.Message
-            |> Result.defaultWith invalidOp
+        Skills.activate
+            (Path.Combine(directory, "skills")
+             :: (plugins.plugins |> List.choose _.skillsDirectory))
+            limits
+            store
+        |> Result.mapError _.Message
+        |> Result.map (fun skills ->
+            for notice in skills.notices do
+                publish (
+                    Notification.Problem
+                        { id = None
+                          session = None
+                          text = notice.source + ": " + notice.reason }
+                )
 
-        for notice in skills.notices do
-            publish (
-                Notification.Problem
-                    { id = None
-                      session = None
-                      text = notice.source + ": " + notice.reason }
-            )
-
-        skills
+            skills)
 
     let private mountTools (config: HostConfiguration) resources (store: Store) (cancellation: CancellationToken) =
-        task {
-            let mounted = ResizeArray<MountedTools>()
-            let activatedMounts = ResizeArray<McpMountOptions * MountedTools>()
-            let unavailableMounts = ResizeArray<McpMountOptions * string>()
-
-            for options in config.mcp do
+        let rec collect activated unavailable remaining =
+            task {
                 cancellation.ThrowIfCancellationRequested()
 
-                let! result = McpTools.mount limits store options cancellation
+                match remaining with
+                | [] -> return Ok(List.rev activated, List.rev unavailable)
+                | options :: rest ->
+                    let! mounted = McpTools.mount limits store options cancellation
 
-                match result with
-                | Ok mount ->
-                    registerMount resources cancellation options.prefix mount
-                    mounted.Add mount
-                    activatedMounts.Add(options, mount)
-                | Error _ when cancellation.IsCancellationRequested -> cancellation.ThrowIfCancellationRequested()
-                | Error reason when options.required -> invalidOp ("Required MCP " + options.prefix + ": " + reason)
-                | Error reason -> unavailableMounts.Add(options, reason)
+                    match mounted with
+                    | Ok mount ->
+                        registerMount resources cancellation options.prefix mount
+                        return! collect ((options, mount) :: activated) unavailable rest
+                    | Error reason ->
+                        cancellation.ThrowIfCancellationRequested()
 
-            return mounted, activatedMounts, unavailableMounts
-        }
+                        if options.required then
+                            return Error("Required MCP " + options.prefix + ": " + reason)
+                        else
+                            return! collect activated ((options, reason) :: unavailable) rest
+            }
+
+        collect [] [] config.mcp
 
     let private mountShell
         (config: HostConfiguration)
@@ -366,27 +366,21 @@ module internal AgentHost =
         (resources: ResizeArray<_>)
         approvalChanged
         =
-        let shellMount =
-            if sandbox.IsSome || config.hostExecution then
-                let environment = sandbox |> Option.map ExecutionEnvironment.createDocker
+        if sandbox.IsSome || config.hostExecution then
+            let environment = sandbox |> Option.map ExecutionEnvironment.createDocker
 
-                let bounds =
-                    { ShellLimits.defaults with
-                        bufferedOutputBytes = limits.maxReferencedBytes }
+            let bounds =
+                { ShellLimits.defaults with
+                    bufferedOutputBytes = limits.maxReferencedBytes }
 
-                let mount =
-                    Shell.createWithHost bounds limits environment config.hostExecution reviewer store
-                    |> Result.mapError _.Message
-                    |> Result.defaultWith invalidOp
-
+            Shell.createWithHost bounds limits environment config.hostExecution reviewer store
+            |> Result.mapError _.Message
+            |> Result.map (fun mount ->
                 mount.approvalChanged.Add approvalChanged
-
                 resources.Add("shell", mount.close)
-                Some(mount, environment)
-            else
-                None
-
-        shellMount
+                Some(mount, environment))
+        else
+            Ok None
 
     let private protectTools
         (config: HostConfiguration)
@@ -420,11 +414,7 @@ module internal AgentHost =
                     adapter.declaration.name, (boundary, McpMountOptions.identityText options)))
             |> Map.ofSeq
 
-        for KeyValue(name, _) in config.toolAccess do
-            if not (tools |> List.exists (fun tool -> tool.declaration.name = name)) then
-                invalidOp ("Authorization policy names an unavailable tool: " + name)
-
-        let tools =
+        let protect () =
             tools
             |> List.map (fun adapter ->
                 let name = adapter.declaration.name
@@ -460,7 +450,14 @@ module internal AgentHost =
 
                 ToolAuthorizationPolicy.protect limits store authorization access authority adapter)
 
-        tools
+
+        match
+            config.toolAccess
+            |> Map.toSeq
+            |> Seq.tryFind (fun (name, _) -> tools |> List.exists (fun tool -> tool.declaration.name = name) |> not)
+        with
+        | Some(name, _) -> Error("Authorization policy names an unavailable tool: " + name)
+        | None -> Ok(protect ())
 
     let private createExecution
         (config: HostConfiguration)
@@ -629,137 +626,147 @@ module internal AgentHost =
             let resolveMedia = mediaResolver store
 
             use providers = new ProviderFactory.Scope(config.limits.maxProviderTurns)
-            let model = providers.Family limits resolveMedia config.model
 
             // Construct producers before their dependencies, then subscribe before any work starts.
             let notifications = Event<HostEvent>()
             let notify = ExecutionEvent >> notifications.Trigger
             let approvalChanged = ApprovalChanged >> notifications.Trigger
 
-            let fileAccess = fileBoundary directory config
+            let prepared =
+                result {
+                    let! model = providers.Family limits resolveMedia config.model
+                    let! fileAccess = fileBoundary directory config
 
-            let sandbox =
-                config.sandbox
-                |> Option.map (fun configuration ->
-                    DockerSandbox.activate directory configuration
-                    |> Result.mapError _.Message
-                    |> Result.defaultWith invalidOp)
+                    let! sandbox =
+                        config.sandbox
+                        |> traverseOption (fun configuration ->
+                            DockerSandbox.activate directory configuration |> Result.mapError _.Message)
 
-            let prefix (session: Session) =
-                AgentContext.prefix
-                    limits
-                    directory
-                    fileAccess
-                    (sandbox |> Option.map DockerSandbox.workspace)
-                    (store.RootWorkingDirectory session.id |> Result.defaultWith invalidOp)
-                    session
+                    let! plugins = activatePlugins directory config publish
+                    let! skills = activateSkills directory plugins store publish
+                    return model, fileAccess, sandbox, plugins, skills
+                }
 
-            let plugins = activatePlugins directory config publish
+            match prepared with
+            | Error detail -> return Error detail
+            | Ok(model, fileAccess, sandbox, plugins, skills) ->
+                let prefix (session: Session) =
+                    AgentContext.prefix
+                        limits
+                        directory
+                        fileAccess
+                        (sandbox |> Option.map DockerSandbox.workspace)
+                        (store.RootWorkingDirectory session.id |> Result.defaultWith invalidOp)
+                        session
 
-            let skills = activateSkills directory plugins store publish
+                let! mounted = mountTools config resources store cancellation
 
-            let! mounted, activatedMounts, unavailableMounts = mountTools config resources store cancellation
-
-            let reviewer =
-                if config.approvalMode = ApprovalMode.Model then
-                    Some(
-                        ToolApprovalReviewer.createWithLimits
-                            config.reviewLimits
-                            limits
-                            config.model.contextWindow
-                            model
-                            store
-                    )
-                else
-                    None
-
-            let authorization = ToolAuthorizationCoordinator(store, reviewer, approvalChanged)
-
-            let shellMount = mountShell config sandbox reviewer store resources approvalChanged
-
-            let workspaceTools = workspaceTools config store shellMount
-
-            let tools =
-                [ ContentTool.create limits store ]
-                @ workspaceTools
-                @ Option.toList skills.registration
-                @ (mounted |> Seq.collect _.registrations |> Seq.toList)
-
-            let tools =
-                tools
-                @ [ DelegateTool.create limits store config.presets
-                    QuestionTool.create limits store ]
-
-            // Summaries follow the tool's arguments, whatever the current access policy allows.
-            let summarize = ToolAdapter.summarizer tools
-            let tools = protectTools config store authorization activatedMounts tools
-
-            let capabilities =
-                ClientCapabilities.catalog skills plugins (Seq.toList activatedMounts) (Seq.toList unavailableMounts)
-
-            let validateBinding = BindingValidation.validate config.model tools
-            store.ConfigureContent config.contentBytes
-
-            let execution = createExecution config store model tools prefix notify shellMount
-
-            let snapshot, publishSession =
-                sessionSnapshots config store execution transport providers summarize publish
-
-            let publishRuntime = notificationSink store publish publishSession summarize
-
-            use _notifications =
-                notifications.Publish.Subscribe (function
-                    | ExecutionEvent event -> publishRuntime event
-                    | ApprovalChanged id ->
-                        let call, observation, state, approval =
-                            store.ToolExecutionStatus id |> Result.defaultWith invalidOp
-
-                        publish (
-                            Notification.Call(
-                                ClientProjection.call limits summarize call (Some observation) state
-                                |> ClientProjection.withApproval approval
+                match mounted with
+                | Error detail -> return Error detail
+                | Ok(activatedMounts, unavailableMounts) ->
+                    let reviewer =
+                        if config.approvalMode = ApprovalMode.Model then
+                            Some(
+                                ToolApprovalReviewer.createWithLimits
+                                    config.reviewLimits
+                                    limits
+                                    config.model.contextWindow
+                                    model
+                                    store
                             )
-                        )
-
-                        publishSession call.session)
-
-            let cleanHistory () =
-                match store.CleanHistory(defaultArg config.historyBytes Int64.MaxValue, 128) with
-                | Ok _ -> ()
-                | Error detail ->
-                    publish (
-                        Notification.Problem
-                            { id = None
-                              session = None
-                              text = "History cleanup: " + detail }
-                    )
-
-            let backend: BackendRequests.Backend =
-                { directory = directory
-                  config = config
-                  limits = limits
-                  store = store
-                  execution = execution
-                  tools = tools
-                  summarize = summarize
-                  capabilities = capabilities
-                  fileAccess = fileAccess
-                  validateBinding = validateBinding
-                  snapshot = snapshot
-                  publishSession = publishSession
-                  quitAgent = quitAgent }
-
-            return!
-                runLifecycle
-                    (fun token -> execution.Run token)
-                    (serveClients backend store execution transport snapshot)
-                    (fun token ->
-                        if drainAfterClientExit then
-                            execution.WaitForIdle token
                         else
-                            Task.FromResult())
-                    cleanHistory
-                    cancellation
+                            None
+
+                    let authorization = ToolAuthorizationCoordinator(store, reviewer, approvalChanged)
+
+                    let preparedTools =
+                        result {
+                            let! shellMount = mountShell config sandbox reviewer store resources approvalChanged
+                            let workspaceTools = workspaceTools config store shellMount
+
+                            let tools =
+                                [ ContentTool.create limits store ]
+                                @ workspaceTools
+                                @ Option.toList skills.registration
+                                @ (activatedMounts |> List.collect (fun (_, mount) -> mount.registrations))
+                                @ [ DelegateTool.create limits store config.presets
+                                    QuestionTool.create limits store ]
+
+                            // Summaries follow arguments independently of authorization policy.
+                            let summarize = ToolAdapter.summarizer tools
+                            let! tools = protectTools config store authorization activatedMounts tools
+                            return shellMount, summarize, tools
+                        }
+
+                    match preparedTools with
+                    | Error detail -> return Error detail
+                    | Ok(shellMount, summarize, tools) ->
+                        let capabilities =
+                            ClientCapabilities.catalog skills plugins activatedMounts unavailableMounts
+
+                        let validateBinding = BindingValidation.validate config.model tools
+                        store.ConfigureContent config.contentBytes
+
+                        let execution = createExecution config store model tools prefix notify shellMount
+
+                        let snapshot, publishSession =
+                            sessionSnapshots config store execution transport providers summarize publish
+
+                        let publishRuntime = notificationSink store publish publishSession summarize
+
+                        use _notifications =
+                            notifications.Publish.Subscribe (function
+                                | ExecutionEvent event -> publishRuntime event
+                                | ApprovalChanged id ->
+                                    let call, observation, state, approval =
+                                        store.ToolExecutionStatus id |> Result.defaultWith invalidOp
+
+                                    publish (
+                                        Notification.Call(
+                                            ClientProjection.call limits summarize call (Some observation) state
+                                            |> ClientProjection.withApproval approval
+                                        )
+                                    )
+
+                                    publishSession call.session)
+
+                        let cleanHistory () =
+                            match store.CleanHistory(defaultArg config.historyBytes Int64.MaxValue, 128) with
+                            | Ok _ -> ()
+                            | Error detail ->
+                                publish (
+                                    Notification.Problem
+                                        { id = None
+                                          session = None
+                                          text = "History cleanup: " + detail }
+                                )
+
+                        let backend: BackendRequests.Backend =
+                            { directory = directory
+                              config = config
+                              limits = limits
+                              store = store
+                              execution = execution
+                              tools = tools
+                              summarize = summarize
+                              capabilities = capabilities
+                              fileAccess = fileAccess
+                              validateBinding = validateBinding
+                              snapshot = snapshot
+                              publishSession = publishSession
+                              quitAgent = quitAgent }
+
+                        return!
+                            runLifecycle
+                                (fun token -> execution.Run token)
+                                (serveClients backend store execution transport snapshot)
+                                (fun token ->
+                                    if drainAfterClientExit then
+                                        execution.WaitForIdle token
+                                    else
+                                        Task.FromResult())
+                                cleanHistory
+                                cancellation
         }
 
     let private runCore
@@ -838,14 +845,18 @@ module internal AgentHost =
         task {
             try
                 AgentDirectory.initialize directory
-                let config = Config.load directory |> Result.defaultWith invalidOp
 
-                match
-                    Store.tryOpenDirectory (Path.Combine(directory, "store"))
-                    |> Result.defaultWith invalidOp
-                with
-                | None -> return Ok false
-                | Some owned ->
+                let configuredStore =
+                    result {
+                        let! config = Config.load directory
+                        let! owned = Store.tryOpenDirectory (Path.Combine(directory, "store"))
+                        return config, owned
+                    }
+
+                match configuredStore with
+                | Error detail -> return Error detail
+                | Ok(_, None) -> return Ok false
+                | Ok(config, Some owned) ->
                     use store = owned
 
                     use transport: ClientTransport = create config

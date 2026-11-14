@@ -92,7 +92,7 @@ module internal ShellProcess =
 
             try
                 if not (child.Start()) then
-                    invalidOp "shell command did not start"
+                    raise (IOException "shell command did not start")
             with _ ->
                 child.Dispose()
                 reraise ()

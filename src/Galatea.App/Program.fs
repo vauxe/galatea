@@ -18,7 +18,7 @@ let private runClient directory connection finishInput cancellation =
             | Some finish -> return! ScriptClient.relayAndDrain finish workdir connection input Console.Out cancellation
             | None -> return! ScriptClient.relay workdir connection input Console.Out cancellation
         else
-            do!
+            return!
                 TerminalClient.run
                     (Path.Combine(directory, "tui.json"))
                     workdir
@@ -26,7 +26,6 @@ let private runClient directory connection finishInput cancellation =
                     connection
                     cancellation
 
-            return Ok()
     }
 
 let private attach () =
@@ -34,16 +33,19 @@ let private attach () =
         let directory = AgentDirectory.defaultPath ()
         let! connection = HttpClientConnection.Attach(directory, CancellationToken.None)
 
-        let! outcome =
-            task {
-                try
-                    return! runClient directory connection None CancellationToken.None
-                with error ->
-                    return Error error.Message
-            }
+        match connection with
+        | Error detail -> return Error detail
+        | Ok connection ->
+            let! outcome =
+                task {
+                    try
+                        return! runClient directory connection None CancellationToken.None
+                    with error ->
+                        return Error error.Message
+                }
 
-        do! connection.Close()
-        return outcome
+            do! connection.Close()
+            return outcome
     }
 
 let private host shared =
@@ -159,8 +161,8 @@ let private run arguments =
     | [| "auth"; "-h" |] ->
         usage Console.Out
         0
-    | [| "auth"; action |] -> AuthCommands.run action None
-    | [| "auth"; action; path |] -> AuthCommands.run action (Some path)
+    | [| "auth"; action |] -> AuthCommands.run action None |> complete
+    | [| "auth"; action; path |] -> AuthCommands.run action (Some path) |> complete
     | [| "backup"; destination |] ->
         match Maintenance.backup (AgentDirectory.defaultPath ()) destination with
         | Error detail -> complete (Error detail)

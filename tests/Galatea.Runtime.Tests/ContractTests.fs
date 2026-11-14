@@ -20,7 +20,7 @@ let private native name =
 
 let private settings adapter tools =
     { execSettings tools adapter with
-        prefix = fun _ -> body "Stable instruction."
+        prefix = fun _ -> Ok(body "Stable instruction.")
         inlineResultBytes = 16384L }
 
 let private admit (store: Store) root id names =
@@ -1754,7 +1754,7 @@ let tests =
 
                                         try
                                             release.Wait()
-                                            body "Prepared instructions."
+                                            Ok(body "Prepared instructions.")
                                         finally
                                             finished.Set() }
 
@@ -1861,7 +1861,7 @@ let tests =
                                             finally
                                                 prefixFinished.Set()
 
-                                        body "Prepared instructions." }
+                                        Ok(body "Prepared instructions.") }
 
                         let execution = Execution(store, configuration)
 
@@ -2148,7 +2148,7 @@ let tests =
                                         { BindingChange.empty with
                                             model = Some "new-model" })
 
-                            body "Stable instruction."
+                            Ok(body "Stable instruction.")
 
                         do!
                             run
@@ -2196,7 +2196,7 @@ let tests =
                                       received <- Content.preview request.prefix
                                       reply []))
                                   [] with
-                                prefix = fun session -> body ("Instructions for " + session.binding.model) }
+                                prefix = fun session -> Ok(body ("Instructions for " + session.binding.model)) }
 
                         do! run store configuration receipt.session
                         Expect.stringContains received "Instructions for model-b" "current instructions are rebuilt"
@@ -2215,7 +2215,7 @@ let tests =
                                       requests.Add request
                                       reply []))
                                   [] with
-                                prefix = fun session -> body ("Instructions for " + session.binding.model) }
+                                prefix = fun session -> Ok(body ("Instructions for " + session.binding.model)) }
 
                         do! run store configuration receipt.session
 
@@ -2577,7 +2577,7 @@ let tests =
                                 admitted <- true
                                 set "goal-a" "Objective A"
 
-                            body "Stable instruction."
+                            Ok(body "Stable instruction.")
 
                         let configuration =
                             { settings adapter [] with

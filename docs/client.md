@@ -104,6 +104,14 @@ Additional clients attach to that host; they do not open a writable store.
 Keep connection discovery separate from host creation.
 A failed connection does not automatically start or detach another host.
 
+Attachment and reconnect return an expected refusal when discovery is absent,
+discovery permissions are unsafe, or the host rejects the readiness request.
+Standalone reconnect returns an unsupported-operation refusal.
+These refusals retain the diagnostic without throwing an exception.
+Failed transport I/O, invalid protocol data, and caller cancellation keep their
+exception semantics. A refused attachment closes any acquired HTTP resources
+before returning and does not open an event stream.
+
 The Runtime host acquires exclusive store ownership before recovery.
 A second host targeting that directory fails without modifying the first host's state.
 If standalone mode owns the directory, explain that shared access requires an explicitly started shared host.

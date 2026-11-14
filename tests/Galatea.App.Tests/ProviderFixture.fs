@@ -4,6 +4,8 @@ namespace Galatea.App
 module ProviderFixture =
     let create limits resolve configuration =
         (new ProviderFactory.Scope(ChatGptAuth.createSource, 0)).Create limits resolve configuration
+        |> Result.defaultWith Expecto.Tests.failtest
 
     let family limits resolve configuration =
         (new ProviderFactory.Scope(ChatGptAuth.createSource, 0)).Family limits resolve configuration
+        |> Result.defaultWith Expecto.Tests.failtest

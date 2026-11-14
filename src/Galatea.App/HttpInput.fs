@@ -271,74 +271,79 @@ module internal HttpInput =
                         with :? HttpListenerException when observations < 9 ->
                             observations <- observations + 1
 
-                    BackendDiscovery.publish
-                        directory
-                        { instance = instance
-                          endpoint = endpoint
-                          accessKey = accessKey }
+                    let publication =
+                        BackendDiscovery.publish
+                            directory
+                            { instance = instance
+                              endpoint = endpoint
+                              accessKey = accessKey }
 
-                    published <- true
-                    ready ()
-                    use _stop = linked.Token.Register(fun () -> listener.Stop())
+                    match publication with
+                    | Error detail -> return Error detail
+                    | Ok() ->
+                        published <- true
+                        ready ()
+                        use _stop = linked.Token.Register(fun () -> listener.Stop())
 
-                    let! failure =
-                        task {
-                            try
-                                while not linked.IsCancellationRequested do
-                                    let! context = listener.GetContextAsync().WaitAsync(linked.Token)
+                        let! failure =
+                            task {
+                                try
+                                    while not linked.IsCancellationRequested do
+                                        let! context = listener.GetContextAsync().WaitAsync(linked.Token)
 
-                                    for pair in active.ToArray() do
-                                        if pair.Value.IsCompleted then
-                                            active.TryRemove pair.Key |> ignore
-                                            do! pair.Value
+                                        for pair in active.ToArray() do
+                                            if pair.Value.IsCompleted then
+                                                active.TryRemove pair.Key |> ignore
+                                                do! pair.Value
 
-                                    let isEvent =
-                                        context.Request.HttpMethod = "GET"
-                                        && (context.Request.Url
-                                            |> Option.ofObj
-                                            |> Option.exists (fun url -> url.AbsolutePath = "/events"))
+                                        let isEvent =
+                                            context.Request.HttpMethod = "GET"
+                                            && (context.Request.Url
+                                                |> Option.ofObj
+                                                |> Option.exists (fun url -> url.AbsolutePath = "/events"))
 
-                                    let admitted =
-                                        lock admissionGate (fun () ->
-                                            if
-                                                closing || (if isEvent then streams else requests) >= maximumClients
-                                            then
-                                                false
-                                            else
-                                                if isEvent then
-                                                    streams <- streams + 1
+                                        let admitted =
+                                            lock admissionGate (fun () ->
+                                                if
+                                                    closing
+                                                    || (if isEvent then streams else requests) >= maximumClients
+                                                then
+                                                    false
                                                 else
-                                                    requests <- requests + 1
+                                                    if isEvent then
+                                                        streams <- streams + 1
+                                                    else
+                                                        requests <- requests + 1
 
-                                                true)
+                                                    true)
 
-                                    if admitted then
-                                        let id = Guid.NewGuid()
+                                        if admitted then
+                                            let id = Guid.NewGuid()
 
-                                        active[id] <-
-                                            Task.Run(
-                                                Func<Task>(fun () ->
-                                                    handle handlers context linked.Token id isEvent :> Task)
-                                            )
-                                    else
-                                        context.Response.StatusCode <- 503
-                                        context.Response.Close()
+                                            active[id] <-
+                                                Task.Run(
+                                                    Func<Task>(fun () ->
+                                                        handle handlers context linked.Token id isEvent :> Task)
+                                                )
+                                        else
+                                            context.Response.StatusCode <- 503
+                                            context.Response.Close()
 
-                                return None
-                            with
-                            | :? OperationCanceledException -> return None
-                            | :? HttpListenerException when linked.IsCancellationRequested -> return None
-                            | failure -> return Some failure
-                        }
+                                    return None
+                                with
+                                | :? OperationCanceledException -> return None
+                                | :? HttpListenerException when linked.IsCancellationRequested -> return None
+                                | failure -> return Some failure
+                            }
 
-                    linked.Cancel()
-                    do! complete ()
+                        linked.Cancel()
+                        do! complete ()
 
-                    if fatal.Task.IsCompletedSuccessfully then
-                        raise fatal.Task.Result
+                        if fatal.Task.IsCompletedSuccessfully then
+                            raise fatal.Task.Result
 
-                    failure |> Option.iter raise
-                    return Ok()
+                        failure |> Option.iter raise
+                        return Ok()
                 }
 
             member _.Complete() = complete ()

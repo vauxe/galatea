@@ -2335,15 +2335,19 @@ let tests =
                                     failtestf "Host exited before clients connected: %A" (awaited2)
 
                                 let firstConnection =
-                                    Task.Run<IClientConnection>(fun () ->
+                                    Task.Run<Result<IClientConnection, string>>(fun () ->
                                         HttpClientConnection.Attach(directory, timeout.Token))
 
                                 let secondConnection =
-                                    Task.Run<IClientConnection>(fun () ->
+                                    Task.Run<Result<IClientConnection, string>>(fun () ->
                                         HttpClientConnection.Attach(directory, timeout.Token))
 
                                 let! connections = Task.WhenAll(firstConnection, secondConnection)
-                                let client, otherClient = connections[0], connections[1]
+
+                                let client, otherClient =
+                                    connections[0] |> Result.defaultWith failtest,
+                                    connections[1] |> Result.defaultWith failtest
+
                                 File.WriteAllText(Path.Combine(root, "attachment.txt"), "original attachment")
 
                                 let response =
@@ -2453,6 +2457,7 @@ let tests =
                                 do! otherClient.Close().WaitAsync(timeout.Token)
                                 Expect.isFalse host.IsCompleted "last client exit keeps the shared host running"
                                 let! observer = HttpClientConnection.Attach(directory, timeout.Token)
+                                let observer = observer |> Result.defaultWith failtest
 
                                 do!
                                     (Galatea.TestSupport.withAsyncCleanup
@@ -2553,6 +2558,7 @@ let tests =
                                 (fun () ->
                                     task {
                                         let! client = HttpClientConnection.Attach(directory, timeout.Token)
+                                        let client = client |> Result.defaultWith failtest
 
                                         return!
                                             (Galatea.TestSupport.withAsyncCleanup

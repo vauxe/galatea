@@ -5,25 +5,44 @@ open System.IO
 open System.Text.Json
 open System.Threading
 open ChatGptOAuth
+open ResultWorkflow
 
 module internal AuthCommands =
+    type private Action =
+        | Login of requestConsent: bool
+        | Status
+        | Models
+        | Logout
+
+    let private parseAction =
+        function
+        | "login" -> Ok(Login false)
+        | "consent" -> Ok(Login true)
+        | "status" -> Ok Status
+        | "models" -> Ok Models
+        | "logout" -> Ok Logout
+        | _ -> Error "Unknown authentication action. Run galatea auth --help for available commands."
+
     let private selectedPath (explicitPath: string option) =
         match explicitPath with
         | Some path ->
-            if not (Path.IsPathFullyQualified path) then
-                invalidArg "auth_file" "Authentication file must be absolute."
-
-            path
+            if Path.IsPathFullyQualified path then
+                Ok path
+            else
+                Error "Authentication file must be absolute."
         | None ->
-            let config = Path.Combine(AgentDirectory.defaultPath (), "config.json")
+            let directory = AgentDirectory.defaultPath ()
+            let config = Path.Combine(directory, "config.json")
 
             if not (File.Exists config) then
-                ChatGptCredentials.defaultAuthPath ()
+                Ok(ChatGptCredentials.defaultAuthPath ())
             else
-                match Config.load (AgentDirectory.defaultPath ()) with
-                | Ok config when config.model.kind = ProviderKind.ChatGpt -> config.model.authFile.Value
-                | Ok _ -> ChatGptCredentials.defaultAuthPath ()
-                | Error detail -> invalidOp detail
+                Config.load directory
+                |> Result.map (fun config ->
+                    if config.model.kind = ProviderKind.ChatGpt then
+                        config.model.authFile.Value
+                    else
+                        ChatGptCredentials.defaultAuthPath ())
 
     let private nextCommand action path =
         printfn "Run galatea auth %s with this absolute registration-file path: %s" action path
@@ -66,17 +85,18 @@ module internal AuthCommands =
                     printfn "Manage usage: %s" usageUrl
         }
 
-    let run action explicitPath =
-        if not (List.contains action [ "login"; "consent"; "status"; "models"; "logout" ]) then
-            invalidArg "action" "Unknown authentication action. Run galatea auth --help for available commands."
-
-        let path = selectedPath explicitPath
+    let private execute action (explicitPath: string option) path =
         eprintfn "ChatGPT registration: %s" path
 
         if explicitPath.IsSome then
             eprintfn "Use the same absolute registration-file argument for follow-up auth commands."
 
-        if List.contains action [ "login"; "consent"; "logout" ] then
+        if
+            (match action with
+             | Login _
+             | Logout -> true
+             | _ -> false)
+        then
             eprintfn "Stop running Galatea backends before changing this registration."
 
         use userCancellation = new CancellationTokenSource()
@@ -97,9 +117,8 @@ module internal AuthCommands =
             let work =
                 task {
                     match action with
-                    | "login"
-                    | "consent" ->
-                        let! registration = ChatGptLogin.login path (action = "consent") cancellation.Token
+                    | Login requestConsent ->
+                        let! registration = ChatGptLogin.login path requestConsent cancellation.Token
                         do! status path cancellation.Token
 
                         if
@@ -133,14 +152,14 @@ module internal AuthCommands =
                         else
                             printfn
                                 "ChatGPT plan usage is not enabled. You can request consent or configure an API-key provider."
-                    | "status" -> do! status path cancellation.Token
-                    | "logout" ->
+                    | Status -> do! status path cancellation.Token
+                    | Logout ->
                         let! confirmed = ChatGptLogin.logout path cancellation.Token
                         printfn "Signed out locally."
 
                         if not confirmed then
                             printfn "Remote revocation was not confirmed. Disconnect the app in ChatGPT Settings."
-                    | "models" ->
+                    | Models ->
                         let! models = ChatGptLogin.models path cancellation.Token
 
                         if List.isEmpty models then
@@ -149,21 +168,29 @@ module internal AuthCommands =
                         else
                             for slug, name in models do
                                 printfn "%s\t%s" slug name
-                    | _ -> invalidOp "Authentication action was not validated."
                 }
 
             try
                 work.GetAwaiter().GetResult()
-                0
+                Ok()
             with :? OperationCanceledException ->
                 if userCancellation.IsCancellationRequested then
-                    eprintfn "Authentication command cancelled."
+                    Error "Authentication command cancelled."
                 else
-                    eprintfn "Authentication command timed out. Retry the command with the same registration file."
-
-                    if action = "login" || action = "consent" then
+                    if
+                        (match action with
+                         | Login _ -> true
+                         | _ -> false)
+                    then
                         eprintfn "Use the new login URL and forwarding port; the previous login attempt has ended."
 
-                2
+                    Error "Authentication command timed out. Retry the command with the same registration file."
         finally
             Console.CancelKeyPress.RemoveHandler cancel
+
+    let run action explicitPath =
+        result {
+            let! action = parseAction action
+            let! path = selectedPath explicitPath
+            return! execute action explicitPath path
+        }

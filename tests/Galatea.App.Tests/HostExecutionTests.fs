@@ -2294,7 +2294,7 @@ let tests =
                                                                         else
                                                                             physical.Task }
                                                           tools = [ f.mount.adapter ]
-                                                          prefix = fun _ -> body "test"
+                                                          prefix = fun _ -> Ok(body "test")
                                                           notify = ignore
                                                           clock = now
                                                           operationTimeout = TimeSpan.FromMilliseconds 200.
@@ -2463,7 +2463,7 @@ let tests =
                                               contentLimits = limits
                                               model = model
                                               tools = [ f.mount.adapter ]
-                                              prefix = fun _ -> body "Complete the task."
+                                              prefix = fun _ -> Ok(body "Complete the task.")
                                               notify = ignore
                                               clock = now
                                               operationTimeout = TimeSpan.FromSeconds 10.

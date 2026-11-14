@@ -9,11 +9,15 @@ open Galatea.Runtime
 open ProviderJson
 
 module internal ProviderFactory =
-    let private createAuthorizer sourceFor (configuration: ProviderConfiguration) : ProviderHttp.RequestAuthorizer =
+    let private createAuthorizer
+        sourceFor
+        (configuration: ProviderConfiguration)
+        : Result<ProviderHttp.RequestAuthorizer, string> =
         if ProviderKind.isSubscription configuration.kind then
-            (sourceFor configuration: ChatGptAuth.Source).authorize
+            sourceFor configuration
+            |> Result.map (fun (source: ChatGptAuth.Source) -> source.authorize)
         else
-            fun _ ->
+            Ok(fun _ ->
                 task {
                     let name =
                         configuration.keyEnvironment
@@ -37,7 +41,7 @@ module internal ProviderFactory =
                                     ProviderErrorKind.Authentication
                                     $"Credential environment variable is not set: %s{name}. Set it in the environment that starts the backend, then restart the backend. Galatea does not load .env files automatically."
                             )
-                }
+                })
 
     let private createAdapter
         (connections: ResponsesTransport.Pool)
@@ -174,36 +178,36 @@ module internal ProviderFactory =
 
             lock sources (fun () ->
                 match sources.TryGetValue path with
-                | true, source -> source
+                | true, source -> Ok source
                 | _ ->
-                    let source =
-                        createSource path
-                        |> Option.defaultWith (fun () ->
-                            invalidOp
-                                $"ChatGPT registration is unavailable: %s{path}. Run galatea auth login with this absolute file path, then restart Galatea.")
-
-                    sources.Add(path, source)
-                    source)
+                    match createSource path with
+                    | None ->
+                        Error
+                            $"ChatGPT registration is unavailable: %s{path}. Run galatea auth login with this absolute file path, then restart Galatea."
+                    | Some source ->
+                        sources.Add(path, source)
+                        Ok source)
 
         new(maximumIdleConnections: int) = new Scope(ChatGptAuth.createSource, maximumIdleConnections)
 
         member _.ForgetSession session = connections.ForgetSession session
 
         member _.Create limits resolve configuration =
-            createAdapter connections limits resolve configuration (createAuthorizer sourceFor configuration)
+            createAuthorizer sourceFor configuration
+            |> Result.map (createAdapter connections limits resolve configuration)
 
         member _.Family limits resolve configuration =
-            let authorize = createAuthorizer sourceFor configuration
-
-            fun (binding: SessionBinding) ->
-                createAdapter
-                    connections
-                    limits
-                    resolve
-                    { configuration with
-                        model = binding.model
-                        reasoningEffort = binding.reasoningEffort }
-                    authorize
+            createAuthorizer sourceFor configuration
+            |> Result.map (fun authorize ->
+                fun (binding: SessionBinding) ->
+                    createAdapter
+                        connections
+                        limits
+                        resolve
+                        { configuration with
+                            model = binding.model
+                            reasoningEffort = binding.reasoningEffort }
+                        authorize)
 
         interface IDisposable with
             member _.Dispose() = (connections :> IDisposable).Dispose()

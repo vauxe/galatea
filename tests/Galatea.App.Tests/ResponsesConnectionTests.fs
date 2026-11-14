@@ -504,7 +504,9 @@ let private publicRoundTrips () =
                               stream = ignore
                               observeUsage = ignore }
 
-                        let family = scope.Family limits (fun _ -> Error "No media") config
+                        let family =
+                            scope.Family limits (fun _ -> Error "No media") config
+                            |> Result.defaultWith Expecto.Tests.failtest
 
                         let output =
                             parse

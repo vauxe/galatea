@@ -189,7 +189,7 @@ let tests =
 
                                                             model.turn context request cancellation }
                                           tools = [ delegateTool ]
-                                          prefix = fun _ -> body "instructions"
+                                          prefix = fun _ -> Ok(body "instructions")
                                           notify = ignore
                                           clock = now
                                           operationTimeout = TimeSpan.FromSeconds 10.

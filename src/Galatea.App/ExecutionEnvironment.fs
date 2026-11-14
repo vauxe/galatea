@@ -117,11 +117,13 @@ module ExecutionEnvironment =
                     let! diagnostics = error
 
                     if exitCode <> 0 then
-                        invalidOp (
-                            sprintf
-                                "Command exited with code %d: %s"
-                                exitCode
-                                (Text.Encoding.UTF8.GetString diagnostics)
+                        raise (
+                            IOException(
+                                sprintf
+                                    "Command exited with code %d: %s"
+                                    exitCode
+                                    (Text.Encoding.UTF8.GetString diagnostics)
+                            )
                         )
 
                     return Ok bytes

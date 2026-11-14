@@ -675,16 +675,20 @@ module internal TerminalClientRuntime =
                             try
                                 let! next = source.Reconnect cancellation
 
-                                do!
-                                    onLoop cancellation (fun () ->
-                                        sender |> Option.iter _.Close()
-                                        connection <- next
-                                        sender <- Some(createSender next)
-                                        post ClientEvent.Reconnected
-                                        loadConfiguration ())
+                                match next with
+                                | Error detail ->
+                                    do! postAsync (ClientEvent.Act(ClientAction.Notice("Reconnect failed: " + detail)))
+                                | Ok next ->
+                                    do!
+                                        onLoop cancellation (fun () ->
+                                            sender |> Option.iter _.Close()
+                                            connection <- next
+                                            sender <- Some(createSender next)
+                                            post ClientEvent.Reconnected
+                                            loadConfiguration ())
 
-                                source <- next
-                                connected <- true
+                                    source <- next
+                                    connected <- true
                             with
                             | :? OperationCanceledException when lifetime.IsCancellationRequested -> ()
                             | error ->

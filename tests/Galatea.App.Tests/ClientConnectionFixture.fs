@@ -1,14 +1,13 @@
 namespace Galatea.App
 
 open System
-open System.IO
 open System.Threading
 open System.Threading.Channels
 open System.Threading.Tasks
 open Galatea.Protocol
 
 /// Scripted client transport for interaction tests. Each connection owns its queues.
-type ClientConnectionFixture(?reconnect: CancellationToken -> Task<IClientConnection>) =
+type ClientConnectionFixture(?reconnect: CancellationToken -> Task<Result<IClientConnection, string>>) =
     let requests = Channel.CreateUnbounded<Request>()
     let notifications = Channel.CreateUnbounded<Notification>()
 
@@ -55,7 +54,7 @@ type ClientConnectionFixture(?reconnect: CancellationToken -> Task<IClientConnec
         member _.Reconnect cancellation =
             match reconnect with
             | Some connect -> connect cancellation
-            | None -> Task.FromException<IClientConnection>(IOException "No reconnect was scripted.")
+            | None -> Task.FromResult(Error "No reconnect was scripted.")
 
         member _.Close() =
             disconnect ()

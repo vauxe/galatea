@@ -97,7 +97,7 @@ let private ask (store: Store) session =
                                                     outputTokens = Some 3L } }
                                 } }
                   tools = [ tool ]
-                  prefix = fun _ -> contractBody "Ask and wait."
+                  prefix = fun _ -> Ok(contractBody "Ask and wait.")
                   notify = ignore
                   clock = now
                   operationTimeout = TimeSpan.FromSeconds 5.

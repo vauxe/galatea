@@ -25,7 +25,7 @@ let private ready directory (server: Task<Result<'a, string>>) =
     task {
         let until = DateTime.UtcNow.AddSeconds 5.
 
-        while (BackendDiscovery.read directory).IsNone
+        while ((BackendDiscovery.read directory |> ok)).IsNone
               && not server.IsCompleted
               && DateTime.UtcNow < until do
             do! System.Threading.Tasks.Task.Delay(5)
@@ -35,7 +35,7 @@ let private ready directory (server: Task<Result<'a, string>>) =
             awaited1 |> ok |> ignore
 
         return
-            BackendDiscovery.read directory
+            (BackendDiscovery.read directory |> ok)
             |> Option.defaultWith (fun () -> failtest "backend did not publish discovery")
     }
 
@@ -75,18 +75,24 @@ let private client (endpoint: BackendEndpoint) key =
     client.DefaultRequestHeaders.Authorization <- Headers.AuthenticationHeaderValue("Bearer", key)
     client
 
-let private post (client: HttpClient) raw =
+let private postRaw (client: HttpClient) raw =
     task {
         use body = new StringContent(raw, Encoding.UTF8, "application/json")
         let! awaited4 = client.PostAsync("request", body)
         use response = awaited4
         let! text = response.Content.ReadAsStringAsync()
+        return response.StatusCode, text
+    }
+
+let private post (client: HttpClient) raw =
+    task {
+        let! status, text = postRaw client raw
 
         if text = "" then
-            return response.StatusCode, Unchecked.defaultof<JsonElement>
+            return status, Unchecked.defaultof<JsonElement>
         else
             use document = JsonDocument.Parse text
-            return response.StatusCode, document.RootElement.Clone()
+            return status, document.RootElement.Clone()
     }
 
 let private events (client: HttpClient) =
@@ -180,7 +186,7 @@ let tests =
                                         task {
                                             try
                                                 let! _ =
-                                                    post
+                                                    postRaw
                                                         caller
                                                         """{"kind":"control","id":"hold","control":"pause","session":"main"}"""
 
@@ -196,7 +202,7 @@ let tests =
 
                                 try
                                     let! awaited10 =
-                                        post
+                                        postRaw
                                             caller
                                             """{"kind":"control","id":"fault","control":"pause","session":"main"}"""
 
@@ -216,7 +222,7 @@ let tests =
 
                                 do! held.WaitAsync(TimeSpan.FromSeconds 3.)
                                 Expect.isTrue joined "host cancels and joins its scheduler"
-                                Expect.isNone (BackendDiscovery.read directory) "failed endpoint is removed"
+                                Expect.isNone ((BackendDiscovery.read directory |> ok)) "failed endpoint is removed"
                             finally
                                 release.Set()
                                 stop.Cancel()
@@ -295,7 +301,11 @@ let tests =
 
                                     let! awaited18 = server.WaitAsync(TimeSpan.FromSeconds 8.)
                                     Expect.isTrue (awaited18 |> ok) "shared host exits without external cancellation"
-                                    Expect.isNone (BackendDiscovery.read directory) "discovery removed after shutdown"
+
+                                    Expect.isNone
+                                        ((BackendDiscovery.read directory |> ok))
+                                        "discovery removed after shutdown"
+
                                     use store = Store.openDirectory (Path.Combine(directory, "store")) |> ok
                                     let saved = store.Goal session |> ok |> Option.get
 
@@ -321,6 +331,7 @@ let tests =
                                     use deadline = new CancellationTokenSource(TimeSpan.FromSeconds 12.)
                                     use writer = client endpoint endpoint.accessKey
                                     let! awaited20 = HttpClientConnection.Attach(directory, deadline.Token)
+                                    let awaited20 = awaited20 |> Result.defaultWith failtest
                                     let mutable connection = awaited20
                                     let mutable state = ClientState.create root "main"
                                     let queries = ResizeArray<ConversationQuery>()
@@ -444,7 +455,7 @@ let tests =
                                                     let! awaited32 =
                                                         HttpClientConnection.Attach(directory, deadline.Token)
 
-                                                    connection <- awaited32
+                                                    connection <- awaited32 |> ok
                                                     do! apply ClientEvent.Reconnected
 
                                                     do!
@@ -705,7 +716,7 @@ let tests =
                                     awaited58 |> ok |> ignore
 
                                     Expect.isNone
-                                        (BackendDiscovery.read directory)
+                                        ((BackendDiscovery.read directory |> ok))
                                         "shutdown removes only its discovery record"
 
                                     use restartStop = new CancellationTokenSource()
@@ -862,7 +873,7 @@ let tests =
                                 (Galatea.TestSupport.withAsyncCleanup
                                     (fun () ->
                                         task {
-                                            let endpoint = BackendDiscovery.read directory |> Option.get
+                                            let endpoint = (BackendDiscovery.read directory |> ok) |> Option.get
                                             use caller = client endpoint endpoint.accessKey
 
                                             use body =
@@ -933,7 +944,7 @@ let tests =
 
                                     return
                                         Expect.isNone
-                                            (BackendDiscovery.read directory)
+                                            ((BackendDiscovery.read directory |> ok))
                                             "pooled HTTP connections do not prevent explicit shutdown"
                                 })
 

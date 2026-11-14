@@ -650,6 +650,7 @@ Discovery negotiates MCP revision `2025-11-25` and publishes server tools only.
 An incomplete discovery leaves that mount unavailable and records its reason in the capability catalog.
 `required` defaults to `false`.
 If `required` is `true`, failed discovery prevents host startup.
+Failed startup closes resources already acquired before reporting its reason.
 Other optional mount failures leave local operations available.
 
 At most 32 mounts activate.

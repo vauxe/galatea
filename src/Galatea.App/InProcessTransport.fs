@@ -121,9 +121,7 @@ module internal InProcessTransport =
                     }
 
                 member _.Reconnect _ =
-                    Task.FromException<IClientConnection>(
-                        IOException "A standalone host has no separate connection to reopen."
-                    )
+                    Task.FromResult(Error "A standalone host has no separate connection to reopen.")
 
                 member _.Close() =
                     complete ()

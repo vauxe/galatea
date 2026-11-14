@@ -123,7 +123,7 @@ type ExecutionSettings =
       contentLimits: ContentLimits
       model: SessionBinding -> ModelAdapter
       tools: ToolAdapter list
-      prefix: Session -> AgentContent
+      prefix: Session -> Result<AgentContent, string>
       notify: RuntimeEvent -> unit
       clock: unit -> Instant
       operationTimeout: TimeSpan
@@ -346,7 +346,7 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
             let work =
                 Task.Run(fun () ->
                     try
-                        Ok(settings.prefix session)
+                        settings.prefix session |> Result.mapError DispatchError.Rejected
                     with
                     | :? DispatchException as failure -> Error failure.Error
                     | :? StoreFailure -> reraise ()

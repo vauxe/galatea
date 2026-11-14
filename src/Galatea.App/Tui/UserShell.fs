@@ -143,86 +143,86 @@ type UserShell(command: string, directory: string, onOutput: string -> Task<unit
                 stopping.ThrowIfCancellationRequested()
 
                 if not (Path.IsPathFullyQualified directory && Directory.Exists directory) then
-                    invalidOp "Choose an existing local directory before running a command."
+                    problem <- Some "Choose an existing local directory before running a command."
+                else
+                    use child = CommandProcess.Start(command, directory)
+                    started <- true
+                    // Register also stops a process whose launch raced an earlier Stop.
+                    use _stop = stopping.Register(fun () -> child.Stop())
+                    use _cancel = cancellation.Register(fun () -> this.Stop())
+                    use io = new CancellationTokenSource()
+                    let options = BoundedChannelOptions 4
+                    options.SingleReader <- true
+                    options.SingleWriter <- false
+                    options.FullMode <- BoundedChannelFullMode.Wait
+                    let updates = Channel.CreateBounded<ShellCaptureUpdate> options
 
-                use child = CommandProcess.Start(command, directory)
-                started <- true
-                // Register also stops a process whose launch raced an earlier Stop.
-                use _stop = stopping.Register(fun () -> child.Stop())
-                use _cancel = cancellation.Register(fun () -> this.Stop())
-                use io = new CancellationTokenSource()
-                let options = BoundedChannelOptions 4
-                options.SingleReader <- true
-                options.SingleWriter <- false
-                options.FullMode <- BoundedChannelFullMode.Wait
-                let updates = Channel.CreateBounded<ShellCaptureUpdate> options
+                    let outReading =
+                        ShellCapture.read false child.StandardOutput stdout updates.Writer io.Token
 
-                let outReading =
-                    ShellCapture.read false child.StandardOutput stdout updates.Writer io.Token
+                    let errReading =
+                        ShellCapture.read true child.StandardError stderr updates.Writer io.Token
 
-                let errReading =
-                    ShellCapture.read true child.StandardError stderr updates.Writer io.Token
+                    let reading = Task.WhenAll(outReading :> Task, errReading :> Task)
 
-                let reading = Task.WhenAll(outReading :> Task, errReading :> Task)
+                    reading.ContinueWith(
+                        (fun (completed: Task) ->
+                            let error =
+                                match completed.Exception with
+                                | null -> null
+                                | failure -> failure.InnerException
 
-                reading.ContinueWith(
-                    (fun (completed: Task) ->
-                        let error =
-                            match completed.Exception with
-                            | null -> null
-                            | failure -> failure.InnerException
+                            updates.Writer.TryComplete error |> ignore),
+                        CancellationToken.None,
+                        TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default
+                    )
+                    |> ignore
 
-                        updates.Writer.TryComplete error |> ignore),
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default
-                )
-                |> ignore
+                    let preview = ShellCapture.collect updates.Reader onOutput io.Token
+                    let ticking = ShellCapture.clock updates.Writer io.Token
+                    let exiting = child.WaitForExitAsync CancellationToken.None
 
-                let preview = ShellCapture.collect updates.Reader onOutput io.Token
-                let ticking = ShellCapture.clock updates.Writer io.Token
-                let exiting = child.WaitForExitAsync CancellationToken.None
-
-                try
-                    let mutable pending =
-                        [ outReading :> Task; errReading :> Task; preview :> Task; ticking :> Task ]
-
-                    while not exiting.IsCompleted && not pending.IsEmpty do
-                        let! finished = Task.WhenAny(Array.ofList ((exiting :> Task) :: pending))
-
-                        if finished.IsFaulted then
-                            do! finished
-
-                        pending <- pending |> List.filter (fun work -> not (obj.ReferenceEquals(work, finished)))
-
-                    let! code = exiting
-                    exitCode <- Some code
-                    let drained = Task.WhenAll(reading, preview :> Task)
-                    let! completed = Task.WhenAny(drained, Task.Delay 2000)
-
-                    if obj.ReferenceEquals(completed, drained) then
-                        do! drained
-                    else
-                        problem <- Some "Command output remained open after exit; capture is incomplete."
-                with error ->
-                    problem <- Some error.Message
-
-                child.Stop()
-                io.Cancel()
-
-                for work in
-                    [ outReading :> Task
-                      errReading :> Task
-                      preview :> Task
-                      ticking :> Task
-                      exiting :> Task ] do
                     try
-                        do! work
-                    with
-                    | :? OperationCanceledException -> ()
-                    | error ->
-                        if problem.IsNone then
-                            problem <- Some error.Message
+                        let mutable pending =
+                            [ outReading :> Task; errReading :> Task; preview :> Task; ticking :> Task ]
+
+                        while not exiting.IsCompleted && not pending.IsEmpty do
+                            let! finished = Task.WhenAny(Array.ofList ((exiting :> Task) :: pending))
+
+                            if finished.IsFaulted then
+                                do! finished
+
+                            pending <- pending |> List.filter (fun work -> not (obj.ReferenceEquals(work, finished)))
+
+                        let! code = exiting
+                        exitCode <- Some code
+                        let drained = Task.WhenAll(reading, preview :> Task)
+                        let! completed = Task.WhenAny(drained, Task.Delay 2000)
+
+                        if obj.ReferenceEquals(completed, drained) then
+                            do! drained
+                        else
+                            problem <- Some "Command output remained open after exit; capture is incomplete."
+                    with error ->
+                        problem <- Some error.Message
+
+                    child.Stop()
+                    io.Cancel()
+
+                    for work in
+                        [ outReading :> Task
+                          errReading :> Task
+                          preview :> Task
+                          ticking :> Task
+                          exiting :> Task ] do
+                        try
+                            do! work
+                        with
+                        | :? OperationCanceledException -> ()
+                        | error ->
+                            if problem.IsNone then
+                                problem <- Some error.Message
             with
             | :? OperationCanceledException when
                 cancellation.IsCancellationRequested || stopping.IsCancellationRequested

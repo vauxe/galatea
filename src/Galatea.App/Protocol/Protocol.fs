@@ -185,7 +185,7 @@ module Response =
 type IClientConnection =
     abstract Read: CancellationToken -> Task<Result<Notification, string> option>
     abstract Send: Request * CancellationToken -> Task<Result<unit, ProtocolProblem>>
-    abstract Reconnect: CancellationToken -> Task<IClientConnection>
+    abstract Reconnect: CancellationToken -> Task<Result<IClientConnection, string>>
     abstract Close: unit -> Task
 
 /// Shapes of the single-object client requests. Field names are the JSON member names.

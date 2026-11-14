@@ -86,7 +86,39 @@ let private unitTests =
         "ChatGPT authentication"
         [ testList
               "unit"
-              [ testCase "dynamic registration uses fresh PKCE, consent scopes and the issued callback client"
+              [ testCase "command validation returns refusals before authentication starts"
+                <| fun () ->
+                    Expect.equal
+                        (AuthCommands.run "unknown" None)
+                        (Error "Unknown authentication action. Run galatea auth --help for available commands.")
+                        "unknown action is an expected input error"
+
+                    Expect.equal
+                        (AuthCommands.run "status" (Some "relative-auth.json"))
+                        (Error "Authentication file must be absolute.")
+                        "a relative registration path cannot start authentication"
+                testCase "missing subscription registration is a provider setup refusal"
+                <| fun () ->
+                    let path =
+                        Path.Combine(Path.GetTempPath(), "galatea-missing-registration-" + Guid.NewGuid().ToString("N"))
+
+                    let config =
+                        Config.parse (
+                            $"""{{"model":{{"kind":"openai-chatgpt","model":"m","auth_file":{JsonSerializer.Serialize path}}}}}"""
+                        )
+                        |> Fixtures.ok
+
+                    use scope = new ProviderFactory.Scope((fun _ -> None), 0)
+                    let prepared = scope.Family Fixtures.limits (fun _ -> Error "No media") config.model
+
+                    match prepared with
+                    | Error detail ->
+                        Expect.stringContains
+                            detail
+                            "ChatGPT registration is unavailable"
+                            "login instructions survive refusal"
+                    | Ok _ -> failtest "Missing registration cannot construct a provider family."
+                testCase "dynamic registration uses fresh PKCE, consent scopes and the issued callback client"
                 <| fun () ->
                     let first = attempt "http://127.0.0.1:1455/auth/callback" None
                     let second = attempt first.redirectUri None

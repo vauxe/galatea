@@ -8,6 +8,7 @@ open System.Security.AccessControl
 open System.Security.Principal
 open System.Text.Json
 open Galatea.Core
+open ResultWorkflow
 
 type internal BackendEndpoint =
     { instance: string
@@ -60,30 +61,32 @@ module internal BackendDiscovery =
         raise (InvalidDataException "Backend discovery record is invalid.")
 
     let private directoryPath (directory: string) =
-        if not (Path.IsPathFullyQualified directory) then
-            invalidArg (nameof directory) "The application directory must be absolute."
+        result {
+            do! check (Path.IsPathFullyQualified directory) "The application directory must be absolute."
+            let path = Path.GetFullPath directory |> Path.TrimEndingDirectorySeparator
 
-        let path = Path.GetFullPath directory |> Path.TrimEndingDirectorySeparator
+            do!
+                check
+                    (not (isNull (Directory.GetParent path)))
+                    "The application directory must not be a filesystem root."
 
-        if isNull (Directory.GetParent path) then
-            invalidArg (nameof directory) "The application directory must not be a filesystem root."
-
-        path
+            return path
+        }
 
     let private attributes (path: string) =
         let value = File.GetAttributes path
 
-        if value.HasFlag FileAttributes.ReparsePoint then
-            invalidOp "Backend discovery cannot use linked directories or files."
-
-        value
+        check
+            (not (value.HasFlag FileAttributes.ReparsePoint))
+            "Backend discovery cannot use linked directories or files."
+        |> Result.map (fun () -> value)
 
     let private userSid () =
         use identity = WindowsIdentity.GetCurrent()
 
         identity.User
         |> Option.ofObj
-        |> Option.defaultWith (fun () -> invalidOp "The current user identity is unavailable.")
+        |> Option.defaultWith (fun () -> raise (IOException "The current user identity is unavailable."))
 
     let private windowsSecurity path isDirectory =
         if isDirectory then
@@ -92,71 +95,80 @@ module internal BackendDiscovery =
             FileSystemAclExtensions.GetAccessControl(FileInfo path) :> FileSystemSecurity
 
     let private requireOwner path isDirectory =
-        if OperatingSystem.IsWindows() then
-            let owner = (windowsSecurity path isDirectory).GetOwner(typeof<SecurityIdentifier>)
+        let owned =
+            if OperatingSystem.IsWindows() then
+                let owner = (windowsSecurity path isDirectory).GetOwner(typeof<SecurityIdentifier>)
+                owner = userSid ()
+            else
+                let owner =
+                    if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
+                        let mutable status = Unchecked.defaultof<LinuxStatus>
 
-            if owner <> userSid () then
-                invalidOp "Backend discovery must belong to the current user."
-        else
-            let owner =
-                if OperatingSystem.IsLinux() || OperatingSystem.IsAndroid() then
-                    let mutable status = Unchecked.defaultof<LinuxStatus>
+                        if
+                            Native.statx (-100, path, 0x100, 0x8u, &status) <> 0
+                            || status.mask &&& 0x8u = 0u
+                        then
+                            raise (IOException "Cannot verify backend discovery ownership.")
 
-                    if
-                        Native.statx (-100, path, 0x100, 0x8u, &status) <> 0
-                        || status.mask &&& 0x8u = 0u
-                    then
-                        invalidOp "Cannot verify backend discovery ownership."
+                        status.owner
+                    elif OperatingSystem.IsMacOS() then
+                        let mutable status = Unchecked.defaultof<DarwinStatus>
 
-                    status.owner
-                elif OperatingSystem.IsMacOS() then
-                    let mutable status = Unchecked.defaultof<DarwinStatus>
+                        let result =
+                            if RuntimeInformation.ProcessArchitecture = Architecture.Arm64 then
+                                Native.lstat (path, &status)
+                            else
+                                Native.lstatInode64 (path, &status)
 
-                    let result =
-                        if RuntimeInformation.ProcessArchitecture = Architecture.Arm64 then
-                            Native.lstat (path, &status)
-                        else
-                            Native.lstatInode64 (path, &status)
+                        if result <> 0 then
+                            raise (IOException "Cannot verify backend discovery ownership.")
 
-                    if result <> 0 then
-                        invalidOp "Cannot verify backend discovery ownership."
+                        status.owner
+                    else
+                        raise (
+                            PlatformNotSupportedException "Private backend discovery is unsupported on this platform."
+                        )
 
-                    status.owner
-                else
-                    raise (PlatformNotSupportedException "Private backend discovery is unsupported on this platform.")
+                owner = Native.geteuid ()
 
-            if owner <> Native.geteuid () then
-                invalidOp "Backend discovery must belong to the current user."
+        check owned "Backend discovery must belong to the current user."
 
     let internal requireDacl (descriptor: RawSecurityDescriptor) =
-        if
-            not (descriptor.ControlFlags.HasFlag ControlFlags.DiscretionaryAclPresent)
-            || (descriptor.DiscretionaryAcl |> Option.ofObj |> Option.isNone)
-        then
-            invalidOp "Backend discovery must have an explicit access-control list."
+        check
+            (descriptor.ControlFlags.HasFlag ControlFlags.DiscretionaryAclPresent
+             && (descriptor.DiscretionaryAcl |> Option.ofObj |> Option.isSome))
+            "Backend discovery must have an explicit access-control list."
 
     let private requirePrivate path isDirectory =
-        requireOwner path isDirectory
+        result {
+            do! requireOwner path isDirectory
 
-        if OperatingSystem.IsWindows() then
-            let security = windowsSecurity path isDirectory
+            if OperatingSystem.IsWindows() then
+                let security = windowsSecurity path isDirectory
 
-            RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0)
-            |> requireDacl
+                do!
+                    RawSecurityDescriptor(security.GetSecurityDescriptorBinaryForm(), 0)
+                    |> requireDacl
 
-            let user = userSid ()
+                let user = userSid ()
 
-            for rule in security.GetAccessRules(true, true, typeof<SecurityIdentifier>) do
-                match rule |> Option.ofObj with
-                | Some(:? FileSystemAccessRule as access) ->
-                    if
-                        access.AccessControlType = AccessControlType.Allow
-                        && access.IdentityReference <> user
-                    then
-                        invalidOp "Backend discovery permissions must allow only the current user."
-                | _ -> invalidOp "Backend discovery permissions could not be verified."
-        elif File.GetUnixFileMode path &&& sharedModes <> enum<UnixFileMode> 0 then
-            invalidOp "Backend discovery permissions must allow only the current user."
+                for rule in
+                    security.GetAccessRules(true, true, typeof<SecurityIdentifier>)
+                    |> Seq.cast<AuthorizationRule> do
+                    match rule with
+                    | :? FileSystemAccessRule as access ->
+                        do!
+                            check
+                                (access.AccessControlType <> AccessControlType.Allow
+                                 || access.IdentityReference = user)
+                                "Backend discovery permissions must allow only the current user."
+                    | _ -> return! Error "Backend discovery permissions could not be verified."
+            else
+                do!
+                    check
+                        (File.GetUnixFileMode path &&& sharedModes = enum<UnixFileMode> 0)
+                        "Backend discovery permissions must allow only the current user."
+        }
 
     let private directorySecurity () =
         let security = DirectorySecurity()
@@ -177,23 +189,24 @@ module internal BackendDiscovery =
         security
 
     let private secureDirectory path =
-        if not (Directory.Exists path) then
+        result {
+            if not (Directory.Exists path || File.Exists path) then
+                if OperatingSystem.IsWindows() then
+                    FileSystemAclExtensions.Create(DirectoryInfo path, directorySecurity ())
+                else
+                    Directory.CreateDirectory(path, directoryMode) |> ignore
+
+            let! found = attributes path
+            do! check (found.HasFlag FileAttributes.Directory) "The application directory is not a directory."
+            do! requireOwner path true
+
             if OperatingSystem.IsWindows() then
-                FileSystemAclExtensions.Create(DirectoryInfo path, directorySecurity ())
+                FileSystemAclExtensions.SetAccessControl(DirectoryInfo path, directorySecurity ())
             else
-                Directory.CreateDirectory(path, directoryMode) |> ignore
+                File.SetUnixFileMode(path, directoryMode)
 
-        if not ((attributes path).HasFlag FileAttributes.Directory) then
-            invalidOp "The application directory is not a directory."
-
-        requireOwner path true
-
-        if OperatingSystem.IsWindows() then
-            FileSystemAclExtensions.SetAccessControl(DirectoryInfo path, directorySecurity ())
-        else
-            File.SetUnixFileMode(path, directoryMode)
-
-        requirePrivate path true
+            return! requirePrivate path true
+        }
 
     let private validate (value: BackendEndpoint) =
         let parsed, _ = Guid.TryParseExact(value.instance, "N")
@@ -243,107 +256,117 @@ module internal BackendDiscovery =
             BoundedIO.readDirectFile 16_384 "Backend discovery record" path
 
     let read directory =
-        let directory = directoryPath directory
-        let path = Path.Combine(directory, "backend.json")
+        result {
+            let! directory = directoryPath directory
+            let path = Path.Combine(directory, "backend.json")
 
-        try
-            if not ((attributes directory).HasFlag FileAttributes.Directory) then
-                invalidOp "The application directory is not a directory."
+            try
+                let! found = attributes directory
+                do! check (found.HasFlag FileAttributes.Directory) "The application directory is not a directory."
+                let! record = attributes path
 
-            if (attributes path).HasFlag FileAttributes.Directory then
-                invalidRecord ()
+                if record.HasFlag FileAttributes.Directory then
+                    invalidRecord ()
 
-            requirePrivate directory true
-            requirePrivate path false
-            let bytes = readBytes path
+                do! requirePrivate directory true
+                do! requirePrivate path false
+                let bytes = readBytes path
 
-            let root =
-                MachineJson.parseObject "Backend discovery record" (Utf8.decode bytes)
-                |> Result.defaultWith (fun _ -> invalidRecord ())
+                let root =
+                    MachineJson.parseObject "Backend discovery record" (Utf8.decode bytes)
+                    |> Result.defaultWith (fun _ -> invalidRecord ())
 
-            if
-                root.EnumerateObject() |> Seq.map _.Name |> Set.ofSeq
-                <> set [ "instance"; "endpoint"; "access_key" ]
-            then
-                invalidRecord ()
+                if
+                    root.EnumerateObject() |> Seq.map _.Name |> Set.ofSeq
+                    <> set [ "instance"; "endpoint"; "access_key" ]
+                then
+                    invalidRecord ()
 
-            let text name =
-                JsonValue.tryString (root.GetProperty(name: string))
-                |> Option.defaultWith invalidRecord
+                let text name =
+                    JsonValue.tryString (root.GetProperty(name: string))
+                    |> Option.defaultWith invalidRecord
 
-            Some(
-                validate
-                    { instance = text "instance"
-                      endpoint = text "endpoint"
-                      accessKey = text "access_key" }
-            )
-        with
-        | :? FileNotFoundException
-        | :? DirectoryNotFoundException -> None
+                return
+                    Some(
+                        validate
+                            { instance = text "instance"
+                              endpoint = text "endpoint"
+                              accessKey = text "access_key" }
+                    )
+            with
+            | :? FileNotFoundException
+            | :? DirectoryNotFoundException -> return None
+        }
 
     let publish directory value =
-        validate value |> ignore
-        let directory = directoryPath directory
-        secureDirectory directory
-        let path = Path.Combine(directory, "backend.json")
+        result {
+            validate value |> ignore
+            let! directory = directoryPath directory
+            do! secureDirectory directory
+            let path = Path.Combine(directory, "backend.json")
 
-        try
-            attributes path |> ignore
-            requirePrivate path false
-        with :? FileNotFoundException ->
-            ()
+            do!
+                result {
+                    try
+                        let! _ = attributes path
+                        return! requirePrivate path false
+                    with :? FileNotFoundException ->
+                        return ()
+                }
 
-        let temporary = Path.Combine(directory, ".backend-" + Guid.NewGuid().ToString("N"))
+            let temporary = Path.Combine(directory, ".backend-" + Guid.NewGuid().ToString("N"))
 
-        try
-            do
-                use output =
-                    if OperatingSystem.IsWindows() then
-                        let security = FileSecurity()
-                        let user = userSid ()
-                        security.SetOwner user
-                        security.SetAccessRuleProtection(true, false)
+            try
+                do
+                    use output =
+                        if OperatingSystem.IsWindows() then
+                            let security = FileSecurity()
+                            let user = userSid ()
+                            security.SetOwner user
+                            security.SetAccessRuleProtection(true, false)
 
-                        security.AddAccessRule(
-                            FileSystemAccessRule(user, FileSystemRights.FullControl, AccessControlType.Allow)
-                        )
-
-                        FileSystemAclExtensions.Create(
-                            FileInfo temporary,
-                            FileMode.CreateNew,
-                            FileSystemRights.Write,
-                            FileShare.None,
-                            4096,
-                            FileOptions.None,
-                            security
-                        )
-                    else
-                        new FileStream(
-                            temporary,
-                            FileStreamOptions(
-                                Mode = FileMode.CreateNew,
-                                Access = FileAccess.Write,
-                                Share = FileShare.None,
-                                UnixCreateMode = fileMode
+                            security.AddAccessRule(
+                                FileSystemAccessRule(user, FileSystemRights.FullControl, AccessControlType.Allow)
                             )
-                        )
 
-                let bytes =
-                    JsonSerializer.SerializeToUtf8Bytes
-                        {| instance = value.instance
-                           endpoint = value.endpoint
-                           access_key = value.accessKey |}
+                            FileSystemAclExtensions.Create(
+                                FileInfo temporary,
+                                FileMode.CreateNew,
+                                FileSystemRights.Write,
+                                FileShare.None,
+                                4096,
+                                FileOptions.None,
+                                security
+                            )
+                        else
+                            new FileStream(
+                                temporary,
+                                FileStreamOptions(
+                                    Mode = FileMode.CreateNew,
+                                    Access = FileAccess.Write,
+                                    Share = FileShare.None,
+                                    UnixCreateMode = fileMode
+                                )
+                            )
 
-                output.Write bytes
-                output.Flush true
+                    let bytes =
+                        JsonSerializer.SerializeToUtf8Bytes
+                            {| instance = value.instance
+                               endpoint = value.endpoint
+                               access_key = value.accessKey |}
 
-            File.Move(temporary, path, true)
-        finally
-            if File.Exists temporary then
-                File.Delete temporary
+                    output.Write bytes
+                    output.Flush true
+
+                File.Move(temporary, path, true)
+            finally
+                if File.Exists temporary then
+                    File.Delete temporary
+
+        }
 
     let remove directory instance =
         match read directory with
-        | Some value when value.instance = instance ->
-            File.Delete(Path.Combine(directoryPath directory, "backend.json"))
-        | _ -> ()
+        | Error detail -> raise (IOException detail)
+        | Ok(Some value) when value.instance = instance -> File.Delete(Path.Combine(directory, "backend.json"))
+        | Ok _ -> ()

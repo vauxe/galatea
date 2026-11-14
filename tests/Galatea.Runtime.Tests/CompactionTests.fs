@@ -1232,9 +1232,9 @@ let tests =
                                 prefix =
                                     fun session ->
                                         if session.id = bad.session then
-                                            invalidOp "instruction read failed"
+                                            Error "instruction read failed"
                                         else
-                                            body "instructions" }
+                                            Ok(body "instructions") }
 
                         let execution = Execution(store, configuration)
                         do! execution.RunUntilIdle(bad.session, CancellationToken.None)

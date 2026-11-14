@@ -368,6 +368,7 @@ type private PtyBackend(directory: string) =
             { instance = "00112233445566778899aabbccddeeff"
               endpoint = endpoint
               accessKey = (String.replicate 64 "a") }
+        |> Result.defaultWith failtest
 
     let accepting =
         task {

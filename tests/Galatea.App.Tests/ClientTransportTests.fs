@@ -126,6 +126,7 @@ let private connect path =
     task {
         let directory = Path.GetDirectoryName(path: string) |> Option.ofObj |> Option.get
         let! connection = HttpClientConnection.Attach(directory, CancellationToken.None)
+        let connection = connection |> Result.defaultWith failtest
         return new ClientStream(connection)
     }
 
@@ -3055,7 +3056,7 @@ let tests =
                                           endpoint = "http://127.0.0.1:1/"
                                           accessKey = String.replicate 64 "a" }
 
-                                    BackendDiscovery.publish directory stale
+                                    BackendDiscovery.publish directory stale |> ok
                                     use stop = new CancellationTokenSource()
                                     let server = AgentHost.serve directory stop.Token
 
@@ -3065,13 +3066,14 @@ let tests =
                                                 task {
                                                     let until = DateTime.UtcNow.AddSeconds 5.
 
-                                                    while (BackendDiscovery.read directory
+                                                    while ((BackendDiscovery.read directory |> ok)
                                                            |> Option.exists (fun record ->
                                                                record.instance = stale.instance))
                                                           && DateTime.UtcNow < until do
                                                         do! System.Threading.Tasks.Task.Delay(5)
 
-                                                    let current = BackendDiscovery.read directory |> Option.get
+                                                    let current =
+                                                        (BackendDiscovery.read directory |> ok) |> Option.get
 
                                                     Expect.notEqual
                                                         current.instance
@@ -3093,7 +3095,7 @@ let tests =
 
                                     return
                                         Expect.isNone
-                                            (BackendDiscovery.read directory)
+                                            ((BackendDiscovery.read directory |> ok))
                                             "shutdown removes owned discovery"
                                 })
 

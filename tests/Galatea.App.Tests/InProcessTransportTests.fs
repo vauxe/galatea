@@ -18,7 +18,26 @@ let private handlers snapshots failed =
 let tests =
     testList
         "in-process transport/unit"
-        [ testCaseTask "oversized input is refused before admission and the next request still works"
+        [ testCaseTask "standalone reconnect is an expected refusal"
+          <| fun () ->
+              task {
+                  use transport =
+                      InProcessTransport.create (fun connection _ cancellation ->
+                          task {
+                              let! outcome = connection.Reconnect cancellation
+
+                              Expect.equal
+                                  (outcome |> Result.map ignore)
+                                  (Error "A standalone host has no separate connection to reopen.")
+                                  "unsupported reconnect returns its reason without throwing"
+
+                              return Ok()
+                          })
+
+                  let! outcome = transport.Run(handlers [] raise, CancellationToken.None) |> wait
+                  Expect.equal outcome (Ok()) "refusal is handled by the client"
+              }
+          testCaseTask "oversized input is refused before admission and the next request still works"
           <| fun () ->
               task {
                   let mutable admitted = 0

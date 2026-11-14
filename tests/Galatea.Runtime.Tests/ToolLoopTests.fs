@@ -51,7 +51,7 @@ let private twoTurnModel (requests: ResizeArray<TurnRequest>) secondItems =
 let private loopSettings model tool notify =
     { execSettings [ tool ] model with
         contentLimits = smallLimits
-        prefix = fun _ -> text "instruction"
+        prefix = fun _ -> Ok(text "instruction")
         notify = notify
         clock = fun () -> Instant 10L
         operationTimeout = TimeSpan.FromSeconds 10.0

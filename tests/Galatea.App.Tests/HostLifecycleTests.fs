@@ -1,6 +1,9 @@
 module Galatea.App.HostLifecycleTests
 
 open System
+open System.IO
+open System.Text.Json
+open Galatea.App.Fixtures
 open System.Threading
 open System.Threading.Tasks
 open Expecto
@@ -26,7 +29,50 @@ let tests =
         "host lifecycle"
         [ testList
               "unit"
-              [ testCaseTask "canceled mount adoption retains cleanup ownership" (fun () ->
+              [ for name, config, reason in
+                    [ "invalid configuration", "{}", "$.model is required"
+                      "missing selected plugin",
+                      """{"model":{"kind":"stub"},"plugins":["missing"]}""",
+                      "Invalid plugin directory"
+                      "unavailable tool policy",
+                      """{"model":{"kind":"stub"},"tools":{"authorization":{"unavailable":"allow"}}}""",
+                      "Authorization policy names an unavailable tool"
+                      "required MCP credential",
+                      sprintf
+                          """{"model":{"kind":"stub"},"mcp":[{"prefix":"required","required":true,"url":"https://example.test/mcp","auth":{"file":%s}}]}"""
+                          (JsonSerializer.Serialize(
+                              Path.Combine(
+                                  Path.GetTempPath(),
+                                  "galatea-missing-credential-" + Guid.NewGuid().ToString("N")
+                              )
+                          )),
+                      "Required MCP required" ] do
+                    testCaseTask (name + " returns a startup refusal before accepting clients")
+                    <| fun () ->
+                        withDirectory "galatea-startup-refusal-" (fun directory ->
+                            task {
+                                AgentDirectory.initialize directory
+                                File.WriteAllText(Path.Combine(directory, "config.json"), config)
+                                let mutable clientStarted = false
+                                use stop = new CancellationTokenSource(TimeSpan.FromSeconds 5.)
+
+                                let! outcome =
+                                    AgentHost.standalone
+                                        directory
+                                        (fun _ ->
+                                            InProcessTransport.create (fun _ _ _ ->
+                                                clientStarted <- true
+                                                Task.FromResult(Ok())))
+                                        stop.Token
+
+                                match outcome with
+                                | Error detail ->
+                                    Expect.stringContains detail reason "startup keeps the expected diagnostic"
+                                | Ok _ -> failtest "Invalid startup configuration was accepted."
+
+                                Expect.isFalse clientStarted "startup refusal does not start client work"
+                            })
+                testCaseTask "canceled mount adoption retains cleanup ownership" (fun () ->
                     task {
                         use cancellation = new CancellationTokenSource()
                         let resources = ResizeArray<string * (unit -> unit)>()

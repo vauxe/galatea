@@ -73,14 +73,19 @@ module TerminalClient =
 
     let run preferencesPath workdir selector connection cancellation =
         match TerminalDevice.console () with
-        | Error problem -> Task.FromException(InvalidOperationException problem)
+        | Error problem -> Task.FromResult(Error problem)
         | Ok device ->
-            runWithPreferences
-                device
-                ignore
-                ClientPreferences.copyText
-                (Some preferencesPath)
-                workdir
-                selector
-                connection
-                cancellation
+            task {
+                do!
+                    runWithPreferences
+                        device
+                        ignore
+                        ClientPreferences.copyText
+                        (Some preferencesPath)
+                        workdir
+                        selector
+                        connection
+                        cancellation
+
+                return Ok()
+            }

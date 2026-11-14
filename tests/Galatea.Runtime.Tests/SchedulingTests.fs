@@ -95,7 +95,7 @@ let private pump (execution: Execution) session predicate =
 let private settings tools model =
     { execSettings tools model with
         contentLimits = contentLimits
-        prefix = fun _ -> body "instructions"
+        prefix = fun _ -> Ok(body "instructions")
         inlineResultBytes = 2048L }
 
 let private emptyModel =
@@ -1008,7 +1008,7 @@ let tests =
                                             entered.Set()
                                             release.Wait()
                                             Volatile.Write(&finished, 1)
-                                            body "instructions" }
+                                            Ok(body "instructions") }
 
                             let execution = Execution(store, configuration)
                             let host = execution.Run(stop.Token)
@@ -1126,7 +1126,7 @@ let tests =
                                             entered.Set()
                                             release.Wait()
 
-                                        body "instructions"
+                                        Ok(body "instructions")
                                 limits =
                                     { ExecutionLimits.defaults with
                                         maxRunningCalls = 1
@@ -1196,9 +1196,9 @@ let tests =
                                             if session.binding.model = "test" then
                                                 entered.Set()
                                                 release.Wait()
-                                                invalidOp "The old instruction directory is unreadable."
+                                                raise (IOException "The old instruction directory is unreadable.")
 
-                                            body "new instructions" }
+                                            Ok(body "new instructions") }
 
                             let execution = Execution(store, configuration)
                             let driving = execution.RunUntilIdle(receipt.session, stop.Token)
@@ -1265,7 +1265,7 @@ let tests =
                                                     fun _ ->
                                                         entered.Set()
                                                         release.Wait()
-                                                        body "instructions" }
+                                                        Ok(body "instructions") }
 
                                         let execution = Execution(store, configuration)
 
@@ -1313,7 +1313,7 @@ let tests =
                                     prefix =
                                         fun _ ->
                                             Interlocked.Increment(&reads) |> ignore
-                                            body "instructions" }
+                                            Ok(body "instructions") }
 
                             let execution = Execution(store, configuration)
 
@@ -1361,12 +1361,18 @@ let tests =
                                 (execution.EstimateContext receipt.session)
                                 "a cancel boundary invalidates immediately"
                         })
-                testCaseTask "ordinary failures cannot imitate typed dispatch decisions"
+                testCaseTask "prefix refusals and exceptions cannot imitate typed dispatch decisions"
                 <| fun () ->
                     task {
-                        for detail in
-                            [ "Request context changed before dispatch."
-                              "Token budget cannot cover the next CallObservation." ] do
+                        for detail, failPrefix in
+                            [ for detail in
+                                  [ "Request context changed before dispatch."
+                                    "Token budget cannot cover the next CallObservation." ] do
+                                  for failPrefix in
+                                      [ (fun detail -> Error detail)
+                                        (fun detail -> raise (IOException detail))
+                                        (fun detail -> invalidOp detail) ] do
+                                      detail, failPrefix ] do
                             do!
                                 withStore (fun store directory ->
                                     task {
@@ -1376,7 +1382,7 @@ let tests =
                                             Execution(
                                                 store,
                                                 { settings [] emptyModel with
-                                                    prefix = fun _ -> invalidOp detail }
+                                                    prefix = fun _ -> failPrefix detail }
                                             )
 
                                         do! execution.RunUntilIdle(receipt.session, CancellationToken.None)

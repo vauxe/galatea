@@ -17,7 +17,7 @@ type HttpClientConnection
         client: HttpClient,
         events: HttpResponseMessage,
         stream: Stream,
-        reconnect: CancellationToken -> Task<IClientConnection>
+        reconnect: CancellationToken -> Task<Result<IClientConnection, string>>
     ) =
     static let maximumBytes = ClientLimits.maxObjectUtf8Bytes
     let lifetime = new CancellationTokenSource()
@@ -177,27 +177,28 @@ type HttpClientConnection
                 let! ready = HttpClientConnection.Post(client, request, ClientProtocol.encode request, cancellation)
 
                 match ready with
-                | Notification.Problem problem -> raise (InvalidOperationException problem.text)
-                | _ -> ()
+                | Notification.Problem problem ->
+                    client.Dispose()
+                    return Error problem.text
+                | _ ->
+                    let! events = client.GetAsync("events", HttpCompletionOption.ResponseHeadersRead, cancellation)
 
-                let! events = client.GetAsync("events", HttpCompletionOption.ResponseHeadersRead, cancellation)
+                    try
+                        events.EnsureSuccessStatusCode() |> ignore
 
-                try
-                    events.EnsureSuccessStatusCode() |> ignore
+                        let mediaType =
+                            events.Content.Headers.ContentType
+                            |> Option.ofObj
+                            |> Option.bind (fun contentType -> contentType.MediaType |> Option.ofObj)
 
-                    let mediaType =
-                        events.Content.Headers.ContentType
-                        |> Option.ofObj
-                        |> Option.bind (fun contentType -> contentType.MediaType |> Option.ofObj)
+                        if mediaType <> Some "application/x-ndjson" then
+                            raise (InvalidDataException "Backend event stream has an invalid content type.")
 
-                    if mediaType <> Some "application/x-ndjson" then
-                        invalidOp "Backend event stream has an invalid content type."
-
-                    let! stream = events.Content.ReadAsStreamAsync cancellation
-                    return new HttpClientConnection(client, events, stream, reconnect) :> IClientConnection
-                with error ->
-                    events.Dispose()
-                    return raise error
+                        let! stream = events.Content.ReadAsStreamAsync cancellation
+                        return Ok(new HttpClientConnection(client, events, stream, reconnect) :> IClientConnection)
+                    with error ->
+                        events.Dispose()
+                        return raise error
             with error ->
                 client.Dispose()
                 return raise error
@@ -209,14 +210,15 @@ type HttpClientConnection
             timeout.CancelAfter(TimeSpan.FromSeconds 15.)
 
             match BackendDiscovery.read directory with
-            | None ->
+            | Error detail -> return Error detail
+            | Ok None ->
                 return
-                    invalidOp (
+                    Error(
                         sprintf
                             "No shared host was found for %s. Start galatea serve, then use galatea open with the same user and GALATEA_HOME."
                             directory
                     )
-            | Some endpoint ->
+            | Ok(Some endpoint) ->
                 try
                     return!
                         HttpClientConnection.Open(
@@ -228,7 +230,7 @@ type HttpClientConnection
                 | :? HttpRequestException as failure ->
                     return
                         raise (
-                            InvalidOperationException(
+                            IOException(
                                 sprintf
                                     "Cannot connect to the shared host for %s. Check that galatea serve is running with the same user and GALATEA_HOME. %s"
                                     directory
@@ -238,9 +240,11 @@ type HttpClientConnection
                         )
                 | :? OperationCanceledException when not cancellation.IsCancellationRequested ->
                     return
-                        invalidOp (
-                            sprintf
-                                "The shared host for %s did not respond within 15 seconds. Check its terminal and host.log before reconnecting with galatea open."
-                                directory
+                        raise (
+                            TimeoutException(
+                                sprintf
+                                    "The shared host for %s did not respond within 15 seconds. Check its terminal and host.log before reconnecting with galatea open."
+                                    directory
+                            )
                         )
         }

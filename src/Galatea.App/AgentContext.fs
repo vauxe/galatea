@@ -31,13 +31,10 @@ module internal AgentContext =
             HostFilePath.within path directory
             || (HostFilePath.within directory path && not (HostFilePath.within defaultRoot path))
         then
-            invalidOp "The notes directory must not expose other application data."
-
-        Directory.CreateDirectory path |> ignore
-
-        HostFileAuthority.tryCreate path []
-        |> Result.mapError _.Message
-        |> Result.defaultWith invalidOp
+            Error "The notes directory must not expose other application data."
+        else
+            Directory.CreateDirectory path |> ignore
+            HostFileAuthority.tryCreate path [] |> Result.mapError _.Message
 
     let prefix limits directory (access: HostFileAccess) sandboxWorkspace workspaceDirectory (session: Session) =
         let notes = HostFileAuthority.root access.notes
@@ -61,11 +58,16 @@ module internal AgentContext =
             )
 
         let includeFile label path =
-            let bytes = BoundedIO.readDirectFile (int limits.maxInlineUtf8Bytes) label path
+            try
+                let bytes = BoundedIO.readDirectFile (int limits.maxInlineUtf8Bytes) label path
 
-            let digest = ContentDigest.compute bytes |> ContentDigest.toText
+                let digest = ContentDigest.compute bytes |> ContentDigest.toText
 
-            fragments.Add(label + " (" + path + ", sha256:" + digest + "):\n" + Utf8.decode bytes)
+                fragments.Add(label + " (" + path + ", sha256:" + digest + "):\n" + Utf8.decode bytes)
+                Ok()
+            with
+            | :? InvalidDataException as failure -> Error failure.Message
+            | :? Text.DecoderFallbackException -> Error(label + " must contain valid UTF-8.")
 
         let userInstructions = Path.Combine(directory, "AGENTS.md")
 
@@ -76,49 +78,57 @@ module internal AgentContext =
             | :? FileNotFoundException
             | :? DirectoryNotFoundException -> None
 
-        match userAttributes with
-        | None -> ()
-        | Some attributes ->
-            if
-                attributes.HasFlag FileAttributes.Directory
-                || attributes.HasFlag FileAttributes.ReparsePoint
-            then
-                invalidOp "User instructions must be a regular file without links."
-
-            includeFile "User instructions" userInstructions
-
-        let authority =
-            HostFileAccess.authorityFor access workspaceDirectory
-            |> Result.defaultWith invalidOp
-
-        let root = HostFileAuthority.root authority
-        let working = session.binding.workingDirectory
-
-        if HostFilePath.within root working then
-            let rec ancestors path remaining =
-                if remaining = 0 then
-                    invalidOp "Workspace instruction path is too deep."
-
-                if HostFilePath.samePath path root then
-                    [ root ]
+        let user =
+            match userAttributes with
+            | None -> Ok()
+            | Some attributes ->
+                if
+                    attributes.HasFlag FileAttributes.Directory
+                    || attributes.HasFlag FileAttributes.ReparsePoint
+                then
+                    Error "User instructions must be a regular file without links."
                 else
-                    let parent =
-                        Path.GetDirectoryName path
-                        |> Option.ofObj
-                        |> Option.defaultWith (fun () -> invalidOp "Invalid workspace path.")
+                    includeFile "User instructions" userInstructions
 
-                    ancestors parent (remaining - 1) @ [ path ]
+        user
+        |> Result.bind (fun () ->
+            HostFileAccess.authorityFor access workspaceDirectory
+            |> Result.bind (fun authority ->
+                let root = HostFileAuthority.root authority
+                let working = session.binding.workingDirectory
 
-            for folder in ancestors working 128 do
-                let path = Path.Combine(folder, "AGENTS.md")
+                let rec ancestors path remaining =
+                    if remaining = 0 then
+                        Error "Workspace instruction path is too deep."
+                    elif HostFilePath.samePath path root then
+                        Ok [ root ]
+                    else
+                        match Path.GetDirectoryName path |> Option.ofObj with
+                        | None -> Error "Invalid workspace path."
+                        | Some parent ->
+                            ancestors parent (remaining - 1) |> Result.map (fun paths -> paths @ [ path ])
 
-                if File.Exists path then
-                    let path =
-                        HostFilePath.resolve HostFileLimits.defaults authority root path
-                        |> Result.mapError _.Message
-                        |> Result.defaultWith invalidOp
+                let rec includeWorkspace =
+                    function
+                    | [] -> Ok()
+                    | folder :: rest ->
+                        let path = Path.Combine(folder, "AGENTS.md")
 
-                    includeFile "Workspace instructions" path
+                        let included =
+                            if File.Exists path then
+                                HostFilePath.resolve HostFileLimits.defaults authority root path
+                                |> Result.mapError _.Message
+                                |> Result.bind (includeFile "Workspace instructions")
+                            else
+                                Ok()
 
-        Content.text limits (String.concat "\n\n" fragments)
-        |> Result.defaultWith invalidOp
+                        included |> Result.bind (fun () -> includeWorkspace rest)
+
+                let workspace =
+                    if HostFilePath.within root working then
+                        ancestors working 128 |> Result.bind includeWorkspace
+                    else
+                        Ok()
+
+                workspace
+                |> Result.bind (fun () -> Content.text limits (String.concat "\n\n" fragments))))

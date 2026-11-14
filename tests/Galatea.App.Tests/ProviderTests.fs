@@ -351,7 +351,9 @@ let private serveWire kind media headers payload context =
                         { configuration kind with
                             baseUrl = endpoint }
 
-                    let model = scope.Create limits noMedia config
+                    let model =
+                        scope.Create limits noMedia config |> Result.defaultWith Expecto.Tests.failtest
+
                     return! (model.turn context (request (ProviderJson.dialect config)) token)
                 })
 
@@ -3239,7 +3241,9 @@ let tests =
                                             ExecutionLimits.defaults.maxProviderTurns
                                         )
 
-                                    let adapter = scope.Create limits noMedia { config with baseUrl = endpoint }
+                                    let adapter =
+                                        scope.Create limits noMedia { config with baseUrl = endpoint }
+                                        |> Result.defaultWith Expecto.Tests.failtest
 
                                     return! (adapter.turn (context ignore ignore) (request "responses") token)
                                 }

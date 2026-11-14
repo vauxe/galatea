@@ -30,7 +30,7 @@ let private queryReply kind id =
      else
          QueryResponseFixtures.notification (kind, id, body.RootElement.Clone()))
 
-type private Backend() =
+type private Backend(?readinessProblem: string) =
     let directory =
         Path.Combine(Path.GetTempPath(), "galatea-connection-" + Guid.NewGuid().ToString("N"))
 
@@ -98,7 +98,17 @@ type private Backend() =
                         Expect.equal (packet.GetProperty("kind").GetString()) "sessions" "readiness is read-only"
                         Expect.equal (packet.GetProperty("page_size").GetInt32()) 1 "readiness bounds its result"
                         initialized <- true
-                        respond context.Response (queryReply "sessions" id)
+
+                        let reply =
+                            match readinessProblem with
+                            | Some detail ->
+                                Notification.Problem
+                                    { id = Some id
+                                      session = None
+                                      text = detail }
+                            | None -> queryReply "sessions" id
+
+                        respond context.Response reply
                 | _ ->
                     context.Response.StatusCode <- 404
                     context.Response.Close()
@@ -110,7 +120,7 @@ type private Backend() =
     do
         listener.Prefixes.Add discovery.endpoint
         listener.Start()
-        BackendDiscovery.publish directory discovery
+        BackendDiscovery.publish directory discovery |> Result.defaultWith failtest
 
     let accepting =
         task {
@@ -122,6 +132,12 @@ type private Backend() =
                 if listener.IsListening then
                     requests.Writer.TryComplete error |> ignore
         }
+
+    member _.Directory = directory
+    member _.EventsOpened = events.Task.IsCompleted
+
+    member _.RemoveDiscovery() =
+        BackendDiscovery.remove directory discovery.instance
 
     member _.Connect cancellation =
         HttpClientConnection.Attach(directory, cancellation)
@@ -160,6 +176,7 @@ let private withConnection action =
         use backend = new Backend()
         use stop = new CancellationTokenSource(TimeSpan.FromSeconds 10.)
         let! connection = backend.Connect stop.Token |> wait
+        let connection = connection |> Result.defaultWith failtest
 
         return!
             (Galatea.TestSupport.withAsyncCleanup
@@ -170,7 +187,47 @@ let private withConnection action =
 let tests =
     testList
         "HTTP client connection/integration"
-        [ testCaseTask "event EOF waits for the independently pending HTTP receipt"
+        [ testCaseTask "absent shared host is a refusal without creating application data"
+          <| fun () ->
+              task {
+                  let directory =
+                      Path.Combine(Path.GetTempPath(), "galatea-absent-" + Guid.NewGuid().ToString("N"))
+
+                  let! outcome = HttpClientConnection.Attach(directory, CancellationToken.None) |> wait
+
+                  match outcome with
+                  | Error detail -> Expect.stringContains detail "No shared host was found" "actionable refusal"
+                  | Ok connection ->
+                      do! connection.Close()
+                      failtest "Missing discovery cannot create a client connection."
+
+                  Expect.isFalse (Directory.Exists directory) "opening does not create a host or data directory"
+              }
+          testCaseTask "readiness refusal does not open an event stream"
+          <| fun () ->
+              task {
+                  use backend = new Backend(readinessProblem = "Host admission is closed.")
+                  let! outcome = backend.Connect CancellationToken.None |> wait
+
+                  Expect.equal
+                      (outcome |> Result.map ignore)
+                      (Error "Host admission is closed.")
+                      "typed refusal keeps diagnostics"
+
+                  Expect.isFalse backend.EventsOpened "refused attachment acquires no event-stream resource"
+              }
+          testCaseTask "reconnect reports missing discovery as a refusal"
+          <| fun () ->
+              task {
+                  do!
+                      withConnection (fun backend connection cancellation ->
+                          task {
+                              backend.RemoveDiscovery()
+                              let! outcome = connection.Reconnect cancellation |> wait
+                              Expect.isError outcome "reconnect uses the same expected-refusal boundary"
+                          })
+              }
+          testCaseTask "event EOF waits for the independently pending HTTP receipt"
           <| fun () ->
               task {
                   do!
