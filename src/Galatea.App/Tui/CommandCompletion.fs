@@ -29,20 +29,22 @@ type CommandCompletion
             let length = if boundary < 0 then text.Length else boundary
             Some(text.Substring(0, length))
 
+    static member private CommandQuery(text: string, cursor: int) =
+        if
+            cursor > 0
+            && text.StartsWith('/')
+            && not (text.Substring(0, cursor).Contains '\n')
+        then
+            Some(text.Substring(1, cursor - 1))
+        else
+            None
+
     member _.Update(text: string, cursor: int, choices: CommandSuggestion list) =
         let token = CommandCompletion.CommandToken text
 
         let dismissedToken = if dismissedToken = token then dismissedToken else None
 
-        let next =
-            if
-                cursor > 0
-                && text.StartsWith('/')
-                && not (text.Substring(0, cursor).Contains '\n')
-            then
-                Some(text.Substring(1, cursor - 1))
-            else
-                None
+        let next = CommandCompletion.CommandQuery(text, cursor)
 
         let previous =
             if next = query && selected < matches.Length then
@@ -112,6 +114,11 @@ type CommandCompletion
 
     member _.Dismiss() =
         CommandCompletion(query, currentToken, currentToken, selected, matches)
+
+    member _.DismissFor(text: string, cursor: int) =
+        let token = CommandCompletion.CommandToken text
+        let next = CommandCompletion.CommandQuery(text, cursor)
+        CommandCompletion(next, token, token, selected, matches)
 
     /// Observe edited text. Suggestions stay dismissed while the leading slash command token is unchanged.
     member _.TextChanged(text: string) =

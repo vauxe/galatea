@@ -31,8 +31,8 @@ let tests =
               let target = bindings ()
               let mutable activated = 0
               let activate () = activated <- activated + 1
-              target.Bind(KeyPress.Of Key.Enter, activate, "activate")
-              target.Bind(KeyPress.Of Key.Space, activate, "activate")
+              target.Bind(KeyPress.Of Key.Enter, activate, BindingRole.Activate)
+              target.Bind(KeyPress.Of Key.Space, activate, BindingRole.Activate)
               target.Click <- Some(fun _ -> activate ())
               TerminalKeys.configureControl target
               Expect.isFalse (has Key.Space none target) "built-in Space activation removed"
@@ -42,7 +42,7 @@ let tests =
           testCase "editor replaces defaults and retains ordinary navigation"
           <| fun () ->
               let target = bindings ()
-              target.Bind(KeyPress.Of Key.Enter, ignore, "newline")
+              target.Bind(KeyPress.Of Key.Enter, ignore, BindingRole.Newline)
               target.Bind(KeyPress.Of(Key.Character "Z", ctrl), ignore)
               target.Bind(KeyPress.Of Key.Left, ignore)
               let editor = TextEditor "abc"

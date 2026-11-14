@@ -143,7 +143,7 @@ module internal PanelControls =
         let actions = frame.actions
 
         let state = frame.state
-        let panelState = ClientState.panelModel state
+        let panelState = ClientState.panelState state
 
         let defaultValues = ClientEditors.defaultValues actions.target panelState state
 
@@ -199,17 +199,17 @@ module internal PanelControls =
 
         let state = frame.state
         let panel = frame.panel
-        let panelState = ClientState.panelModel state
+        let panelState = ClientState.panelState state
 
-        let defaultsDraft = panelState.defaultsDraft
+        let defaultsDraft = panelState.settings.defaultsDraft
 
         let selectedField =
-            if panelState.settingsScope = SettingsScope.Defaults then
+            if panelState.settings.scope = SettingsScope.Defaults then
                 defaultsDraft |> Option.bind _.selectedField
             else
-                panelState.selectedSessionField
+                panelState.settings.selectedSessionField
 
-        let settingsScope = panelState.settingsScope
+        let settingsScope = panelState.settings.scope
 
         let draftFor = renderDraftFor frame
 
@@ -234,17 +234,17 @@ module internal PanelControls =
     let renderSetFieldValue (frame: PanelRenderFrame) value =
         let state = frame.state
         let panel = frame.panel
-        let panelState = ClientState.panelModel state
+        let panelState = ClientState.panelState state
 
-        let defaultsDraft = panelState.defaultsDraft
+        let defaultsDraft = panelState.settings.defaultsDraft
 
         let selectedField =
-            if panelState.settingsScope = SettingsScope.Defaults then
+            if panelState.settings.scope = SettingsScope.Defaults then
                 defaultsDraft |> Option.bind _.selectedField
             else
-                panelState.selectedSessionField
+                panelState.settings.selectedSessionField
 
-        let settingsScope = panelState.settingsScope
+        let settingsScope = panelState.settings.scope
 
         let setDraft = renderSetDraft frame
 
@@ -276,7 +276,7 @@ module internal PanelControls =
 
     let buttons values = Ui.flow values
 
-    let renderEditorRow (frame: PanelRenderFrame) (label: string) editor onChange =
+    let renderEditorRow (frame: PanelRenderFrame) (onAccept: (unit -> unit) option) (label: string) editor onChange =
         let width = frame.width
         let configurePanelEditor = renderConfigurePanelEditor frame
         let metricName = renderMetricName frame
@@ -297,8 +297,28 @@ module internal PanelControls =
               |> Ui.bind (fun bindings ->
                   configurePanelEditor editor onChange bindings
 
-                  TerminalKeys.configureEditorAccept (fun () -> frame.enterAction ()) bindings) ]
+                  onAccept
+                  |> Option.iter (fun accept -> TerminalKeys.configureEditorAccept accept bindings)) ]
         |> Ui.fixedHeight 1
+
+    let renderEntryAccept (frame: PanelRenderFrame) label key value onAccept =
+        let actions = frame.actions
+
+        let panel = frame.panel
+        let change = renderChange frame
+
+        let settings = panel.data |> Option.bind ClientPanelData.settings
+
+        let settingsVersion = settings |> Option.map _.version |> Option.defaultValue ""
+        let editorRow = renderEditorRow frame (Some onAccept)
+
+        let editor = ClientEditors.panelEditor actions.target key value frame.state
+
+        editorRow label editor (fun next ->
+            match key with
+            | PanelField.Default name when next.Text <> editor.Text ->
+                change (PanelAction.EditDefault(name, next, settingsVersion))
+            | _ -> change (PanelAction.SetField(key, next)))
 
     let renderEntry (frame: PanelRenderFrame) label key value =
         let actions = frame.actions
@@ -309,7 +329,7 @@ module internal PanelControls =
         let settings = panel.data |> Option.bind ClientPanelData.settings
 
         let settingsVersion = settings |> Option.map _.version |> Option.defaultValue ""
-        let editorRow = renderEditorRow frame
+        let editorRow = renderEditorRow frame None
 
         let editor = ClientEditors.panelEditor actions.target key value frame.state
 
@@ -319,10 +339,18 @@ module internal PanelControls =
                 change (PanelAction.EditDefault(name, next, settingsVersion))
             | _ -> change (PanelAction.SetField(key, next)))
 
+    let renderPageEntryAccept (frame: PanelRenderFrame) label key value onAccept =
+        let panel = frame.panel
+        let changePage = renderChangePage frame
+        let editorRow = renderEditorRow frame (Some onAccept)
+
+        editorRow label (ClientEditors.pageEditor panel key value frame.state) (fun next ->
+            changePage (PanelAction.SetField(key, next)))
+
     let renderPageEntry (frame: PanelRenderFrame) label key value =
         let panel = frame.panel
         let changePage = renderChangePage frame
-        let editorRow = renderEditorRow frame
+        let editorRow = renderEditorRow frame None
 
         editorRow label (ClientEditors.pageEditor panel key value frame.state) (fun next ->
             changePage (PanelAction.SetField(key, next)))
@@ -382,9 +410,9 @@ module internal PanelControls =
                     TerminalKeys.configureControl bindings
 
                     if panel.name = PanelKind.Rewind then
-                        for alias, original in [ "Left", Key.Down; "Right", Key.Up ] do
+                        for alias, original in [ Key.Left, Key.Down; Key.Right, Key.Up ] do
                             bindings.TryFind(KeyPress.Of original)
-                            |> Option.iter (fun action -> TerminalKeys.bind bindings alias action))
+                            |> Option.iter (fun action -> TerminalKeys.bindPress bindings (KeyPress.Of alias) action))
 
             if fileBrowser then
                 widget.FillHeight()
@@ -450,12 +478,12 @@ module internal PanelControls =
         let rows = frame.rows
         let dispatch = renderDispatch frame
         let change = renderChange frame
-        let panelState = ClientState.panelModel state
+        let panelState = ClientState.panelState state
 
         let settings = panel.data |> Option.bind ClientPanelData.settings
 
         let settingsVersion = settings |> Option.map _.version |> Option.defaultValue ""
-        let defaultsDraft = panelState.defaultsDraft
+        let defaultsDraft = panelState.settings.defaultsDraft
         let defaultValues = ClientEditors.defaultValues actions.target panelState state
         let savingDefaults = ClientRequests.savingDefaults state
 
@@ -565,9 +593,9 @@ module internal PanelControls =
         let dispatch = renderDispatch frame
         let actions = renderActions frame
         let replaceReader = renderReplaceReader frame
-        let panelState = ClientState.panelModel state
+        let panelState = ClientState.panelState state
 
-        let contextId = panelState.contextId
+        let contextId = panelState.item.itemId
         let reading = panel.name = PanelKind.Reader
         let inspected = (ClientState.conversation state).reader
 

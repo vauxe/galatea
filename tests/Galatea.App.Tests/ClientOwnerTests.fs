@@ -309,10 +309,12 @@ let tests =
                           (fun _ -> Ok())
                       )
 
-                  let! (operation, target, _) =
+                  let! pending =
                       client.Invoke(fun run ->
                           run.Act(ClientAction.Copy "first")
                           run.State.interaction.clipboardPending.Value)
+
+                  let operation, target = pending.operation, pending.target
 
                   do!
                       waitUntil

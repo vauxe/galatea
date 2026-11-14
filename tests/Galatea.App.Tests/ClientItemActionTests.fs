@@ -78,11 +78,13 @@ let private withItemMenu source selected contextText code check =
               notice = None }
 
         let model =
-            { TerminalPanelModel.empty with
-                contextId = source.id
-                contextText = contextText
-                contextSelected = selected
-                contextCode = code }
+            { ConversationPanelState.empty with
+                item =
+                    { ItemInspectionState.empty with
+                        itemId = source.id
+                        text = contextText
+                        fromSelection = selected
+                        codeBlock = code } }
 
         let mutable state =
             { initial with
@@ -90,7 +92,7 @@ let private withItemMenu source selected contextText code check =
                 activePanel = Some 1L
                 viewSequence = 1L
                 panels = initial.panels.Add(1L, panel)
-                panelModels = initial.panelModels.Add("draft", model) }
+                panelStates = initial.panelStates.Add("draft", model) }
 
         let gate = obj ()
         let current () = lock gate (fun () -> state)
@@ -115,7 +117,6 @@ let private withItemMenu source selected contextText code check =
                 { target = "draft"
                   current = current
                   dispatch = dispatch
-                  append = (fun _ _ -> ())
                   palette = (fun () -> TerminalTheme.create None)
                   openLink = ignore
                   reconnect = ignore

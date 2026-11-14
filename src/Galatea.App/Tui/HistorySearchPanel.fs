@@ -21,7 +21,6 @@ module internal HistorySearchPanel =
         let actions = renderActions frame
         let queryText = ClientEditors.pageText panel PanelField.Query "" frame.state
         let button = renderButton frame
-        let pageEntry = renderPageEntry frame
         let list = renderList frame
         let query = renderQuery frame
 
@@ -33,8 +32,7 @@ module internal HistorySearchPanel =
                         cursor = cursor }
             )
 
-        frame.enterAction <- (fun () -> search None)
-        rows.Add(pageEntry "Find in conversation" PanelField.Query queryText)
+        rows.Add(renderPageEntryAccept frame "Find in conversation" PanelField.Query queryText (fun () -> search None))
         rows.Add(button "Search" (fun () -> search None))
 
         let page =

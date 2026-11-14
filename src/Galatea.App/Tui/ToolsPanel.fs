@@ -29,7 +29,6 @@ module internal ToolsPanel =
             && (ClientState.selectedSession state).IsNone
 
         let button = renderButton frame
-        let entry = renderEntry frame
         let listNamed = renderListNamed frame
         let display = renderDisplay frame
 
@@ -74,11 +73,11 @@ module internal ToolsPanel =
 
         let search = draftFor PanelField.CapabilityQuery
 
-        frame.enterAction <-
-            (fun () -> dispatch (ClientAction.RefreshCapabilities(draftFor PanelField.CapabilityQuery, None)))
+        let searchCapabilities () =
+            dispatch (ClientAction.RefreshCapabilities(draftFor PanelField.CapabilityQuery, None))
 
-        rows.Add(entry "Search capabilities" PanelField.CapabilityQuery search)
-        rows.Add(button "Search" frame.enterAction)
+        rows.Add(renderEntryAccept frame "Search capabilities" PanelField.CapabilityQuery search searchCapabilities)
+        rows.Add(button "Search" searchCapabilities)
 
         rows.Add(
             button "Refresh" (fun () ->

@@ -29,9 +29,10 @@ let private panelSettings (state: ClientSnapshot) =
 
 let private draftState target (state: ClientSnapshot) =
     let model =
-        state.panelModels.TryFind target |> Option.defaultValue TerminalPanelModel.empty
+        state.panelStates.TryFind target
+        |> Option.defaultValue ConversationPanelState.empty
 
-    model.defaultsDraft, ClientEditors.defaultValues target model state
+    model.settings.defaultsDraft, ClientEditors.defaultValues target model state
 
 let private edit name value version state =
     act
@@ -275,7 +276,10 @@ let private integrationTests =
                       (Some "chosen")
                       "the acknowledged value reaches the view"
 
-                  Expect.isNone (ClientState.panelModel accepted).defaultsDraft "the unchanged submitted draft retires"
+                  Expect.isNone
+                      (ClientState.panelState accepted).settings.defaultsDraft
+                      "the unchanged submitted draft retires"
+
                   Expect.isNone accepted.notice "no false conflict remains"
 
                   Expect.equal
@@ -349,7 +353,10 @@ let private integrationTests =
                           (Some "chosen")
                           "the visible editor agrees with disk"
 
-                      Expect.isNone (ClientState.panelModel returned).defaultsDraft "the submitted draft is confirmed"
+                      Expect.isNone
+                          (ClientState.panelState returned).settings.defaultsDraft
+                          "the submitted draft is confirmed"
+
                       Expect.isNone returned.notice "the obsolete refresh cannot report a new failure"
 
                       Expect.equal
@@ -548,7 +555,7 @@ let private unitTests =
                           ))
                           pending
 
-                  let draft = accepted.panelModels["main"].defaultsDraft
+                  let draft = accepted.panelStates["main"].settings.defaultsDraft
 
                   Expect.equal
                       (panelSettings accepted |> Option.map _.version)
@@ -564,7 +571,7 @@ let private unitTests =
                           (draft
                            |> Option.map (fun draft ->
                                draft.version,
-                               (ClientEditors.defaultValues "main" accepted.panelModels["main"] accepted)[SettingField.Model]))
+                               (ClientEditors.defaultValues "main" accepted.panelStates["main"] accepted)[SettingField.Model]))
                           (Some("v1", "newer"))
                           "a receipt cannot discard newer edits or silently rebase them"
                   else
@@ -602,16 +609,17 @@ let private unitTests =
                       failed
 
               Expect.equal
-                  (selected.panelModels["main"].defaultsDraft
+                  (selected.panelStates["main"].settings.defaultsDraft
                    |> Option.map (fun draft ->
-                       draft.version, (ClientEditors.defaultValues "main" selected.panelModels["main"] selected)))
-                  (editing.panelModels["main"].defaultsDraft
+                       draft.version, (ClientEditors.defaultValues "main" selected.panelStates["main"] selected)))
+                  (editing.panelStates["main"].settings.defaultsDraft
                    |> Option.map (fun draft ->
-                       draft.version, (ClientEditors.defaultValues "main" editing.panelModels["main"] editing)))
+                       draft.version, (ClientEditors.defaultValues "main" editing.panelStates["main"] editing)))
                   "conflict and reselection preserve both the value and its base version"
 
               Expect.equal
-                  (selected.panelModels["main"].defaultsDraft |> Option.bind _.selectedField)
+                  (selected.panelStates["main"].settings.defaultsDraft
+                   |> Option.bind _.selectedField)
                   (Some SettingField.Model)
                   "selection belongs to the default draft"
 
@@ -930,7 +938,10 @@ let private unitTests =
                               model = "server" } }
 
               let refreshed = refresh settings selected
-              Expect.isNone (ClientState.panelModel refreshed).defaultsDraft "an untouched field is not a save draft"
+
+              Expect.isNone
+                  (ClientState.panelState refreshed).settings.defaultsDraft
+                  "an untouched field is not a save draft"
 
               Expect.equal
                   (ClientState.panelEditor (PanelField.Default SettingField.Model) settings.saved.model refreshed).Text
@@ -959,7 +970,7 @@ let private unitTests =
                   "refresh preserves text, cursor and undo together"
 
               Expect.equal
-                  (ClientState.panelModel refreshed).defaultsDraft.Value.version
+                  (ClientState.panelState refreshed).settings.defaultsDraft.Value.version
                   "v2"
                   "refresh cannot silently rebase the draft"
 
@@ -1000,12 +1011,12 @@ let private unitTests =
                               model = "echo!" } }
 
               let confirmed = receive (sent effects |> fst) saved saving
-              let model = ClientState.panelModel confirmed
+              let model = ClientState.panelState confirmed
 
               let editor =
                   ClientState.panelEditor (PanelField.Default SettingField.Model) "" confirmed
 
-              Expect.isNone model.defaultsDraft "the submitted edits are confirmed"
+              Expect.isNone model.settings.defaultsDraft "the submitted edits are confirmed"
 
               Expect.equal
                   (editor.Text, editor.Cursor, (editor.Undo()).Text)
@@ -1198,9 +1209,14 @@ let private unitTests =
                                   version = "v2" }
                               editing
 
-                  let model = ClientState.panelModel cleared
-                  Expect.isNone model.defaultsDraft "the default draft is cleared"
-                  Expect.equal model.selectedSessionField (Some SettingField.Model) "the Session editor stays open"
+                  let model = ClientState.panelState cleared
+                  Expect.isNone model.settings.defaultsDraft "the default draft is cleared"
+
+                  Expect.equal
+                      model.settings.selectedSessionField
+                      (Some SettingField.Model)
+                      "the Session editor stays open"
+
                   Expect.equal (ClientState.panelEditor key "" cleared).Text "session-draft" "the Session text survives"
 
           testCase "covered save receipts update the saved view and preserve newer edits"
@@ -1274,7 +1290,7 @@ let private unitTests =
                       (Some "Defaults saved. Restart the backend to apply them.")
                       "save feedback survives navigation"
 
-                  let draft = (ClientState.panelModel restored).defaultsDraft
+                  let draft = (ClientState.panelState restored).settings.defaultsDraft
 
                   if newerEdit then
                       Expect.equal

@@ -4,30 +4,19 @@ open Galatea.Terminal
 
 /// Pure focus policy. UiApp resolves the requested key or region against the next frame.
 module ClientNavigation =
-    let origin (state: ClientSnapshot) =
-        let terminal = state.interaction.terminal
-
-        { key =
-            if terminal.FocusedKey = "" then
-                None
-            else
-                Some terminal.FocusedKey
-          region = FocusRegion.ofKey terminal.FocusedRegion }
+    let origin (state: ClientSnapshot) = state.focusOrigin
 
     let resolveFocus (origin: ClientFocus) (targets: FocusTarget list) =
         targets
-        |> List.tryFind (fun target -> target.Region = origin.region.key && Some target.Key = origin.key)
+        |> List.tryFind (fun target -> FocusTarget.inRegion origin.region target && Some target.Key = origin.key)
         |> Option.orElseWith (fun () ->
             let region =
-                if targets |> List.exists (fun target -> target.Region = origin.region.key) then
+                if targets |> List.exists (FocusTarget.inRegion origin.region) then
                     origin.region
                 else
                     FocusRegion.Composer
 
-            targets
-            |> List.tryFind (fun target ->
-                target.Region = region.key
-                && (region <> FocusRegion.Composer || target.IsEditor)))
+            targets |> List.tryFind (FocusTarget.isRegionStart region))
 
     let private rememberBrowserFocus (before: ClientSnapshot) (next: ClientSnapshot) =
         match before.panel with
@@ -74,18 +63,50 @@ module ClientNavigation =
 
     /// Apply navigation consequences within the same state commit as the triggering event.
     let internal afterPrepared (before: ClientSnapshot) event (next: ClientSnapshot) =
+        let rawAction =
+            match event with
+            | ClientEvent.Act action -> Some action
+            | _ -> None
+
         let event =
             match event with
             | ClientEvent.Act ClientAction.OpenAttention -> ClientEvent.Act(ClientAction.OpenPanel PanelKind.Sessions)
             | ClientEvent.Act(ClientAction.OpenCall _) -> ClientEvent.Act(ClientAction.OpenPanel PanelKind.Call)
+            | ClientEvent.Act(ClientAction.InspectConversationItem _) ->
+                ClientEvent.Act(ClientAction.OpenPanel PanelKind.Item)
+            | ClientEvent.Act ClientAction.JumpToLatest -> ClientEvent.Act ClientAction.ShowConversation
+            | ClientEvent.Act(ClientAction.Escape | ClientAction.HandleInterrupt | ClientAction.DismissOrInterrupt | ClientAction.ExitEmptyComposer | ClientAction.AppendToComposer _) ->
+                if before.panel.IsSome && before.activePanel <> next.activePanel then
+                    ClientEvent.Act ClientAction.ClosePanel
+                elif
+                    before.workView = ClientWorkView.Settings
+                    && next.workView <> ClientWorkView.Settings
+                then
+                    ClientEvent.Act ClientAction.CloseSettings
+                elif
+                    (ClientState.conversation before).readerVisible
+                    && not (ClientState.conversation next).readerVisible
+                then
+                    ClientEvent.Act ClientAction.CloseReader
+                elif
+                    before.interaction.searchReturn.IsSome
+                    && before.panel.IsNone
+                    && next.panel.IsSome
+                    && next.activePanel = (before.interaction.searchReturn |> Option.map _.pageId)
+                then
+                    ClientEvent.Act ClientAction.ReturnToSearch
+                elif next.panel.IsSome && before.activePanel <> next.activePanel then
+                    ClientEvent.Act(ClientAction.OpenPanel next.panel.Value.name)
+                else
+                    event
             | _ -> event
 
         let returning =
             match event with
             | ClientEvent.Act ClientAction.ClosePanel ->
                 next.interaction.panelReturn
-                |> Option.filter (fun (owner, _, _) -> owner = next.selected)
-                |> Option.map (fun (_, panel, focus) -> Some panel, focus)
+                |> Option.filter (fun returning -> returning.owner = next.selected)
+                |> Option.map (fun returning -> Some returning.pageId, returning.focus)
             | ClientEvent.Act ClientAction.CloseSettings ->
                 NavigationFrame.settingsReturn next.interaction.navigation
                 |> Option.filter (fun (owner, _, _, _) -> owner = next.selected)
@@ -146,7 +167,10 @@ module ClientNavigation =
                                     before.interaction.readers.TryFind(ReaderKey.Conversation before.selected)
                                     |> Option.defaultWith (fun () -> TranscriptState())
 
-                                before.selected, panel, reader.Bookmark(), (ClientState.conversation before).expanded) }
+                                { target = before.selected
+                                  pageId = panel
+                                  bookmark = reader.Bookmark()
+                                  expanded = (ClientState.conversation before).expanded }) }
                 | _ -> interaction
 
             { next with interaction = interaction }
@@ -189,7 +213,7 @@ module ClientNavigation =
                 next |> clearOrigin |> region FocusRegion.Conversation
             elif returning.IsSome then
                 requestFocus (snd returning.Value) next
-            elif before.selected <> next.selected || oldReader.shellMode <> newReader.shellMode then
+            elif before.selected <> next.selected then
                 next
                 |> clearOrigin
                 |> region (
@@ -197,6 +221,15 @@ module ClientNavigation =
                         FocusRegion.Panel
                     else
                         FocusRegion.Composer
+                )
+            elif oldReader.shellMode <> newReader.shellMode then
+                next
+                |> clearOrigin
+                |> region (
+                    match newPanel with
+                    | Some name when not (TerminalLayout.isInline name || name = PanelKind.Reference) ->
+                        FocusRegion.Panel
+                    | _ -> FocusRegion.Composer
                 )
             elif before.workView <> next.workView then
                 next
@@ -259,6 +292,22 @@ module ClientNavigation =
             else
                 next
 
+        let result =
+            match rawAction with
+            | Some(ClientAction.FocusRegion target) -> region target result
+            | Some ClientAction.JumpToLatest -> result |> clearOrigin |> region FocusRegion.Conversation
+            | Some(ClientAction.AppendToComposer _) -> region FocusRegion.Composer result
+            | Some ClientAction.Escape when
+                before.panel = next.panel
+                && before.workView = next.workView
+                && oldReader.readerVisible = newReader.readerVisible
+                && obj.ReferenceEquals(before.interaction.readers, next.interaction.readers)
+                && obj.ReferenceEquals(before.interaction.completions, next.interaction.completions)
+                && not (ClientDispatch.composerFocused result)
+                ->
+                region FocusRegion.Composer result
+            | _ -> result
+
         result
         |> ClientPanels.retain
         |> ClientEditors.retainPages
@@ -267,11 +316,6 @@ module ClientNavigation =
     /// Resolve an unavailable key within its region, then return to the composer.
     let fallback (state: ClientSnapshot) region (targets: FocusTarget list) =
         let region = FocusRegion.ofKey region
-
-        let firstIn (name: FocusRegion) =
-            targets
-            |> List.tryFind (fun target ->
-                target.Region = name.key && (name <> FocusRegion.Composer || target.IsEditor))
 
         let preferredPanelEditor =
             state.panel
@@ -293,11 +337,11 @@ module ClientNavigation =
              |> List.tryFind (fun target -> target.Key = "question:list")
              |> Option.orElseWith (fun () ->
                  targets
-                 |> List.tryFind (fun target -> target.Region = FocusRegion.Panel.key && target.IsEditor))
+                 |> List.tryFind (fun target -> FocusTarget.inRegion FocusRegion.Panel target && target.IsEditor))
          elif region = FocusRegion.Panel && preferredPanelEditor then
              targets
-             |> List.tryFind (fun target -> target.Region = FocusRegion.Panel.key && target.IsEditor)
+             |> List.tryFind (fun target -> FocusTarget.inRegion FocusRegion.Panel target && target.IsEditor)
          else
              None)
-        |> Option.orElseWith (fun () -> firstIn region)
-        |> Option.orElseWith (fun () -> firstIn FocusRegion.Composer)
+        |> Option.orElseWith (fun () -> targets |> List.tryFind (FocusTarget.isRegionStart region))
+        |> Option.orElseWith (fun () -> targets |> List.tryFind (FocusTarget.isRegionStart FocusRegion.Composer))

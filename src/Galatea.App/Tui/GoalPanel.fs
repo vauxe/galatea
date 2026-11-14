@@ -17,7 +17,7 @@ module internal GoalPanel =
         let rows = frame.rows
         let dispatch = renderDispatch frame
         let change = renderChange frame
-        let panelState = ClientState.panelModel state
+        let panelState = ClientState.panelState state
 
         let draftFor = renderDraftFor frame
 

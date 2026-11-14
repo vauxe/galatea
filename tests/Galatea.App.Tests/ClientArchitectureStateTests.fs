@@ -2046,7 +2046,7 @@ let tests =
                     Expect.isEmpty effects "revision change pauses application"
 
                     Expect.isTrue
-                        ((ClientState.panelModel blocked).goalEdit.NeedsReview(Some 3L))
+                        ((ClientState.panelState blocked).goalEdit.NeedsReview(Some 3L))
                         "new revision is identified"
 
                     let reviewed, _ = apply ClientAction.ReviewGoalEdit blocked
@@ -2085,7 +2085,7 @@ let tests =
                         "conflict refreshes the authoritative goal"
 
                     Expect.isTrue
-                        (ClientState.panelModel rejected).goalEdit.isEditing
+                        (ClientState.panelState rejected).goalEdit.isEditing
                         "server conflict preserves edit mode"
 
                     Expect.equal

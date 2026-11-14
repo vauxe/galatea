@@ -117,7 +117,6 @@ let private referenceList state dispatch =
         { target = state.selected
           current = (fun () -> state)
           dispatch = dispatch
-          append = (fun _ _ -> ())
           palette = (fun () -> TerminalTheme.create None)
           openLink = ignore
           reconnect = ignore
@@ -194,7 +193,6 @@ let tests =
                             { target = returned.selected
                               current = (fun () -> returned)
                               dispatch = ignore
-                              append = (fun _ _ -> ())
                               palette = (fun () -> TerminalTheme.create None)
                               openLink = ignore
                               reconnect = ignore
@@ -287,7 +285,7 @@ let tests =
                             "move the saved tree into the reopened page"
 
                         Expect.isFalse
-                            ((ClientState.panelModel reopened).savedBrowsers.ContainsKey PanelKind.Files)
+                            ((ClientState.panelState reopened).browserCache.browsers.ContainsKey PanelKind.Files)
                             "open page has no second cached copy"
 
                 testCase "search results without provenance remain visible without inventing a jump target"
@@ -319,7 +317,6 @@ let tests =
                         { target = "main"
                           current = (fun () -> state)
                           dispatch = (fun action -> state <- act action state |> fst)
-                          append = (fun _ _ -> ())
                           palette = (fun () -> TerminalTheme.create None)
                           openLink = ignore
                           reconnect = ignore
@@ -410,7 +407,6 @@ let tests =
                         { target = state.selected
                           current = (fun () -> state)
                           dispatch = queued.Add
-                          append = (fun _ _ -> ())
                           palette = (fun () -> TerminalTheme.create None)
                           openLink = ignore
                           reconnect = ignore
@@ -776,7 +772,7 @@ let tests =
                         goal |> act (ClientAction.OpenEvidence(RecordId.create "record")) |> fst
 
                     Expect.isNone evidence.panel "evidence reads conversation"
-                    let _, saved, _, _ = evidence.interaction.searchReturn.Value
+                    let saved = evidence.interaction.searchReturn.Value.pageId
                     Expect.equal evidence.panels[saved].name PanelKind.Goal "source can be restored"
                     let restored = evidence |> act (ClientAction.RestorePanel saved) |> fst
                     let parent = restored |> act ClientAction.ClosePanel |> fst
@@ -851,7 +847,6 @@ let tests =
                         { target = "draft"
                           current = (fun () -> state)
                           dispatch = (fun action -> state <- act action state |> fst)
-                          append = (fun _ _ -> ())
                           palette = (fun () -> TerminalTheme.create None)
                           openLink = ignore
                           reconnect = ignore
@@ -1027,7 +1022,7 @@ let tests =
                     Expect.isNone late.panel "late result does not reopen browser"
 
                     Expect.isEmpty
-                        (ClientState.panelModel late).savedBrowsers
+                        (ClientState.panelState late).browserCache.browsers
                         "late result does not add a browser to second Session"
 
                     let returned, _ = act (ClientAction.SelectSession "first") late
@@ -1427,7 +1422,6 @@ let tests =
                         { target = "first"
                           current = (fun () -> waiting)
                           dispatch = ignore
-                          append = (fun _ _ -> ())
                           palette = (fun () -> TerminalTheme.create None)
                           openLink = ignore
                           reconnect = ignore
@@ -1507,7 +1501,12 @@ let tests =
                         { initial with
                             interaction =
                                 { initial.interaction with
-                                    searchReturn = Some("first", saved, (TranscriptState()).Bookmark(), Set.empty) } }
+                                    searchReturn =
+                                        Some
+                                            { target = "first"
+                                              pageId = saved
+                                              bookmark = (TranscriptState()).Bookmark()
+                                              expanded = Set.empty } } }
 
                     let restored, _ = act (ClientAction.RestorePanel saved) returning
                     Expect.isSome restored.interaction.searchReturn "explicit return still owns its bookmark"

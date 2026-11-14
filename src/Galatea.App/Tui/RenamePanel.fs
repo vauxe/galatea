@@ -17,17 +17,17 @@ module internal RenamePanel =
         let panel = frame.panel
         let rows = frame.rows
         let dispatch = renderDispatch frame
-        let panelState = ClientState.panelModel state
+        let panelState = ClientState.panelState state
 
-        let defaultsDraft = panelState.defaultsDraft
+        let defaultsDraft = panelState.settings.defaultsDraft
 
         let selectedField =
-            if panelState.settingsScope = SettingsScope.Defaults then
+            if panelState.settings.scope = SettingsScope.Defaults then
                 defaultsDraft |> Option.bind _.selectedField
             else
-                panelState.selectedSessionField
+                panelState.settings.selectedSessionField
 
-        let settingsScope = panelState.settingsScope
+        let settingsScope = panelState.settings.scope
 
         let fieldKey =
             match panel.name with
@@ -44,7 +44,9 @@ module internal RenamePanel =
 
         let liveDraft = renderLiveDraft frame
         let button = renderButton frame
-        let entry = renderEntry frame
+
+        let renameSession () =
+            dispatch (ClientAction.RenameSession(liveDraft ()))
 
         rows.Add(
             text (
@@ -55,6 +57,5 @@ module internal RenamePanel =
             )
         )
 
-        rows.Add(entry "Title" fieldKey.Value (liveDraft ()))
-        frame.enterAction <- (fun () -> dispatch (ClientAction.RenameSession(liveDraft ())))
-        rows.Add(button "Rename" frame.enterAction)
+        rows.Add(renderEntryAccept frame "Title" fieldKey.Value (liveDraft ()) renameSession)
+        rows.Add(button "Rename" renameSession)

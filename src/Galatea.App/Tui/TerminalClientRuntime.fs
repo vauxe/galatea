@@ -160,9 +160,6 @@ module internal TerminalClientRuntime =
         let currentEditor () = editorFor (currentEditorKey ())
         let setCurrentEditor value = setEditor (currentEditorKey ()) value
 
-        let replace key text =
-            setEditor key ((editorFor key).Replace text)
-
         let browseInput direction =
             if ClientState.canBrowseInput direction state then
                 act (ClientAction.BrowseInput direction)
@@ -176,32 +173,6 @@ module internal TerminalClientRuntime =
 
         let setReader target value =
             act (ClientAction.SetReader(target, value))
-
-
-        let append target text =
-            let key =
-                state.conversations
-                |> Map.toSeq
-                |> Seq.tryFind (fun (key, value) -> key = target || value.session = Some target)
-                |> Option.map fst
-                |> Option.defaultValue target
-
-            let editor = editorFor (composerKey key false)
-            setEditor (composerKey key false) ((editor.SetCursor editor.Length).Insert text)
-            act ClientAction.ClosePanel
-            focus FocusRegion.Composer
-
-        let executionActive () = ClientComposer.executionActive state
-
-        let dismissPanel () =
-            match state.panel with
-            | Some _ ->
-                act ClientAction.ClosePanel
-                true
-            | None when state.workView = ClientWorkView.Settings ->
-                act ClientAction.CloseSettings
-                true
-            | None -> false
 
         let openLink target =
             match ConversationLinks.parse target with
@@ -220,8 +191,6 @@ module internal TerminalClientRuntime =
         let revealResult id =
             act (ClientAction.RevealSearchResult id)
 
-        let returnToSearch () = act ClientAction.ReturnToSearch
-
         let panels () =
             let key = state.selected
 
@@ -233,7 +202,6 @@ module internal TerminalClientRuntime =
                         { target = key
                           current = (fun () -> state)
                           dispatch = act
-                          append = append
                           palette = (fun () -> palette)
                           openLink = openLink
                           reconnect =
@@ -890,20 +858,12 @@ module internal TerminalClientRuntime =
         member _.Act action = act action
         member _.Panels() = panels ()
         member _.CurrentEditor() = currentEditor ()
-        member _.CurrentEditorKey() = currentEditorKey ()
         member _.SetCurrentEditor value = setCurrentEditor value
-        member _.EditorFor key = editorFor key
         member _.SetEditor key value = setEditor key value
         member _.ReaderFor key = readerFor key
         member _.SetReader key value = setReader key value
-        member _.Focus region = focus region
         member _.BrowseInput direction = browseInput direction
-        member _.Replace key text = replace key text
-        member _.DismissPanel() = dismissPanel ()
-        member _.ExecutionActive() = executionActive ()
         member _.OpenLink target = openLink target
-        member _.ReturnToSearch() = returnToSearch ()
-        member _.Append target text = append target text
         member _.Copy text = copy text
         member _.AvatarHeight columns lines = avatarHeight columns lines
         member _.Invalidate() = invalidate ()

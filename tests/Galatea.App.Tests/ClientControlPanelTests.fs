@@ -108,7 +108,6 @@ let private inspectSized columns lines state verify =
                 { target = "draft"
                   current = (fun () -> current)
                   dispatch = act
-                  append = (fun _ _ -> ())
                   palette = (fun () -> TerminalTheme.create None)
                   reconnect = ignore
                   openLink = ignore
@@ -362,7 +361,7 @@ let tests =
                         (ClientTransition.update 120 40) (ClientEvent.Act ClientAction.ApplyGoalEdit) changed
 
                     Expect.isEmpty held "first apply after a live revision change only requests review"
-                    Expect.isTrue ((ClientState.panelModel review).goalEdit.NeedsReview(Some 8L)) "review is explicit"
+                    Expect.isTrue ((ClientState.panelState review).goalEdit.NeedsReview(Some 8L)) "review is explicit"
 
                     let reviewed, _ =
                         (ClientTransition.update 120 40) (ClientEvent.Act ClientAction.ReviewGoalEdit) review
@@ -537,7 +536,7 @@ let tests =
                                             let before, _ = snapshot ()
 
                                             Expect.isNone
-                                                (ClientState.panelModel before).defaultsDraft
+                                                (ClientState.panelState before).settings.defaultsDraft
                                                 "focus and cursor movement stage no write"
 
                                             presentation.Push "next-"
@@ -596,7 +595,8 @@ let tests =
 
                                             return
                                                 Expect.equal
-                                                    (ClientState.panelModel selected).defaultsDraft.Value.version
+                                                    (ClientState.panelState selected)
+                                                        .settings.defaultsDraft.Value.version
                                                     SettingsFixtures.defaults.version
                                                     "switching does not rebase edits"
                                         }
@@ -611,11 +611,13 @@ let tests =
 
                         let state =
                             { state with
-                                panelModels =
+                                panelStates =
                                     Map.ofList
                                         [ "draft",
-                                          { TerminalPanelModel.empty with
-                                              settingsScope = SettingsScope.Defaults } ] }
+                                          { ConversationPanelState.empty with
+                                              settings =
+                                                  { SettingsPanelDraftState.empty with
+                                                      scope = SettingsScope.Defaults } } ] }
 
                         do!
                             inspect state (fun presentation token _ _ snapshot ->
@@ -681,7 +683,7 @@ let tests =
                                   data = Some((WorkspaceReply.Preview >> ClientPanelData.Workspace) page)
                                   notice = None }
 
-                            let model = TerminalPanelModel.empty
+                            let model = ConversationPanelState.empty
 
                             let state =
                                 state
@@ -695,7 +697,7 @@ let tests =
 
                             let state =
                                 { state with
-                                    panelModels = Map.ofList [ "draft", model ]
+                                    panelStates = Map.ofList [ "draft", model ]
                                     conversations = state.conversations.Add("draft", view) }
 
                             do!
@@ -743,8 +745,10 @@ let tests =
                                     version = "v2" }
 
                             let model =
-                                { TerminalPanelModel.empty with
-                                    settingsScope = SettingsScope.Defaults }
+                                { ConversationPanelState.empty with
+                                    settings =
+                                        { SettingsPanelDraftState.empty with
+                                            scope = SettingsScope.Defaults } }
 
 
                             let state =
@@ -754,7 +758,7 @@ let tests =
                                         |> Map.change
                                             state.activePanel.Value
                                             (Option.map (ClientPanel.withData (Some(ClientPanelData.Settings settings))))
-                                    panelModels = Map.ofList [ "draft", model ] }
+                                    panelStates = Map.ofList [ "draft", model ] }
                                 |> ClientPanelUpdate.update
                                     (PanelOwner.Conversation "draft")
                                     (PanelAction.SelectDefaultField(SettingField.Model, "my-edit", "v1"))
@@ -830,11 +834,13 @@ let tests =
 
                         let state =
                             { state with
-                                panelModels =
+                                panelStates =
                                     Map.ofList
                                         [ "draft",
-                                          { TerminalPanelModel.empty with
-                                              settingsScope = SettingsScope.Defaults } ] }
+                                          { ConversationPanelState.empty with
+                                              settings =
+                                                  { SettingsPanelDraftState.empty with
+                                                      scope = SettingsScope.Defaults } } ] }
 
                         do!
                             inspect state (fun presentation token act _ snapshot ->
@@ -849,7 +855,7 @@ let tests =
                                             let opened, _ = snapshot ()
 
                                             Expect.equal
-                                                (ClientState.panelModel opened).settingsScope
+                                                (ClientState.panelState opened).settings.scope
                                                 SettingsScope.Session
                                                 "scope is reset"
 
@@ -969,12 +975,14 @@ let tests =
 
                         let state =
                             { state with
-                                retainedNewerDrafts =
-                                    Map.ofList
-                                        [ "request-1",
-                                          { recovered = recovered
-                                            editor = TextEditor("newer message")
-                                            references = [] } ]
+                                drafts =
+                                    { state.drafts with
+                                        retainedNewer =
+                                            Map.ofList
+                                                [ "request-1",
+                                                  { recovered = recovered
+                                                    editor = TextEditor("newer message")
+                                                    references = [] } ] }
                                 interaction =
                                     { state.interaction with
                                         editors =
@@ -1011,8 +1019,12 @@ let tests =
                               admission = AdmissionState.Accepted }
 
                         let state =
-                            { initial PanelKind.Notice with
-                                recoveredDrafts = Map.ofList [ "request-1", recovered ] }
+                            let initialNotice = initial PanelKind.Notice
+
+                            { initialNotice with
+                                drafts =
+                                    { initialNotice.drafts with
+                                        recovered = Map.ofList [ "request-1", recovered ] } }
 
                         do!
                             inspect state (fun presentation token _ _ _ ->
@@ -1099,13 +1111,13 @@ let tests =
                         let state = initial PanelKind.Call
 
                         let model =
-                            { TerminalPanelModel.empty with
+                            { ConversationPanelState.empty with
                                 selectedCall = "approval-call" }
 
                         let state =
                             { state with
                                 calls = Map.ofList [ "approval-call", call CallRunState.Blocked ]
-                                panelModels = Map.ofList [ "draft", model ] }
+                                panelStates = Map.ofList [ "draft", model ] }
 
                         do!
                             inspect state (fun presentation token _ replace _ ->
@@ -1141,10 +1153,10 @@ let tests =
                                         { selected with
                                             blocked_calls = [ "approval-call" ] }
                                     )
-                                panelModels =
+                                panelStates =
                                     Map.ofList
                                         [ "draft",
-                                          { TerminalPanelModel.empty with
+                                          { ConversationPanelState.empty with
                                               selectedCall = "approval-call" } ] }
 
                         do!

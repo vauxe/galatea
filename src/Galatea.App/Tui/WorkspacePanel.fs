@@ -76,10 +76,15 @@ module internal WorkspacePanel =
         let openDirectory = renderOpenDirectory frame
 
         if panel.name = PanelKind.Files then
-            rows.Add(pageEntry "Path or name" PanelField.Path path)
+            rows.Add(
+                if not reading && not readerActions then
+                    renderPageEntryAccept frame "Path or name" PanelField.Path path (fun () ->
+                        dispatch (ClientAction.SearchReferences actions.target))
+                else
+                    pageEntry "Path or name" PanelField.Path path
+            )
 
         if not reading && not readerActions then
-            frame.enterAction <- (fun () -> dispatch (ClientAction.SearchReferences actions.target))
 
             if panel.name = PanelKind.Files && (searchPage.IsSome) then
                 let source =

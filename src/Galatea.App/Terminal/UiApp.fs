@@ -407,8 +407,8 @@ type UiApp
 
         match element.Node with
         | Button spec ->
-            target.Bind(KeyPress.Of Key.Enter, spec.Activate, "activate")
-            target.Bind(KeyPress.Of Key.Space, spec.Activate, "activate")
+            target.Bind(KeyPress.Of Key.Enter, spec.Activate, BindingRole.Activate)
+            target.Bind(KeyPress.Of Key.Space, spec.Activate, BindingRole.Activate)
             target.Click <- Some(fun _ -> spec.Activate())
         | Scroll _ when key <> "" ->
             target.Wheel <-
@@ -444,8 +444,8 @@ type UiApp
             target.Bind(KeyPress.Of Key.Home, (fun () -> go 0))
             target.Bind(KeyPress.Of Key.End, (fun () -> go (spec.Items.Length - 1)))
             let activate () = spec.OnActivate(current ())
-            target.Bind(KeyPress.Of Key.Enter, activate, "activate")
-            target.Bind(KeyPress.Of Key.Space, activate, "activate")
+            target.Bind(KeyPress.Of Key.Enter, activate, BindingRole.Activate)
+            target.Bind(KeyPress.Of Key.Space, activate, BindingRole.Activate)
 
             target.Click <-
                 Some(fun args ->
@@ -497,7 +497,7 @@ type UiApp
             bind (KeyPress.Of(Key.Delete, ctrl)) (fun () -> spec.OnChange(editor.DeleteWordForward()))
 
             if spec.Multiline then
-                target.Bind(KeyPress.Of Key.Enter, (fun () -> spec.OnChange(editor.Insert "\n")), "newline")
+                target.Bind(KeyPress.Of Key.Enter, (fun () -> spec.OnChange(editor.Insert "\n")), BindingRole.Newline)
 
             let clean (text: string) =
                 let text = text.Replace("\r\n", "\n").Replace("\r", "\n")
@@ -621,7 +621,14 @@ type UiApp
             | None -> ()
         | None -> ()
 
-        match targets |> List.tryFind (fun target -> target.Key = (interaction ()).FocusedKey) with
+        let focusedKey = (interaction ()).FocusedKey
+
+        match
+            if focusedKey = "" then
+                None
+            else
+                targets |> List.tryFind (fun target -> target.Key = focusedKey)
+        with
         | Some target ->
             updateInteraction (fun state ->
                 { state with

@@ -734,7 +734,8 @@ Field editors own text and editing history. Configuration drafts identify edited
 | [ClientShell.fs](ClientShell.fs) | Project shell output into display entries and sourced message content without accessing global client state. |
 | [ClientRequests.fs](ClientRequests.fs) | Allocate request identities, match responses, supersede requests, and assign feedback ownership. |
 | [ClientReads.fs](ClientReads.fs) | Own retained reads, chunk progression, source validation, and deferred copying. |
-| [ClientState.fs](ClientState.fs), [ClientFeedback.fs](ClientFeedback.fs) | Coordinate client events and delivery recovery. Track unresolved conditions and derive displayed notices. Return effects for I/O. |
+| [ClientFeedback.fs](ClientFeedback.fs) | Track unresolved conditions and derive displayed notices. |
+| [ClientDispatch.fs](ClientDispatch.fs), [ClientDrafts.fs](ClientDrafts.fs), [ClientNotifications.fs](ClientNotifications.fs), [ClientState.fs](ClientState.fs) | Own shared queries and composer transitions, manage draft admission and recovery, apply backend notifications, and dispatch client actions. |
 | [ClientNavigation.fs](ClientNavigation.fs) | Manage focus, nested return paths, and restoration of browser scroll positions. |
 | [ClientComposer.fs](ClientComposer.fs), [ClientBottomPane.fs](ClientBottomPane.fs) | Share composer eligibility and geometry across input and presentation. Select contextual hints and compose the bottom pane without host resources. |
 | [ClientPresentation.fs](ClientPresentation.fs), [ClientChrome.fs](ClientChrome.fs) | Consume explicitly changed conversation targets and prepare the current frame's reader layouts. Derive shared context and status. |

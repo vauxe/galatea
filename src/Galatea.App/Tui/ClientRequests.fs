@@ -143,13 +143,13 @@ module internal ClientRequests =
                         (state.feedback, retired)
                         ||> Map.fold (fun feedback _ pending -> ClientFeedback.resolve (requestOwner pending) feedback)
                         |> ClientFeedback.select state.selected
-                    panelModels =
-                        (state.panelModels, changed)
+                    panelStates =
+                        (state.panelStates, changed)
                         ||> Map.fold (fun models target view ->
                             models
                             |> Map.change
                                 target
-                                (Option.map (TerminalPanelModel.ensureWorkspace (target, view.workdir))))
+                                (Option.map (ConversationPanelState.ensureWorkspace (target, view.workdir))))
                     conversations =
                         (state.conversations, changed)
                         ||> Map.fold (fun conversations target view ->

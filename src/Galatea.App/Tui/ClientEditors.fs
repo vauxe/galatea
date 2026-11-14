@@ -43,8 +43,8 @@ module ClientEditors =
     let setPanelText target field value state =
         setText (EditorKey.Panel(target, field)) value state
 
-    let defaultValues target (model: TerminalPanelModel) state =
-        model.defaultsDraft
+    let defaultValues target (model: ConversationPanelState) state =
+        model.settings.defaultsDraft
         |> Option.map (fun draft ->
             draft.fields
             |> Seq.map (fun field -> field, panelText target (PanelField.Default field) "" state)
@@ -57,8 +57,8 @@ module ClientEditors =
             |> Map.map (fun key editor ->
                 match key with
                 | EditorKey.Panel(target, PanelField.Default field) when
-                    state.panelModels.TryFind target
-                    |> Option.bind _.defaultsDraft
+                    state.panelStates.TryFind target
+                    |> Option.bind _.settings.defaultsDraft
                     |> Option.forall (fun draft -> not (draft.fields.Contains field))
                     ->
                     let value = SettingFields.savedField field (Some settings)
@@ -72,7 +72,8 @@ module ClientEditors =
 
     let refreshDefaults target settings (state: ClientSnapshot) =
         let model =
-            state.panelModels.TryFind target |> Option.defaultValue TerminalPanelModel.empty
+            state.panelStates.TryFind target
+            |> Option.defaultValue ConversationPanelState.empty
 
         let editors =
             state.interaction.editors
@@ -80,7 +81,7 @@ module ClientEditors =
                 match key with
                 | EditorKey.Panel(owner, PanelField.Default field) when
                     owner = target
-                    && model.defaultsDraft
+                    && model.settings.defaultsDraft
                        |> Option.forall (fun draft -> not (draft.fields.Contains field))
                     ->
                     let value = SettingFields.savedField field (Some settings)
@@ -94,26 +95,29 @@ module ClientEditors =
 
     let confirmDefaults target submitted settings (state: ClientSnapshot) =
         let models =
-            state.panelModels
+            state.panelStates
             |> Map.change
                 target
                 (Option.map (fun model ->
-                    match model.defaultsDraft with
+                    match model.settings.defaultsDraft with
                     | Some draft when
                         ConfigurationDraft.request (defaultValues target model state) draft = Ok submitted
                         ->
-                        { model with defaultsDraft = None }
+                        { model with
+                            settings =
+                                { model.settings with
+                                    defaultsDraft = None } }
                     | _ -> model))
 
-        refreshFields settings { state with panelModels = models }
+        refreshFields settings { state with panelStates = models }
 
     let retainPages (state: ClientSnapshot) =
         let retained =
             seq {
                 yield! state.panels |> Map.values |> Seq.map _.viewIdentity
 
-                for model in state.panelModels |> Map.values do
-                    yield! model.savedBrowsers |> Map.values |> Seq.map _.viewIdentity
+                for model in state.panelStates |> Map.values do
+                    yield! model.browserCache.browsers |> Map.values |> Seq.map _.viewIdentity
             }
             |> Set.ofSeq
 
@@ -133,11 +137,12 @@ module ClientEditors =
 module ClientPanelUpdate =
     let private conversation target action (state: ClientSnapshot) =
         let model =
-            state.panelModels.TryFind target |> Option.defaultValue TerminalPanelModel.empty
+            state.panelStates.TryFind target
+            |> Option.defaultValue ConversationPanelState.empty
 
         let writeModel model state =
             { state with
-                panelModels = state.panelModels.Add(target, model) }
+                panelStates = state.panelStates.Add(target, model) }
 
         let key field = EditorKey.Panel(target, field)
 
@@ -149,7 +154,9 @@ module ClientPanelUpdate =
             |> ClientEditors.set (key (PanelField.Default field)) editor
             |> writeModel
                 { model with
-                    defaultsDraft = Some(ConfigurationDraft.set version field model.defaultsDraft) }
+                    settings =
+                        { model.settings with
+                            defaultsDraft = Some(ConfigurationDraft.set version field model.settings.defaultsDraft) } }
         | PanelAction.SelectDefaultField(field, value, version) ->
             let state =
                 if state.interaction.editors.ContainsKey(key (PanelField.Default field)) then
@@ -157,21 +164,25 @@ module ClientPanelUpdate =
                 else
                     ClientEditors.setText (key (PanelField.Default field)) value state
 
-            let draft = ConfigurationDraft.set version field model.defaultsDraft
+            let draft = ConfigurationDraft.set version field model.settings.defaultsDraft
 
             writeModel
                 { model with
-                    defaultsDraft =
-                        Some
-                            { draft with
-                                selectedField = Some field } }
+                    settings =
+                        { model.settings with
+                            defaultsDraft =
+                                Some
+                                    { draft with
+                                        selectedField = Some field } } }
                 state
         | PanelAction.ReviewDefaults version ->
             writeModel
                 { model with
-                    defaultsDraft =
-                        model.defaultsDraft
-                        |> Option.map (fun draft -> { draft with version = version }) }
+                    settings =
+                        { model.settings with
+                            defaultsDraft =
+                                model.settings.defaultsDraft
+                                |> Option.map (fun draft -> { draft with version = version }) } }
                 state
         | PanelAction.DiscardDefaults ->
             let editors =
@@ -185,30 +196,32 @@ module ClientPanelUpdate =
                 interaction =
                     { state.interaction with
                         editors = editors } }
-            |> writeModel { model with defaultsDraft = None }
-        | PanelAction.SetContext(id, text, selected) ->
+            |> writeModel
+                { model with
+                    settings =
+                        { model.settings with
+                            defaultsDraft = None } }
+        | PanelAction.SetPart index ->
             writeModel
                 { model with
-                    contextId = id
-                    contextText = text
-                    contextSelected = selected
-                    contextCode = None
-                    selectedPartIndex =
-                        if id = model.contextId then
-                            model.selectedPartIndex
-                        else
-                            None }
+                    item =
+                        { model.item with
+                            selectedPartIndex = index } }
                 state
-        | PanelAction.SetCodeBlock value -> writeModel { model with contextCode = value } state
-        | PanelAction.SetPart index -> writeModel { model with selectedPartIndex = index } state
         | PanelAction.SetCall value -> writeModel { model with selectedCall = value } state
-        | PanelAction.SetSettingsScope value -> writeModel { model with settingsScope = value } state
+        | PanelAction.SetSettingsScope value ->
+            writeModel
+                { model with
+                    settings = { model.settings with scope = value } }
+                state
         | PanelAction.SelectSessionField(field, value) ->
             state
             |> ClientEditors.setText (key (PanelField.Session field)) value
             |> writeModel
                 { model with
-                    selectedSessionField = Some field }
+                    settings =
+                        { model.settings with
+                            selectedSessionField = Some field } }
         | PanelAction.CancelGoalEdit ->
             writeModel
                 { model with

@@ -628,7 +628,9 @@ let tests =
 
                     let withSecond =
                         { again with
-                            recoveredDrafts = again.recoveredDrafts.Add("second-request", second) }
+                            drafts =
+                                { again.drafts with
+                                    recovered = again.drafts.recovered.Add("second-request", second) } }
 
                     let refusedSecond, effects =
                         apply (ClientAction.RestoreRecovered "second-request") withSecond

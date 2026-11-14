@@ -17,7 +17,7 @@ module internal CallPanel =
         let state = frame.state
         let rows = frame.rows
         let view = ClientState.conversation state
-        let panelState = ClientState.panelModel state
+        let panelState = ClientState.panelState state
 
         let selectedCall = panelState.selectedCall
         let display = renderDisplay frame

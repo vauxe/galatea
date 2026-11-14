@@ -284,14 +284,14 @@ module ClientBottomPane =
                         |> Ui.key "conversation.latest"
                         |> Ui.bind (TerminalKeys.configureControl)
                         Ui.empty |> Ui.fillWidth ]
-                  |> Ui.region FocusRegion.Conversation.key
+                  |> Ui.inRegion FocusRegion.Conversation
                   |> Ui.fixedHeight 1
               if not conversation.references.IsEmpty then
                   button
                       ComposerControl.References.key
                       (sprintf "References (%d)" conversation.references.Length)
                       (fun () -> actions.dispatch (ClientAction.OpenPanel PanelKind.References))
-                  |> Ui.region FocusRegion.Composer.key
+                  |> Ui.inRegion FocusRegion.Composer
                   |> Ui.fixedHeight 1
               if conversation.shellMode then
                   let compactShell = columns < 60
@@ -329,11 +329,11 @@ module ClientBottomPane =
                         button ComposerControl.Sharing.key sharingLabel (fun () ->
                             actions.dispatch (ClientAction.SetShellSharing(not conversation.shareShell)))
                         button ComposerControl.MessageMode.key messageLabel actions.exitShell ]
-                  |> Ui.region FocusRegion.Composer.key
+                  |> Ui.inRegion FocusRegion.Composer
                   |> Ui.fixedHeight 1
               composerContent
               |> TerminalTheme.composer palette
-              |> Ui.region FocusRegion.Composer.key
+              |> Ui.inRegion FocusRegion.Composer
               |> Ui.fixedHeight (layout.composerRows + 2 * layout.composerGapRows)
               Ui.pad
                   1

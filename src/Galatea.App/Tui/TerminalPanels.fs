@@ -19,25 +19,6 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
     member _.ClearToolDetailsCache() = details.Clear()
 
-    member _.ClearReaderSelection(target) =
-        match (actions.current ()).interaction.readers.TryFind(ReaderKey.Panel(target, PanelKind.Reader, None)) with
-        | Some reader when reader.Selection.IsSome ->
-            actions.dispatch (
-                ClientAction.SetReader(ReaderKey.Panel(target, PanelKind.Reader, None), reader.ClearSelection())
-            )
-
-            true
-        | _ -> false
-
-    member _.SetContext(id, text, selected) =
-        if (actions.current ()).selected = actions.target then
-            actions.dispatch (
-                ClientAction.UpdatePanel(
-                    PanelOwner.Conversation actions.target,
-                    PanelAction.SetContext(id, text, selected)
-                )
-            )
-
     member _.Render
         (
             state: ClientSnapshot,
@@ -76,8 +57,7 @@ type TerminalPanels(actions: TerminalPanelActions) =
               actions = actions
               details = details
               palette = actions.palette ()
-              rows = ResizeArray<Element>()
-              enterAction = ignore }
+              rows = ResizeArray<Element>() }
 
         renderMissingMetadata frame
         renderHeading frame

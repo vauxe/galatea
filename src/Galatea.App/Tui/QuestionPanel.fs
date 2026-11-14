@@ -27,7 +27,6 @@ module internal QuestionPanel =
         let view = ClientState.conversation state
         let draftFor = renderDraftFor frame
         let button = renderButton frame
-        let entry = renderEntry frame
         let listNamed = renderListNamed frame
         let display = renderDisplay frame
 
@@ -106,8 +105,8 @@ module internal QuestionPanel =
                     )
 
                 let field = PanelField.QuestionAnswer question.id
-                frame.enterAction <- (fun () -> submit (fieldText field ""))
-                rows.Add(entry "Your answer" field (draftFor field))
-                rows.Add(button "Submit answer" frame.enterAction)
+                let submitAnswer () = submit (fieldText field "")
+                rows.Add(renderEntryAccept frame "Your answer" field (draftFor field) submitAnswer)
+                rows.Add(button "Submit answer" submitAnswer)
         | _ when pending.IsEmpty -> rows.Add(text "There is no unanswered question in this Session.")
         | _ -> ()

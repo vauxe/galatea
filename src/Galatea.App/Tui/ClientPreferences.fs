@@ -48,19 +48,34 @@ module ClientPreferences =
           color_enabled: bool option
           simple_symbols: bool option }
 
-    let private appearanceName =
-        function
-        | Auto -> "auto"
-        | HighContrastDark -> "high_contrast_dark"
-        | HighContrastLight -> "high_contrast_light"
+    let private appearanceWire =
+        [ Auto, "auto"
+          HighContrastDark, "high_contrast_dark"
+          HighContrastLight, "high_contrast_light" ]
 
-    let private parseAppearance (value: string option) =
+    let private lightingWire =
+        [ AvatarLighting.Studio, "studio"; AvatarLighting.Authored, "authored" ]
+
+    let private wireName table value =
+        table
+        |> List.pick (fun (candidate, name) -> if candidate = value then Some name else None)
+
+    let private parseWire table missingValue errorMessage value =
         match value with
-        | None -> Ok defaults.appearance
-        | Some "auto" -> Ok Auto
-        | Some "high_contrast_dark" -> Ok HighContrastDark
-        | Some "high_contrast_light" -> Ok HighContrastLight
-        | Some _ -> Error "$.appearance must be auto, high_contrast_dark, or high_contrast_light."
+        | None -> Ok missingValue
+        | Some raw ->
+            table
+            |> List.tryPick (fun (candidate, name) -> if name = raw then Some candidate else None)
+            |> ofOption errorMessage
+
+    let private appearanceName = wireName appearanceWire
+    let private lightingName = wireName lightingWire
+
+    let private parseAppearance =
+        parseWire
+            appearanceWire
+            defaults.appearance
+            "$.appearance must be auto, high_contrast_dark, or high_contrast_light."
 
     let validate (preferences: ClientPreferences) =
         match preferences.avatar with
@@ -107,11 +122,7 @@ module ClientPreferences =
         | :? UnauthorizedAccessException as failure -> Error failure.Message
 
     let private parseLighting =
-        function
-        | None
-        | Some "studio" -> Ok AvatarLighting.Studio
-        | Some "authored" -> Ok AvatarLighting.Authored
-        | Some _ -> Error "$.avatar.lighting must be studio or authored."
+        parseWire lightingWire AvatarLighting.Studio "$.avatar.lighting must be studio or authored."
 
     let private parseAvatar (file: AvatarFile) =
         result {
@@ -143,6 +154,22 @@ module ClientPreferences =
                   colorEnabled = file.color_enabled |> Option.defaultValue defaults.colorEnabled
                   simpleSymbols = file.simple_symbols |> Option.defaultValue defaults.simpleSymbols }
         }
+
+    let private toFile (preferences: ClientPreferences) : File =
+        { avatar =
+            preferences.avatar
+            |> Option.map (fun options ->
+                { model = options.Model
+                  toons = options.Toons
+                  materials = options.Materials
+                  motion = options.Motion
+                  gpu = options.Gpu
+                  lighting = Some(lightingName options.Lighting)
+                  render_fps = Some options.RenderFps
+                  output_fps = Some options.OutputFps })
+          appearance = Some(appearanceName preferences.appearance)
+          color_enabled = Some preferences.colorEnabled
+          simple_symbols = Some preferences.simpleSymbols }
 
     let load path =
         result {
@@ -204,30 +231,7 @@ module ClientPreferences =
                 |> Option.filter Directory.Exists
                 |> ofOption "Preferences directory does not exist."
 
-            let avatar =
-                valid.avatar
-                |> Option.map (fun options ->
-                    { model = options.Model
-                      toons = options.Toons
-                      materials = options.Materials
-                      motion = options.Motion
-                      gpu = options.Gpu
-                      lighting =
-                        Some(
-                            if options.Lighting = AvatarLighting.Studio then
-                                "studio"
-                            else
-                                "authored"
-                        )
-                      render_fps = Some options.RenderFps
-                      output_fps = Some options.OutputFps })
-
-            let bytes =
-                HostJson.serializeToUtf8Bytes
-                    { avatar = avatar
-                      appearance = Some(appearanceName valid.appearance)
-                      color_enabled = Some valid.colorEnabled
-                      simple_symbols = Some valid.simpleSymbols }
+            let bytes = valid |> toFile |> HostJson.serializeToUtf8Bytes
 
             do! check (int64 bytes.Length <= maximumBytes) "Preferences exceed 64 KiB."
             return! write parent path bytes

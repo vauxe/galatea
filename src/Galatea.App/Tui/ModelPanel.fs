@@ -28,7 +28,6 @@ module internal ModelPanel =
 
         let setDraft = renderSetDraft frame
         let button = renderButton frame
-        let entry = renderEntry frame
         let listNamed = renderListNamed frame
         let settingsChoices = renderSettingsChoices frame
 
@@ -110,7 +109,7 @@ module internal ModelPanel =
 
         rows.Add(text ("Saved default: " + SettingFields.field SettingField.Model saved))
         rows.Add(text ("Candidate: " + (if chosenModel = "" then "none" else chosenModel)))
-        rows.Add(entry "Model" PanelField.Model chosenModel)
+        rows.Add(renderEntryAccept frame "Model" PanelField.Model chosenModel apply)
 
         rows.Add(
             listNamed
@@ -119,7 +118,7 @@ module internal ModelPanel =
                  |> List.map (fun name -> name, name, fun () -> setDraft PanelField.Model name))
         )
 
-        rows.Add(entry "Reasoning effort" PanelField.ReasoningEffort chosenEffort)
+        rows.Add(renderEntryAccept frame "Reasoning effort" PanelField.ReasoningEffort chosenEffort apply)
 
         rows.Add(
             listNamed
@@ -130,7 +129,6 @@ module internal ModelPanel =
         )
 
         rows.Add(text "The backend checks model and reasoning choices when applied.")
-        frame.enterAction <- apply
 
         rows.Add(
             buttons

@@ -431,14 +431,14 @@ module ClientPresentation =
 
     let private revealSearchMatch (state: ClientSnapshot) target conversation (next: TranscriptState) =
         match revealEntry conversation, state.interaction.searchReturn with
-        | Some id, Some(owner, panel, _, _) when
-            owner = target
-            && owner = state.selected
-            && (state.panels.TryFind panel
+        | Some id, Some returning when
+            returning.target = target
+            && returning.target = state.selected
+            && (state.panels.TryFind returning.pageId
                 |> Option.exists (fun panel -> panel.name = PanelKind.Search))
             ->
             let query =
-                state.panels.TryFind panel
+                state.panels.TryFind returning.pageId
                 |> Option.map (fun page -> ClientEditors.pageText page PanelField.Query "" state)
                 |> Option.filter (String.IsNullOrEmpty >> not)
 

@@ -70,8 +70,8 @@
     <Compile Include="Tui/ClientPreferences.fs" />
     <Compile Include="Tui/TerminalKeys.fs" />
     <Compile Include="Tui/TerminalTheme.fs" />
-    <Compile Include="Tui/ElementExtensions.fs" />
     <Compile Include="Tui/ClientIdentity.fs" />
+    <Compile Include="Tui/ElementExtensions.fs" />
     <Compile Include="Tui/TerminalLayout.fs" />
     <Compile Include="Tui/CommandCompletion.fs" />
     <Compile Include="Tui/CodeHighlight.fs" />
@@ -91,6 +91,9 @@
     <Compile Include="Tui/ClientRequests.fs" />
     <Compile Include="Tui/ClientReads.fs" />
     <Compile Include="Tui/ClientWorkspaceReads.fs" />
+    <Compile Include="Tui/ClientDispatch.fs" />
+    <Compile Include="Tui/ClientDrafts.fs" />
+    <Compile Include="Tui/ClientNotifications.fs" />
     <Compile Include="Tui/ClientState.fs" />
     <Compile Include="Tui/ClientNavigation.fs" />
     <Compile Include="Tui/CommandAvailability.fs" />

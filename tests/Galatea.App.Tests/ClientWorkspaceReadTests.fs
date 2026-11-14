@@ -358,7 +358,7 @@ let tests =
                         "late duplicate ignored"
 
                     Expect.isEmpty
-                        (ClientState.panelModel completed).savedBrowsers
+                        (ClientState.panelState completed).browserCache.browsers
                         "diff does not replace browser results"
 
                 testCase "diff continuation rejects mismatched identity version total comparison and offset"
@@ -664,8 +664,8 @@ let tests =
                     let duplicate = receive id (statusPage "v1" "" 2 [ "b.fs" ]) returned
 
                     Expect.equal
-                        (ClientState.panelModel duplicate)
-                        (ClientState.panelModel returned)
+                        (ClientState.panelState duplicate)
+                        (ClientState.panelState returned)
                         "receipt applied once"
 
                 testCase "closed picker retires its directory reads without cancelling covered Files"
@@ -695,8 +695,8 @@ let tests =
                         let afterStale = receive firstId stale closed
 
                         Expect.equal
-                            (ClientState.panelModel afterStale)
-                            (ClientState.panelModel closed)
+                            (ClientState.panelState afterStale)
+                            (ClientState.panelState closed)
                             "closed picker cannot mutate directory state"
 
                         let loaded = receive filesId (directoryPage "" [ "a.fs" ]) afterStale

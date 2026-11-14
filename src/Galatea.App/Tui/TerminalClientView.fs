@@ -13,35 +13,33 @@ module internal TerminalClientView =
         |> Seq.toArray
         |> String
 
-    let private bind = TerminalKeys.bind
-
-    let private regionStart (name: FocusRegion) (target: FocusTarget) =
-        target.Region = name.key && (name <> FocusRegion.Composer || target.IsEditor)
-
     let private configureEditing = TerminalKeys.configureEditing
 
 
     /// A prepared frame keeps its snapshot while input callbacks read the current run.
     type PreparedFrame(host: ClientRun, snapshot: ClientSnapshot) =
         let conversation = ClientState.conversation snapshot
-        let editor = host.CurrentEditor()
+        let editor = ClientComposer.editor snapshot
         let columns, lines = (let struct (w, h) = host.Device.Size in max 1 w, max 1 h)
         let avatarRows = host.AvatarHeight columns lines
         let lines = lines - avatarRows
 
-        let editorKey = host.CurrentEditorKey()
+        let editorKey = ClientComposer.key snapshot
         let setEditor = host.SetEditor editorKey
 
         let mutable commandChoices: CommandSuggestion list = []
 
-        let completion () =
-            let current = host.EditorFor editorKey
+        let completionFor (source: ClientSnapshot) =
+            let key = ClientComposer.key source
+            let current = ClientComposer.editor source
 
             let saved =
-                host.State.interaction.completions.TryFind editorKey
+                source.interaction.completions.TryFind key
                 |> Option.defaultWith (fun () -> CommandCompletion())
 
             saved.Update(current.Text, current.Cursor, commandChoices)
+
+        let completion () = completionFor host.State
 
         let changeCompletion change =
             host.Act(ClientAction.SetCompletion(editorKey, change (completion ())))
@@ -55,8 +53,10 @@ module internal TerminalClientView =
 
         let readerKey = ReaderKey.Conversation snapshot.selected
 
-        let reader = host.ReaderFor readerKey
-        let activeRegion = (ClientNavigation.origin snapshot).region
+        let reader =
+            snapshot.interaction.readers.TryFind readerKey
+            |> Option.defaultWith (fun () -> TranscriptState())
+
         let setReader = host.SetReader readerKey
         let jump = ClientComposer.jumpVisible snapshot
 
@@ -70,86 +70,15 @@ module internal TerminalClientView =
             + (if jump then 1 else 0)
 
         let bindAction bindings name callback =
-            for chord in ClientKeys.keysFor name do
-                bind bindings chord callback
+            TerminalKeys.bindAction bindings name callback
 
         let context id =
-            let reader = host.ReaderFor readerKey
-
-            let item = conversation.items.TryFind id
-
-            let text =
-                if reader.SelectedText <> "" then
-                    reader.SelectedText
-                elif item |> Option.exists (fun entry -> entry.kind = ItemKind.Tool) then
-                    match reader.Entries |> List.tryFind (fun entry -> entry.id = id) with
-                    | Some entry ->
-                        let displayed =
-                            TranscriptState()
-                                .SetEntries([ { entry with expanded = true } ])
-                                .BeginSelection({ entryId = id; offset = 0 })
-                                .ExtendSelection(
-                                    { entryId = id
-                                      offset = entry.text.Length }
-                                )
-
-                        displayed.SelectedText
-                    | None -> ""
-                else
-                    item |> Option.map _.text |> Option.defaultValue ""
-
-            (host.Panels()).SetContext(id, text, reader.SelectedText <> "")
-
-            host.Act(
-                ClientAction.UpdatePanel(
-                    PanelOwner.Conversation(host.State.selected),
-                    PanelAction.SetCodeBlock reader.CodeBlockAtCursor
-                )
-            )
-
-            host.Act(ClientAction.OpenPanel PanelKind.Item)
+            host.Act(ClientAction.InspectConversationItem id)
 
         let button key label action =
             Ui.button label action |> Ui.key key |> Ui.bind (TerminalKeys.configureControl)
 
-        let dismissInteraction () =
-            if completionVisible () then
-                changeCompletion (fun value -> value.Dismiss())
-                true
-            else
-                host.DismissPanel()
-
-        let exitShell () =
-            host.Act(ClientAction.SetShellMode false)
-            host.Focus FocusRegion.Composer
-
-        let escape () =
-            if dismissInteraction () then
-                ()
-            elif
-                reader.Selection.IsSome
-                && (not conversation.readerVisible || activeRegion = FocusRegion.Conversation)
-            then
-                setReader (reader.ClearSelection())
-            elif conversation.readerVisible then
-                if not ((host.Panels()).ClearReaderSelection(host.State.selected)) then
-                    host.Act ClientAction.CloseReader
-
-            elif
-                host.State.interaction.searchReturn
-                |> Option.exists (fun (target, _, _, _) -> target = host.State.selected)
-            then
-                host.ReturnToSearch()
-            elif not (ClientComposer.focused host.State) then
-                host.Focus FocusRegion.Composer
-            elif host.ExecutionActive() then
-                host.Act ClientAction.Interrupt
-            elif (ClientState.conversation host.State).shellMode then
-                exitShell ()
-            elif ClientState.canBacktrack host.State then
-                host.Act ClientAction.BacktrackEscape
-            else
-                host.Focus FocusRegion.Composer
+        let escape () = host.Act ClientAction.Escape
 
         let conversationWidget =
             ConversationView.element
@@ -166,9 +95,7 @@ module internal TerminalClientView =
                 (fun target ->
                     if host.State.selected = snapshot.selected then
                         host.OpenLink target)
-                (fun () ->
-                    host.App
-                    |> Option.iter (fun current -> current.FocusWhere(regionStart FocusRegion.Composer)))
+                (fun () -> host.Act(ClientAction.FocusRegion FocusRegion.Composer))
                 (fun bindings ->
                     TerminalKeys.configureNavigation bindings
                     bindings.Remove(KeyPress.Of Key.Space)
@@ -185,60 +112,10 @@ module internal TerminalClientView =
                     if reader.Selection.IsSome then
                         bindAction bindings KeyActionId.ConversationClearSelection (fun () ->
                             setReader ((host.ReaderFor readerKey).ClearSelection())))
-            |> Ui.region FocusRegion.Conversation.key
+            |> Ui.inRegion FocusRegion.Conversation
             |> Ui.fill
 
-        let exitEmptyComposer () =
-            let recoveredWork =
-                host.State.recoveredDrafts
-                |> Map.exists (fun _ draft -> draft.admission <> AdmissionState.Accepted)
-
-            let retainedWork =
-                host.State.retainedNewerDrafts
-                |> Map.exists (fun _ draft -> draft.editor.Length > 0 || not draft.references.IsEmpty)
-
-            let pendingHistoryChange =
-                host.State.pending
-                |> Map.exists (fun _ pending ->
-                    match pending.request with
-                    | Request.Control(_, ControlRequest.Rewind _)
-                    | Request.Control(_, ControlRequest.Fork _) -> true
-                    | _ -> false)
-
-            if recoveredWork || retainedWork || pendingHistoryChange then
-                host.Act(
-                    ClientAction.Notice(
-                        if pendingHistoryChange then
-                            "Unconfirmed history changes remain. Confirm them before exiting, or use /quit."
-                        else
-                            "Recovered drafts remain. Review them before exiting, or use /quit."
-                    )
-                )
-
-                host.Act(ClientAction.OpenPanel PanelKind.Notice)
-            elif
-                host.State.workView = ClientWorkView.Conversation
-                && not (ClientState.conversation host.State).readerVisible
-                && (ClientState.conversation host.State).references.IsEmpty
-                && not (ClientState.hasPendingCapture host.State.selected host.State)
-            then
-                host.Act ClientAction.Quit
-            else
-                host.Act(
-                    ClientAction.Notice "Unsent references remain. Send or remove them before exiting, or use /quit."
-                )
-
-        let interrupt () =
-            let active = host.CurrentEditor()
-
-            if dismissInteraction () then
-                ()
-            elif host.ExecutionActive() then
-                host.Act ClientAction.Interrupt
-            elif active.Length > 0 then
-                host.Replace (host.CurrentEditorKey()) ""
-            else
-                exitEmptyComposer ()
+        let interrupt () = host.Act ClientAction.HandleInterrupt
 
         let acceptCompletion choice =
             match choice with
@@ -316,7 +193,7 @@ module internal TerminalClientView =
                 interrupt
                 (fun () ->
                     if editor.Length = 0 && host.State.panel.IsNone then
-                        exitEmptyComposer ()
+                        host.Act ClientAction.ExitEmptyComposer
                     else
                         setEditor (editor.DeleteForward()))
                 escape
@@ -331,7 +208,7 @@ module internal TerminalClientView =
                         (ClientState.conversation host.State).shellMode
                         && (host.CurrentEditor()).Length = 0
                     then
-                        exitShell ()
+                        host.Act(ClientAction.SetShellMode false)
                     else
                         backspace |> Option.iter (fun action -> action ())
             )
@@ -506,7 +383,7 @@ module internal TerminalClientView =
                   Wrap = true
                   Multiline = true
                   MaximumRows = 6 }
-            |> Ui.key ComposerControl.Editor.key
+            |> Ui.composerKey ComposerControl.Editor
             |> Ui.bind configureComposer
 
         let suggestion disabledReason (name: string, description, run) =
@@ -612,20 +489,20 @@ module internal TerminalClientView =
                               host.Reconnect.Release() |> ignore)
               yield
                   "Attach file", "find workspace context", (fun () -> host.Act(ClientAction.OpenPanel PanelKind.Files))
-              yield "Insert literal !", "", (fun () -> host.Append snapshot.selected "!") ]
+              yield "Insert literal !", "", (fun () -> host.Act(ClientAction.AppendToComposer(snapshot.selected, "!"))) ]
             @ recoveries
             @ retainedDrafts
             @ (if
-                   host.State.interaction.searchReturn
-                   |> Option.exists (fun (target, _, _, _) -> target = snapshot.selected)
+                   snapshot.interaction.searchReturn
+                   |> Option.exists (fun returning -> returning.target = snapshot.selected)
                then
-                   [ (host.State.interaction.searchReturn
-                      |> Option.bind (fun (_, panel, _, _) ->
-                          host.State.panels.TryFind panel
+                   [ (snapshot.interaction.searchReturn
+                      |> Option.bind (fun returning ->
+                          snapshot.panels.TryFind returning.pageId
                           |> Option.map (fun panel -> "Back to " + panel.name.key))
                       |> Option.defaultValue "Back"),
                      "",
-                     host.ReturnToSearch ]
+                     fun () -> host.Act ClientAction.ReturnToSearch ]
                else
                    [])
 
@@ -653,6 +530,8 @@ module internal TerminalClientView =
                                    host.Act(ClientAction.NewSession(Guid.NewGuid().ToString("N")))
                                | action -> host.Act action }))
                 @ (extraActions |> List.map (suggestion None))
+
+        let frameCompletion = completionFor snapshot
 
 
         let panelWidget pageId (panel: ClientPanel) =
@@ -698,13 +577,13 @@ module internal TerminalClientView =
 
             Ui.pad horizontal horizontal padding padding conversationWidget |> Ui.fill
 
-        let renderPanel regionName scrolling pageId panel =
+        let renderPanel (region: FocusRegion) scrolling pageId panel =
             let content = panelWidget pageId panel
 
             let content =
                 if scrolling then
                     Ui.scroll content
-                    |> Ui.key (regionName + ":scroll")
+                    |> Ui.key (region.key + ":scroll")
                     |> Ui.fill
                     |> Ui.bind (fun bindings ->
                         TerminalKeys.configureNavigation bindings
@@ -713,7 +592,7 @@ module internal TerminalClientView =
                     content.Fill()
 
             Ui.vertical [ content ]
-            |> Ui.region regionName
+            |> Ui.inRegion region
             |> Ui.fill
             |> Ui.bind (fun bindings ->
                 TerminalKeys.configureNavigation bindings
@@ -724,16 +603,16 @@ module internal TerminalClientView =
                 snapshot.panel
                 |> Option.exists (fun panel -> TerminalLayout.isWorkArea panel.name)
             then
-                renderPanel "panel" true snapshot.activePanel snapshot.panel.Value
+                renderPanel FocusRegion.Panel true snapshot.activePanel snapshot.panel.Value
             elif snapshot.workView = ClientWorkView.Settings then
-                renderPanel "settings" true (Some snapshot.settingsView) snapshot.settings
+                renderPanel FocusRegion.Settings true (Some snapshot.settingsView) snapshot.settings
             elif
                 snapshot.panel
                 |> Option.exists (fun panel -> TerminalLayout.isInline panel.name)
             then
                 Ui.vertical
                     [ conversationView
-                      renderPanel "panel" false snapshot.activePanel snapshot.panel.Value
+                      renderPanel FocusRegion.Panel false snapshot.activePanel snapshot.panel.Value
                       |> Ui.fixedHeight 5 ]
                 |> Ui.fill
             else
@@ -743,7 +622,7 @@ module internal TerminalClientView =
                         { saved with
                             state = PanelState.Reader(saved.data |> Option.bind ClientPanelData.workspace) }
 
-                    let readerView = renderPanel "reader" false None readerPanel
+                    let readerView = renderPanel FocusRegion.Reader false None readerPanel
                     let separator = TerminalTheme.foreground host.Palette.Outline
 
                     match layout.reader with
@@ -790,7 +669,7 @@ module internal TerminalClientView =
                 layout
                 snapshot
                 reader
-                (completion ())
+                frameCompletion
                 content
                 editorWidget
                 { dispatch = host.Act
@@ -798,28 +677,24 @@ module internal TerminalClientView =
                     (fun () ->
                         if host.Reconnect.CurrentCount = 0 then
                             host.Reconnect.Release() |> ignore)
-                  exitShell = exitShell
-                  jumpToLatest =
-                    (fun () ->
-                        setReader (reader.JumpToLatest())
-                        host.Act ClientAction.ShowConversation
-                        host.Focus FocusRegion.Conversation) }
+                  exitShell = (fun () -> host.Act(ClientAction.SetShellMode false))
+                  jumpToLatest = (fun () -> host.Act ClientAction.JumpToLatest) }
 
         let tooSmall =
             columns < (if conversation.shellMode then 28 else 20)
             || lines < layout.minimumRows
 
         let commandOverlay () =
-            let count = (completion ()).Matches.Length
+            let count = frameCompletion.Matches.Length
             let height = min (max 1 (composerTop - 1)) (min 8 (max 1 count) + 1)
             let visibleRows = max 1 (height - 1)
-            let first = max 0 ((completion ()).Index - visibleRows + 1)
+            let first = max 0 (frameCompletion.Index - visibleRows + 1)
             let top = composerTop - height
 
             let draw (painter: Painter) =
                 for y = 0 to painter.Height - 1 do
                     let index = first + y
-                    let selected = y < visibleRows && index = (completion ()).Index && count > 0
+                    let selected = y < visibleRows && index = frameCompletion.Index && count > 0
                     let hint = y = painter.Height - 1 && height > 1
 
                     let style =
@@ -850,11 +725,11 @@ module internal TerminalClientView =
 
                     let text =
                         if hint then
-                            ClientBottomPane.completionHint painter.Width (completion ()) snapshot
+                            ClientBottomPane.completionHint painter.Width frameCompletion snapshot
                         elif count = 0 then
                             "No matching commands"
                         elif index < count then
-                            let choice = (completion ()).Matches[index]
+                            let choice = frameCompletion.Matches[index]
 
                             let description =
                                 match choice.disabledReason with
@@ -894,8 +769,7 @@ module internal TerminalClientView =
                              if row >= 0 && row < visibleRows && first + row < count then
                                  acceptCompletion ((completion ()).Select(first + row)).Selected
                              else
-                                 host.Focus FocusRegion.Composer
-                                 host.Invalidate())
+                                 host.Act(ClientAction.FocusRegion FocusRegion.Composer))
 
                      bindings.Wheel <-
                          Some(fun delta _ -> changeCompletion (fun value -> value.Move(if delta < 0 then -1 else 1)))))
@@ -903,7 +777,8 @@ module internal TerminalClientView =
         let layers =
             match snapshot.panel with
             | _ when tooSmall -> [ Ui.layer (Ui.wrapped "Resize terminal to continue." |> Ui.fill) ]
-            | _ when completionVisible () && layout.workRows > 0 -> [ Ui.layer screen; Ui.layer (commandOverlay ()) ]
+            | _ when ClientComposer.completionVisible snapshot && layout.workRows > 0 ->
+                [ Ui.layer screen; Ui.layer (commandOverlay ()) ]
             | None -> [ Ui.layer screen ]
             | Some panel when TerminalLayout.isWorkArea panel.name || TerminalLayout.isInline panel.name ->
                 [ Ui.layer screen ]
@@ -938,7 +813,7 @@ module internal TerminalClientView =
                           (Ui.vertical
                               [ Ui.spans Clip [ ClientChrome.statusSpans host.Palette (max 1 (columns - 2)) snapshot ]
                                 |> Ui.fixedHeight 1
-                                renderPanel "panel" false snapshot.activePanel panel
+                                renderPanel FocusRegion.Panel false snapshot.activePanel panel
                                 Ui.flow
                                     [ button "browser.status" "Status" openStatus
                                       if snapshot.notice.IsSome || not snapshot.feedback.conditions.IsEmpty then
@@ -949,7 +824,7 @@ module internal TerminalClientView =
                                               (sprintf "Sessions (%d)" snapshot.attention.Count)
                                               (fun () -> host.Act ClientAction.OpenAttention)
                                       TerminalTheme.line [ TerminalTheme.secondary host.Palette (backKeys + " back") ] ]
-                                |> Ui.region FocusRegion.Panel.key ])
+                                |> Ui.inRegion FocusRegion.Panel ])
                        |> Ui.key "file-browser"
                        |> Ui.fill) ]
             | Some panel ->
@@ -960,7 +835,7 @@ module internal TerminalClientView =
                             { Style = TerminalTheme.foreground host.Palette.Outline
                               FocusedStyle = None
                               Title = "" }
-                            (Ui.pad 1 1 0 0 (renderPanel "panel" true snapshot.activePanel panel)))
+                            (Ui.pad 1 1 0 0 (renderPanel FocusRegion.Panel true snapshot.activePanel panel)))
 
                 let height =
                     min
@@ -998,17 +873,9 @@ module internal TerminalClientView =
                 TerminalKeys.configureNavigation bindings
 
                 if avatarRows > 0 then
-                    let reserved =
-                        ClientKeys.actions
-                        |> List.collect _.keys
-                        |> List.choose KeyChord.tryParse
-                        |> Set.ofList
-
                     host.Avatar
-                    |> Option.iter (fun value -> value.BindShortcuts(bindings, reserved))
+                    |> Option.iter (fun value -> value.BindShortcuts(bindings, ClientKeys.reservedPresses))
 
                 bindAction bindings KeyActionId.PanelDismiss escape
 
-                bindAction bindings KeyActionId.ComposerInterrupt (fun () ->
-                    if not (dismissInteraction ()) && host.ExecutionActive() then
-                        host.Act ClientAction.Interrupt))
+                bindAction bindings KeyActionId.ComposerInterrupt (fun () -> host.Act ClientAction.DismissOrInterrupt))

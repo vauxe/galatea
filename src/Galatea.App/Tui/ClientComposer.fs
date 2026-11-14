@@ -6,41 +6,15 @@ open Galatea.Terminal
 
 /// Snapshot queries shared by input routing, frame composition, and reader preparation.
 module ClientComposer =
-    let key (state: ClientSnapshot) =
-        EditorKey.composer state.selected (ClientState.conversation state).shellMode
+    let key (state: ClientSnapshot) = ClientDispatch.composerKey state
 
-    let editor (state: ClientSnapshot) =
-        state.interaction.editors.TryFind(key state)
-        |> Option.defaultWith (fun () -> TextEditor())
+    let editor (state: ClientSnapshot) = ClientDispatch.composerEditor state
 
-    let focused state =
-        let origin = ClientNavigation.origin state
+    let focused state = ClientDispatch.composerFocused state
 
-        origin.region = FocusRegion.Composer
-        && (origin.key.IsNone || origin.composerControl = Some ComposerControl.Editor)
+    let executionActive state = ClientDispatch.executionActive state
 
-    let executionActive state =
-        let conversation = ClientState.conversation state
-
-        if conversation.shellMode then
-            conversation.shellRunning.IsSome || conversation.shellPending
-        else
-            ClientState.hasPendingCancel state.selected state
-            || ClientState.selectedSession state
-               |> Option.exists (fun session -> session.running_calls > 0)
-
-    let completionVisible state =
-        let current = editor state
-
-        let completion =
-            state.interaction.completions.TryFind(key state)
-            |> Option.defaultWith (fun () -> CommandCompletion())
-
-        state.panel
-        |> Option.forall (fun panel -> TerminalLayout.isWorkArea panel.name || TerminalLayout.isInline panel.name)
-        && not (ClientState.conversation state).shellMode
-        && (completion.Update(current.Text, current.Cursor, [])).Visible
-        && focused state
+    let completionVisible state = ClientDispatch.completionVisible state
 
     let canOpenSessions state =
         let current = editor state

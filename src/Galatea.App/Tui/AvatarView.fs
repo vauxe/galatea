@@ -249,9 +249,9 @@ type internal AvatarView
         |> Ui.key "avatar-stage"
         |> Ui.fixedHeight height
         |> Ui.bind (fun bindings ->
-            bindings.Bind("Tab", composition)
-            bindings.Bind("Enter", fun () -> bindings.Focus.Focus ComposerControl.Editor.key)
-            bindings.Bind("Esc", fun () -> bindings.Focus.Focus ComposerControl.Editor.key)
+            bindings.Bind(KeyPress.Of Key.Tab, composition)
+            bindings.Bind(KeyPress.Of Key.Enter, fun () -> bindings.Focus.Focus ComposerControl.Editor.key)
+            bindings.Bind(KeyPress.Of Key.Escape, fun () -> bindings.Focus.Focus ComposerControl.Editor.key)
             bindings.Bind("Ctrl+Left", fun () -> change (CameraInput.orbit (-0.15f / max 1.f scene.Zoom) 0.f))
             bindings.Bind("Ctrl+Right", fun () -> change (CameraInput.orbit (0.15f / max 1.f scene.Zoom) 0.f))
             bindings.Bind("Ctrl+Up", fun () -> change (CameraInput.zoom 1.f))

@@ -14,7 +14,6 @@ type TerminalPanelActions =
     { target: string
       current: unit -> ClientSnapshot
       dispatch: ClientAction -> unit
-      append: string -> string -> unit
       palette: unit -> TerminalPalette
       reconnect: unit -> unit
       openLink: string -> unit
@@ -329,10 +328,10 @@ module ItemCaptureSource =
     let contextWorkspace (state: ClientSnapshot) =
         let origin =
             state.interaction.panelReturn
-            |> Option.filter (fun (owner, _, _) ->
-                owner = state.selected
+            |> Option.filter (fun returning ->
+                returning.owner = state.selected
                 && (state.panel |> Option.exists (fun panel -> panel.name = PanelKind.Item)))
-            |> Option.bind (fun (_, panel, _) -> state.panels.TryFind panel |> Option.bind _.data)
+            |> Option.bind (fun returning -> state.panels.TryFind returning.pageId |> Option.bind _.data)
             |> Option.bind ClientPanelData.workspaceText
 
         origin
@@ -448,5 +447,4 @@ type internal PanelRenderFrame =
       actions: TerminalPanelActions
       details: PanelDetailsCache
       ellipsis: string
-      rows: ResizeArray<Element>
-      mutable enterAction: unit -> unit }
+      rows: ResizeArray<Element> }

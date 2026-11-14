@@ -67,7 +67,6 @@ let private inspect columns lines initial verify =
                 { target = "main"
                   current = (fun () -> state)
                   dispatch = dispatch
-                  append = (fun _ _ -> ())
                   palette = (fun () -> TerminalTheme.create None)
                   reconnect = ignore
                   openLink = ignore

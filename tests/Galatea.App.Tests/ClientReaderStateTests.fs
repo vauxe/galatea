@@ -690,7 +690,6 @@ let tests =
                             { target = "main"
                               current = (fun () -> current)
                               dispatch = ignore
-                              append = (fun _ _ -> ())
                               palette = (fun () -> TerminalTheme.create None)
                               reconnect = ignore
                               openLink = ignore
@@ -728,7 +727,9 @@ let tests =
 
                     current <-
                         { current with
-                            recoveredDrafts = Map.ofList [ "one", recovered; "two", recovered ] }
+                            drafts =
+                                { current.drafts with
+                                    recovered = Map.ofList [ "one", recovered; "two", recovered ] } }
 
                     prepare "original"
 

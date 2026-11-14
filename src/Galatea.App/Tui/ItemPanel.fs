@@ -238,14 +238,14 @@ module internal ItemPanel =
         let rows = frame.rows
         let dispatchMany = renderDispatchMany frame
         let dispatch = renderDispatch frame
-        let panelState = ClientState.panelModel state
+        let panelState = ClientState.panelState state
 
-        let contextText = panelState.contextText
-        let contextId = panelState.contextId
-        let contextSelected = panelState.contextSelected
+        let contextText = panelState.item.text
+        let contextId = panelState.item.itemId
+        let contextSelected = panelState.item.fromSelection
         let previewSource = ItemCaptureSource.contextWorkspace state
 
-        let contextCode = panelState.contextCode
+        let contextCode = panelState.item.codeBlock
 
         let list = renderList frame
         let workspace = renderWorkspace frame
@@ -368,10 +368,10 @@ module internal ItemPanel =
         let rows = frame.rows
         let dispatch = renderDispatch frame
         let change = renderChange frame
-        let panelState = ClientState.panelModel state
+        let panelState = ClientState.panelState state
 
-        let contextId = panelState.contextId
-        let selectedPartIndex = panelState.selectedPartIndex
+        let contextId = panelState.item.itemId
+        let selectedPartIndex = panelState.item.selectedPartIndex
         let button = renderButton frame
         let listNamed = renderListNamed frame
         let display = renderDisplay frame
@@ -557,11 +557,11 @@ module internal ItemPanel =
         let rows = frame.rows
         let dispatch = renderDispatch frame
         let view = ClientState.conversation state
-        let panelState = ClientState.panelModel state
+        let panelState = ClientState.panelState state
 
-        let contextText = panelState.contextText
-        let contextId = panelState.contextId
-        let contextSelected = panelState.contextSelected
+        let contextText = panelState.item.text
+        let contextId = panelState.item.itemId
+        let contextSelected = panelState.item.fromSelection
 
 
         let button = renderButton frame

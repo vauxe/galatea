@@ -90,10 +90,17 @@ type IFocusControl =
     abstract FocusPrevious: unit -> unit
     abstract Focus: key: string -> unit
 
+/// Identifies a built-in role on a key binding so customizers can rebind or remove it without hardcoding key chords.
+[<RequireQualifiedAccess; Struct>]
+type BindingRole =
+    | None
+    | Activate
+    | Newline
+
 /// Input handling for one element. Controls install their defaults first; the
 /// element's configurators then add, replace, or remove bindings.
 type Bindings(focus: IFocusControl, ?bounds: Rect) =
-    let keys = List<struct (KeyPress * string * (unit -> unit))>()
+    let keys = List<struct (KeyPress * BindingRole * (unit -> unit))>()
     let mutable text: (string -> bool) option = None
     let mutable textBatch: (string -> unit) option = None
 
@@ -101,14 +108,14 @@ type Bindings(focus: IFocusControl, ?bounds: Rect) =
     member _.Bounds = defaultArg bounds Rect.Empty
 
     /// Bind a key, replacing any earlier binding of the same key.
-    member this.Bind(press: KeyPress, action: unit -> unit, ?id: string) =
+    member this.Bind(press: KeyPress, action: unit -> unit, ?role: BindingRole) =
         this.Remove press
-        keys.Add(struct (press, defaultArg id "", action))
+        keys.Add(struct (press, defaultArg role BindingRole.None, action))
 
     /// Bind a chord in preference form, such as "Ctrl+C". Unknown chords are ignored.
-    member this.Bind(chord: string, action: unit -> unit, ?id: string) =
+    member this.Bind(chord: string, action: unit -> unit, ?role: BindingRole) =
         KeyChord.tryParse chord
-        |> Option.iter (fun press -> this.Bind(press, action, defaultArg id ""))
+        |> Option.iter (fun press -> this.Bind(press, action, defaultArg role BindingRole.None))
 
     member _.Remove(press: KeyPress) =
         keys.RemoveAll(fun struct (candidate, _, _) -> candidate = press) |> ignore
@@ -116,14 +123,14 @@ type Bindings(focus: IFocusControl, ?bounds: Rect) =
     member this.Remove(chord: string) =
         KeyChord.tryParse chord |> Option.iter this.Remove
 
-    /// Remove every key bound to an identified action, such as a control's "activate".
-    member _.RemoveAction(id: string) =
-        keys.RemoveAll(fun struct (_, candidate, _) -> candidate = id) |> ignore
+    /// Remove every key bound to a role, such as a control's Activation role.
+    member _.RemoveRole(role: BindingRole) =
+        keys.RemoveAll(fun struct (_, candidate, _) -> candidate = role) |> ignore
 
-    /// The action with an identifier, if any key is bound to it.
-    member _.Action(id: string) =
+    /// The action registered for a role, if any key is bound to it.
+    member _.RoleAction(role: BindingRole) =
         keys
-        |> Seq.tryFind (fun struct (_, candidate, _) -> candidate = id)
+        |> Seq.tryFind (fun struct (_, candidate, _) -> candidate = role)
         |> Option.map (fun struct (_, _, action) -> action)
 
     member _.TryFind(press: KeyPress) =

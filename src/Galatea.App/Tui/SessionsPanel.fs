@@ -153,8 +153,7 @@ module internal SessionsPanel =
                         (fun () ->
                             let focused = (pageModel ()).focusedSessionId |> Option.orElse focusedSessionId
 
-                            focused |> Option.iter openSession),
-                        "open-session"
+                            focused |> Option.iter openSession)
                     ))
 
         sessionList
@@ -168,7 +167,6 @@ module internal SessionsPanel =
         fetch
         =
         let current = frame.actions.current
-        let append = frame.actions.append
 
         let state = frame.state
         let panel = frame.panel
@@ -253,7 +251,10 @@ module internal SessionsPanel =
             rows.Add(
                 button "Follow up in parent" (fun () ->
                     dispatch (ClientAction.SelectSession parent)
-                    append parent ("Regarding child Session " + selected.session + ": "))
+
+                    dispatch (
+                        ClientAction.AppendToComposer(parent, "Regarding child Session " + selected.session + ": ")
+                    ))
             ))
 
         if cursor <> "" then
@@ -283,12 +284,16 @@ module internal SessionsPanel =
         let stateFilter = panel.view.stateFilter
         let metricName = renderMetricName frame
         let button = renderButton frame
-        let pageEntry = renderPageEntry frame
         let sessionPage = panel.sessionPage
 
+        let fetch (cursor: string option) =
+            dispatch (
+                ClientAction.QuerySessions
+                    { renderSessionQuery frame () with
+                        cursor = cursor }
+            )
 
-
-        rows.Add(pageEntry "Search" PanelField.SessionQuery sessionQuery)
+        rows.Add(renderPageEntryAccept frame "Search" PanelField.SessionQuery sessionQuery (fun () -> fetch None))
 
         rows.Add(
             button
@@ -301,7 +306,10 @@ module internal SessionsPanel =
                     dispatch (ClientAction.QuerySessions(renderSessionQuery frame ())))
         )
 
-        rows.Add(pageEntry "Directory (exact)" PanelField.DirectoryFilter directoryFilter)
+        rows.Add(
+            renderPageEntryAccept frame "Directory (exact)" PanelField.DirectoryFilter directoryFilter (fun () ->
+                fetch None)
+        )
 
         rows.Add(
             button ("State: " + (stateFilter |> Option.map _.key |> Option.defaultValue "all")) (fun () ->
@@ -319,16 +327,6 @@ module internal SessionsPanel =
                 let index = choices |> List.findIndex ((=) (pageModel ()).stateFilter)
                 changePage (PanelAction.SetStateFilter choices[(index + 1) % choices.Length]))
         )
-
-        let fetch (cursor: string option) =
-
-            dispatch (
-                ClientAction.QuerySessions
-                    { renderSessionQuery frame () with
-                        cursor = cursor }
-            )
-
-        frame.enterAction <- (fun () -> fetch None)
 
         rows.Add(
             buttons

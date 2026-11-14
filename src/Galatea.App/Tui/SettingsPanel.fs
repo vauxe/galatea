@@ -19,21 +19,21 @@ module internal SettingsPanel =
         let dispatch = renderDispatch frame
         let change = renderChange frame
         let view = ClientState.conversation state
-        let panelState = ClientState.panelModel state
+        let panelState = ClientState.panelState state
 
         let settings = panel.data |> Option.bind ClientPanelData.settings
 
         let settingsVersion = settings |> Option.map _.version |> Option.defaultValue ""
-        let defaultsDraft = panelState.defaultsDraft
+        let defaultsDraft = panelState.settings.defaultsDraft
         let savingDefaults = ClientRequests.savingDefaults state
 
         let selectedField =
-            if panelState.settingsScope = SettingsScope.Defaults then
+            if panelState.settings.scope = SettingsScope.Defaults then
                 defaultsDraft |> Option.bind _.selectedField
             else
-                panelState.selectedSessionField
+                panelState.settings.selectedSessionField
 
-        let settingsScope = panelState.settingsScope
+        let settingsScope = panelState.settings.scope
 
         let fieldKey =
             match panel.name with

@@ -810,20 +810,55 @@ module ConfigurationDraft =
                 |> Result.bind (fun edits -> edit name value |> Result.map (fun edit -> edit :: edits)))
             |> Result.map (fun edits -> SettingsRequest.SetDefaults(draft.version, List.rev edits))
 
-/// Local panel interaction state. The keyed model belongs to the client, not to a rendered widget.
-type TerminalPanelModel =
+/// Conversation panel state for item inspection, settings drafts, Goal edits, and cached browsers.
+type ItemInspectionState =
+    { itemId: string
+      text: string
+      fromSelection: bool
+      codeBlock: string option
+      selectedPartIndex: int option }
+
+module ItemInspectionState =
+    let empty =
+        { itemId = ""
+          text = ""
+          fromSelection = false
+          codeBlock = None
+          selectedPartIndex = None }
+
+type SettingsPanelDraftState =
     { defaultsDraft: ConfigurationDraft option
-      savedBrowsers: Map<PanelKind, ClientPanel>
-      workspaceOwner: (string * string) option
-      contextText: string
-      contextId: string
-      contextSelected: bool
-      contextCode: string option
-      selectedPartIndex: int option
-      selectedSessionField: SettingField option
+      scope: SettingsScope
+      selectedSessionField: SettingField option }
+
+module SettingsPanelDraftState =
+    let empty =
+        { defaultsDraft = None
+          scope = SettingsScope.Session
+          selectedSessionField = None }
+
+type SavedBrowserCache =
+    { workspaceOwner: (string * string) option
+      browsers: Map<PanelKind, ClientPanel> }
+
+module SavedBrowserCache =
+    let empty =
+        { workspaceOwner = None
+          browsers = Map.empty }
+
+    let ensureWorkspace owner cache =
+        if cache.workspaceOwner = Some owner then
+            cache
+        else
+            { workspaceOwner = Some owner
+              browsers = cache.browsers.Remove(PanelKind.Files).Remove(PanelKind.Changes) }
+
+type ConversationPanelState =
+    { item: ItemInspectionState
       selectedCall: string
-      settingsScope: SettingsScope
-      goalEdit: GoalEdit }
+      goalEdit: GoalEdit
+      settings: SettingsPanelDraftState
+      browserCache: SavedBrowserCache }
 
 [<RequireQualifiedAccess>]
 type PanelAction =
@@ -833,8 +868,6 @@ type PanelAction =
     | SelectDefaultField of field: SettingField * value: string * version: string
     | ReviewDefaults of version: string
     | DiscardDefaults
-    | SetContext of id: string * text: string * selected: bool
-    | SetCodeBlock of string option
     | SetPart of int option
     | SetCall of string
     | SetSettingsScope of SettingsScope
@@ -883,31 +916,22 @@ module PanelViewState =
             fileSearch = ""
             fileSearchDirectory = "." }
 
-module TerminalPanelModel =
+module ConversationPanelState =
     let empty =
-        { defaultsDraft = None
-          savedBrowsers = Map.empty
-          workspaceOwner = None
-          contextText = ""
-          contextId = ""
-          contextSelected = false
-          contextCode = None
-          selectedPartIndex = None
-          selectedSessionField = None
+        { item = ItemInspectionState.empty
           selectedCall = ""
-          settingsScope = SettingsScope.Session
-          goalEdit = GoalEdit.Viewing }
+          goalEdit = GoalEdit.Viewing
+          settings = SettingsPanelDraftState.empty
+          browserCache = SavedBrowserCache.empty }
 
-    let private resetWorkspace owner model =
-        { model with
-            workspaceOwner = Some owner
-            savedBrowsers = model.savedBrowsers.Remove(PanelKind.Files).Remove(PanelKind.Changes) }
+    let ensureWorkspace owner (model: ConversationPanelState) =
+        let browserCache = SavedBrowserCache.ensureWorkspace owner model.browserCache
 
-    let ensureWorkspace owner model =
-        if model.workspaceOwner = Some owner then
+        if obj.ReferenceEquals(browserCache, model.browserCache) then
             model
         else
-            resetWorkspace owner model
+            { model with
+                browserCache = browserCache }
 
 /// A projection of the pending protocol request, not separately stored state.
 type RecordRead =
@@ -1009,6 +1033,17 @@ type RetainedNewerDraft =
       editor: TextEditor
       references: CapturedContent list }
 
+type DraftRecoveryStore =
+    { submitted: Map<string, SubmittedDraft>
+      recovered: Map<string, RecoveredDraft>
+      retainedNewer: Map<string, RetainedNewerDraft> }
+
+module DraftRecoveryStore =
+    let empty =
+        { submitted = Map.empty
+          recovered = Map.empty
+          retainedNewer = Map.empty }
+
 type CapabilityView =
     { query: string
       entries: CapabilityEntry list
@@ -1025,6 +1060,22 @@ type ClientFocus =
 
     member this.composerControl = this.key |> Option.bind ComposerControl.tryOfKey
 
+type PanelReturn =
+    { owner: string
+      pageId: int64
+      focus: ClientFocus }
+
+type SearchReturn =
+    { target: string
+      pageId: int64
+      bookmark: TranscriptBookmark
+      expanded: Set<string> }
+
+type ClipboardPending =
+    { operation: string
+      target: string
+      selection: (ReaderKey * TranscriptState) option }
+
 [<RequireQualifiedAccess>]
 type NavigationFrame =
     | Panel of owner: string * panel: int64 * focus: ClientFocus
@@ -1033,7 +1084,11 @@ type NavigationFrame =
 module NavigationFrame =
     let panelReturn =
         function
-        | NavigationFrame.Panel(owner, panel, focus) :: _ -> Some(owner, panel, focus)
+        | NavigationFrame.Panel(owner, panel, focus) :: _ ->
+            Some
+                { owner = owner
+                  pageId = panel
+                  focus = focus }
         | _ -> None
 
     let settingsReturn frames =
@@ -1054,7 +1109,7 @@ module NavigationFrame =
 type TerminalInteractionState =
     { backtrackPrimed: bool
       preferences: ClientPreferences
-      clipboardPending: (string * string * (ReaderKey * TranscriptState) option) option
+      clipboardPending: ClipboardPending option
       preferencesPending: string option
       preferencesNotice: string option
       terminal: UiInteractionState
@@ -1069,7 +1124,7 @@ type TerminalInteractionState =
       preferencesDraft: ClientPreferences option
       panelOrigin: ClientFocus option
       browserFocus: Map<string * PanelKind, ClientFocus>
-      searchReturn: (string * int64 * TranscriptBookmark * Set<string>) option
+      searchReturn: SearchReturn option
       referenceOrigin: (string * int) option }
 
     member this.panelReturn = NavigationFrame.panelReturn this.navigation
@@ -1113,9 +1168,7 @@ type ClientSnapshot =
         pending: Map<string, PendingRequest>
         queued: Map<string, QueuedMessage list>
         messageOrder: string list
-        submittedDrafts: Map<string, SubmittedDraft>
-        recoveredDrafts: Map<string, RecoveredDraft>
-        retainedNewerDrafts: Map<string, RetainedNewerDraft>
+        drafts: DraftRecoveryStore
         metadataRefresh: string list
         shellInputs: Map<string, string>
         recordProgress: Map<string * RetainedEntry * RecordField, int64 * ClientText>
@@ -1127,16 +1180,27 @@ type ClientSnapshot =
         panels: Map<int64, ClientPanel>
         settingsView: int64
         activePanel: int64 option
-        panelModels: Map<string, TerminalPanelModel>
+        panelStates: Map<string, ConversationPanelState>
         interaction: TerminalInteractionState
         connected: bool
         feedback: ClientFeedback
         attention: Set<string>
     }
 
+    member this.submittedDrafts = this.drafts.submitted
+    member this.recoveredDrafts = this.drafts.recovered
+    member this.retainedNewerDrafts = this.drafts.retainedNewer
     member this.notice = this.feedback.notice
     member this.panel = this.activePanel |> Option.bind this.panels.TryFind
     member this.settings = this.panels[this.settingsView]
+
+    member this.focusOrigin =
+        { key =
+            if this.interaction.terminal.FocusedKey = "" then
+                None
+            else
+                Some this.interaction.terminal.FocusedKey
+          region = FocusRegion.ofKey this.interaction.terminal.FocusedRegion }
 
 [<RequireQualifiedAccess>]
 type ClientAction =
@@ -1150,6 +1214,14 @@ type ClientAction =
     | OpenAttention
     | OpenCall of string
     | OpenEvidence of RecordId
+    | InspectConversationItem of id: string
+    | ExitEmptyComposer
+    | Escape
+    | HandleInterrupt
+    | DismissOrInterrupt
+    | AppendToComposer of target: string * text: string
+    | JumpToLatest
+    | FocusRegion of FocusRegion
     | SetEditor of key: EditorKey * editor: TextEditor
     | SearchReferences of target: string
     | BacktrackEscape
@@ -1285,11 +1357,14 @@ module internal ClientPanels =
         let id = state.viewSequence + 1L
 
         let model =
-            state.panelModels.TryFind state.selected
-            |> Option.defaultValue TerminalPanelModel.empty
+            state.panelStates.TryFind state.selected
+            |> Option.defaultValue ConversationPanelState.empty
 
         let panel =
-            (if reuse then model.savedBrowsers.TryFind name else None)
+            (if reuse then
+                 model.browserCache.browsers.TryFind name
+             else
+                 None)
             |> Option.defaultWith (fun () ->
                 { ClientPanel.create state.selected name data with
                     viewIdentity = id
@@ -1299,15 +1374,17 @@ module internal ClientPanels =
             viewSequence = id
             activePanel = Some id
             panels = state.panels.Add(id, panel)
-            panelModels =
-                state.panelModels.Add(
+            panelStates =
+                state.panelStates.Add(
                     state.selected,
                     { model with
-                        savedBrowsers =
-                            if reuse then
-                                model.savedBrowsers.Remove name
-                            else
-                                model.savedBrowsers }
+                        browserCache =
+                            { model.browserCache with
+                                browsers =
+                                    if reuse then
+                                        model.browserCache.browsers.Remove name
+                                    else
+                                        model.browserCache.browsers } }
                 ) }
 
     let openPanel name data state = openWith true name data state
@@ -1350,7 +1427,7 @@ module internal ClientPanels =
               yield! Option.toList state.activePanel
               yield! state.interaction.navigation |> List.collect NavigationFrame.panels
               match state.interaction.searchReturn with
-              | Some(_, id, _, _) -> yield id
+              | Some returning -> yield returning.pageId
               | None -> () ]
             |> Set.ofList
 
@@ -1364,7 +1441,7 @@ module internal ClientPanels =
             |> Set.ofSeq
 
         let models =
-            (state.panelModels, dismissed)
+            (state.panelStates, dismissed)
             ||> Map.fold (fun models _ panel ->
                 if
                     panel.saveOnClose
@@ -1372,12 +1449,15 @@ module internal ClientPanels =
                     && not (owners.Contains(panel.owner, panel.name))
                 then
                     let model =
-                        models.TryFind panel.owner |> Option.defaultValue TerminalPanelModel.empty
+                        models.TryFind panel.owner |> Option.defaultValue ConversationPanelState.empty
 
                     models.Add(
                         panel.owner,
                         { model with
-                            savedBrowsers = model.savedBrowsers.Add(panel.name, { panel with request = None }) }
+                            browserCache =
+                                { model.browserCache with
+                                    browsers =
+                                        model.browserCache.browsers.Add(panel.name, { panel with request = None }) } }
                     )
                 else
                     models)
@@ -1389,7 +1469,7 @@ module internal ClientPanels =
                 yield! retained |> Map.values
 
                 for model in models |> Map.values do
-                    yield! model.savedBrowsers |> Map.values
+                    yield! model.browserCache.browsers |> Map.values
             }
             |> Seq.map _.viewPrefix
             |> Set.ofSeq
@@ -1400,7 +1480,7 @@ module internal ClientPanels =
                |> Set.exists (fun prefix -> key.StartsWith(prefix, StringComparison.Ordinal))
 
         { state with
-            panelModels = models
+            panelStates = models
             interaction =
                 { state.interaction with
                     terminal =

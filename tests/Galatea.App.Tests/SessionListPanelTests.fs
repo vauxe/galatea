@@ -86,7 +86,7 @@ let private withSessionPanel entries check =
                 activePanel = Some 1L
                 viewSequence = 1L
                 panels = initial.panels.Add(1L, panel)
-                panelModels = Map.ofList [ "draft", TerminalPanelModel.empty ] }
+                panelStates = Map.ofList [ "draft", ConversationPanelState.empty ] }
 
         let mutable invalidate = ignore
 
@@ -103,7 +103,6 @@ let private withSessionPanel entries check =
                     let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
                     state <- next
                     invalidate ())
-              append = (fun _ _ -> ())
               palette = (fun () -> TerminalTheme.create None)
               openLink = ignore
               reconnect = ignore
@@ -301,7 +300,6 @@ let tests =
                         { target = "draft"
                           current = (fun () -> initial)
                           dispatch = (fun action -> dispatched <- action :: dispatched)
-                          append = (fun _ _ -> ())
                           palette = (fun () -> TerminalTheme.create None)
                           openLink = ignore
                           reconnect = ignore
@@ -548,8 +546,8 @@ let tests =
                             appended
 
                     Expect.equal
-                        (ClientState.panelModel duplicate)
-                        (ClientState.panelModel appended)
+                        (ClientState.panelState duplicate)
+                        (ClientState.panelState appended)
                         "duplicate reply is inert"
 
                     let covered, _ =
@@ -588,7 +586,7 @@ let tests =
                     Expect.isNone received.panel "late query does not open a panel"
 
                     Expect.isEmpty
-                        (ClientState.panelModel received).savedBrowsers
+                        (ClientState.panelState received).browserCache.browsers
                         "late query does not enter B's panel cache"
 
                 testCase "reader response updates its cache under an open picker"
@@ -667,7 +665,6 @@ let tests =
                                     let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
                                     state <- next
                                     invalidate ())
-                              append = (fun _ _ -> ())
                               palette = (fun () -> TerminalTheme.create None)
                               openLink = ignore
                               reconnect = ignore
@@ -776,7 +773,6 @@ let tests =
                                     let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
                                     state <- next
                                     invalidate ())
-                              append = (fun _ _ -> ())
                               palette = (fun () -> TerminalTheme.create None)
                               openLink = ignore
                               reconnect = ignore
