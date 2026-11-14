@@ -91,7 +91,8 @@ let private waitAbsent (presentation: TestPresentation) text cancellation =
 
 let private waitSize (presentation: TestPresentation) columns rows (cancellation: CancellationToken) =
     task {
-        let deadline = DateTime.UtcNow.AddSeconds 3.
+        let elapsed = System.Diagnostics.Stopwatch.StartNew()
+        let limit = TimeSpan.FromSeconds 3.
 
         let settled () =
             let lines = presentation.Screen.TrimEnd('\n').Split('\n')
@@ -100,7 +101,7 @@ let private waitSize (presentation: TestPresentation) columns rows (cancellation
             && (lines |> Array.forall (fun line -> line.Length = columns))
 
         while not (settled ()) do
-            if DateTime.UtcNow >= deadline then
+            if elapsed.Elapsed >= limit then
                 failtestf "Expected %dx%d screen. Current screen:\n%s" columns rows presentation.Screen
 
             cancellation.ThrowIfCancellationRequested()
@@ -121,10 +122,11 @@ let private waitUntil
     (cancellation: CancellationToken)
     =
     task {
-        let deadline = DateTime.UtcNow.AddSeconds 3.
+        let elapsed = System.Diagnostics.Stopwatch.StartNew()
+        let limit = TimeSpan.FromSeconds 3.
 
         while not (check ()) do
-            if DateTime.UtcNow >= deadline then
+            if elapsed.Elapsed >= limit then
                 failtestf
                     "Expected %s. Focus=%A metric=%A editor=%A. Screen:\n%s"
                     description

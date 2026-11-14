@@ -134,11 +134,12 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
     /// Screen bytes can arrive before the UI commits the corresponding hit-test layout.
     member this.WaitForBounds(key: string, cancellation: CancellationToken) =
         task {
-            let deadline = DateTime.UtcNow.AddSeconds 5.
+            let elapsed = System.Diagnostics.Stopwatch.StartNew()
+            let limit = TimeSpan.FromSeconds 5.
             let mutable bounds = this.Bounds key
 
             while bounds.IsNone do
-                if DateTime.UtcNow >= deadline then
+                if elapsed.Elapsed >= limit then
                     failtestf "Expected control %s. Screen:\n%s" key this.Screen
 
                 do! Task.Delay(20, cancellation)
@@ -149,10 +150,11 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
 
     member this.WaitForNoBounds(key: string, cancellation: CancellationToken) =
         task {
-            let deadline = DateTime.UtcNow.AddSeconds 5.
+            let elapsed = System.Diagnostics.Stopwatch.StartNew()
+            let limit = TimeSpan.FromSeconds 5.
 
             while (this.Bounds key).IsSome do
-                if DateTime.UtcNow >= deadline then
+                if elapsed.Elapsed >= limit then
                     failtestf "Expected control %s to disappear. Screen:\n%s" key this.Screen
 
                 do! Task.Delay(20, cancellation)
@@ -165,10 +167,11 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
 
     member this.WaitForFocusedMetric(expected: string, cancellation: CancellationToken) =
         task {
-            let deadline = DateTime.UtcNow.AddSeconds 5.
+            let elapsed = System.Diagnostics.Stopwatch.StartNew()
+            let limit = TimeSpan.FromSeconds 5.
 
             while (this.FocusedNode |> Option.map _.MetricName) <> Some expected do
-                if DateTime.UtcNow >= deadline then
+                if elapsed.Elapsed >= limit then
                     failtestf "Expected focused control %s, got %A. Screen:\n%s" expected this.FocusBounds this.Screen
 
                 do! Task.Delay(20, cancellation)
@@ -176,10 +179,11 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
 
     member this.WaitForFocusedRegion(expected: string, cancellation: CancellationToken) =
         task {
-            let deadline = DateTime.UtcNow.AddSeconds 5.
+            let elapsed = System.Diagnostics.Stopwatch.StartNew()
+            let limit = TimeSpan.FromSeconds 5.
 
             while this.FocusedRegion <> Some expected do
-                if DateTime.UtcNow >= deadline then
+                if elapsed.Elapsed >= limit then
                     failtestf
                         "Expected focus %s, got %A bounds=%A. Screen:\n%s"
                         expected
@@ -193,12 +197,13 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
 
     member private this.TabTo(expected: string, current: unit -> string option, cancellation: CancellationToken) =
         task {
-            let deadline = DateTime.UtcNow.AddSeconds 5.
+            let elapsed = System.Diagnostics.Stopwatch.StartNew()
+            let limit = TimeSpan.FromSeconds 5.
 
             let waitForFocusChange previous =
                 task {
                     while (this.FocusedNode |> Option.map _.MetricName) = previous
-                          && DateTime.UtcNow < deadline do
+                          && elapsed.Elapsed < limit do
                         do! Task.Delay(1, cancellation)
 
                     return ()
@@ -208,7 +213,7 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
             let mutable steps = 0
             let mutable focused = current ()
 
-            while focused <> Some expected && steps < 64 && DateTime.UtcNow < deadline do
+            while focused <> Some expected && steps < 64 && elapsed.Elapsed < limit do
                 cancellation.ThrowIfCancellationRequested()
                 let previous = this.FocusedNode |> Option.map _.MetricName
                 this.Push("\t")
@@ -236,10 +241,11 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
 
     member this.WaitForEditorCursor(expected: int, cancellation: CancellationToken) =
         task {
-            let deadline = DateTime.UtcNow.AddSeconds 3.
+            let elapsed = System.Diagnostics.Stopwatch.StartNew()
+            let limit = TimeSpan.FromSeconds 3.
 
             while (this.FocusedEditor |> Option.map snd) <> Some expected do
-                if DateTime.UtcNow >= deadline then
+                if elapsed.Elapsed >= limit then
                     failtestf "Expected editor cursor %d, got %A. Screen:\n%s" expected this.FocusedEditor this.Screen
 
                 cancellation.ThrowIfCancellationRequested()
@@ -250,11 +256,12 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
 
     member this.WaitFor(value: string, cancellation: CancellationToken) =
         task {
-            let deadline = DateTime.UtcNow.AddSeconds 5.
+            let elapsed = System.Diagnostics.Stopwatch.StartNew()
+            let limit = TimeSpan.FromSeconds 5.
 
             try
                 while not (this.ScreenContains value) do
-                    if DateTime.UtcNow >= deadline then
+                    if elapsed.Elapsed >= limit then
                         failtestf
                             "Expected %A; focus=%A editor=%A bounds=%A. Screen:\n%s"
                             value
@@ -276,10 +283,11 @@ type TestPresentation(?width: int, ?height: int, ?background: byte * byte * byte
 
     member this.WaitForAbsent(value: string, cancellation: CancellationToken) =
         task {
-            let deadline = DateTime.UtcNow.AddSeconds 5.
+            let elapsed = System.Diagnostics.Stopwatch.StartNew()
+            let limit = TimeSpan.FromSeconds 5.
 
             while this.ScreenContains value do
-                if DateTime.UtcNow >= deadline then
+                if elapsed.Elapsed >= limit then
                     failtestf
                         "Expected %A to disappear; focus=%A editor=%A. Screen:\n%s"
                         value
