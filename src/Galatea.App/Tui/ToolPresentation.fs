@@ -18,7 +18,11 @@ module ToolPresentation =
 
 
     let private jsonOptions =
-        JsonSerializerOptions(WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping)
+        JsonSerializerOptions(
+            WriteIndented = true,
+            NewLine = "\n",
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        )
 
     let private pretty (value: JsonElement) =
         JsonSerializer.Serialize(value, jsonOptions)
@@ -69,7 +73,9 @@ module ToolPresentation =
         + delimiter
 
 
-    let private line (builder: StringBuilder) (value: string) = builder.AppendLine value |> ignore
+    // Presentation text uses LF on every platform; AppendLine would emit CRLF on Windows.
+    let private line (builder: StringBuilder) (value: string) =
+        builder.Append(value).Append('\n') |> ignore
 
     /// "exit_code" reads as "Exit code".
     let private label (name: string) =

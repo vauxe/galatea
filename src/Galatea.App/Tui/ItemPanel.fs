@@ -119,13 +119,16 @@ module internal ItemPanel =
                       match item.metadata with
                       | Some metadata ->
                           "Metadata:\n"
-                          + JsonSerializer.Serialize(metadata, JsonSerializerOptions(WriteIndented = true))
+                          + JsonSerializer.Serialize(
+                              metadata,
+                              JsonSerializerOptions(WriteIndented = true, NewLine = "\n")
+                          )
                       | None -> ()
                       for index, part in List.indexed item.parts do
                           "Part "
                           + string (index + 1)
                           + ":\n"
-                          + JsonSerializer.Serialize(part, JsonSerializerOptions(WriteIndented = true)) ]
+                          + JsonSerializer.Serialize(part, JsonSerializerOptions(WriteIndented = true, NewLine = "\n")) ]
                     |> String.concat "\n\n"
 
                 rows.Add(display ReaderSlot.Diagnostics "Diagnostics" diagnostic))
