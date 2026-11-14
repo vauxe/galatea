@@ -8,6 +8,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
+open Galatea.Json
 open Galatea.Runtime
 
 type MountedTools =
@@ -92,7 +93,7 @@ module McpTools =
             | Ok failed, Ok items ->
                 let stringProperty (name: string) (item: JsonElement) =
                     match item.TryGetProperty name with
-                    | true, value -> JsonValue.tryString value
+                    | true, value -> StrictJson.text value
                     | false, _ -> None
 
                 let rec convert converted (remaining: JsonElement list) =
@@ -179,7 +180,7 @@ module McpTools =
                  let dispose client =
                      try
                          client.dispose ()
-                     // Disposal boundary: every failure is collected and reported together.
+                     // boundary: Disposal collects every client failure and reports them together.
                      with failure ->
                          failures.Add failure
 
@@ -249,7 +250,7 @@ module McpTools =
         { declaration = definition
           prepare =
             fun _ call ->
-                MachineJson.parseObject "MCP tool arguments" (ExactText.value call.arguments)
+                StrictJson.parseObject "MCP tool arguments" (ExactText.value call.arguments)
                 |> Result.mapError (ToolContracts.diagnosticText declaration.publicName "invalid_arguments")
                 |> Result.map (fun arguments ->
                     { summary = CallSummary.generic call
@@ -401,5 +402,6 @@ module McpTools =
                 cancellation.IsCancellationRequested && failure.CancellationToken = cancellation
                 ->
                 return raise failure
+            // boundary: MCP mount converts discovery, transport, or auth startup exceptions into configuration Error.
             | failure -> return Error failure.Message
         }

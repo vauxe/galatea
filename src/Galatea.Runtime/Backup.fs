@@ -254,6 +254,7 @@ module Backup =
             Ok()
         with
         | :? StoreFailure -> reraise ()
+        // boundary: Snapshot staging reports filesystem or I/O failures as operation errors while preserving StoreFailure.
         | failure -> Error failure.Message
 
     let create (store: Store) notesRoot destination =
@@ -475,8 +476,7 @@ module Backup =
                 |> Result.defaultWith invalidData)
 
             Ok()
-        // Restore owns an untrusted backup and its unpublished staging Store.
-        // A staged StoreFailure rejects this operation; it is not a live Store fault.
+        // boundary: Restore owns an untrusted backup and its unpublished staging Store; a staged StoreFailure rejects this operation.
         with failure ->
             Error failure.Message
 

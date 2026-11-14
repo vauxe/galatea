@@ -87,7 +87,7 @@ module internal WorkerProcess =
 
                     WorkerProtocol.write pipe WorkerProtocol.error (Encoding.UTF8.GetBytes detail) timeout.Token
                     |> fun work -> work.GetAwaiter().GetResult()
-                // Best-effort report to the parent; the original failure still ends the worker.
+                // boundary: Best-effort report to the parent; the original failure still ends the worker.
                 with _ ->
                     ()
 
@@ -118,9 +118,11 @@ module internal WorkerProcess =
                                         (WorkerProtocol.encodeFrame frame)
                                         CancellationToken.None
                                     |> fun work -> work.GetAwaiter().GetResult()
+                            // boundary: GPU render loop thread boundary reports failure over the pipe before disposing renderer.
                             with error ->
                                 status <- 2
                                 report error
+                        // boundary: GPU worker thread root catches creation or disposal failure and sets exit status.
                         with error ->
                             status <- 2
                             report error
@@ -207,7 +209,7 @@ type internal WorkerRenderer(options: AvatarOptions, ?launch: string -> ProcessS
                                             do! WorkerProtocol.write connection WorkerProtocol.stop [||] timeout.Token
                                             do! workerProcess.WaitForExitAsync(timeout.Token)
                                             stopped <- true
-                                        // Best-effort graceful stop; the caller escalates when the worker did not stop.
+                                        // boundary: Best-effort graceful stop; the caller escalates when the worker did not stop.
                                         with _ ->
                                             ()
 

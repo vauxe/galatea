@@ -3,7 +3,6 @@ namespace Galatea.App
 open System
 open Galatea.Core
 open Galatea.Runtime
-open JsonValue
 open ProviderJson
 
 module internal ProviderMedia =

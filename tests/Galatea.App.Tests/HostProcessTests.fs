@@ -345,7 +345,14 @@ let private withDirectory action =
         let root =
             Path.Combine(Path.GetTempPath(), "galatea-host-" + Guid.NewGuid().ToString("N"))
 
-        Directory.CreateDirectory root |> ignore
+        if OperatingSystem.IsWindows() then
+            Directory.CreateDirectory root |> ignore
+        else
+            Directory.CreateDirectory(
+                root,
+                UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+            )
+            |> ignore
 
         try
             return! action root

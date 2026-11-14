@@ -113,6 +113,6 @@ type internal TerminalPresentation<'Layout>() =
         |> Option.iter (fun operation ->
             try
                 operation.Completion.GetAwaiter().GetResult() |> ignore
-            // A failed earlier write was already reported; this only joins it.
+            // boundary: A failed earlier write was already reported; shutdown only joins the pending write.
             with _ ->
                 ())

@@ -1,7 +1,10 @@
 module Galatea.Runtime.StrictJsonTests
 
+open System
+open System.Text
 open System.Text.Json
 open Expecto
+open Galatea.Json
 open Galatea.RuntimeFixture
 
 type Entry = { name: string; note: string option }
@@ -138,4 +141,54 @@ let tests =
               Expect.equal
                   (retained """{"retained":{"name":"a","x":1}}""")
                   (Error "$.retained.x is not a known field")
-                  "nested unknown member" ]
+                  "nested unknown member"
+
+              Expect.equal
+                  (StrictJson.decode<Reply> """{"retained":{"a":1,"a":2}}""")
+                  (Error "$.retained.a is repeated")
+                  "repeated member inside raw element"
+          testCase "parseObject and decodeCursor validate strict JSON"
+          <| fun () ->
+              Expect.equal (StrictJson.parseObject "Tool result" null) (Error "Tool result must be valid JSON") "null"
+
+              Expect.equal
+                  (StrictJson.parseObject "Tool result" "{")
+                  (Error "Tool result must be valid JSON")
+                  "malformed"
+
+              Expect.equal
+                  (StrictJson.parseObject "Tool result" "[]")
+                  (Error "Tool result must be a JSON object")
+                  "array"
+
+              Expect.equal
+                  (StrictJson.parseObject "Tool result" """{"a":1,"a":2}""")
+                  (Error "Tool result must be valid JSON")
+                  "duplicate key"
+
+              Expect.isOk (StrictJson.parseObject "Tool result" """{"a":1}""") "valid object"
+
+              let encoded =
+                  Convert.ToBase64String(Encoding.UTF8.GetBytes """{"name":"page","note":"ok"}""")
+
+              Expect.equal
+                  (StrictJson.decodeCursor<Entry> 256 "Directory" encoded)
+                  (Ok { name = "page"; note = Some "ok" })
+                  "valid cursor"
+
+              Expect.equal
+                  (StrictJson.decodeCursor<Entry> 8 "Directory" encoded)
+                  (Error "Directory cursor is too large.")
+                  "cursor byte limit"
+
+              Expect.equal
+                  (StrictJson.decodeCursor<Entry> 256 "Directory" "%%%")
+                  (Error "Invalid directory cursor.")
+                  "invalid base64"
+
+              let badPayload = Convert.ToBase64String(Encoding.UTF8.GetBytes """{"extra":1}""")
+
+              Expect.equal
+                  (StrictJson.decodeCursor<Entry> 256 "Directory" badPayload)
+                  (Error "Invalid directory cursor.")
+                  "invalid cursor payload" ]

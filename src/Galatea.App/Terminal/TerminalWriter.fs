@@ -27,6 +27,7 @@ type internal TerminalWriter(write: string * CancellationToken -> unit) =
                                 write (text, cancellation)
 
                             Ok(Stopwatch.GetTimestamp())
+                        // boundary: Dedicated terminal writer thread captures device write faults for the caller.
                         with error ->
                             Error error
 

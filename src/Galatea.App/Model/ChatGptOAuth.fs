@@ -6,6 +6,7 @@ open System.Net.Http
 open System.Security.Cryptography
 open System.Text.Json
 open Galatea.Core
+open Galatea.Json
 
 /// SIWC wire contracts. Tokens are opaque except for the verified OIDC identity.
 module internal ChatGptOAuth =
@@ -25,9 +26,9 @@ module internal ChatGptOAuth =
             fail message
 
     let objectOf (raw: string) =
-        MachineJson.parseObject "ChatGPT authentication" raw |> Result.defaultWith fail
+        StrictJson.parseObject "ChatGPT authentication" raw |> Result.defaultWith fail
 
-    let optional name (value: JsonElement) = JsonValue.optionalString value name
+    let optional name (value: JsonElement) = ProviderJson.optionalString value name
 
     let required name value =
         optional name value
@@ -314,7 +315,7 @@ module internal ChatGptOAuth =
                     (try
                         optional "error" (objectOf body)
                      with
-                     | JsonValue.InvalidJson _
+                     | ProviderJson.InvalidJson _
                      | ProviderErrors.Failure _ -> None)
                     |> Option.filter (fun c ->
                         c.Length <= 80

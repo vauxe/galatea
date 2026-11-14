@@ -7,6 +7,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
+open Galatea.Json
 
 module internal McpDiscovery =
 
@@ -22,7 +23,7 @@ module internal McpDiscovery =
         match response.TryGetProperty "nextCursor" with
         | false, _ -> Ok None
         | true, cursor ->
-            match JsonValue.tryString cursor with
+            match StrictJson.text cursor with
             | Some value -> Ok(Some value)
             | None -> Error(sprintf "mcp %s response nextCursor must be a string" methodName)
 
@@ -130,7 +131,7 @@ module internal McpDiscovery =
         let advertisedName =
             if value.ValueKind = JsonValueKind.Object then
                 match value.TryGetProperty "name" with
-                | true, name -> JsonValue.tryString name |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                | true, name -> StrictJson.text name |> Option.filter (String.IsNullOrWhiteSpace >> not)
                 | _ -> None
             else
                 None
@@ -141,11 +142,11 @@ module internal McpDiscovery =
             | None -> sprintf "MCP tool declaration under prefix '%s'" prefix
 
         result {
-            let! parsed = MachineJson.parseObject label (value.GetRawText())
+            let! parsed = StrictJson.parseObject label (value.GetRawText())
 
             let serverName =
                 match parsed.TryGetProperty "name" with
-                | true, name -> JsonValue.tryString name |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                | true, name -> StrictJson.text name |> Option.filter (String.IsNullOrWhiteSpace >> not)
                 | _ -> None
 
             let! serverName =
@@ -157,7 +158,9 @@ module internal McpDiscovery =
             let! description =
                 match parsed.TryGetProperty "description" with
                 | true, text ->
-                    JsonValue.toResult (sprintf "MCP tool '%s' description must be a string" publicName) text
+                    match StrictJson.text text with
+                    | Some value -> Ok value
+                    | None -> Error(sprintf "MCP tool '%s' description must be a string" publicName)
                 | false, _ -> Ok serverName
 
             let! schema =

@@ -1,6 +1,7 @@
 namespace Galatea.App
 
 open System.Text.Json
+open Galatea.Json
 
 module internal McpHandshake =
 
@@ -16,7 +17,7 @@ module internal McpHandshake =
 
             do!
                 match initRes.TryGetProperty "protocolVersion" with
-                | true, version when JsonValue.tryString version = Some protocolVersion -> Ok()
+                | true, version when StrictJson.text version = Some protocolVersion -> Ok()
                 | _ -> Error(sprintf "mcp server did not negotiate protocol version %s" protocolVersion)
 
             let objectField name =

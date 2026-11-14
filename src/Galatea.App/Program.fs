@@ -40,6 +40,7 @@ let private attach () =
                 task {
                     try
                         return! runClient directory connection None CancellationToken.None
+                    // boundary: Attached client captures runtime failure so connection.Close() still runs before returning.
                     with error ->
                         return Error error.Message
                 }
@@ -201,6 +202,7 @@ let main arguments =
             match Galatea.Avatar.WorkerProcess.tryRun arguments with
             | Some result -> result
             | None -> run arguments
+    // boundary: Process entry point reports fatal or unhandled exceptions and exits with code 2.
     with error ->
         eprintfn "galatea: %s" (ProviderErrors.describeException error)
         2

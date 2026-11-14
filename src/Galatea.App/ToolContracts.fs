@@ -121,6 +121,6 @@ module internal ToolContracts =
             | :? OperationCanceledException when cancellation.IsCancellationRequested ->
                 return raise (OperationCanceledException(cancellation))
             | :? StoreFailure as storeFailure -> return raise storeFailure
-            // Tool bodies are an exception boundary: any other failure is reported to the model as Failed.
+            // boundary: Tool bodies are an exception boundary; unexpected failure is reported to the model as Failed.
             | unexpected -> return CallOutcome.Failed(failure limits unexpected.Message)
         }

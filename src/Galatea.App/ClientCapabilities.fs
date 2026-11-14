@@ -4,12 +4,15 @@ open System
 open System.Text.Json
 open System.Text.RegularExpressions
 open Galatea.Core
+open Galatea.Json
 open Galatea.Runtime
 open Galatea.Protocol
 open ResultWorkflow
 
 /// Observes the activated host catalog. Inspection never performs discovery or execution.
 module ClientCapabilities =
+    type CapabilityCursor = { identity: string; offset: int }
+
     type Catalog =
         { sources: CapabilityEntry list
           toolSources: Map<string, string>
@@ -205,21 +208,14 @@ module ClientCapabilities =
                 | None -> Ok 0
                 | Some cursor ->
                     result {
-                        let! storedIdentity, offset =
-                            JsonCursor.decode
-                                2048
-                                "Capability"
-                                (fun root ->
-                                    JsonValue.stringField root "identity",
-                                    JsonValue.requiredField root "offset" |> JsonValue.asInt32)
-                                cursor
+                        let! decoded = StrictJson.decodeCursor<CapabilityCursor> 2048 "Capability" cursor
 
                         do!
                             check
-                                (storedIdentity = identity && offset >= 0)
+                                (decoded.identity = identity && decoded.offset >= 0)
                                 "Capabilities changed or cursor does not match; refresh the list."
 
-                        return offset
+                        return decoded.offset
                     }
 
             let matching =
@@ -239,8 +235,8 @@ module ClientCapabilities =
                     if offset + items.Length < matching.Length then
                         Some(
                             JsonSerializer.SerializeToUtf8Bytes
-                                {| identity = identity
-                                   offset = offset + items.Length |}
+                                { identity = identity
+                                  offset = offset + items.Length }
                             |> Convert.ToBase64String
                         )
                     else

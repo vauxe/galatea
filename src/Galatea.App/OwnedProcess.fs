@@ -86,7 +86,7 @@ module internal OwnedProcess =
                             detail <- "Owned process cleanup did not finish; effects remain unknown."
                 elif request[0] <> 0uy then
                     raise (InvalidDataException "Unknown process-owner request.")
-            // Process-owner boundary: any failure becomes the status and detail reported to the host.
+            // boundary: Process-owner helper turns any failure into status and detail reported to the host.
             with failure ->
                 status <- if commandRequested then 2 else 3
                 detail <- failure.Message
@@ -95,8 +95,8 @@ module internal OwnedProcess =
                     try
                         let! _ = clearChildren (if started then Some child else None)
                         ()
+                    // boundary: Best-effort descendant cleanup; the primary helper failure is already recorded.
                     with _ ->
-                        // Best-effort cleanup; the original failure is already reported.
                         ()
 
             try
@@ -108,8 +108,9 @@ module internal OwnedProcess =
                 BinaryPrimitives.WriteInt32LittleEndian(reply.AsSpan(8, 4), bytes.Length)
                 bytes.CopyTo(reply, 12)
                 do! control.WriteAsync(reply.AsMemory(), deadline.Token)
+            // boundary: The host may have died; child cleanup already ran before reporting.
             with _ ->
-                () // The host may have died; cleanup still ran before reporting.
+                ()
 
             return if status = 0 then 0 else 2
         }
@@ -225,6 +226,7 @@ module internal OwnedProcess =
 
                         return BinaryPrimitives.ReadInt32LittleEndian(reply.AsSpan(4, 4))
 
+                    // boundary: Parent completion monitor stops an unauthorized helper on cancellation and rethrows real faults.
                     with failure ->
                         control.Dispose() // EOF also stops a helper after a partial startup write.
 

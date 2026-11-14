@@ -69,7 +69,7 @@ Return only one JSON object with exactly these fields: {"outcome":"allow" or "de
                     | other -> other
             with
             | :? StoreFailure as error -> return raise error
-            // The review boundary fails closed, keeping the cause for diagnosis.
+            // boundary: Isolated review boundary fails closed, keeping the cause for diagnosis.
             | error -> return failed ("Host review failed: " + error.Message)
         }
 

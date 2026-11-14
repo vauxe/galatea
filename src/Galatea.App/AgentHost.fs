@@ -48,15 +48,15 @@ module internal AgentHost =
 
         statuses
         |> List.exists (fun status ->
-            let state = SessionRunState.ofRuntime status.state
+            let state = status.state
 
             belongs status.session
             && (status.question.IsSome
-                || state = SessionRunState.Paused
-                || state = SessionRunState.Stopped
-                || state = SessionRunState.Blocked
+                || state = SessionState.Paused
+                || state = SessionState.Stopped
+                || state = SessionState.Blocked
                 || (status.goal |> Option.exists Goal.isOpen)
-                || (status.session.assignment.IsSome && state <> SessionRunState.Ended)))
+                || (status.session.assignment.IsSome && state <> SessionState.Ended)))
 
     /// Stable text of a tool declaration, so printing format changes cannot alter a stored identity.
     let private declarationIdentity (declaration: ToolDeclaration) =
@@ -183,17 +183,20 @@ module internal AgentHost =
                                 if not cancellation.IsCancellationRequested then
                                     recordError "Execution stopped before client work finished."
 
+            // boundary: Host run loop records primary fault so ordered transport and scheduler shutdown still execute.
             with failure ->
                 recordFailure failure
 
             // Cancel can invoke throwing adapter callbacks. Still join both owners.
             try
                 transportStop.Cancel()
+            // boundary: Transport cancellation callback faults are recorded without skipping scheduler cancellation.
             with failure ->
                 recordFailure failure
 
             try
                 schedulerStop.Cancel()
+            // boundary: Scheduler cancellation callback faults are recorded without skipping task joins.
             with failure ->
                 recordFailure failure
 
@@ -209,6 +212,7 @@ module internal AgentHost =
                     && failure.CancellationToken = transportStop.Token
                     ->
                     ()
+                // boundary: Transport join records unexpected failure while continuing to join the scheduler.
                 | failure -> recordFailure failure
             | None -> ()
 
@@ -218,12 +222,14 @@ module internal AgentHost =
                     // Runtime handles expected loop cancellation itself. Any error
                     // here, including cancellation from Drain, remains observable.
                     do! scheduled
+                // boundary: Scheduler join records drain or runtime faults while continuing final history cleanup.
                 with failure ->
                     recordFailure failure
             | None -> ()
 
             try
                 cleanHistory ()
+            // boundary: Final history cleanup records failure into the host outcome instead of masking earlier errors.
             with failure ->
                 recordFailure failure
 
@@ -821,6 +827,7 @@ module internal AgentHost =
                         cancellation.IsCancellationRequested && failure.CancellationToken = cancellation
                         ->
                         return Ok()
+                    // boundary: Configured host run converts uncaught faults into Result before closing owned resources.
                     | failure -> return Error(boundary failure)
                 }
 
@@ -830,6 +837,7 @@ module internal AgentHost =
                         let pending = lock quitGate (fun () -> quitCancellation)
                         do! pending.WaitAsync ResourceCleanup.timeout
                         return []
+                    // boundary: Quit-cancellation join retains failure text so ResourceCleanup still closes all resources.
                     with failure ->
                         return [ "Host cancellation: " + boundary failure ]
                 }
@@ -867,6 +875,7 @@ module internal AgentHost =
                         do! transport.Complete()
                     with
                     | :? StoreFailure as failure -> raise failure
+                    // boundary: Transport completion retains failure if the host succeeded without masking an earlier error.
                     | failure ->
                         match result with
                         | Ok() -> result <- Error failure.Message
@@ -875,7 +884,7 @@ module internal AgentHost =
                     return result |> Result.map (fun () -> true)
             with
             | :? StoreFailure as failure -> return raise failure
-            // Entry point of the host: every other failure becomes the text that Program reports.
+            // boundary: Entry point of the host; every non-StoreFailure fault becomes the text that Program reports.
             | failure -> return Error failure.Message
         }
 

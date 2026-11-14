@@ -3,7 +3,7 @@ namespace Galatea.Protocol
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.App.ResultWorkflow
-open Galatea.Runtime
+open Galatea.Json
 
 /// Shapes of the host notifications. Field names are the JSON member names.
 /// A reply keeps its `items` as a `JsonElement`, because the reply decoders choose its shape by `view` or `operation`.
@@ -135,7 +135,7 @@ module ClientProtocol =
 
     let private correlationId (root: JsonElement) =
         match root.TryGetProperty "id" with
-        | true, value when value.ValueKind = JsonValueKind.String -> Galatea.Runtime.StrictJson.text value
+        | true, value when value.ValueKind = JsonValueKind.String -> StrictJson.text value
         | _ -> None
 
     /// A reply that answers a request reports its decoding failure as a `problem` for that request.

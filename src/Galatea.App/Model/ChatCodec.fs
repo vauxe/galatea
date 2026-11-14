@@ -6,7 +6,6 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Core
 open Galatea.Runtime
-open JsonValue
 open ProviderJson
 
 module internal ChatCodec =
@@ -186,17 +185,17 @@ module internal ChatCodec =
         | "content_filter" -> StopReason.Natural
         | "tool_calls" -> StopReason.ToolUse
         | "length" -> StopReason.OutputLimit
-        | _ -> raise (JsonValue.InvalidJson "Unsupported Chat stop reason.")
+        | _ -> raise (InvalidJson "Unsupported Chat stop reason.")
 
     let private decodeToolCall limits makeCall =
         try
             let id, toolType, name, arguments = makeCall ()
 
             if toolType <> "function" then
-                raise (JsonValue.InvalidJson "Unsupported Chat tool type.")
+                raise (InvalidJson "Unsupported Chat tool type.")
 
             toolCall limits id name arguments
-        with JsonValue.InvalidJson detail ->
+        with InvalidJson detail ->
             invalidItem detail
 
     let private buildResponse limits (configuration: ProviderConfiguration) request items reasoning stop modelUsage =
@@ -224,7 +223,7 @@ module internal ChatCodec =
             requiredField root "choices"
             |> items
             |> List.tryHead
-            |> Option.defaultWith (fun () -> raise (JsonValue.InvalidJson "Chat response has no choice."))
+            |> Option.defaultWith (fun () -> raise (InvalidJson "Chat response has no choice."))
 
         let message = requiredField choice "message" |> asObject
         let result = ResizeArray<ModelItem>()
@@ -256,7 +255,7 @@ module internal ChatCodec =
             else
                 try
                     optionalString message "reasoning_content"
-                with JsonValue.InvalidJson detail ->
+                with InvalidJson detail ->
                     result.Add(invalidItem detail)
                     None
 
@@ -301,7 +300,7 @@ module internal ChatCodec =
                     for choice in arrayField "choices" event do
                         if (requiredField choice "index" |> asInt32) = 0 then
                             if stop.IsSome then
-                                raise (JsonValue.InvalidJson "Chat choice continued after its finish reason.")
+                                raise (InvalidJson "Chat choice continued after its finish reason.")
 
                             optionalString choice "finish_reason"
                             |> Option.iter (fun reason -> stop <- Some reason)
@@ -325,7 +324,7 @@ module internal ChatCodec =
                                     let index = requiredField item "index" |> asInt32
 
                                     if index < 0 then
-                                        raise (JsonValue.InvalidJson "Invalid Chat tool index.")
+                                        raise (InvalidJson "Invalid Chat tool index.")
 
                                     let parts =
                                         match calls.TryGetValue index with
@@ -362,8 +361,7 @@ module internal ChatCodec =
             | None ->
                 let stopReason =
                     stop
-                    |> Option.defaultWith (fun () ->
-                        raise (JsonValue.InvalidJson "Chat stream ended without a finish reason."))
+                    |> Option.defaultWith (fun () -> raise (InvalidJson "Chat stream ended without a finish reason."))
                     |> decodeStop
 
                 let result = ResizeArray<ModelItem>()

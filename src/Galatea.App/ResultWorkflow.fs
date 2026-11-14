@@ -16,6 +16,7 @@ module internal ResultWorkflow =
         member _.TryWith(body, handler) =
             try
                 body ()
+            // boundary: Computation-expression TryWith forwards exceptions to the caller-supplied handler.
             with failure ->
                 handler failure
 

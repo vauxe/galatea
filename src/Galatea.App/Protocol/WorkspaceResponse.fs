@@ -3,6 +3,7 @@ namespace Galatea.Protocol
 open System
 open System.Text.Json
 open System.Text.Json.Nodes
+open Galatea.Json
 open Galatea.App.ResultWorkflow
 
 type FileGitStatus =
@@ -187,16 +188,8 @@ module WorkspaceReplyWire =
           source_version: string
           complete: bool }
 
-    type Hit =
-        { path: string
-          kind: string
-          line: int64 option
-          column: int64 option
-          preview: string option
-          preview_truncated: bool }
-
     type Search =
-        { hits: Hit list
+        { hits: FileSearchHit list
           continuation: string option
           skipped_excluded: int64
           skipped_links: int64
@@ -282,23 +275,12 @@ module WorkspaceResponse =
                   source_version = version }
         }
 
-    let private hit (path: string) (wire: WorkspaceReplyWire.Hit) : Result<FileSearchHit, string> =
+    let private hit (path: string) (item: FileSearchHit) : Result<FileSearchHit, string> =
         result {
-            let! kind =
-                SearchHitKind.tryOfKey wire.kind
-                |> ofOption (at path "kind" + " is not a known kind.")
-
-            let! hitPath = nonBlank path "path" wire.path
-            do! check (wire.line |> Option.forall (fun n -> n > 0L)) (at path "line" + " must start at one.")
-            do! check (wire.column |> Option.forall (fun n -> n > 0L)) (at path "column" + " must start at one.")
-
-            return
-                { path = hitPath
-                  kind = kind
-                  line = wire.line
-                  column = wire.column
-                  preview = wire.preview
-                  preview_truncated = wire.preview_truncated }
+            let! _ = nonBlank path "path" item.path
+            do! check (item.line |> Option.forall (fun n -> n > 0L)) (at path "line" + " must start at one.")
+            do! check (item.column |> Option.forall (fun n -> n > 0L)) (at path "column" + " must start at one.")
+            return item
         }
 
     let private search (wire: WorkspaceReplyWire.Search) : Result<FileSearchPage, string> =
@@ -349,9 +331,7 @@ module WorkspaceResponse =
             do! check wire.range_end.IsNone "$.range_end is not a known field"
             let! element = wire.source |> ofOption "$.source is required"
 
-            let! source =
-                CaptureSource.decode element
-                |> Result.mapError (Galatea.Runtime.StrictJson.under "$.source")
+            let! source = CaptureSource.decode element |> Result.mapError (StrictJson.under "$.source")
 
             do! check (version = source.version) "$.source_version differs from $.source.version."
             return CaptureOrigin.Text source

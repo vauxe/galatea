@@ -4,6 +4,7 @@ open System
 open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
+open Galatea.Json
 open Galatea.App.ResultWorkflow
 
 module internal JsonOut =
@@ -63,7 +64,7 @@ module internal RequestChecks =
         | JsonValueKind.Undefined
         | JsonValueKind.Null -> Ok None
         | JsonValueKind.String ->
-            Galatea.Runtime.StrictJson.text element
+            StrictJson.text element
             |> ofOption (path + " must be valid text.")
             |> Result.map Some
         | _ -> Error(path + " must be text or null.")
@@ -78,7 +79,7 @@ module internal ReplyChecks =
     /// Decodes an object element under `path`; any other value is an error.
     let wire<'T> (path: string) (element: JsonElement) : Result<'T, string> =
         if element.ValueKind = JsonValueKind.Object then
-            Galatea.Runtime.StrictJson.decodeMember<'T> path element
+            StrictJson.decodeMember<'T> path element
         else
             Error(path + " must be an object")
 
@@ -89,9 +90,6 @@ module internal ReplyChecks =
     let nonnegative (path: string) (name: string) (value: int64) =
         check (value >= 0L) (at path name + " must be a nonnegative integer.")
         |> Result.map (fun () -> value)
-
-    let recordId (path: string) (name: string) (value: string) =
-        nonBlank path name value |> Result.map RecordId.create
 
     /// Applies `decode` to each item with the item's indexed path.
     let traverseAt (path: string) (name: string) (decode: string -> 'a -> Result<'b, string>) (items: 'a list) =
@@ -143,7 +141,7 @@ module SessionsQuery =
 
     let decode (root: JsonElement) : Result<SessionsQuery, string> =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<SessionsWire.Query> root
+            let! wire = StrictJson.decodeElement<SessionsWire.Query> root
 
             let! pageSize =
                 wire.page_size
@@ -205,19 +203,18 @@ type ApprovalSnapshot =
       rationale: string }
 
 module ApprovalSnapshot =
+    let reviewerKeys = [ "model"; "user" ]
+
+    let statusKeys =
+        [ "reviewing"; "awaiting_user"; "approved"; "denied"; "failed"; "cancelled" ]
+
     let validate (path: string) (approval: ApprovalSnapshot) =
         let at = ReplyChecks.at path
 
         result {
-            do!
-                check
-                    (Galatea.Core.ApprovalMode.ofKey approval.reviewer |> Result.isOk)
-                    (at "reviewer" + " is not a known reviewer.")
+            do! check (List.contains approval.reviewer reviewerKeys) (at "reviewer" + " is not a known reviewer.")
 
-            do!
-                check
-                    (Galatea.Core.ApprovalStatus.ofKey approval.status |> Result.isOk)
-                    (at "status" + " is not a known review status.")
+            do! check (List.contains approval.status statusKeys) (at "status" + " is not a known review status.")
 
             return approval
         }
@@ -294,84 +291,19 @@ type HistoryItem =
       metadata: ItemMetadata option
       availability: ContentAvailability }
 
-/// Shape of a retained history item. The host omits the members that have no value.
-module HistoryItemWire =
-    type Part =
-        { kind: string
-          text: string option
-          digest: string option
-          media_type: string option
-          byte_length: int64 option
-          preview: string option }
-
-    type Item =
-        { id: string
-          record: string option
-          session: string
-          sequence: int64
-          recorded_at_ms: int64
-          kind: string
-          label: string
-          tool: string option
-          text: string option
-          state: string option
-          call: string option
-          turn: string option
-          source: string option
-          parts: Part list
-          part_count: int
-          arguments: string option
-          summary: ToolSummary option
-          metadata: ItemMetadata option
-          availability: string }
-
 module HistoryItem =
     open ReplyChecks
 
-    let private toPart (wire: HistoryItemWire.Part) : HistoryPart =
-        { kind = ContentPartKind.ofKey wire.kind
-          text = wire.text
-          digest = wire.digest
-          media_type = wire.media_type
-          byte_length = wire.byte_length
-          preview = wire.preview }
-
-    /// Maps a decoded item to its value. Error paths start at `path`.
-    let internal fromWire (path: string) (wire: HistoryItemWire.Item) =
-        result {
-            let! record = wire.record |> traverseOption (recordId path "record")
-
-            do!
-                wire.metadata
-                |> Option.bind _.approval
-                |> traverseOption (ApprovalSnapshot.validate (at (at path "metadata") "approval"))
-                |> Result.map ignore
-
-            return
-                { id = wire.id
-                  record = record
-                  session = wire.session
-                  sequence = wire.sequence
-                  recorded_at_ms = wire.recorded_at_ms
-                  kind = ItemKind.ofKey wire.kind
-                  label = wire.label
-                  tool = wire.tool
-                  text = wire.text
-                  state = wire.state |> Option.map ItemState.ofKey
-                  call = wire.call
-                  turn = wire.turn
-                  source = wire.source
-                  parts = wire.parts |> List.map toPart
-                  part_count = wire.part_count
-                  arguments = wire.arguments
-                  summary = wire.summary
-                  metadata = wire.metadata
-                  availability = ContentAvailability.ofKey wire.availability }
-        }
+    /// Validates a decoded item. Error paths start at `path`.
+    let internal validate (path: string) (item: HistoryItem) =
+        item.metadata
+        |> Option.bind _.approval
+        |> traverseOption (ApprovalSnapshot.validate (at (at path "metadata") "approval"))
+        |> Result.map (fun _ -> item)
 
     /// Decodes one item. Error paths start at `path`.
     let decodeAt (path: string) (element: JsonElement) =
-        wire<HistoryItemWire.Item> path element |> Result.bind (fromWire path)
+        wire<HistoryItem> path element |> Result.bind (validate path)
 
     let decode (element: JsonElement) = decodeAt "$" element
 
@@ -397,7 +329,7 @@ module GoalWire =
 module GoalRequest =
     let decode (root: JsonElement) : Result<GoalRequest, string> =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<GoalWire.Request> root
+            let! wire = StrictJson.decodeElement<GoalWire.Request> root
             do! check (wire.expected_revision >= 0L) "$.expected_revision must be a nonnegative integer."
 
             let! definition =
@@ -545,7 +477,7 @@ module HistoryRead =
 
     let private inputDraft root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<HistoryWire.InputDraft> root
+            let! wire = StrictJson.decodeElement<HistoryWire.InputDraft> root
             let! session = session wire.session_id
             let! record = LegacyHistoryIdentity.recordIdentity "$.record" wire.record
 
@@ -556,7 +488,7 @@ module HistoryRead =
 
     let private contentBytes root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<HistoryWire.ContentBytes> root
+            let! wire = StrictJson.decodeElement<HistoryWire.ContentBytes> root
             let! session = session wire.session_id
             let! range = range wire.offset wire.maximum_bytes
 
@@ -567,7 +499,7 @@ module HistoryRead =
 
     let private recordText root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<HistoryWire.RecordText> root
+            let! wire = StrictJson.decodeElement<HistoryWire.RecordText> root
             let! session = session wire.session_id
             let! record = LegacyHistoryIdentity.recordIdentity "$.record" wire.record
             let! range = range wire.offset wire.maximum_bytes
@@ -584,7 +516,7 @@ module HistoryRead =
 
     let private conversation root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<HistoryWire.Conversation> root
+            let! wire = StrictJson.decodeElement<HistoryWire.Conversation> root
             let! session = session wire.session_id
             let! around = wire.around |> traverseOption (LegacyHistoryIdentity.anchorIdentity "$.around")
             let! record = wire.record |> traverseOption (LegacyHistoryIdentity.anchorIdentity "$.record")
@@ -606,7 +538,7 @@ module HistoryRead =
         }
 
     let decode (root: JsonElement) : Result<HistoryRead, string> =
-        Galatea.Runtime.StrictJson.decodeTaggedElement
+        StrictJson.decodeTaggedElement
             "view"
             [ "input_draft", inputDraft
               "content_bytes", contentBytes
@@ -727,12 +659,12 @@ module ControlWire =
 
 module ControlRequest =
     let private simple (make: string -> ControlRequest) root =
-        Galatea.Runtime.StrictJson.decodeElement<ControlWire.Session> root
+        StrictJson.decodeElement<ControlWire.Session> root
         |> Result.map (fun wire -> make wire.session)
 
     let private bind root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<ControlWire.Bind> root
+            let! wire = StrictJson.decodeElement<ControlWire.Bind> root
 
             let! effort =
                 match wire.reasoning_effort.ValueKind with
@@ -753,7 +685,7 @@ module ControlRequest =
         }
 
     let decode (root: JsonElement) : Result<ControlRequest, string> =
-        Galatea.Runtime.StrictJson.decodeTaggedElement
+        StrictJson.decodeTaggedElement
             "control"
             [ "pause", simple ControlRequest.Pause
               "resume", simple ControlRequest.Resume
@@ -762,19 +694,19 @@ module ControlRequest =
               "compact", simple ControlRequest.Compact
               "withdraw_input",
               (fun r ->
-                  Galatea.Runtime.StrictJson.decodeElement<ControlWire.Input> r
+                  StrictJson.decodeElement<ControlWire.Input> r
                   |> Result.map (fun w -> ControlRequest.WithdrawInput(w.session, w.input_id)))
               "rewind",
               (fun r ->
-                  Galatea.Runtime.StrictJson.decodeElement<ControlWire.Rewind> r
+                  StrictJson.decodeElement<ControlWire.Rewind> r
                   |> Result.map (fun w -> ControlRequest.Rewind(w.session, w.before_input)))
               "fork",
               (fun r ->
-                  Galatea.Runtime.StrictJson.decodeElement<ControlWire.Fork> r
+                  StrictJson.decodeElement<ControlWire.Fork> r
                   |> Result.map (fun w -> ControlRequest.Fork(w.session, w.selector, w.before_input)))
               "budget",
               (fun r ->
-                  Galatea.Runtime.StrictJson.decodeElement<ControlWire.Budget> r
+                  StrictJson.decodeElement<ControlWire.Budget> r
                   |> Result.map (fun w -> ControlRequest.Budget(w.session, w.tokens)))
               "bind", bind
               "goal", GoalRequest.decode >> Result.map ControlRequest.Goal ]

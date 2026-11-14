@@ -2,6 +2,7 @@ namespace Galatea.Runtime
 
 open System
 open Galatea.Core
+open Galatea.Json
 
 /// A review decision; reusable authority also requires an explicit backend-owned task scope.
 type ToolApproval =

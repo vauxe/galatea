@@ -10,7 +10,6 @@ open System.Threading
 open System.Threading.Tasks
 open Expecto
 open Galatea.Core
-open Galatea.Core
 open ChatGptOAuth
 
 let private registration (expires: DateTimeOffset) : Registration =
@@ -30,7 +29,14 @@ let private withFileAsync action =
         let directory =
             Path.Combine(Path.GetTempPath(), "galatea-siwc-" + Guid.NewGuid().ToString("N"))
 
-        Directory.CreateDirectory directory |> ignore
+        if OperatingSystem.IsWindows() then
+            Directory.CreateDirectory directory |> ignore
+        else
+            Directory.CreateDirectory(
+                directory,
+                UnixFileMode.UserRead ||| UnixFileMode.UserWrite ||| UnixFileMode.UserExecute
+            )
+            |> ignore
 
         try
             return! action (Path.Combine(directory, "auth.json"))

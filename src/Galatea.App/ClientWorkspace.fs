@@ -10,9 +10,22 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
+open Galatea.Json
 open Galatea.Protocol
 open Galatea.Runtime
 open ResultWorkflow
+
+type DirectoryCursor =
+    { path: string
+      fingerprint: string
+      after: int
+      show_ignored: bool }
+
+type GitStatusCursor =
+    { directory: string
+      repository: string
+      version: string
+      after: int }
 
 /// Operator workspace operations. The host supplies the authority and the
 /// configured host boundary; Session tool selections do not constrain user operations.
@@ -358,52 +371,51 @@ module internal ClientWorkspace =
     let private encodeBase64 value =
         JsonSerializer.SerializeToUtf8Bytes value |> Convert.ToBase64String
 
-    let private decodePageCursor label changedMsg invalidMsg expected parse value =
+    let private decodePageCursor<'T> label changedMsg invalidMsg (extract: 'T -> bool * int) value =
         result {
-            let! stored, after = JsonCursor.decode 16_384 label parse value
-            do! check (stored = expected) changedMsg
+            let! parsed = StrictJson.decodeCursor<'T> 16_384 label value
+            let matches, after = extract parsed
+            do! check matches changedMsg
             do! check (after >= 0) invalidMsg
             return after
         }
 
     let private encodeCursor path fingerprint after showIgnored =
         encodeBase64
-            {| path = path
-               fingerprint = fingerprint
-               after = after
-               show_ignored = showIgnored |}
+            { path = path
+              fingerprint = fingerprint
+              after = after
+              show_ignored = showIgnored }
 
     let private decodeCursor path fingerprint showIgnored value =
-        decodePageCursor
+        decodePageCursor<DirectoryCursor>
             "Directory"
             "Directory changed; refresh its first page."
             "Invalid directory cursor."
-            (path, fingerprint, showIgnored)
-            (fun root ->
-                (JsonValue.stringField root "path",
-                 JsonValue.stringField root "fingerprint",
-                 JsonValue.requiredField root "show_ignored" |> JsonValue.asBoolean),
-                JsonValue.requiredField root "after" |> JsonValue.asInt32)
+            (fun cursor ->
+                cursor.path = path
+                && cursor.fingerprint = fingerprint
+                && cursor.show_ignored = showIgnored,
+                cursor.after)
             value
 
     let private encodeStatusCursor directory repository version after =
         encodeBase64
-            {| directory = directory
-               repository = repository
-               version = version
-               after = after |}
+            { directory = directory
+              repository = repository
+              version = version
+              after = after }
 
     let private decodeStatusCursor directory repository version value =
-        decodePageCursor
+        decodePageCursor<GitStatusCursor>
             "Git status"
             "Git status changed; refresh its first page."
             "Invalid Git status cursor."
-            (directory, repository, version)
-            (fun root ->
-                (JsonValue.stringField root "directory",
-                 JsonValue.stringField root "repository",
-                 JsonValue.stringField root "version"),
-                JsonValue.requiredField root "after" |> JsonValue.asInt32)
+            (fun cursor ->
+                cursor.directory = directory
+                && cursor.repository = repository
+                && cursor.version = version,
+                cursor.after)
             value
 
     let private diffPage (bytes: byte[]) offset maximum =

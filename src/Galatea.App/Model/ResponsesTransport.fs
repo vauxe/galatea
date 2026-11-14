@@ -72,7 +72,7 @@ module internal ResponsesTransport =
                     raise (IOException "Responses socket closed before the response finished.")
 
                 if frame.MessageType <> WebSocketMessageType.Text then
-                    raise (JsonValue.InvalidJson "Unexpected binary provider frame.")
+                    raise (ProviderJson.InvalidJson "Unexpected binary provider frame.")
 
                 if frame.Count > maximumBytes - total then
                     raise (InvalidDataException "Responses payload exceeds its byte limit.")
@@ -89,11 +89,11 @@ module internal ResponsesTransport =
 
                     message.SetLength 0L
                     let value = ProviderJson.parse payload
-                    let kind = JsonValue.optionalString value "type" |> Option.defaultValue ""
+                    let kind = ProviderJson.optionalString value "type" |> Option.defaultValue ""
 
                     let code =
-                        JsonValue.field value "error"
-                        |> Option.bind (fun error -> JsonValue.optionalString error "code")
+                        ProviderJson.field value "error"
+                        |> Option.bind (fun error -> ProviderJson.optionalString error "code")
 
                     if
                         canRecover

@@ -410,7 +410,7 @@ let tests =
 
                     try
                         ProviderJson.parse "{" |> ignore
-                    with JsonValue.InvalidJson detail ->
+                    with ProviderJson.InvalidJson detail ->
                         observed <- Some detail
 
                     Expect.equal
@@ -591,7 +591,7 @@ let tests =
 
                     let reasoning =
                         wire.GetProperty("messages").EnumerateArray()
-                        |> Seq.choose (fun item -> JsonValue.optionalString item "reasoning_content")
+                        |> Seq.choose (fun item -> ProviderJson.optionalString item "reasoning_content")
                         |> Seq.toList
 
                     Expect.equal
@@ -664,12 +664,12 @@ let tests =
 
                     Expect.isFalse
                         (items
-                         |> List.exists (fun item -> JsonValue.optionalString item "role" = Some "developer"))
+                         |> List.exists (fun item -> ProviderJson.optionalString item "role" = Some "developer"))
                         "no instruction downgrade to user"
 
                     Expect.isTrue
                         (items
-                         |> List.exists (fun item -> JsonValue.optionalString item "type" = Some "reasoning"))
+                         |> List.exists (fun item -> ProviderJson.optionalString item "type" = Some "reasoning"))
                         "completed-turn thinking survives a prefix change"
 
                 testCase "Messages strict limits apply across the complete tool request"
@@ -836,7 +836,7 @@ let tests =
                         stream.Receive """{"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}"""
                         |> ignore
 
-                        Expect.throwsT<JsonValue.InvalidJson>
+                        Expect.throwsT<ProviderJson.InvalidJson>
                             (fun () ->
                                 stream.Receive(
                                     "{\"choices\":[{\"index\":0,\"delta\":" + delta + ",\"finish_reason\":null}]}"
@@ -2567,7 +2567,7 @@ let tests =
 
                         let missing = make ()
 
-                        Expect.throwsT<JsonValue.InvalidJson>
+                        Expect.throwsT<ProviderJson.InvalidJson>
                             (fun () ->
                                 missing.Receive
                                     """{"type":"response.output_item.done","item":{"type":"message","content":[]}}"""
@@ -2578,7 +2578,7 @@ let tests =
                             let stream = make ()
                             stream.Receive(event 0 "first") |> ignore
 
-                            Expect.throwsT<JsonValue.InvalidJson>
+                            Expect.throwsT<ProviderJson.InvalidJson>
                                 (fun () -> stream.Receive(event 0 second) |> ignore)
                                 "one completed item per position"
 

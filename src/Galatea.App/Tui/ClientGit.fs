@@ -81,19 +81,19 @@ module ClientGit =
                                 return Some "detached"
                             else
                                 return None
-                        // The branch label is best effort; stop the helper and show no branch.
+                        // boundary: The branch label is best effort; stop the helper and show no branch.
                         with _ ->
                             try
                                 if not child.HasExited then
                                     child.Kill(true)
 
                                 do! child.WaitForExitAsync().WaitAsync(TimeSpan.FromMilliseconds 500.)
-                            // Best-effort termination of a helper that already failed.
+                            // boundary: Best-effort termination of a git helper that already failed.
                             with _ ->
                                 ()
 
                             return None
-                // The branch label is best effort; any failure shows no branch.
+                // boundary: The branch label is best effort; startup or disposal failure shows no branch.
                 with _ ->
                     return None
         }

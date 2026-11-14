@@ -3,7 +3,8 @@ namespace Galatea.Avatar
 open System
 open System.IO
 open System.Text.Json
-open System.Collections.Generic
+open System.Text.Json.Serialization
+open Galatea.Json
 
 [<RequireQualifiedAccess>]
 type AvatarLighting =
@@ -21,8 +22,24 @@ type AvatarOptions =
       RenderFps: float
       OutputFps: float }
 
+type AvatarDto =
+    { model: string
+      toons: string option
+      materials: string option
+      motion: string option
+      gpu: string option
+      lighting: string option
+      render_fps: float option
+      output_fps: float option }
+
 module AvatarOptions =
     open Galatea.App.ResultWorkflow
+
+    let private jsonOptions =
+        let value = JsonSerializerOptions()
+        value.DefaultIgnoreCondition <- JsonIgnoreCondition.WhenWritingNull
+        value.MakeReadOnly true
+        value
 
     let private assetNames options =
         [ "model", Some options.Model
@@ -64,82 +81,12 @@ module AvatarOptions =
         tryValidate options
         |> Result.defaultWith (fun reason -> invalidArg "options" reason)
 
-    let private knownFields =
-        [ "model"
-          "toons"
-          "materials"
-          "motion"
-          "gpu"
-          "lighting"
-          "render_fps"
-          "output_fps" ]
-
-    let private checkFields (value: JsonElement) =
-        let seen = HashSet<string>(StringComparer.Ordinal)
-
-        value.EnumerateObject()
-        |> Seq.tryPick (fun field ->
-            if not (seen.Add field.Name) then
-                Some("Duplicate avatar preference: " + field.Name)
-            elif not (List.contains field.Name knownFields) then
-                Some("Unknown avatar preference: " + field.Name)
-            else
-                None)
-        |> function
-            | Some problem -> Error problem
-            | None -> Ok()
-
-    let private text (value: JsonElement) (name: string) =
-        match value.TryGetProperty(name: string) with
-        | false, _ -> Ok None
-        | true, field when field.ValueKind = JsonValueKind.Null -> Ok None
-        | true, field when field.ValueKind = JsonValueKind.String ->
-            Galatea.Runtime.StrictJson.text field
-            |> ofOption ("Avatar " + name + " must be text.")
-            |> Result.map Some
-        | _ -> Error("Avatar " + name + " must be text.")
-
-    let private rate (value: JsonElement) (name: string) =
-        match value.TryGetProperty(name: string) with
-        | false, _ -> Ok 60.
-        | true, field ->
-            match field.ValueKind with
-            | JsonValueKind.Number ->
-                match field.TryGetDouble() with
-                | true, number -> Ok number
-                | _ -> Error("Avatar " + name + " must be a finite number.")
-            | _ -> Error("Avatar " + name + " must be a number.")
-
-    let private lighting (value: JsonElement) =
-        match text value "lighting" with
-        | Ok None
-        | Ok(Some "studio") -> Ok AvatarLighting.Studio
-        | Ok(Some "authored") -> Ok AvatarLighting.Authored
-        | Ok _ -> Error "lighting: Use studio or authored."
-        | Error problem -> Error problem
-
-    let private build (value: JsonElement) =
-        result {
-            let! model = text value "model"
-            let! model = model |> ofOption "Avatar model is required."
-            let! toons = text value "toons"
-            let! materials = text value "materials"
-            let! motion = text value "motion"
-            let! gpu = text value "gpu"
-            let! lighting = lighting value
-            let! renderFps = rate value "render_fps"
-            let! outputFps = rate value "output_fps"
-
-            return
-                { Model = model
-                  Toons = toons
-                  Materials = materials
-                  Motion = motion
-                  Gpu = gpu
-                  Lighting = lighting
-                  RenderFps = renderFps
-                  OutputFps = outputFps }
-        }
+    let private parseLighting =
+        function
+        | None
+        | Some "studio" -> Ok AvatarLighting.Studio
+        | Some "authored" -> Ok AvatarLighting.Authored
+        | Some _ -> Error "lighting: Use studio or authored."
 
     /// Parses the `avatar` preference. Null means no avatar.
     let tryParse (value: JsonElement) =
@@ -148,9 +95,20 @@ module AvatarOptions =
         | JsonValueKind.Null -> Ok None
         | JsonValueKind.Object ->
             result {
-                do! checkFields value
-                let! options = build value
-                let! valid = tryValidate options
+                let! dto = StrictJson.decodeElement<AvatarDto> value
+                let! lighting = parseLighting dto.lighting
+
+                let! valid =
+                    tryValidate
+                        { Model = dto.model
+                          Toons = dto.toons
+                          Materials = dto.materials
+                          Motion = dto.motion
+                          Gpu = dto.gpu
+                          Lighting = lighting
+                          RenderFps = defaultArg dto.render_fps 60.
+                          OutputFps = defaultArg dto.output_fps 60. }
+
                 return Some valid
             }
         | _ -> Error "Avatar preferences must be an object or null."
@@ -164,16 +122,20 @@ module AvatarOptions =
         | Some options ->
             validate options |> ignore
 
-            JsonSerializer.SerializeToElement
-                {| model = options.Model
-                   toons = Option.toObj options.Toons
-                   materials = Option.toObj options.Materials
-                   motion = Option.toObj options.Motion
-                   gpu = Option.toObj options.Gpu
-                   lighting =
-                    if options.Lighting = AvatarLighting.Studio then
-                        "studio"
-                    else
-                        "authored"
-                   render_fps = options.RenderFps
-                   output_fps = options.OutputFps |}
+            let dto: AvatarDto =
+                { model = options.Model
+                  toons = options.Toons
+                  materials = options.Materials
+                  motion = options.Motion
+                  gpu = options.Gpu
+                  lighting =
+                    Some(
+                        if options.Lighting = AvatarLighting.Studio then
+                            "studio"
+                        else
+                            "authored"
+                    )
+                  render_fps = Some options.RenderFps
+                  output_fps = Some options.OutputFps }
+
+            JsonSerializer.SerializeToElement(dto, jsonOptions)

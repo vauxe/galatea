@@ -8,6 +8,8 @@ open System.Threading
 open System.Threading.Tasks
 open System.Threading.Channels
 open Expecto
+open Microsoft.FSharp.Reflection
+open Galatea.Json
 open Galatea.Protocol
 open Galatea.Core
 open Galatea.Runtime
@@ -407,6 +409,35 @@ let tests =
                         "null reads as empty text"
 
                     Expect.isError (StrictJson.decode<CaptureKind> "\"bogus\"") "strict decoding reports the value"
+
+                    let modeKeys =
+                        FSharpType.GetUnionCases typeof<ApprovalMode>
+                        |> Array.map (fun case ->
+                            (FSharpValue.MakeUnion(case, [||]) |> nonNull :?> ApprovalMode)
+                            |> ApprovalMode.key)
+                        |> Array.toList
+
+                    let statusKeys =
+                        FSharpType.GetUnionCases typeof<ApprovalStatus>
+                        |> Array.map (fun case ->
+                            (FSharpValue.MakeUnion(case, [||]) |> nonNull :?> ApprovalStatus)
+                            |> ApprovalStatus.key)
+                        |> Array.toList
+
+                    Expect.equal
+                        (List.sort ApprovalSnapshot.reviewerKeys)
+                        (List.sort modeKeys)
+                        "reviewer wire keys match Core"
+
+                    Expect.equal
+                        (List.sort ApprovalSnapshot.statusKeys)
+                        (List.sort statusKeys)
+                        "status wire keys match Core"
+
+                    Expect.equal
+                        ClientLimits.maxQuestionUtf8Bytes
+                        HostExecutionAction.maximumQuestionBytes
+                        "question byte limit matches Runtime"
 
                 testCase "capability kinds and activation states retain their wire values"
                 <| fun () ->

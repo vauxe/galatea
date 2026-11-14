@@ -74,6 +74,7 @@ type OrderedConnectionSender<'connection>
                                 SendOutcome.Failed(OperationCanceledException())
                             else
                                 SendOutcome.TimedOut
+                    // boundary: Ordered connection sender captures physical send failures as SendOutcome.Failed.
                     | error -> return SendOutcome.Failed error
                 }
 

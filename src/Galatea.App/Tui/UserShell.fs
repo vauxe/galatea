@@ -204,6 +204,7 @@ type UserShell(command: string, directory: string, onOutput: string -> Task<unit
                             do! drained
                         else
                             problem <- Some "Command output remained open after exit; capture is incomplete."
+                    // boundary: Command wait/drain records failure so child.Stop() and task joins still run.
                     with error ->
                         problem <- Some error.Message
 
@@ -220,6 +221,7 @@ type UserShell(command: string, directory: string, onOutput: string -> Task<unit
                             do! work
                         with
                         | :? OperationCanceledException -> ()
+                        // boundary: Joining owned pipe and timer tasks retains the first unexpected failure.
                         | error ->
                             if problem.IsNone then
                                 problem <- Some error.Message
@@ -228,6 +230,7 @@ type UserShell(command: string, directory: string, onOutput: string -> Task<unit
                 cancellation.IsCancellationRequested || stopping.IsCancellationRequested
                 ->
                 ()
+            // boundary: User shell launch or supervision failure completes the command record with problem text.
             | error -> problem <- Some error.Message
 
             return

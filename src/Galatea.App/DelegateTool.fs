@@ -3,6 +3,7 @@ namespace Galatea.App
 open System
 open System.Text.Json
 open Galatea.Core
+open Galatea.Json
 open Galatea.Runtime
 open ResultWorkflow
 

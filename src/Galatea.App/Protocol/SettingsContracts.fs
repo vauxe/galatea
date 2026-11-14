@@ -3,6 +3,7 @@ namespace Galatea.Protocol
 open System
 open System.Text.Json
 open System.Text.Json.Nodes
+open Galatea.Json
 open Galatea.App.ResultWorkflow
 
 [<RequireQualifiedAccess>]
@@ -107,8 +108,7 @@ module SettingEdit =
 
         let text (value: JsonElement) =
             if value.ValueKind = JsonValueKind.String then
-                Galatea.Runtime.StrictJson.text value
-                |> ofOption (path + " must be valid text.")
+                StrictJson.text value |> ofOption (path + " must be valid text.")
             else
                 Error(path + " must be text or null.")
 
@@ -146,7 +146,7 @@ module SettingEdit =
             do! check (values.ValueKind = JsonValueKind.Object) "$.values must be an object."
 
             do!
-                Galatea.Runtime.StrictJson.decodeMember<SettingsWire.Values> "$.values" values
+                StrictJson.decodeMember<SettingsWire.Values> "$.values" values
                 |> Result.map ignore
 
             let! edits = values.EnumerateObject() |> Seq.toList |> traverse edit
@@ -166,12 +166,12 @@ module SettingsRequest =
         |> Result.map (fun () -> value)
 
     let private get root =
-        Galatea.Runtime.StrictJson.decodeElement<SettingsWire.Get> root
+        StrictJson.decodeElement<SettingsWire.Get> root
         |> Result.map (fun wire -> SettingsRequest.Get wire.workdir)
 
     let private setDefaults root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<SettingsWire.SetDefaults> root
+            let! wire = StrictJson.decodeElement<SettingsWire.SetDefaults> root
             let! expected = nonBlank "$.expected_version" wire.expected_version
             let! edits = SettingEdit.decode wire.values
             return SettingsRequest.SetDefaults(expected, edits)
@@ -179,7 +179,7 @@ module SettingsRequest =
 
     let private capabilities root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<SettingsWire.Capabilities> root
+            let! wire = StrictJson.decodeElement<SettingsWire.Capabilities> root
             let query = defaultArg wire.query ""
             do! check (query.Length <= 256) "$.query is too long."
             let! size = RequestChecks.size "$.page_size" 30 100 wire.page_size
@@ -194,7 +194,7 @@ module SettingsRequest =
         }
 
     let decode (root: JsonElement) : Result<SettingsRequest, string> =
-        Galatea.Runtime.StrictJson.decodeTaggedElement
+        StrictJson.decodeTaggedElement
             "operation"
             [ "get", get; "set_defaults", setDefaults; "capabilities", capabilities ]
             root
@@ -254,29 +254,6 @@ type SettingsSnapshot =
       local: LocalSettings
       restart_required: bool }
 
-/// Shape of a settings reply. Field names are the JSON member names.
-module SettingsReplyWire =
-    type Provider =
-        { kind: string
-          model: string
-          base_url: string
-          key_env: string option
-          auth_file: string option
-          context_window: int64
-          max_tokens: int64
-          reasoning_effort: string option }
-
-    type Snapshot =
-        { version: string
-          saved: Provider
-          effective: Provider
-          project: ProjectSettings option
-          model_choices: string list
-          reasoning_choices: string list
-          reasoning_free_text: bool
-          local: LocalSettings
-          restart_required: bool }
-
 module SettingsSnapshot =
     open ReplyChecks
 
@@ -284,35 +261,22 @@ module SettingsSnapshot =
         check (value >= 1L) (at path name + " must be positive.")
         |> Result.map (fun () -> value)
 
-    let private provider (path: string) (wire: SettingsReplyWire.Provider) : Result<ProviderSettings, string> =
+    let private provider (path: string) (settings: ProviderSettings) : Result<ProviderSettings, string> =
         result {
-            let! kind =
-                ProviderKind.tryParse wire.kind
-                |> Result.mapError (fun _ -> at path "kind" + " is not a known model dialect.")
-
-            let! model = nonBlank path "model" wire.model
-            let! contextWindow = positive path "context_window" wire.context_window
-            let! maxTokens = positive path "max_tokens" wire.max_tokens
-
-            return
-                { kind = kind
-                  model = model
-                  base_url = wire.base_url
-                  key_env = wire.key_env
-                  auth_file = wire.auth_file
-                  context_window = contextWindow
-                  max_tokens = maxTokens
-                  reasoning_effort = wire.reasoning_effort }
+            let! _ = nonBlank path "model" settings.model
+            let! _ = positive path "context_window" settings.context_window
+            let! _ = positive path "max_tokens" settings.max_tokens
+            return settings
         }
 
-    let private snapshot (wire: SettingsReplyWire.Snapshot) : Result<SettingsSnapshot, string> =
+    let private snapshot (value: SettingsSnapshot) : Result<SettingsSnapshot, string> =
         result {
-            let! version = nonBlank "$" "version" wire.version
-            let! saved = provider "$.saved" wire.saved
-            let! effective = provider "$.effective" wire.effective
+            let! _ = nonBlank "$" "version" value.version
+            let! _ = provider "$.saved" value.saved
+            let! _ = provider "$.effective" value.effective
 
-            let! project =
-                wire.project
+            let! _ =
+                value.project
                 |> traverseOption (fun project ->
                     result {
                         let! _ = nonBlank "$.project" "workdir" project.workdir
@@ -320,18 +284,9 @@ module SettingsSnapshot =
                         return project
                     })
 
-            return
-                { version = version
-                  saved = saved
-                  effective = effective
-                  project = project
-                  model_choices = wire.model_choices
-                  reasoning_choices = wire.reasoning_choices
-                  reasoning_free_text = wire.reasoning_free_text
-                  local = wire.local
-                  restart_required = wire.restart_required }
+            return value
         }
 
     /// Decodes a settings reply. Error paths start at `$`.
     let decode (root: JsonElement) : Result<SettingsSnapshot, string> =
-        wire<SettingsReplyWire.Snapshot> "$" root |> Result.bind snapshot
+        wire<SettingsSnapshot> "$" root |> Result.bind snapshot

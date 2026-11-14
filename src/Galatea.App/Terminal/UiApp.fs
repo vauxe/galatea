@@ -1338,6 +1338,7 @@ type UiApp
                                             | events -> do! inbox.SendInputAsync(events, stop.Token)
                                 with
                                 | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                                // boundary: Input reader task records terminal read faults and wakes the UI loop to exit.
                                 | error ->
                                     readerError <- Some error
                                     do! inbox.FinishInputAsync(stop.Token)
@@ -1575,6 +1576,7 @@ type UiApp
                         readerError |> Option.iter raise
                     with
                     | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+                    // boundary: UI event loop captures primary failure so reader stop and terminal restore run first.
                     | error -> failure <- Some(ExceptionDispatchInfo.Capture error)
 
                     requestStop run
@@ -1582,7 +1584,7 @@ type UiApp
                     // Input must stop before a handoff or a later run can reuse the device.
                     try
                         do! reader
-                    // The reader failure surfaces through the captured failure; shutdown only joins the reader.
+                    // boundary: The reader failure surfaces through captured failure; shutdown only joins the reader.
                     with _ ->
                         ()
 
@@ -1609,7 +1611,7 @@ type UiApp
                         if entered then
                             try
                                 writer.WriteAsync(restore, cleanup.Token).GetAwaiter().GetResult() |> ignore
-                            // Best-effort terminal restore; the device may already be gone.
+                            // boundary: Best-effort terminal mode restore; the device may already be gone.
                             with _ ->
                                 ()
 

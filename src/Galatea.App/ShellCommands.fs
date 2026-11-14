@@ -75,7 +75,7 @@ module internal ShellProcess =
                     try
                         let! code = owner.completion
                         return Ok code
-                    // The completion task carries any wait failure as its error value.
+                    // boundary: The completion task carries any owned-process wait failure as its error value.
                     with failure ->
                         return Error failure.Message
                 }
@@ -102,7 +102,7 @@ module internal ShellProcess =
                     try
                         do! child.WaitForExitAsync()
                         return Ok child.ExitCode
-                    // The completion task carries any wait failure as its error value.
+                    // boundary: The completion task carries any process wait failure as its error value.
                     with failure ->
                         return Error failure.Message
                 }
@@ -193,7 +193,7 @@ type internal ShellCommand
 
             try
                 launched.stdin.Dispose()
-            // Best-effort disposal of a stream that may already be closed.
+            // boundary: Best-effort disposal of a stdin stream that may already be closed.
             with _ ->
                 ()
 
@@ -268,7 +268,7 @@ type internal ShellCommand
                                 ()
                             finally
                                 lock gate (fun () -> blockedPumps <- blockedPumps - 1)
-            // Capture boundary: an unexpected pump failure is recorded as capture loss for the observation.
+            // boundary: Unexpected pipe pump failure is recorded as capture loss for the observation.
             with failure when
                 not (
                     pumpCancellation.IsCancellationRequested
@@ -283,7 +283,7 @@ type internal ShellCommand
         for stream in [ launched.stdout; launched.stderr ] do
             try
                 stream.Dispose()
-            // Best-effort disposal of a stream that may already be closed.
+            // boundary: Best-effort disposal of an output stream that may already be closed.
             with _ ->
                 ()
 
@@ -367,7 +367,7 @@ type internal ShellCommand
                         finish (ShellCommandState.Exited code) true
                     else
                         finish (ShellCommandState.Terminated(Some code)) true
-            // Supervision boundary: any failure marks the command Lost instead of crashing the backend.
+            // boundary: Supervision marks the command Lost instead of crashing the backend.
             with failure ->
                 abandonPumps ()
                 lock gate (fun () -> cleanupUnconfirmed <- true)
@@ -375,7 +375,7 @@ type internal ShellCommand
 
             try
                 launched.release ()
-            // Best-effort cleanup: the command has already ended.
+            // boundary: Best-effort process handle release after the command has ended.
             with _ ->
                 ()
         }
@@ -427,14 +427,14 @@ type internal ShellCommand
         | Some request ->
             try
                 closeInput ()
-            // Best-effort cleanup: the command is already being stopped.
+            // boundary: Best-effort input close while the command is already being stopped.
             with _ ->
                 ()
 
             if not request.exitedBeforeRequest then
                 try
                     launched.stop ()
-                // Best-effort cleanup: the command is already being stopped.
+                // boundary: Best-effort stop signal while the command is already being stopped.
                 with _ ->
                     ()
 
@@ -628,7 +628,7 @@ type internal ShellCommands
                         started.Run()
                         ensureLoop ()
                         Ok started
-                    // Launching an external program can fail in many ways; the cause is returned as evidence.
+                    // boundary: Launching an external program can fail in many ways; the cause is returned as evidence.
                     with failure ->
                         Error(CommandFailure.Indeterminate("shell launch failed: " + failure.Message)))
 

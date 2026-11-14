@@ -532,6 +532,7 @@ module HistoryStore =
 
                     let controls = dispatchControlsIn transaction owner
                     cancelled || ControlState.cancels position controls)
+            // boundary: Call-owner query reports storage or invariant failure instead of claiming the owner stopped.
             with failure ->
                 Error failure.Message
 

@@ -4,6 +4,7 @@ open System
 open System.IO
 open System.Text.Json
 open Galatea.Core
+open Galatea.Json
 
 /// Shape of the `permissions` argument. The field name is the JSON member name.
 /// Host execution always has unrestricted backend account access, so the only valid value is true.

@@ -16,6 +16,7 @@ module internal DispatchError =
         | DispatchError.BudgetInsufficient -> "Token budget cannot cover the next CallObservation."
         | DispatchError.Rejected detail -> detail
 
+/// Internal transaction-abort signal: aborts the active SQLite transaction and returns `Error DispatchError` at the `Store` boundary.
 type internal DispatchException(error) =
     inherit Exception(DispatchError.message error)
     member _.Error = error

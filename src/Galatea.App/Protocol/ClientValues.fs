@@ -1,8 +1,20 @@
 namespace Galatea.Protocol
 
 open System
+open System.Collections.Concurrent
+open System.Collections.Generic
 open System.Text.Json
 open System.Text.Json.Serialization
+open Microsoft.FSharp.Reflection
+
+module ClientLimits =
+    /// Maximum UTF-8 bytes in one message's inline text, including context-only messages.
+    let maxMessageUtf8Bytes = 65_536L
+
+    let maxObjectUtf8Bytes = 1_048_576
+
+    /// Maximum UTF-8 bytes in one approval or user question prompt.
+    let maxQuestionUtf8Bytes = 32_768
 
 /// Serialization of host-to-client messages.
 /// An absent value (`None`) is an omitted member, never `null`; a member the host always writes keeps its value.
@@ -25,6 +37,36 @@ module HostJson =
     let serializeToUtf8Bytes (value: 'T) =
         JsonSerializer.SerializeToUtf8Bytes(value, options)
 
+module private WireCases =
+    let private cache = ConcurrentDictionary<Type, Dictionary<string, obj>>()
+
+    let tryFind<'T when 'T :> IWireValue<'T> and 'T: not null> (text: string) : 'T option =
+        let table =
+            cache.GetOrAdd(
+                typeof<'T>,
+                Func<Type, Dictionary<string, obj>>(fun target ->
+                    let map = Dictionary<string, obj>(StringComparer.Ordinal)
+
+                    for case in FSharpType.GetUnionCases target do
+                        if case.GetFields().Length = 0 then
+                            let raw = FSharpValue.MakeUnion(case, [||]) |> nonNull
+                            map[(raw :?> 'T).key] <- raw
+
+                    map)
+            )
+
+        match table.TryGetValue text with
+        | true, value -> Some(value :?> 'T)
+        | false, _ -> None
+
+    let ofKey<'T when 'T :> IWireValue<'T> and 'T: not null> (other: string -> 'T) (text: string) : 'T =
+        tryFind<'T> text |> Option.defaultWith (fun () -> other text)
+
+    let tryParse<'T when 'T :> IWireValue<'T> and 'T: not null> (error: string) (text: string) : Result<'T, string> =
+        match tryFind<'T> text with
+        | Some value -> Ok value
+        | None -> Error error
+
 /// An opaque retained-record identity, distinct from a rendered entry key.
 [<Struct; JsonConverter(typeof<WireValueConverter>)>]
 type RecordId =
@@ -45,7 +87,9 @@ type RecordId =
 
     interface IWireValue<RecordId> with
         member this.key = this.value
-        static member parse value = RecordId.tryCreate value
+
+        static member parse value =
+            RecordId.tryCreate value |> Result.mapError (fun _ -> "must not be empty.")
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type ItemKind =
@@ -85,24 +129,7 @@ type ItemKind =
         | ItemKind.Notice -> "notice"
         | ItemKind.Other value -> value
 
-    static member ofKey value =
-        match value with
-        | "context" -> ItemKind.Context
-        | "tool_result" -> ItemKind.ToolResult
-        | "input" -> ItemKind.Input
-        | "user" -> ItemKind.User
-        | "assistant" -> ItemKind.Assistant
-        | "reply" -> ItemKind.Reply
-        | "reasoning" -> ItemKind.Reasoning
-        | "shell" -> ItemKind.Shell
-        | "tool" -> ItemKind.Tool
-        | "model" -> ItemKind.Model
-        | "observation" -> ItemKind.Observation
-        | "message" -> ItemKind.Message
-        | "control" -> ItemKind.Control
-        | "system" -> ItemKind.System
-        | "notice" -> ItemKind.Notice
-        | value -> ItemKind.Other value
+    static member ofKey value = WireCases.ofKey ItemKind.Other value
 
     interface IWireValue<ItemKind> with
         member this.key = this.key
@@ -164,33 +191,7 @@ type ItemState =
         | ItemState.NeedsAttention -> "needs_attention"
         | ItemState.Other value -> value
 
-    static member ofKey value =
-        match value with
-        | "" -> ItemState.None
-        | "complete" -> ItemState.Complete
-        | "returned" -> ItemState.Returned
-        | "settled" -> ItemState.Settled
-        | "admitted" -> ItemState.Admitted
-        | "pending" -> ItemState.Pending
-        | "included" -> ItemState.Included
-        | "withdrawn" -> ItemState.Withdrawn
-        | "running" -> ItemState.Running
-        | "streaming" -> ItemState.Streaming
-        | "sending" -> ItemState.Sending
-        | "sharing" -> ItemState.Sharing
-        | "shared" -> ItemState.Shared
-        | "local_only" -> ItemState.LocalOnly
-        | "not_shared" -> ItemState.NotShared
-        | "unconfirmed" -> ItemState.Unconfirmed
-        | "interrupted" -> ItemState.Interrupted
-        | "failed" -> ItemState.Failed
-        | "blocked" -> ItemState.Blocked
-        | "waiting" -> ItemState.Waiting
-        | "unknown" -> ItemState.Unknown
-        | "refused" -> ItemState.Refused
-        | "indeterminate" -> ItemState.Indeterminate
-        | "needs_attention" -> ItemState.NeedsAttention
-        | value -> ItemState.Other value
+    static member ofKey value = WireCases.ofKey ItemState.Other value
 
     interface IWireValue<ItemState> with
         member this.key = this.key
@@ -215,13 +216,7 @@ type ContentAvailability =
         | ContentAvailability.Other value -> value
 
     static member ofKey value =
-        match value with
-        | "exact" -> ContentAvailability.Exact
-        | "chunked" -> ContentAvailability.Chunked
-        | "provisional" -> ContentAvailability.Provisional
-        | "unavailable" -> ContentAvailability.Unavailable
-        | "partial" -> ContentAvailability.Partial
-        | value -> ContentAvailability.Other value
+        WireCases.ofKey ContentAvailability.Other value
 
     interface IWireValue<ContentAvailability> with
         member this.key = this.key
@@ -242,11 +237,7 @@ type ContentPartKind =
         | ContentPartKind.Other value -> value
 
     static member ofKey value =
-        match value with
-        | "media" -> ContentPartKind.Media
-        | "reference" -> ContentPartKind.Reference
-        | "text" -> ContentPartKind.Text
-        | value -> ContentPartKind.Other value
+        WireCases.ofKey ContentPartKind.Other value
 
     interface IWireValue<ContentPartKind> with
         member this.key = this.key
@@ -284,46 +275,8 @@ type SessionRunState =
         | SessionRunState.Closed -> "closed"
         | SessionRunState.Other value -> value
 
-    /// The one mapping between Runtime Session states and wire states.
-    static member ofRuntime(state: Galatea.Core.SessionState) =
-        match state with
-        | Galatea.Core.SessionState.Ended -> SessionRunState.Ended
-        | Galatea.Core.SessionState.Blocked -> SessionRunState.Blocked
-        | Galatea.Core.SessionState.Paused -> SessionRunState.Paused
-        | Galatea.Core.SessionState.Stopped -> SessionRunState.Stopped
-        | Galatea.Core.SessionState.Running -> SessionRunState.Running
-        | Galatea.Core.SessionState.Runnable -> SessionRunState.Runnable
-        | Galatea.Core.SessionState.Waiting -> SessionRunState.Waiting
-        | Galatea.Core.SessionState.Idle -> SessionRunState.Idle
-
-    /// Wire states without a Runtime counterpart have no Runtime state.
-    member this.toRuntime =
-        match this with
-        | SessionRunState.Ended -> Some Galatea.Core.SessionState.Ended
-        | SessionRunState.Blocked -> Some Galatea.Core.SessionState.Blocked
-        | SessionRunState.Paused -> Some Galatea.Core.SessionState.Paused
-        | SessionRunState.Stopped -> Some Galatea.Core.SessionState.Stopped
-        | SessionRunState.Running -> Some Galatea.Core.SessionState.Running
-        | SessionRunState.Runnable -> Some Galatea.Core.SessionState.Runnable
-        | SessionRunState.Waiting -> Some Galatea.Core.SessionState.Waiting
-        | SessionRunState.Idle -> Some Galatea.Core.SessionState.Idle
-        | _ -> None
-
     static member ofKey value =
-        match value with
-        | "idle" -> SessionRunState.Idle
-        | "running" -> SessionRunState.Running
-        | "runnable" -> SessionRunState.Runnable
-        | "working" -> SessionRunState.Working
-        | "paused" -> SessionRunState.Paused
-        | "stopped" -> SessionRunState.Stopped
-        | "blocked" -> SessionRunState.Blocked
-        | "ended" -> SessionRunState.Ended
-        | "waiting" -> SessionRunState.Waiting
-        | "completed" -> SessionRunState.Completed
-        | "failed" -> SessionRunState.Failed
-        | "closed" -> SessionRunState.Closed
-        | value -> SessionRunState.Other value
+        WireCases.ofKey SessionRunState.Other value
 
     interface IWireValue<SessionRunState> with
         member this.key = this.key
@@ -350,14 +303,7 @@ type GoalRunState =
         | GoalRunState.Other value -> value
 
     static member ofKey value =
-        match value with
-        | "active" -> GoalRunState.Active
-        | "waiting" -> GoalRunState.Waiting
-        | "completed" -> GoalRunState.Completed
-        | "failed" -> GoalRunState.Failed
-        | "cancelled" -> GoalRunState.Cancelled
-        | "verifying" -> GoalRunState.Verifying
-        | value -> GoalRunState.Other value
+        WireCases.ofKey GoalRunState.Other value
 
     interface IWireValue<GoalRunState> with
         member this.key = this.key
@@ -380,12 +326,7 @@ type CallRunState =
         | CallRunState.Other value -> value
 
     static member ofKey value =
-        match value with
-        | "admitted" -> CallRunState.Admitted
-        | "running" -> CallRunState.Running
-        | "settled" -> CallRunState.Settled
-        | "blocked" -> CallRunState.Blocked
-        | value -> CallRunState.Other value
+        WireCases.ofKey CallRunState.Other value
 
     interface IWireValue<CallRunState> with
         member this.key = this.key
@@ -414,7 +355,6 @@ type RecordField =
             | _ -> Error "Part index is invalid."
         | _ -> Error "Unknown record text field."
 
-
     interface IWireValue<RecordField> with
         member this.key = this.key
         static member parse value = RecordField.tryOfKey value
@@ -433,22 +373,13 @@ type CaptureKind =
         | CaptureKind.Log -> "log"
         | CaptureKind.Text -> "text"
 
-    static member tryOfKey =
-        function
-        | "diff" -> Some CaptureKind.Diff
-        | "message" -> Some CaptureKind.Message
-        | "log" -> Some CaptureKind.Log
-        | "text" -> Some CaptureKind.Text
-        | _ -> None
-
+    static member tryOfKey value = WireCases.tryFind<CaptureKind> value
 
     interface IWireValue<CaptureKind> with
         member this.key = this.key
 
         static member parse value =
-            CaptureKind.tryOfKey value
-            |> Option.map Ok
-            |> Option.defaultValue (Error "Unknown CaptureKind.")
+            WireCases.tryParse<CaptureKind> "is not a known capture kind." value
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type DiffComparison =
@@ -462,21 +393,13 @@ type DiffComparison =
         | DiffComparison.IndexToWorkingTree -> "index to working tree"
         | DiffComparison.EmptyToWorkingTree -> "empty to working tree"
 
-    static member tryOfKey =
-        function
-        | "HEAD to index" -> Some DiffComparison.HeadToIndex
-        | "index to working tree" -> Some DiffComparison.IndexToWorkingTree
-        | "empty to working tree" -> Some DiffComparison.EmptyToWorkingTree
-        | _ -> None
-
+    static member tryOfKey value = WireCases.tryFind<DiffComparison> value
 
     interface IWireValue<DiffComparison> with
         member this.key = this.key
 
         static member parse value =
-            DiffComparison.tryOfKey value
-            |> Option.map Ok
-            |> Option.defaultValue (Error "Unknown DiffComparison.")
+            WireCases.tryParse<DiffComparison> "is not a known comparison." value
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type SearchHitKind =
@@ -490,21 +413,13 @@ type SearchHitKind =
         | SearchHitKind.Directory -> "Directory"
         | SearchHitKind.Text -> "Text"
 
-    static member tryOfKey =
-        function
-        | "File" -> Some SearchHitKind.File
-        | "Directory" -> Some SearchHitKind.Directory
-        | "Text" -> Some SearchHitKind.Text
-        | _ -> None
-
+    static member tryOfKey value = WireCases.tryFind<SearchHitKind> value
 
     interface IWireValue<SearchHitKind> with
         member this.key = this.key
 
         static member parse value =
-            SearchHitKind.tryOfKey value
-            |> Option.map Ok
-            |> Option.defaultValue (Error "Unknown SearchHitKind.")
+            WireCases.tryParse<SearchHitKind> "is not a known kind." value
 
 [<RequireQualifiedAccess; JsonConverter(typeof<WireValueConverter>)>]
 type ProviderKind =
@@ -526,21 +441,14 @@ type ProviderKind =
         | ProviderKind.DeepSeekChat -> "deepseek-chat"
         | ProviderKind.DeepSeekResponses -> "deepseek-responses"
 
-    static member tryParse =
-        function
-        | "stub" -> Ok ProviderKind.Stub
-        | "openai-responses" -> Ok ProviderKind.Responses
-        | "openai-chat" -> Ok ProviderKind.Chat
-        | "anthropic" -> Ok ProviderKind.Anthropic
-        | "openai-chatgpt" -> Ok ProviderKind.ChatGpt
-        | "deepseek-chat" -> Ok ProviderKind.DeepSeekChat
-        | "deepseek-responses" -> Ok ProviderKind.DeepSeekResponses
-        | _ -> Error "Unknown model dialect."
-
+    static member tryParse value =
+        WireCases.tryParse<ProviderKind> "Unknown model dialect." value
 
     interface IWireValue<ProviderKind> with
         member this.key = this.key
-        static member parse value = ProviderKind.tryParse value
+
+        static member parse value =
+            WireCases.tryParse<ProviderKind> "is not a known model dialect." value
 
 /// Names remain open for tools. Legacy snapshots without a category remain unclassified.
 [<RequireQualifiedAccess>]
@@ -577,12 +485,8 @@ type CapabilityKind =
         | CapabilityKind.Mcp -> "mcp"
         | CapabilityKind.Other value -> value
 
-    static member ofKey =
-        function
-        | "tool" -> CapabilityKind.Tool
-        | "skill" -> CapabilityKind.Skill
-        | "mcp" -> CapabilityKind.Mcp
-        | value -> CapabilityKind.Other value
+    static member ofKey value =
+        WireCases.ofKey CapabilityKind.Other value
 
     interface IWireValue<CapabilityKind> with
         member this.key = this.key
@@ -602,12 +506,8 @@ type ActivationState =
         | ActivationState.Unavailable -> "unavailable"
         | ActivationState.Other value -> value
 
-    static member ofKey =
-        function
-        | "activated" -> ActivationState.Activated
-        | "notice" -> ActivationState.Notice
-        | "unavailable" -> ActivationState.Unavailable
-        | value -> ActivationState.Other value
+    static member ofKey value =
+        WireCases.ofKey ActivationState.Other value
 
     interface IWireValue<ActivationState> with
         member this.key = this.key

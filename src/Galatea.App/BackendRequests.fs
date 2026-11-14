@@ -146,7 +146,7 @@ module internal BackendRequests =
             let! selected = traverseOption session request.session_id
 
             let! stateFilter =
-                match request.state |> Option.map (fun state -> state.toRuntime) with
+                match request.state |> Option.map ClientProjection.toRuntimeState with
                 | Some None -> Error "Unknown Session state filter."
                 | Some(Some state) -> Ok(Some state)
                 | None -> Ok None

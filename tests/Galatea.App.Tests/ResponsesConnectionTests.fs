@@ -102,7 +102,7 @@ let private invoke (pool: ResponsesTransport.Pool) config session auth (body: Js
         let onData raw =
             let value = ProviderJson.parse raw
 
-            if JsonValue.optionalString value "type" = Some "response.completed" then
+            if ProviderJson.optionalString value "type" = Some "response.completed" then
                 completed <- ResponsesCodec.continuation (value.GetProperty "response")
                 false
             else
@@ -274,13 +274,13 @@ let private finalizationFailure () =
                                 authorization "a",
                                 (request []).ToJsonString(),
                                 (fun _ -> false),
-                                (fun () -> raise (JsonValue.InvalidJson "injected terminal failure")),
+                                (fun () -> raise (ProviderJson.InvalidJson "injected terminal failure")),
                                 (fun () -> failtest "continuation was read before successful finalization"),
                                 token
                             )
 
                         failtest "Expected terminal validation failure"
-                    with JsonValue.InvalidJson _ ->
+                    with ProviderJson.InvalidJson _ ->
                         ()
 
                     do! invoke pool config "one" (authorization "a") (request []) token

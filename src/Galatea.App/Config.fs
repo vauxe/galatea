@@ -4,6 +4,7 @@ open System
 open System.IO
 open System.Text
 open Galatea.Core
+open Galatea.Json
 open Galatea.Runtime
 
 type DelegationPreset =

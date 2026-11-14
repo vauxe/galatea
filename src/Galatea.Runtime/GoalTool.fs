@@ -1,6 +1,7 @@
 namespace Galatea.Runtime
 
 open Galatea.Core
+open Galatea.Json
 
 /// Shape of the `goal_decide` arguments. Field names are the JSON member names.
 module GoalToolArguments =

@@ -7,7 +7,6 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Core
 open Galatea.Runtime
-open JsonValue
 open ProviderJson
 
 module internal ResponsesCodec =
@@ -213,7 +212,7 @@ module internal ResponsesCodec =
         let output =
             field root "output"
             |> Option.map items
-            |> Option.defaultWith (fun () -> raise (JsonValue.InvalidJson "Response has no output array."))
+            |> Option.defaultWith (fun () -> raise (InvalidJson "Response has no output array."))
 
         let result = ResizeArray<ModelItem>()
         let summaries = ResizeArray<string>()
@@ -238,13 +237,13 @@ module internal ResponsesCodec =
                         |> Option.exists (fun ns ->
                             not (ProviderKind.isSubscription configuration.kind && ns = "functions"))
                     then
-                        raise (JsonValue.InvalidJson "Unsupported tool namespace.")
+                        raise (InvalidJson "Unsupported tool namespace.")
 
                     if
                         optionalString item "status"
                         |> Option.exists (fun status -> status = "in_progress" || status = "incomplete")
                     then
-                        raise (JsonValue.InvalidJson "Incomplete tool call was discarded.")
+                        raise (InvalidJson "Incomplete tool call was discarded.")
 
                     result.Add(
                         toolCall
@@ -275,7 +274,7 @@ module internal ResponsesCodec =
                 if replayable item then
                     continuity.Add saved
             with
-            | JsonValue.InvalidJson detail -> result.Add(invalidItem detail)
+            | InvalidJson detail -> result.Add(invalidItem detail)
             | :? JsonException -> result.Add(ModelItem.Invalid "Malformed provider item.")
 
         let stop =
@@ -288,8 +287,8 @@ module internal ResponsesCodec =
                 with
                 | Some "max_output_tokens" -> StopReason.OutputLimit
                 | Some "content_filter" -> StopReason.Natural
-                | _ -> raise (JsonValue.InvalidJson "Response ended without a supported stopping reason.")
-            | _ -> raise (JsonValue.InvalidJson "Response is not terminal.")
+                | _ -> raise (InvalidJson "Response ended without a supported stopping reason.")
+            | _ -> raise (InvalidJson "Response is not terminal.")
 
         let response =
             { items = Seq.toList result
@@ -317,7 +316,7 @@ module internal ResponsesCodec =
                 context.observeUsage (usage event)
 
                 if ProviderKind.isSubscription configuration.kind then
-                    raise (JsonValue.InvalidJson "ChatGPT plan requests require a response.completed stream event.")
+                    raise (InvalidJson "ChatGPT plan requests require a response.completed stream event.")
 
                 complete <- Some(decode limits configuration request event)
                 lastResponse <- continuation event
@@ -347,7 +346,7 @@ module internal ResponsesCodec =
                     let index = requiredField event "output_index" |> asInt32
 
                     if index < 0 || completed.ContainsKey index then
-                        raise (JsonValue.InvalidJson "Invalid or repeated response output index.")
+                        raise (InvalidJson "Invalid or repeated response output index.")
 
                     completed.Add(index, (requiredField event "item").Clone())
                 | "response.completed"
@@ -357,12 +356,11 @@ module internal ResponsesCodec =
                     if ProviderKind.isSubscription configuration.kind then
                         if terminalEvent <> "response.completed" then
                             raise (
-                                JsonValue.InvalidJson
-                                    "ChatGPT plan inference was incomplete; no completed response was received."
+                                InvalidJson "ChatGPT plan inference was incomplete; no completed response was received."
                             )
 
                         if optionalString response "status" |> Option.exists ((<>) "completed") then
-                            raise (JsonValue.InvalidJson "ChatGPT completion event has a conflicting status.")
+                            raise (InvalidJson "ChatGPT completion event has a conflicting status.")
 
                     let root = objectNode response
                     let assembled = SortedDictionary<int, JsonElement>()
@@ -377,7 +375,7 @@ module internal ResponsesCodec =
                         assembled[pair.Key] <- pair.Value
 
                     if assembled.Keys |> Seq.mapi (fun index key -> index = key) |> Seq.exists not then
-                        raise (JsonValue.InvalidJson "Response output has missing items.")
+                        raise (InvalidJson "Response output has missing items.")
 
                     root["output"] <- assembled.Values |> Seq.map JsonSerializer.SerializeToNode |> array
 
@@ -396,7 +394,7 @@ module internal ResponsesCodec =
                     if terminalEvent = "response.completed" then
                         lastResponse <- continuation document.RootElement
                 | "response.failed"
-                | "error" -> raise (JsonValue.InvalidJson "Provider returned a failed response.")
+                | "error" -> raise (InvalidJson "Provider returned a failed response.")
                 | _ -> ()
 
                 terminal.IsNone
@@ -409,8 +407,7 @@ module internal ResponsesCodec =
             | None ->
                 let response =
                     terminal
-                    |> Option.defaultWith (fun () ->
-                        raise (JsonValue.InvalidJson "Stream ended without a terminal response."))
+                    |> Option.defaultWith (fun () -> raise (InvalidJson "Stream ended without a terminal response."))
 
                 { response with
                     visibleReasoning =

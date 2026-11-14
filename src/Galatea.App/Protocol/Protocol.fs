@@ -7,17 +7,12 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
+open Galatea.Json
 open Galatea.App.ResultWorkflow
 
 /// The host and its clients must run the same protocol version.
 module WireProtocol =
     let version = 5L
-
-module ClientLimits =
-    /// Maximum UTF-8 bytes in one message's inline text, including context-only messages.
-    let maxMessageUtf8Bytes = 65_536L
-
-    let maxObjectUtf8Bytes = 1_048_576
 
 /// Where a message goes. A selector names a root Session; a new Session needs `workdir`
 /// and can choose its model. An existing Session is addressed by its ID alone.
@@ -36,30 +31,22 @@ type Message =
       capture: ShellCapture option }
 
 module Message =
-    let selector message =
+    let private ofSelector pick message =
         match message.target with
-        | MessageTarget.Selector(selector, _, _, _) -> Some selector
+        | MessageTarget.Selector(selector, workdir, model, effort) -> pick selector workdir model effort
         | MessageTarget.Session _ -> None
+
+    let selector message =
+        ofSelector (fun s _ _ _ -> Some s) message
 
     let sessionId message =
         match message.target with
         | MessageTarget.Session id -> Some id
         | MessageTarget.Selector _ -> None
 
-    let workdir message =
-        match message.target with
-        | MessageTarget.Selector(_, workdir, _, _) -> workdir
-        | MessageTarget.Session _ -> None
-
-    let model message =
-        match message.target with
-        | MessageTarget.Selector(_, _, model, _) -> model
-        | MessageTarget.Session _ -> None
-
-    let reasoningEffort message =
-        match message.target with
-        | MessageTarget.Selector(_, _, _, effort) -> effort
-        | MessageTarget.Session _ -> None
+    let workdir message = ofSelector (fun _ w _ _ -> w) message
+    let model message = ofSelector (fun _ _ m _ -> m) message
+    let reasoningEffort message = ofSelector (fun _ _ _ e -> e) message
 
 type RenameRequest = { session_id: string; title: string }
 
@@ -230,14 +217,14 @@ module Protocol =
 
     let private diagnostics id root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<RequestWire.Diagnostics> root
+            let! wire = StrictJson.decodeElement<RequestWire.Diagnostics> root
             let! session = identity "$.session_id" wire.session_id
             return Request.Diagnostics(id, session, wire.call_id)
         }
 
     let private answer id root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<RequestWire.Answer> root
+            let! wire = StrictJson.decodeElement<RequestWire.Answer> root
             let! session = identity "$.session_id" wire.session_id
             let! question = identity "$.question_id" wire.question_id
 
@@ -255,7 +242,7 @@ module Protocol =
 
     let private rename id root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<RequestWire.Rename> root
+            let! wire = StrictJson.decodeElement<RequestWire.Rename> root
             let! session = identity "$.session_id" wire.session_id
 
             return
@@ -286,7 +273,7 @@ module Protocol =
 
     let private message id root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<RequestWire.Submit> root
+            let! wire = StrictJson.decodeElement<RequestWire.Submit> root
             let! target = messageTarget wire
 
             do!
@@ -317,7 +304,7 @@ module Protocol =
           "answer", answer id
           "quit_agent",
           (fun root ->
-              Galatea.Runtime.StrictJson.decodeElement<RequestWire.Quit> root
+              StrictJson.decodeElement<RequestWire.Quit> root
               |> Result.map (fun _ -> Request.QuitAgent id))
           "message", message id
           "sessions", SessionsQuery.decode >> Result.map (fun query -> Request.Sessions(id, query))
@@ -338,7 +325,7 @@ module Protocol =
     let private readId (root: JsonElement) =
         match root.EnumerateObject() |> Seq.filter _.NameEquals("id") |> Seq.toList with
         | [ property ] when property.Value.ValueKind = JsonValueKind.String ->
-            Galatea.Runtime.StrictJson.text property.Value
+            StrictJson.text property.Value
             |> ofOption "$.id must be valid text."
             |> Result.bind (identity "$.id")
         | [ _ ] -> Error "$.id has the wrong value type"
@@ -356,7 +343,7 @@ module Protocol =
             match readId root with
             | Error text -> problem None text
             | Ok id ->
-                match Galatea.Runtime.StrictJson.decodeTaggedElement "kind" (requestCases id) root with
+                match StrictJson.decodeTaggedElement "kind" (requestCases id) root with
                 | Ok request -> Ok request
                 | Error text -> problem (Some id) text
 

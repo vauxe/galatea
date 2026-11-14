@@ -9,6 +9,7 @@ open System.Threading.Tasks
 open System.Collections.Concurrent
 open System.Collections.Generic
 open Galatea.Core
+open Galatea.Json
 
 type ModelAdapter =
     { imageDetailPolicy: ImageDetailPolicy
@@ -106,6 +107,7 @@ module ToolAdapter =
             adapter.prepare id call
         with
         | :? StoreFailure -> reraise ()
+        // boundary: Tool adapter preparation isolates unexpected adapter exceptions as preparation errors.
         | failure -> Error("Tool could not be prepared: " + failure.Message)
 
 [<RequireQualifiedAccess>]
@@ -350,6 +352,7 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
                     with
                     | :? DispatchException as failure -> Error failure.Error
                     | :? StoreFailure -> reraise ()
+                    // boundary: Background prefix reader turns unexpected host read failures into rejected dispatch.
                     | failure -> Error(DispatchError.Rejected failure.Message))
 
             preparations[session.id] <- { key = key; work = work }
@@ -400,6 +403,7 @@ type private RequestPreparation(store: Store, settings: ExecutionSettings, wake:
                 | _ -> None
             with
             | :? StoreFailure -> reraise ()
+            // boundary: Best-effort context estimate returns None on transient read failure while preserving StoreFailure.
             | _ -> None
         | _ -> None
 
@@ -522,6 +526,7 @@ type Execution
             settings.notify value
         with
         | :? StoreFailure -> reraise ()
+        // boundary: Observer notification faults must not abort scheduler progress; StoreFailure still propagates.
         | _ -> ()
 
     let notify value =
@@ -589,6 +594,7 @@ type Execution
                                             return! cleanup session token
                                         with
                                         | :? StoreFailure as failure -> return raise failure
+                                        // boundary: Child resource cleanup converts external failure to Error so cleanup suspends safely.
                                         | failure -> return Error failure.Message
                                     }
                             ) }
@@ -652,6 +658,7 @@ type Execution
                     return outcome, physicalWork
                 with
                 | :? StoreFailure as failure -> return raise failure
+                // boundary: Uncaught adapter or deadline failure after invoke becomes Indeterminate while retaining physicalWork.
                 | failure -> return CallOutcome.Indeterminate(problem failure.Message), physicalWork
         }
 
@@ -1070,6 +1077,7 @@ type Execution
         | :? DispatchException as failure when failure.Error = DispatchError.StaleRequest -> Idle true
         | :? DispatchException as failure -> Failed failure.Error
         | :? StoreFailure -> reraise ()
+        // boundary: Turn planning isolates unexpected composition failures as session dispatch errors.
         | failure -> Failed(DispatchError.Rejected failure.Message)
 
     let startTurn (session: Session) controls rejected cancellation =
@@ -1325,12 +1333,14 @@ type Execution
                 cancellation.IsCancellationRequested && failure.CancellationToken = cancellation
                 ->
                 ()
+            // boundary: Scheduler loop captures primary failure so DrainCore runs before rethrowing combined faults.
             | failure -> schedulerFailure <- Some failure
 
             let mutable drainFailure: exn option = None
 
             try
                 do! this.DrainCore(true)
+            // boundary: Shutdown drain captures secondary failure so primary and cleanup faults report together.
             with failure ->
                 drainFailure <- Some failure
 
@@ -1383,7 +1393,8 @@ type Execution
                             expired <- true
                     with
                     | :? TimeoutException when not joined.IsCompleted -> expired <- true
-                    | _ -> () // Inspect every completed task below, including concurrent failures.
+                    // boundary: Task.WhenAll surfaces only one fault; inspect every task below to collect all failures.
+                    | _ -> ()
 
                     for work in tasks do
                         match work.Exception with
@@ -1401,6 +1412,7 @@ type Execution
                 try
                     store.SuspendExecution(settings.contentLimits, settings.clock ())
                     |> Stored.corruptOnError
+                // boundary: Shutdown drain records suspension failure and continues cancelling owned operations.
                 with failure ->
                     failures.Add failure
 
@@ -1433,6 +1445,7 @@ type Execution
                             | CallTarget.Tool _ -> ToolResult(CallOutcome.Indeterminate unknown, None)
 
                         collectOutcome pending result
+                // boundary: Shutdown drain isolates per-call collection failure so remaining active calls still settle.
                 with failure ->
                     failures.Add failure
 
@@ -1449,6 +1462,7 @@ type Execution
                                 Error "Shutdown did not obtain a child cleanup result; owned resource state is unknown."
 
                         finishChildCleanup pair.Key pair.Value outcome
+                // boundary: Shutdown drain isolates per-child cleanup failure so remaining children still settle.
                 with failure ->
                     failures.Add failure
 
@@ -1464,6 +1478,7 @@ type Execution
                 |> ignore
 
                 Volatile.Write(&completionNeedsScan, false)
+            // boundary: Shutdown drain records final child-advance failure and still throws aggregated shutdown faults.
             with failure ->
                 failures.Add failure
 

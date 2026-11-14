@@ -2,6 +2,7 @@ namespace Galatea.Runtime
 
 open System
 open Galatea.Core
+open Galatea.Json
 
 /// Runtime owns question admission and the retained arguments used by answer and recovery operations.
 module UserQuestions =

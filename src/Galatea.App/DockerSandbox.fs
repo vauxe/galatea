@@ -9,6 +9,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
+open Galatea.Json
 
 type DockerSandboxConfig =
     { cli: string
@@ -192,7 +193,7 @@ module DockerSandbox =
 
     let private stringProperty (name: string) (value: JsonElement) =
         match value.TryGetProperty name with
-        | true, property -> JsonValue.tryString property
+        | true, property -> StrictJson.text property
         | _ -> None
 
     let private hasUniqueProperties (value: JsonElement) =

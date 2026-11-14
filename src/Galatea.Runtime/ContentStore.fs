@@ -124,6 +124,7 @@ module ContentStore =
                             this.Transact(fun transaction -> register transaction reference)))
                 with
                 | :? StoreFailure -> reraise ()
+                // boundary: Content retention reports filesystem failures as Result while preserving StoreFailure.
                 | failure -> Error failure.Message)
 
         /// Caller holds the content lock before opening this transaction. Managed
@@ -248,6 +249,7 @@ module ContentStore =
                                     Ok bytes
                     with
                     | :? StoreFailure -> reraise ()
+                    // boundary: Content reads report corrupt or unreadable external files as Result while preserving StoreFailure.
                     | failure -> Error failure.Message)
 
         member this.CaptureContent(limits: ContentLimits, mediaType, bytes: byte[]) =

@@ -8,7 +8,13 @@ open System.Security.AccessControl
 open System.Security.Principal
 open System.Text.Json
 open Galatea.Core
+open Galatea.Json
 open ResultWorkflow
+
+type DiscoveryDto =
+    { instance: string
+      endpoint: string
+      access_key: string }
 
 type internal BackendEndpoint =
     { instance: string
@@ -272,26 +278,16 @@ module internal BackendDiscovery =
                 do! requirePrivate path false
                 let bytes = readBytes path
 
-                let root =
-                    MachineJson.parseObject "Backend discovery record" (Utf8.decode bytes)
+                let dto =
+                    StrictJson.decode<DiscoveryDto> (Utf8.decode bytes)
                     |> Result.defaultWith (fun _ -> invalidRecord ())
-
-                if
-                    root.EnumerateObject() |> Seq.map _.Name |> Set.ofSeq
-                    <> set [ "instance"; "endpoint"; "access_key" ]
-                then
-                    invalidRecord ()
-
-                let text name =
-                    JsonValue.tryString (root.GetProperty(name: string))
-                    |> Option.defaultWith invalidRecord
 
                 return
                     Some(
                         validate
-                            { instance = text "instance"
-                              endpoint = text "endpoint"
-                              accessKey = text "access_key" }
+                            { instance = dto.instance
+                              endpoint = dto.endpoint
+                              accessKey = dto.access_key }
                     )
             with
             | :? FileNotFoundException

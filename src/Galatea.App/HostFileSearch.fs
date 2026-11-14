@@ -1,6 +1,7 @@
 namespace Galatea.App
 
 open System
+open System.Buffers.Text
 open System.Globalization
 open System.IO
 open System.Text
@@ -47,22 +48,15 @@ module internal HostFileSearch =
         |> String.concat "|"
         |> digestText
 
-    let private base64UrlEncode bytes =
-        (Convert.ToBase64String bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    let private base64UrlEncode (bytes: byte[]) = Base64Url.EncodeToString bytes
 
     let private base64UrlDecode (value: string) =
-        try
-            let normalized = value.Replace('-', '+').Replace('_', '/')
+        let buffer = Array.zeroCreate<byte> (Base64Url.GetMaxDecodedLength value.Length)
+        let mutable written = 0
 
-            let padded =
-                match normalized.Length % 4 with
-                | 0 -> normalized
-                | 2 -> normalized + "=="
-                | 3 -> normalized + "="
-                | _ -> raise (FormatException "invalid base64url length")
-
-            Some(Convert.FromBase64String padded)
-        with :? FormatException ->
+        if Base64Url.TryDecodeFromChars(value.AsSpan(), Span buffer, &written) then
+            Some(buffer[0 .. written - 1])
+        else
             None
 
     let private encodeCursor (signature: string) (fingerprint: string) (after: int) =

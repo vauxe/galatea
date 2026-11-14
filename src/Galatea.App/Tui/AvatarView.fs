@@ -332,6 +332,7 @@ type internal AvatarView
             try
                 try
                     (coordinator :> IDisposable).Dispose()
+                // boundary: Coordinator rethrows its recorded render fault on Dispose; AvatarView already observed it.
                 with _ when coordinator.Failure.IsSome ->
                     ()
             finally

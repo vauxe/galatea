@@ -66,6 +66,7 @@ type HttpClientConnection
                 finishEvents None
             with
             | :? OperationCanceledException when token.IsCancellationRequested -> finishEvents None
+            // boundary: Background SSE reader completes the incoming channel with any stream or decode error.
             | error -> finishEvents (Some error)
         }
 

@@ -6,8 +6,8 @@ open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.Core
+open Galatea.Json
 open Galatea.Runtime
-open JsonValue
 open ProviderJson
 
 module internal MessagesCodec =
@@ -230,7 +230,7 @@ module internal MessagesCodec =
                             (Checked.(+) input (Option.defaultValue 0L cached))
                             (Option.defaultValue 0L created)
                     with :? OverflowException ->
-                        raise (JsonValue.InvalidJson "Messages input token count exceeds Int64."))
+                        raise (InvalidJson "Messages input token count exceeds Int64."))
               outputTokens = count value "output_tokens"
               cacheReadTokens = cached
               cacheWriteTokens = created }
@@ -264,7 +264,7 @@ module internal MessagesCodec =
                               "item", JsonSerializer.SerializeToNode item ]
                     )
                 | _ -> result.Add(ModelItem.Invalid "Unsupported or incomplete Messages content block.")
-            with JsonValue.InvalidJson detail ->
+            with InvalidJson detail ->
                 result.Add(invalidItem detail)
 
         let stop =
@@ -275,8 +275,8 @@ module internal MessagesCodec =
             | "tool_use" -> StopReason.ToolUse
             | "model_context_window_exceeded" -> StopReason.ContextLimit
             | "max_tokens" -> StopReason.OutputLimit
-            | "pause_turn" -> raise (JsonValue.InvalidJson "Messages server-tool continuation is not supported.")
-            | _ -> raise (JsonValue.InvalidJson "Unsupported Messages stop reason.")
+            | "pause_turn" -> raise (InvalidJson "Messages server-tool continuation is not supported.")
+            | _ -> raise (InvalidJson "Unsupported Messages stop reason.")
 
         let response =
             { items = Seq.toList result
@@ -308,12 +308,12 @@ module internal MessagesCodec =
 
         let current () =
             message
-            |> Option.defaultWith (fun () -> raise (JsonValue.InvalidJson "Messages stream has not started."))
+            |> Option.defaultWith (fun () -> raise (InvalidJson "Messages stream has not started."))
 
         let openBlock verb event =
             match blocks.TryGetValue(requiredField event "index" |> asInt32) with
             | true, block when not block.closed -> block
-            | _ -> raise (JsonValue.InvalidJson(verb + " does not name an open content block."))
+            | _ -> raise (InvalidJson(verb + " does not name an open content block."))
 
         member _.Receive raw =
             let event = parse raw
@@ -326,7 +326,7 @@ module internal MessagesCodec =
                 complete <- Some(decode limits configuration request event)
             | "message_start" ->
                 if message.IsSome then
-                    raise (JsonValue.InvalidJson "Duplicate message_start.")
+                    raise (InvalidJson "Duplicate message_start.")
 
                 message <- Some(requiredField event "message" |> objectNode)
             | "content_block_start" ->
@@ -334,7 +334,7 @@ module internal MessagesCodec =
                 let index = requiredField event "index" |> asInt32
 
                 if index < 0 || blocks.ContainsKey index then
-                    raise (JsonValue.InvalidJson "Invalid content block index.")
+                    raise (InvalidJson "Invalid content block index.")
 
                 let value = requiredField event "content_block" |> asObject
                 stringField value "type" |> ignore
@@ -380,7 +380,7 @@ module internal MessagesCodec =
                 let block = openBlock "Stop" event
 
                 if block.arguments.Length > 0 then
-                    match MachineJson.parseObject "tool arguments" (block.arguments.ToString()) with
+                    match StrictJson.parseObject "tool arguments" (block.arguments.ToString()) with
                     | Ok parsed -> block.value["input"] <- JsonSerializer.SerializeToNode parsed
                     | Error _ -> block.value["type"] <- text "invalid"
 
@@ -403,11 +403,11 @@ module internal MessagesCodec =
                             root["usage"] <- value
                             value
                         | :? JsonObject as value -> value
-                        | _ -> raise (JsonValue.InvalidJson "Expected a usage object.")
+                        | _ -> raise (InvalidJson "Expected a usage object.")
 
                     copy saved usageValue)
             | "message_stop" -> terminal <- true
-            | "error" -> raise (JsonValue.InvalidJson "Messages provider returned an error event.")
+            | "error" -> raise (InvalidJson "Messages provider returned an error event.")
             | _ -> ()
 
             match message with
@@ -423,7 +423,7 @@ module internal MessagesCodec =
             | Some reply -> reply
             | None ->
                 if not terminal then
-                    raise (JsonValue.InvalidJson "Messages stream ended before message_stop.")
+                    raise (InvalidJson "Messages stream ended before message_stop.")
 
                 let root = current ()
                 let lastBlock = blocks.Values |> Seq.tryLast

@@ -230,7 +230,7 @@ module internal ChatGptLogin =
                 try
                     use _browser = Process.Start(ProcessStartInfo(url, UseShellExecute = true))
                     ()
-                // Opening a browser is best effort; the user can sign in manually.
+                // boundary: Opening a browser is best effort; the user can sign in manually.
                 with _ ->
                     eprintfn "The browser could not be opened automatically."
                     manualLogin ()
@@ -287,6 +287,7 @@ module internal ChatGptLogin =
                 with
                 | :? HttpRequestException
                 | :? IOException -> retry <- true
+                // boundary: Non-transient discovery or endpoint validation failure stops revocation retries cleanly.
                 | _ -> retry <- false
 
                 if retry && attempts < 3 then
@@ -310,7 +311,7 @@ module internal ChatGptLogin =
                     try
                         let! revoked = revoke registration refresh cancellation
                         confirmed <- revoked
-                    // Revocation is best effort; local credentials are cleared either way.
+                    // boundary: Revocation is best effort; local credentials are cleared either way.
                     with _ ->
                         ()
 

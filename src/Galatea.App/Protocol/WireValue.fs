@@ -6,6 +6,7 @@ namespace Galatea.Protocol
 open System
 open System.Text.Json
 open System.Text.Json.Serialization
+open Galatea.Json
 
 /// A protocol value that is written as its `key` text.
 /// `parse` decides which texts are valid: open sets keep unknown text, closed sets reject it.
@@ -26,7 +27,7 @@ type internal WireValueJson<'T when 'T :> IWireValue<'T>>() =
 
         match 'T.parse text with
         | Ok value -> value
-        | Error message -> raise (JsonException message)
+        | Error message -> raise (StrictJson.wireFailure message)
 
     override _.Write(writer, value, _) = writer.WriteStringValue value.key
 
@@ -35,13 +36,24 @@ type internal WireValueJson<'T when 'T :> IWireValue<'T>>() =
 type WireValueConverter() =
     inherit JsonConverterFactory()
 
+    static let flags = Reflection.BindingFlags.Static ||| Reflection.BindingFlags.NonPublic
+
+    // A literal name: Fantomas 7.0.6 rejects `nameof` and `typedefof` beside a static abstract declaration.
+    static let createMethod = typeof<WireValueConverter>.GetMethod("Create", flags) |> nonNull
+
+    static let wireValueDefinition =
+        createMethod.GetGenericArguments()
+        |> Array.head
+        |> _.GetGenericParameterConstraints()
+        |> Array.head
+        |> _.GetGenericTypeDefinition()
+
     static member internal Create<'T when 'T :> IWireValue<'T>>() : JsonConverter = WireValueJson<'T>()
 
-    override _.CanConvert _ = true
+    override _.CanConvert target =
+        target.GetInterfaces()
+        |> Array.exists (fun iface -> iface.IsGenericType && iface.GetGenericTypeDefinition() = wireValueDefinition)
 
     // The serializer caches the converter it creates for each type.
     override _.CreateConverter(target, _) =
-        let flags = Reflection.BindingFlags.Static ||| Reflection.BindingFlags.NonPublic
-        // A literal name: Fantomas 7.0.6 rejects `nameof` here beside a static abstract declaration.
-        let create = typeof<WireValueConverter>.GetMethod("Create", flags) |> nonNull
-        create.MakeGenericMethod(target).Invoke(null, [||]) |> nonNull :?> JsonConverter
+        createMethod.MakeGenericMethod(target).Invoke(null, [||]) |> nonNull :?> JsonConverter

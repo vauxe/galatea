@@ -132,7 +132,6 @@
     <Compile Include="Tui/TerminalClient.fs" />
     <Compile Include="ResourceCleanup.fs" />
     <Compile Include="UnicodeText.fs" />
-    <Compile Include="Json.fs" />
     <Compile Include="HostFileContracts.fs" />
     <Compile Include="HostFilePath.fs" />
     <Compile Include="ContentMedia.fs" />

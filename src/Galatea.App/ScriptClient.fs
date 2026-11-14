@@ -371,6 +371,7 @@ module internal ScriptClient =
                             | Some finish -> step <- Step.Finishing(finish stop.Token)
                             | None -> outcome <- Some(Ok())
                         | _ -> ()
+            // boundary: Script relay captures primary failure so owned tasks cancel and join before rethrowing.
             with error ->
                 failure <- Some(ExceptionDispatchInfo.Capture error)
 

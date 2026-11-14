@@ -7,6 +7,7 @@ open System.Text.Json
 open System.Text.Json.Nodes
 open System.Threading
 open Galatea.Core
+open Galatea.Json
 open Galatea.Runtime
 open YamlDotNet.Core
 open YamlDotNet.RepresentationModel

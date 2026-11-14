@@ -149,9 +149,9 @@ Ordinary suites use fake providers; live-provider checks require separate author
 ## Formatting and CI
 
 - `Directory.Build.props` treats compiler warnings as errors.
-- `tools/Build/SourceChecks.fsx` checks catch-all handlers against the reviewed boundary inventory.
-  Add handlers only at an owning operation or lifecycle boundary, or to clean up before rethrowing.
-  Expected input failures return `Result`; keep the boundary reason and inventory current.
+- `tools/Build/SourceChecks.fsx` enforces module-boundary dependencies and catch-all handler rules across `src/`.
+  Add catch-all handlers only to clean up before rethrowing, or at an owning operation or lifecycle boundary with a colocated `// boundary: <reason>` comment.
+  Expected input failures return `Result`.
 - Application and build dependencies use NuGet Central Package Management and committed `packages.lock.json` files.
   The Build project restores itself in locked mode.
 - `.config/dotnet-tools.json` pins Fantomas and the F# analyzer CLI.

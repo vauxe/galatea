@@ -3,6 +3,7 @@ namespace Galatea.App
 open System
 open System.Threading
 open Galatea.Core
+open Galatea.Json
 open Galatea.Runtime
 
 /// Shape of the `view_image` arguments. Field names are the JSON member names.

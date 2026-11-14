@@ -1,6 +1,5 @@
 namespace Galatea.Protocol
 
-open System
 open System.Text.Json
 open Galatea.App.ResultWorkflow
 
@@ -24,80 +23,36 @@ type CapabilityPage =
       entries: CapabilityEntry list
       cursor: string option }
 
-/// Shape of a capability page. Field names are the JSON member names.
-/// The host omits a member that has no value, so those members are `option` fields.
-module CapabilityWire =
-    type Entry =
-        { id: string
-          kind: string
-          name: string
-          description: string
-          source: string option
-          contract_key: string option
-          selected: bool option
-          available: bool option
-          activation: string option
-          reason: string option
-          shortened: bool }
-
-    type Page =
-        { session_id: string
-          version: string
-          binding: BindingSnapshot
-          entries: Entry list
-          cursor: string option }
-
 module CapabilityPage =
     open ReplyChecks
 
-    let private entry (path: string) (wire: CapabilityWire.Entry) : Result<CapabilityEntry, string> =
+    let private entry (path: string) (item: CapabilityEntry) : Result<CapabilityEntry, string> =
         result {
-            let! id = nonBlank path "id" wire.id
-            let! kind = nonBlank path "kind" wire.kind
-            let! name = nonBlank path "name" wire.name
-
-            return
-                { id = id
-                  kind = CapabilityKind.ofKey kind
-                  name = name
-                  description = wire.description
-                  source = wire.source
-                  contract_key = wire.contract_key
-                  selected = wire.selected
-                  available = wire.available
-                  activation = wire.activation |> Option.map ActivationState.ofKey
-                  reason = wire.reason
-                  shortened = wire.shortened }
+            let! _ = nonBlank path "id" item.id
+            let! _ = nonBlank path "kind" item.kind.key
+            let! _ = nonBlank path "name" item.name
+            return item
         }
 
-    let private page (wire: CapabilityWire.Page) : Result<CapabilityPage, string> =
+    let private page (value: CapabilityPage) : Result<CapabilityPage, string> =
         result {
-            let! sessionId = nonBlank "$" "session_id" wire.session_id
-            let! version = nonBlank "$" "version" wire.version
-            let! model = nonBlank "$.binding" "model" wire.binding.model
-            let! workdir = nonBlank "$.binding" "workdir" wire.binding.workdir
-            do! check (wire.entries.Length <= 100) "$.entries exceeds its entry limit."
-            let! entries = traverseAt "$" "entries" entry wire.entries
+            let! _ = nonBlank "$" "session_id" value.session_id
+            let! _ = nonBlank "$" "version" value.version
+            let! _ = nonBlank "$.binding" "model" value.binding.model
+            let! _ = nonBlank "$.binding" "workdir" value.binding.workdir
+            do! check (value.entries.Length <= 100) "$.entries exceeds its entry limit."
+            let! entries = traverseAt "$" "entries" entry value.entries
 
             do!
                 check
                     ((entries |> List.map _.id |> Set.ofList).Count = entries.Length)
                     "$.entries repeats a capability entry."
 
-            let! cursor = nonBlankCursor "$" "cursor" wire.cursor
+            let! cursor = nonBlankCursor "$" "cursor" value.cursor
             do! check (cursor.IsNone || not entries.IsEmpty) "$.cursor makes no progress."
-
-            return
-                { session_id = sessionId
-                  version = version
-                  binding =
-                    { wire.binding with
-                        model = model
-                        workdir = workdir }
-                  entries = entries
-                  cursor = cursor }
+            return { value with cursor = cursor }
         }
 
     /// Decodes a capability page. Error paths start at `$`.
     let decode (root: JsonElement) : Result<CapabilityPage, string> =
-        wire<CapabilityWire.Page> "$" root |> Result.bind page
+        wire<CapabilityPage> "$" root |> Result.bind page

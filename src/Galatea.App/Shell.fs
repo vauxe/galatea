@@ -8,6 +8,7 @@ open System.Text.Json.Nodes
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
+open Galatea.Json
 open Galatea.Runtime
 open ResultWorkflow
 

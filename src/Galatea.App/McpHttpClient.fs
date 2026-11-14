@@ -153,6 +153,7 @@ module internal McpHttpClient =
                             |> Option.defaultWith (fun () ->
                                 raise (InvalidDataException "mcp HTTP response contained no JSON-RPC message"))
                             |> Ok
+                    // boundary: SSE stream reader captures failure so reverse posts are cancelled and joined before rethrowing.
                     with error ->
                         reverseLifetime.Cancel()
                         return Error error
@@ -165,6 +166,7 @@ module internal McpHttpClient =
             with
             | :? OperationCanceledException when reverseLifetime.IsCancellationRequested -> ()
             | :? McpSessionExpiredException -> ()
+            // boundary: Failed reverse-post maintenance closes the HTTP client without overwriting the primary response.
             | _ -> closeHttp ()
 
             match received with
@@ -280,7 +282,7 @@ module internal McpHttpClient =
                             task {
                                 try
                                     return! HttpBody.readUtf8 maxResponseBytes response.Content ct
-                                // The body only enriches the expiry message; reading it is best effort.
+                                // boundary: The body only enriches the expiry message; reading it is best effort.
                                 with _ ->
                                     return ""
                             }

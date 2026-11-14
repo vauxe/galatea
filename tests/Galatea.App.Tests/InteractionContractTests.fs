@@ -356,7 +356,7 @@ let tests =
 
                             let reason (adapter: ToolAdapter) tool raw =
                                 match adapter.prepare callId { name = tool; arguments = exact raw } with
-                                | Error diagnostic -> JsonValue.stringField (parseJson diagnostic) "reason"
+                                | Error diagnostic -> ProviderJson.stringField (parseJson diagnostic) "reason"
                                 | Ok _ -> failtestf "Expected argument rejection: %s" raw
 
                             for raw, expected in
@@ -425,13 +425,13 @@ let tests =
 
                                 let reason =
                                     match tool.prepare context.callId call with
-                                    | Error diagnostic -> JsonValue.stringField (parseJson diagnostic) "reason"
+                                    | Error diagnostic -> ProviderJson.stringField (parseJson diagnostic) "reason"
                                     | Ok _ -> failtestf "Expected argument rejection: %s" raw
 
                                 match! executePrepared contractLimits tool context call CancellationToken.None with
                                 | CallOutcome.Refused problem ->
                                     Expect.equal
-                                        (JsonValue.stringField (parseJson (Content.preview problem.detail)) "reason")
+                                        (ProviderJson.stringField (parseJson (Content.preview problem.detail)) "reason")
                                         reason
                                         "execution must report the argument error before invocation lookup"
                                 | other -> failtestf "Expected argument refusal for %s: %A" raw other

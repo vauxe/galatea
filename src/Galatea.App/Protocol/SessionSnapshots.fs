@@ -5,7 +5,6 @@ open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
 open System.Text.Json.Serialization
-open Galatea.Core
 open Galatea.App.ResultWorkflow
 
 [<RequireQualifiedAccess>]
@@ -46,20 +45,13 @@ module SnapshotWire =
           call: string
           target: string
           target_kind: string option
-          state: string
+          state: CallRunState
           sequence: int64
           arguments: string option
           result: string option
           problem: string option
           summary: ToolSummary option
           approval: ApprovalSnapshot option }
-
-    type Goal =
-        { revision: int64
-          state: string
-          objective: string
-          reason: string
-          evidence: string list }
 
     /// `kind` appears only on a Session notification; the last three members appear only on a list entry.
     type Snapshot =
@@ -71,8 +63,8 @@ module SnapshotWire =
           title: string option
           preview: string
           parent: string option
-          state: string
-          goal: Goal option
+          state: SessionRunState
+          goal: GoalSnapshot option
           question: QuestionSnapshot option
           binding: BindingSnapshot
           budget_owner: string
@@ -168,7 +160,7 @@ and CallSnapshotDecoder private () =
                 { session = wire.session
                   call = wire.call
                   target = target
-                  state = CallRunState.ofKey wire.state
+                  state = wire.state
                   sequence = wire.sequence
                   arguments = wire.arguments
                   result = wire.result
@@ -207,23 +199,10 @@ module SessionSnapshot =
         not (String.IsNullOrWhiteSpace value)
         && Encoding.UTF8.GetByteCount value <= maximum
 
-    let private evidenceItem (path: string) (value: string) =
-        check (not (String.IsNullOrWhiteSpace value)) (path + " must not be empty.")
-        |> Result.map (fun () -> RecordId.create value)
-
-    let private goal (path: string) (wire: SnapshotWire.Goal) : Result<GoalSnapshot, string> =
-        traverseAt path "evidence" evidenceItem wire.evidence
-        |> Result.map (fun evidence ->
-            { revision = wire.revision
-              state = GoalRunState.ofKey wire.state
-              objective = wire.objective
-              reason = wire.reason
-              evidence = evidence })
-
     let private question (path: string) (question: QuestionSnapshot) : Result<QuestionSnapshot, string> =
         check
             (validText 256 question.id
-             && validText Galatea.Runtime.HostExecutionAction.maximumQuestionBytes question.text
+             && validText ClientLimits.maxQuestionUtf8Bytes question.text
              && question.options.Length <= 6
              && List.distinct question.options = question.options
              && question.options |> List.forall (validText 256))
@@ -261,7 +240,6 @@ module SessionSnapshot =
             do! check (wire.path_position <= wire.history_position) "$.path_position cannot exceed $.history_position."
             let! _ = nonBlank path "session" wire.session
             let! _ = nonBlank path "instance" wire.instance
-            let! goal = wire.goal |> traverseOption (goal (at path "goal"))
             let! question = wire.question |> traverseOption (question (at path "question"))
             let! _ = nonBlank (at path "binding") "workdir" wire.binding.workdir
             let! _ = nonnegative (at path "context") "window_tokens" wire.context.window_tokens
@@ -282,8 +260,8 @@ module SessionSnapshot =
                   title = wire.title
                   preview = wire.preview
                   parent = wire.parent
-                  state = SessionRunState.ofKey wire.state
-                  goal = goal
+                  state = wire.state
+                  goal = wire.goal
                   question = question
                   binding = wire.binding
                   budget_owner = wire.budget_owner

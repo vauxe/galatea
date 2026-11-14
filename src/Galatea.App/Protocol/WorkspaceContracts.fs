@@ -5,6 +5,7 @@ open System.IO
 open System.Text
 open System.Text.Json
 open System.Text.Json.Nodes
+open Galatea.Json
 open Galatea.App.ResultWorkflow
 
 [<RequireQualifiedAccess>]
@@ -69,7 +70,7 @@ type CaptureSource =
 /// Shape of a capture source object. Field names are the JSON member names.
 module CaptureSourceWire =
     type Source =
-        { kind: string
+        { kind: CaptureKind
           id: string
           version: string option
           path: string option
@@ -126,11 +127,10 @@ module CaptureSource =
                     |> Option.exists (fun n -> n <= 4096))
 
             do! check bounded "$ must be an object of at most 4096 UTF-8 bytes."
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<CaptureSourceWire.Source> root
-            let! kind = CaptureKind.tryOfKey wire.kind |> ofOption "$.kind is not a known capture kind."
+            let! wire = StrictJson.decodeElement<CaptureSourceWire.Source> root
 
             let source =
-                { kind = kind
+                { kind = wire.kind
                   id = wire.id
                   version = wire.version
                   path = wire.path
@@ -265,7 +265,7 @@ module WorkspaceAction =
 
     let private list root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.List> root
+            let! wire = StrictJson.decodeElement<WorkspaceWire.List> root
             let! size = RequestChecks.size "$.page_size" 128 128 wire.page_size
 
             return
@@ -281,7 +281,7 @@ module WorkspaceAction =
 
     let private search root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.Search> root
+            let! wire = StrictJson.decodeElement<WorkspaceWire.Search> root
             let! size = RequestChecks.size "$.page_size" 50 128 wire.page_size
 
             let! mode =
@@ -304,7 +304,7 @@ module WorkspaceAction =
 
     let private preview root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.Preview> root
+            let! wire = StrictJson.decodeElement<WorkspaceWire.Preview> root
 
             let! position =
                 match wire.line, wire.offset with
@@ -322,7 +322,7 @@ module WorkspaceAction =
 
     let private gitStatus root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.GitStatus> root
+            let! wire = StrictJson.decodeElement<WorkspaceWire.GitStatus> root
             let! size = RequestChecks.size "$.page_size" 50 128 wire.page_size
 
             return
@@ -333,7 +333,7 @@ module WorkspaceAction =
 
     let private gitDiff root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.GitDiff> root
+            let! wire = StrictJson.decodeElement<WorkspaceWire.GitDiff> root
             let version = RequestChecks.blankToNone wire.expected_version
             let! offset = RequestChecks.bounded "$.offset" 0L 0L Int64.MaxValue wire.offset
             let! maximum = RequestChecks.size "$.maximum_bytes" 65536 262144 wire.maximum_bytes
@@ -352,12 +352,12 @@ module WorkspaceAction =
         }
 
     let private mkdir root =
-        Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.Mkdir> root
+        StrictJson.decodeElement<WorkspaceWire.Mkdir> root
         |> Result.map (fun wire -> wire.session_id, wire.workdir, WorkspaceAction.Mkdir(defaultArg wire.path "."))
 
     let private captureFile root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.CaptureFile> root
+            let! wire = StrictJson.decodeElement<WorkspaceWire.CaptureFile> root
             let! offset = RequestChecks.bounded "$.offset" 0L 0L Int64.MaxValue wire.offset
 
             let! maximum =
@@ -372,14 +372,14 @@ module WorkspaceAction =
 
     let private captureText root =
         result {
-            let! wire = Galatea.Runtime.StrictJson.decodeElement<WorkspaceWire.CaptureText> root
+            let! wire = StrictJson.decodeElement<WorkspaceWire.CaptureText> root
 
             let! source =
                 if wire.source.ValueKind = JsonValueKind.Undefined then
                     Error "$.source is required"
                 else
                     CaptureSource.decode wire.source
-                    |> Result.mapError (Galatea.Runtime.StrictJson.under "$.source")
+                    |> Result.mapError (StrictJson.under "$.source")
 
             return wire.session_id, wire.workdir, WorkspaceAction.CaptureText(wire.text, source)
         }
@@ -392,7 +392,7 @@ module WorkspaceAction =
         | false, true -> captureText root
 
     let internal decodeParts (root: JsonElement) =
-        Galatea.Runtime.StrictJson.decodeTaggedElement
+        StrictJson.decodeTaggedElement
             "operation"
             [ "list", list
               "search", search

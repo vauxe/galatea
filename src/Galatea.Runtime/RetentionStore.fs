@@ -255,4 +255,5 @@ module RetentionStore =
                         { report with removedContent = removed })
                 with
                 | :? StoreFailure -> reraise ()
+                // boundary: History cleanup reports unexpected filesystem failures as Result while preserving StoreFailure.
                 | failure -> Error failure.Message)

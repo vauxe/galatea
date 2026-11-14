@@ -88,6 +88,7 @@ module internal HttpInput =
                 Some(action ())
             with
             | :? OperationCanceledException when cancellation.IsCancellationRequested -> None
+            // boundary: Synchronous host callback faults escalate to fatal host shutdown instead of transport error.
             | failure ->
                 fail handlers failure
                 None
@@ -101,6 +102,7 @@ module internal HttpInput =
                     return Some response
                 with
                 | :? OperationCanceledException when cancellation.IsCancellationRequested -> return None
+                // boundary: Asynchronous host request faults escalate to fatal host shutdown instead of HTTP 500.
                 | failure ->
                     fail handlers failure
                     return None
@@ -200,6 +202,7 @@ module internal HttpInput =
                     | :? HttpListenerException
                     | :? IOException
                     | :? ObjectDisposedException -> ()
+                    // boundary: Per-connection worker escalates unexpected non-transport exceptions to host shutdown.
                     | failure -> fail handlers failure
                 finally
                     lock publicationGate (fun () -> clients.TryRemove id |> ignore)
@@ -333,6 +336,7 @@ module internal HttpInput =
                                 with
                                 | :? OperationCanceledException -> return None
                                 | :? HttpListenerException when linked.IsCancellationRequested -> return None
+                                // boundary: Listener accept loop captures unexpected failure so complete () runs before returning.
                                 | failure -> return Some failure
                             }
 

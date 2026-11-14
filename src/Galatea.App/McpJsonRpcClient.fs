@@ -7,6 +7,7 @@ open System.IO
 open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
+open Galatea.Json
 
 module internal McpJsonRpcClient =
 
@@ -49,15 +50,14 @@ module internal McpJsonRpcClient =
             raise (InvalidDataException "mcp message must be a JSON object")
 
         match root.TryGetProperty "jsonrpc" with
-        | true, version when JsonValue.tryString version = Some "2.0" -> ()
+        | true, version when StrictJson.text version = Some "2.0" -> ()
         | _ -> raise (InvalidDataException "mcp message must declare jsonrpc 2.0")
 
         match root.TryGetProperty "method" with
         | true, methodElement when methodElement.ValueKind = JsonValueKind.String ->
             let method =
-                JsonValue.stringOr
-                    (fun () -> raise (InvalidDataException "mcp request method must not be null"))
-                    methodElement
+                StrictJson.text methodElement
+                |> Option.defaultWith (fun () -> raise (InvalidDataException "mcp request method must not be null"))
 
             if root.TryGetProperty("result") |> fst || root.TryGetProperty("error") |> fst then
                 raise (InvalidDataException "mcp request or notification cannot contain result or error")
@@ -125,6 +125,7 @@ module internal McpJsonRpcClient =
             if Interlocked.CompareExchange(&closeReason, Some reason, None) |> Option.isNone then
                 try
                     t.dispose ()
+                // boundary: Transport disposal records cleanup failure while still failing all pending RPC waiters.
                 with cleanup ->
                     cleanupFailure <- Some cleanup
                     eprintfn "galatea: MCP transport cleanup failed: %s" cleanup.Message
@@ -135,6 +136,7 @@ module internal McpJsonRpcClient =
             else
                 try
                     closeCompleted.Task.GetAwaiter().GetResult()
+                // boundary: Concurrent close callers return the shared close reason even if closeCompleted faulted.
                 with error ->
                     error
 
@@ -152,8 +154,7 @@ module internal McpJsonRpcClient =
                         try
                             do! sendTask.WaitAsync callTimeout
                         with error ->
-                            // WaitAsync does not cancel the physical write. Closing the transport releases it; observe a
-                            // late write fault without making the sole reader wait for this response.
+                            // boundary: WaitAsync does not cancel the physical write; close transport and observe late faults.
                             sendTask.ContinueWith(
                                 (fun (failed: Task) -> failed.Exception |> ignore),
                                 TaskContinuationOptions.OnlyOnFaulted
@@ -195,6 +196,7 @@ module internal McpJsonRpcClient =
                         match line with
                         | None -> go <- false
                         | Some l -> dispatch l
+                // boundary: Background RPC reader loop captures receive/dispatch failure to close the connection cleanly.
                 with error ->
                     reason <- error
 
@@ -249,12 +251,14 @@ module internal McpJsonRpcClient =
                     let sendTask =
                         try
                             t.send message
+                        // boundary: Synchronous send exception is wrapped in a faulted Task for uniform async handling.
                         with error ->
                             Task.FromException<unit> error
 
                     task {
                         try
                             do! sendTask
+                        // boundary: Background write monitor closes the connection and fails pending waiters on send failure.
                         with error ->
                             close error |> ignore
                     }
@@ -287,8 +291,9 @@ module internal McpJsonRpcClient =
                                                     "notifications/cancelled"
                                                     {| requestId = id
                                                        reason = reason.Message |}
+                                        // boundary: Send failures already close the transport; cancellation notification is best effort.
                                         with _ ->
-                                            () // Send failures already close the transport; cancellation is best effort.
+                                            ()
                                     }
                                     |> ignore
 

@@ -89,6 +89,7 @@ module internal TerminalClientRuntime =
                     enqueue cancellation (fun () ->
                         try
                             reply.TrySetResult(action ()) |> ignore
+                        // boundary: UI-loop callback forwards thrown exceptions to the awaiting TaskCompletionSource.
                         with failure ->
                             reply.TrySetException failure |> ignore)
 
@@ -209,6 +210,7 @@ module internal TerminalClientRuntime =
                     Process.Start(ProcessStartInfo(uri.AbsoluteUri, UseShellExecute = true))
                     |> Option.ofObj
                     |> Option.iter _.Dispose()
+                // boundary: External browser launch failure reports a client notice instead of crashing the UI.
                 with error ->
                     act (ClientAction.Notice("Cannot open link: " + error.Message))
             | Some(ConversationLink.File(path, line)) ->
@@ -273,6 +275,7 @@ module internal TerminalClientRuntime =
                         Task.Run(fun () ->
                             try
                                 copyText text
+                            // boundary: Background clipboard worker converts unexpected exceptions into ClipboardFinished Error.
                             with failure ->
                                 Error failure.Message)
 
@@ -294,6 +297,7 @@ module internal TerminalClientRuntime =
                         Task.Run(fun () ->
                             try
                                 writePreferences value
+                            // boundary: Background preferences writer converts unexpected I/O exceptions into PreferencesSaved Error.
                             with failure ->
                                 Error failure.Message)
 
@@ -339,6 +343,7 @@ module internal TerminalClientRuntime =
             task {
                 try
                     do! writer.Completion
+                // boundary: Background sender monitor reports unexpected loop termination as client disconnection.
                 with error ->
                     do!
                         enqueue cancellation (fun () ->
@@ -367,6 +372,7 @@ module internal TerminalClientRuntime =
                             | Error problem -> do! postAsync (ClientEvent.Act(ClientAction.Notice problem.text))
                         with
                         | :? OperationCanceledException when lifetime.IsCancellationRequested -> ()
+                        // boundary: Quit-agent request reports transport or timeout failure as a UI notice.
                         | error ->
                             do!
                                 postAsync (
@@ -451,6 +457,7 @@ module internal TerminalClientRuntime =
                                                 app |> Option.iter _.Stop())
                             with
                             | :? OperationCanceledException when lifetime.IsCancellationRequested -> ()
+                            // boundary: Exit-drain failure disconnects the transport and preserves drafts with a notice.
                             | error ->
                                 do!
                                     enqueue cancellation (fun () ->
@@ -619,6 +626,7 @@ module internal TerminalClientRuntime =
                 |> Option.bind (fun options ->
                     try
                         Some(createAvatar options invalidate)
+                    // boundary: Optional avatar initialization failure disables presentation without ending the client.
                     with error ->
                         act (ClientAction.Notice("Avatar disabled: " + error.Message))
                         None)
@@ -664,6 +672,7 @@ module internal TerminalClientRuntime =
                                 reading <- false
                     with
                     | :? OperationCanceledException -> ()
+                    // boundary: Notification reader reports transport read failures through client disconnection state.
                     | error -> do! enqueue cancellation (fun () -> disconnected current error.Message)
 
                     if not lifetime.IsCancellationRequested then
@@ -691,6 +700,7 @@ module internal TerminalClientRuntime =
                                     connected <- true
                             with
                             | :? OperationCanceledException when lifetime.IsCancellationRequested -> ()
+                            // boundary: Reconnect loop reports unexpected connection setup faults as a UI notice.
                             | error ->
                                 do!
                                     postAsync (
@@ -832,6 +842,7 @@ module internal TerminalClientRuntime =
                     ready.TrySetResult ui |> ignore
                     avatar |> Option.iter (fun value -> value.Start())
                     do! uiRun
+                // boundary: Client runtime captures UI failure so owned background tasks cancel and join before rethrowing.
                 with error ->
                     failure <- Some error
 
@@ -856,6 +867,7 @@ module internal TerminalClientRuntime =
                         do! running
                     with
                     | :? OperationCanceledException -> ()
+                    // boundary: Shutdown joins every owned client task and retains the first non-cancellation fault.
                     | error ->
                         if failure.IsNone then
                             failure <- Some error

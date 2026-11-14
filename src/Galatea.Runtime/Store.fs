@@ -307,10 +307,12 @@ module Store =
 
                     command.ExecuteNonQuery() |> ignore
                     Ok(Some(new Store(connection, ownership)))
+                // boundary: Failed SQLite initialization releases owned connection and lock handles before returning Error.
                 with failure ->
                     connection.Dispose()
                     ownership.Dispose()
                     Error failure.Message
+        // boundary: Store directory open reports filesystem or lock setup failures as Result.
         with failure ->
             Error failure.Message
 

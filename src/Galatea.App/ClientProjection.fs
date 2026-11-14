@@ -2,11 +2,37 @@ namespace Galatea.App
 
 open System
 open Galatea.Core
+open Galatea.Json
 open Galatea.Runtime
 open Galatea.Protocol
 open ResultWorkflow
 
 module ClientProjection =
+    /// The one mapping between Runtime Session states and wire states.
+    let ofRuntimeState (state: SessionState) =
+        match state with
+        | SessionState.Ended -> SessionRunState.Ended
+        | SessionState.Blocked -> SessionRunState.Blocked
+        | SessionState.Paused -> SessionRunState.Paused
+        | SessionState.Stopped -> SessionRunState.Stopped
+        | SessionState.Running -> SessionRunState.Running
+        | SessionState.Runnable -> SessionRunState.Runnable
+        | SessionState.Waiting -> SessionRunState.Waiting
+        | SessionState.Idle -> SessionRunState.Idle
+
+    /// Wire states without a Runtime counterpart have no Runtime state.
+    let toRuntimeState (state: SessionRunState) =
+        match state with
+        | SessionRunState.Ended -> Some SessionState.Ended
+        | SessionRunState.Blocked -> Some SessionState.Blocked
+        | SessionRunState.Paused -> Some SessionState.Paused
+        | SessionRunState.Stopped -> Some SessionState.Stopped
+        | SessionRunState.Running -> Some SessionState.Running
+        | SessionRunState.Runnable -> Some SessionState.Runnable
+        | SessionRunState.Waiting -> Some SessionState.Waiting
+        | SessionRunState.Idle -> Some SessionState.Idle
+        | _ -> None
+
     let notice (input: Input) =
         Notification.Control(
             SessionId.toText input.session,
@@ -572,7 +598,7 @@ module ClientProjection =
           parent =
             session.assignment
             |> Option.map (fun assignment -> SessionId.toText assignment.parent)
-          state = SessionRunState.ofRuntime status.state
+          state = ofRuntimeState status.state
           goal = status.goal |> Option.map GoalPresentation.snapshot
           question =
             status.question

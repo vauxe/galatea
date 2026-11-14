@@ -20,7 +20,7 @@ module internal ResourceCleanup =
                         try
                             release ()
                             None
-                        // Cleanup boundary: each resource reports its own failure and the others still close.
+                        // boundary: Ordered cleanup isolates per-resource failure so remaining resources still close.
                         with failure ->
                             Some(name + ": " + failure.Message)))
 

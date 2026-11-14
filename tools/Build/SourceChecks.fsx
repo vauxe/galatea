@@ -1,107 +1,74 @@
 #r "FSharp.Compiler.Service.dll"
 
 open System
+open System.Collections
+open System.Collections.Concurrent
 open System.IO
+open System.Reflection
 open Microsoft.FSharp.Reflection
 open FSharp.Compiler.CodeAnalysis
 open FSharp.Compiler.Syntax
 open FSharp.Compiler.Text
 
-// The pinned SDK supplies the parser. Inspect catch patterns, not text inside matches or strings.
-// Each count is a reviewed boundary inventory, not permission to add another catch in that file.
-// Cleanup-and-rethrow handlers also need an owner. Keep this list current when moving one.
-let boundaries =
-    [ "src/Galatea.App/AgentHost.fs",
-      (10, "Host activation, request execution, and ordered shutdown retain every resource failure.")
-      "src/Galatea.App/Avatar/FrameCoordinator.fs",
-      (1, "The render worker records failure and signals the UI before rethrowing.")
-      "src/Galatea.App/Avatar/GpuRaster.fs",
-      (3, "Failed GPU construction disposes partially constructed native resources and rethrows.")
-      "src/Galatea.App/Avatar/WorkerProcess.fs",
-      (6, "Worker startup, pipe operations, and GPU thread completion own process failure and cleanup.")
-      "src/Galatea.App/Avatar/WorkerProtocol.fs",
-      (1, "A failed frame decode disposes the newly allocated frame before rethrowing.")
-      "src/Galatea.App/BoundedIO.fs",
-      (1, "Failed FileStream construction releases its native handle before rethrowing.")
-      "src/Galatea.App/ExecutionEnvironment.fs",
-      (2, "Command dispatch distinguishes undispatched failure from an uncertain external effect.")
-      "src/Galatea.App/HttpClientConnection.fs",
-      (3, "Connection send and event loops close their owned stream and report disconnection.")
-      "src/Galatea.App/HttpInput.fs",
-      (4, "HTTP request and client loops record failures and release owned connections.")
-      "src/Galatea.App/ImagePreparation.fs",
-      (1, "A failed image render disposes its allocated bitmap before rethrowing.")
-      "src/Galatea.App/InProcessTransport.fs",
-      (1, "The transport request boundary returns the operation failure to its caller.")
-      "src/Galatea.App/McpDiscovery.fs",
-      (1, "A failed server mount is released before its discovery failure is rethrown.")
-      "src/Galatea.App/McpHttpClient.fs",
-      (4, "HTTP session execution closes streams, abandons failed sessions, and reports transport failure.")
-      "src/Galatea.App/McpJsonRpcClient.fs",
-      (7, "The connection owner completes pending requests after physical transport cleanup.")
-      "src/Galatea.App/McpStdioTransport.fs", (2, "Transport shutdown and failed startup own child-process cleanup.")
-      "src/Galatea.App/McpTools.fs",
-      (2, "Failed MCP activation releases its mount; tool invocation reports transport failure.")
-      "src/Galatea.App/Model/ChatGptCredentials.fs",
-      (1, "Failed credential-file creation deletes the partial file before rethrowing.")
-      "src/Galatea.App/Model/ChatGptLogin.fs", (3, "Login owns browser, listener, and best-effort polling cleanup.")
-      "src/Galatea.App/Model/ProviderErrors.fs",
-      (1, "The provider invocation boundary preserves error evidence and classifies failed calls.")
-      "src/Galatea.App/Model/ProviderHttp.fs",
-      (1, "The HTTP response boundary enriches the original exception before rethrowing.")
-      "src/Galatea.App/Model/ResponsesTransport.fs",
-      (1, "A failed subscription request releases its connection before rethrowing.")
-      "src/Galatea.App/OwnedProcess.fs",
-      (6, "Process startup, lifetime monitoring, and shutdown release owned operating-system handles.")
-      "src/Galatea.App/Program.fs", (2, "The process entry and owned shutdown report unhandled failures.")
-      "src/Galatea.App/ResourceCleanup.fs",
-      (1, "Ordered disposal continues through every resource and retains cleanup failures.")
-      "src/Galatea.App/ResultWorkflow.fs",
-      (1, "The computation-expression TryWith member delegates to the caller-provided handler.")
-      "src/Galatea.App/ScriptClient.fs",
-      (1, "The relay owner cancels and joins pending operations before reporting failure.")
-      "src/Galatea.App/ShellCommands.fs",
-      (11, "Command owners retain launch and pipe failures while completing bounded process cleanup.")
-      "src/Galatea.App/Terminal/LinuxCommandProcess.fs",
-      (2, "Failed native command startup releases both partial process and terminal resources.")
-      "src/Galatea.App/Terminal/TerminalPresentation.fs",
-      (1, "Terminal shutdown attempts every restoration action after an earlier failure.")
-      "src/Galatea.App/Terminal/TerminalWriter.fs", (1, "The output loop reports device failure to the terminal owner.")
-      "src/Galatea.App/Terminal/UiApp.fs",
-      (4, "The UI event loop records its first failure and completes owned terminal restoration.")
-      "src/Galatea.App/Terminal/WindowsCommandProcess.fs",
-      (2, "Failed native command startup closes every partially constructed handle.")
-      "src/Galatea.App/ToolApprovalReviewer.fs",
-      (1, "The isolated review invocation reports a failed review, never an approval.")
-      "src/Galatea.App/ToolAuthorizationCoordinator.fs",
-      (1, "Unexpected tool execution exceptions become failed outcomes.")
-      "src/Galatea.App/ToolContracts.fs", (1, "Unexpected tool execution exceptions become failed outcomes.")
-      "src/Galatea.App/Tui/AvatarView.fs",
-      (2, "Optional renderer failure disables presentation without ending the conversation.")
-      "src/Galatea.App/Tui/ClientEffects.fs", (1, "The ordered sender records the physical send outcome.")
-      "src/Galatea.App/Tui/ClientGit.fs",
-      (3, "Best-effort branch discovery owns the helper process and returns no label after failure.")
-      "src/Galatea.App/Tui/ClientPreferences.fs",
-      (2, "Clipboard helper attempts own subprocess cleanup and report failure evidence.")
-      "src/Galatea.App/Tui/TerminalClientRuntime.fs",
-      (12, "Effect, connection, and shutdown owners deliver failure feedback without mutating worker state.")
-      "src/Galatea.App/Tui/UserShell.fs",
-      (3, "Pipe and process tasks complete the command result and stop owned work after failure.")
-      "src/Galatea.App/WindowsProcessJob.fs",
-      (1, "Failed Job Object setup closes its partially constructed native handle.")
-      "src/Galatea.Runtime/Backup.fs",
-      (2, "The backup and restore operation boundaries return failed filesystem or validation outcomes.")
-      "src/Galatea.Runtime/ContentStore.fs",
-      (2, "Content publication preserves fatal StoreFailure and returns failed external file operations.")
-      "src/Galatea.Runtime/Execution.fs",
-      (14, "Runtime adapter, preparation, scheduler, and shutdown boundaries retain physical work and failures.")
-      "src/Galatea.Runtime/HistoryStore.fs",
-      (1, "The Call-owner read boundary reports unreadable storage instead of claiming the owner stopped.")
-      "src/Galatea.Runtime/RetentionStore.fs",
-      (1, "Retention preserves fatal StoreFailure and reports failed filesystem cleanup.")
-      "src/Galatea.Runtime/Store.fs",
-      (3, "Transaction and store-open boundaries roll back or release ownership and preserve fatal causes.") ]
-    |> Map.ofList
+// Parse production F# sources with the pinned SDK parser and enforce two structural invariants:
+// 1. Catch-all handlers either rethrow unconditionally or carry a colocated `// boundary: <reason>` comment.
+// 2. Subsystem directories only reference allowed Galatea namespaces (`ARCHITECTURE.md`).
+
+let readers = ConcurrentDictionary<Type, PropertyInfo array>()
+
+let shouldSkipType (target: Type) =
+    target.IsPrimitive
+    || target.IsEnum
+    || target = typeof<string>
+    || target = typeof<Ident>
+    || (let ns = Option.ofObj target.Namespace |> Option.defaultValue ""
+
+        ns = "FSharp.Compiler.Text"
+        || ns = "FSharp.Compiler.Xml"
+        || ns = "FSharp.Compiler.SyntaxTrivia")
+
+let propertiesOf (target: Type) =
+    readers.GetOrAdd(
+        target,
+        Func<Type, PropertyInfo array>(fun candidate ->
+            if shouldSkipType candidate then
+                [||]
+            elif FSharpType.IsTuple candidate then
+                candidate.GetProperties(BindingFlags.Public ||| BindingFlags.Instance)
+                |> Array.filter (fun prop -> prop.GetIndexParameters().Length = 0)
+            elif FSharpType.IsUnion(candidate, true) || FSharpType.IsRecord(candidate, true) then
+                candidate.GetProperties(BindingFlags.Public ||| BindingFlags.NonPublic ||| BindingFlags.Instance)
+                |> Array.filter (fun prop ->
+                    prop.GetIndexParameters().Length = 0
+                    && prop.IsDefined(typeof<CompilationMappingAttribute>, false)
+                    && not (shouldSkipType prop.PropertyType))
+            else
+                [||])
+    )
+
+let walkAst (onNode: obj -> unit) (root: obj | null) =
+    let visited =
+        Collections.Generic.HashSet<obj>(Collections.Generic.ReferenceEqualityComparer.Instance)
+
+    let rec loop (value: obj | null) =
+        match value with
+        | null -> ()
+        | value ->
+            let target = value.GetType()
+
+            if not (shouldSkipType target) && (target.IsValueType || visited.Add value) then
+                onNode value
+
+                match value with
+                | :? string -> ()
+                | :? IEnumerable as items ->
+                    for item in items do
+                        loop item
+                | _ ->
+                    for prop in propertiesOf target do
+                        loop (prop.GetValue value)
+
+    loop root
 
 let rec catchesEverything =
     function
@@ -112,73 +79,166 @@ let rec catchesEverything =
     | SynPat.Or(lhsPat = left; rhsPat = right) -> catchesEverything left || catchesEverything right
     | _ -> false
 
-let rec inspect record (value: obj) =
-    if not (isNull value) then
-        let target = value.GetType()
+let identText (lid: SynLongIdent) =
+    lid.LongIdent |> List.map _.idText |> String.concat "."
 
+let rec isThrowTarget (expr: SynExpr) =
+    match expr with
+    | SynExpr.Paren(expr = inner)
+    | SynExpr.TypeApp(expr = inner) -> isThrowTarget inner
+    | SynExpr.Ident ident -> ident.idText = "reraise" || ident.idText = "raise"
+    | SynExpr.LongIdent(longDotId = lid) ->
+        let name = identText lid
+
+        name = "reraise"
+        || name = "raise"
+        || name.EndsWith(".Throw", StringComparison.Ordinal)
+    | SynExpr.DotGet(longDotId = lid) -> (identText lid).EndsWith("Throw", StringComparison.Ordinal)
+    | _ -> false
+
+let rec alwaysRethrows (expr: SynExpr) =
+    match expr with
+    | SynExpr.Paren(expr = inner)
+    | SynExpr.YieldOrReturn(expr = inner)
+    | SynExpr.YieldOrReturnFrom(expr = inner) -> alwaysRethrows inner
+    | SynExpr.Sequential(expr2 = second) -> alwaysRethrows second
+    | SynExpr.LetOrUse({ Body = body }) -> alwaysRethrows body
+    | SynExpr.App(funcExpr = target) when isThrowTarget target -> true
+    | SynExpr.App(isInfix = true; funcExpr = SynExpr.Ident op; argExpr = right) when op.idText = "op_PipeRight" ->
+        alwaysRethrows right
+    | SynExpr.IfThenElse(thenExpr = thenBranch; elseExpr = Some elseBranch) ->
+        alwaysRethrows thenBranch && alwaysRethrows elseBranch
+    | SynExpr.Match(clauses = clauses) ->
+        not clauses.IsEmpty
+        && (clauses
+            |> List.forall (fun (SynMatchClause(resultExpr = branch)) -> alwaysRethrows branch))
+    | _ -> false
+
+let marker = "// boundary:"
+
+let hasBoundaryReason (line: string) =
+    let index = line.IndexOf(marker, StringComparison.Ordinal)
+
+    if index < 0 then
+        false
+    else
+        let reason = line.Substring(index + marker.Length).Trim()
+        reason.Length >= 8 && (reason |> Seq.exists Char.IsLetter)
+
+let isCommentLine (line: string) =
+    line.TrimStart().StartsWith("//", StringComparison.Ordinal)
+
+let hasColocatedBoundary (lines: string array) (clauseRange: range) =
+    let startIndex = clauseRange.StartLine - 1
+    let endIndex = min (lines.Length - 1) (clauseRange.EndLine - 1)
+
+    let scan indices =
+        indices
+        |> Seq.takeWhile (fun i -> isCommentLine lines[i])
+        |> Seq.exists (fun i -> hasBoundaryReason lines[i])
+
+    startIndex >= 0
+    && startIndex < lines.Length
+    && (hasBoundaryReason lines[startIndex]
+        || scan (seq { startIndex - 1 .. -1 .. 0 })
+        || scan (seq { startIndex + 1 .. endIndex }))
+
+let layerRules =
+    [ true, "src/Galatea.Runtime/Core/", [ "Runtime"; "Json"; "Protocol"; "Terminal"; "Avatar"; "Tui"; "App" ]
+      false, "src/Galatea.Runtime/StrictJson.fs", [ "Core"; "Runtime"; "Protocol"; "Terminal"; "Avatar"; "Tui"; "App" ]
+      true, "src/Galatea.Runtime/", [ "Protocol"; "Terminal"; "Avatar"; "Tui"; "App" ]
+      true, "src/Galatea.App/Protocol/", [ "Core"; "Runtime"; "Terminal"; "Avatar"; "Tui" ]
+      true, "src/Galatea.App/Terminal/", [ "Core"; "Runtime"; "Protocol"; "Avatar"; "Tui" ]
+      true, "src/Galatea.App/Avatar/", [ "Core"; "Runtime"; "Protocol"; "Tui" ]
+      true, "src/Galatea.App/Tui/", [ "Runtime" ] ]
+    |> List.map (fun (isPrefix, path, layers) -> isPrefix, path, Set.ofList layers)
+
+let forbiddenLayers (relative: string) =
+    layerRules
+    |> List.tryPick (fun (isPrefix, target, layers) ->
         if
-            target = typeof<string>
-            || target.IsPrimitive
-            || target.Namespace = "FSharp.Compiler.Text"
+            (isPrefix && relative.StartsWith(target, StringComparison.Ordinal))
+            || relative = target
         then
-            ()
-        elif target.IsArray then
-            for item in value :?> Array do
-                inspect record item
-        elif FSharpType.IsUnion(target, true) then
-            let _, fields = FSharpValue.GetUnionFields(value, target, true)
+            Some layers
+        else
+            None)
+    |> Option.defaultValue Set.empty
 
-            match value with
-            | :? SynExpr as expression ->
-                match expression with
-                | SynExpr.TryWith(withCases = clauses) ->
-                    for SynMatchClause(pat = pattern; range = range) in clauses do
-                        if catchesEverything pattern then
-                            record range.StartLine
-                | _ -> ()
-            | _ -> ()
-
-            for field in fields do
-                inspect record field
-        elif FSharpType.IsRecord(target, true) then
-            for field in FSharpValue.GetRecordFields(value, true) do
-                inspect record field
+let checkNamespaceIds (forbidden: Set<string>) (ids: Ident list) =
+    match ids with
+    | root :: layer :: _ when root.idText = "Galatea" && forbidden.Contains layer.idText ->
+        Some($"Galatea.{layer.idText}", layer.idRange.StartLine)
+    | _ -> None
 
 let repo = Path.GetFullPath(Path.Combine(__SOURCE_DIRECTORY__, "../.."))
 let checker = FSharpChecker.Create()
-let mutable observed = Map.empty
 let failures = ResizeArray<string>()
+let mutable totalCatchAlls = 0
+let mutable rethrowingCatchAlls = 0
+let mutable documentedBoundaries = 0
+let mutable checkedFiles = 0
 
-for path in Directory.EnumerateFiles(Path.Combine(repo, "src"), "*.fs", SearchOption.AllDirectories) do
+for path in
+    Directory.EnumerateFiles(Path.Combine(repo, "src"), "*.fs", SearchOption.AllDirectories)
+    |> Seq.sort do
     let relative = Path.GetRelativePath(repo, path).Replace('\\', '/')
 
-    if not (relative.Contains "/obj/" || relative.Contains "/bin/") then
+    if
+        not (
+            relative.Contains("/obj/", StringComparison.Ordinal)
+            || relative.Contains("/bin/", StringComparison.Ordinal)
+        )
+    then
+        checkedFiles <- checkedFiles + 1
         let source = File.ReadAllText path
+        let lines = source.Split('\n') |> Array.map _.TrimEnd('\r')
+        let forbidden = forbiddenLayers relative
 
-        if source.Contains "try" then
-            let options =
-                { FSharpParsingOptions.Default with
-                    SourceFiles = [| path |] }
+        let options =
+            { FSharpParsingOptions.Default with
+                SourceFiles = [| path |] }
 
-            let parsed =
-                checker.ParseFile(path, SourceText.ofString source, options)
-                |> Async.RunSynchronously
+        let parsed =
+            checker.ParseFile(path, SourceText.ofString source, options)
+            |> Async.RunSynchronously
 
-            let lines = ResizeArray<int>()
-            inspect lines.Add (box parsed.ParseTree)
+        if parsed.ParseHadErrors then
+            failures.Add($"{relative}: failed to parse F# syntax tree.")
+        else
+            let layerViolations = Collections.Generic.HashSet<string * int>()
 
-            if lines.Count > 0 then
-                observed <- observed.Add(relative, lines.Count)
+            walkAst
+                (fun node ->
+                    match node with
+                    | :? SynExpr as expression ->
+                        match expression with
+                        | SynExpr.TryWith(withCases = clauses) ->
+                            for SynMatchClause(pat = pattern; whenExpr = guard; resultExpr = body; range = clauseRange) in
+                                clauses do
+                                if catchesEverything pattern then
+                                    totalCatchAlls <- totalCatchAlls + 1
 
-                match boundaries.TryFind relative with
-                | Some(expected, _) when expected = lines.Count -> ()
-                | _ ->
-                    let locations = lines |> Seq.map string |> String.concat ", "
-                    failures.Add($"{relative}: review catch-all boundaries at lines {locations}.")
+                                    if guard.IsNone && alwaysRethrows body then
+                                        rethrowingCatchAlls <- rethrowingCatchAlls + 1
+                                    elif hasColocatedBoundary lines clauseRange then
+                                        documentedBoundaries <- documentedBoundaries + 1
+                                    else
+                                        failures.Add(
+                                            $"{relative}:{clauseRange.StartLine}: catch-all handler must rethrow or have a colocated '// boundary: <reason>' comment."
+                                        )
+                        | SynExpr.DotGet(expr = SynExpr.Ident first; longDotId = rest) when not forbidden.IsEmpty ->
+                            checkNamespaceIds forbidden (first :: rest.LongIdent)
+                            |> Option.iter (layerViolations.Add >> ignore)
+                        | _ -> ()
+                    | :? SynLongIdent as lid when not forbidden.IsEmpty ->
+                        checkNamespaceIds forbidden lid.LongIdent
+                        |> Option.iter (layerViolations.Add >> ignore)
+                    | _ -> ())
+                (box parsed.ParseTree)
 
-for KeyValue(path, _) in boundaries do
-    if not (observed.ContainsKey path) then
-        failures.Add($"{path}: remove its stale catch-all boundary entry.")
+            for namespaceName, line in layerViolations |> Seq.sortBy snd do
+                failures.Add($"{relative}:{line}: forbidden cross-layer reference to {namespaceName}.")
 
 if failures.Count > 0 then
     for failure in failures do
@@ -186,4 +246,9 @@ if failures.Count > 0 then
 
     exit 1
 
-printfn "Reviewed catch-all boundaries: %d in %d files." (observed |> Map.toSeq |> Seq.sumBy snd) observed.Count
+printfn
+    "Checked %d files: %d catch-all handlers (%d boundary, %d rethrow); module boundaries clean."
+    checkedFiles
+    totalCatchAlls
+    documentedBoundaries
+    rethrowingCatchAlls

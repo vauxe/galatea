@@ -6,6 +6,7 @@ open System.IO
 open System.Text
 open System.Text.Json
 open Galatea.Core
+open Galatea.Json
 
 [<RequireQualifiedAccess; StructuredFormatDisplay("{Message}")>]
 type AgentPluginsFailure =
@@ -81,7 +82,9 @@ module AgentPlugins =
         |> Option.defaultValue (Ok())
 
     let private requireString selection path (value: JsonElement) =
-        JsonValue.toResult (AgentPluginsFailure.InvalidPlugin(selection + ": " + path + " must be a string")) value
+        match StrictJson.text value with
+        | Some text -> Ok text
+        | None -> Error(AgentPluginsFailure.InvalidPlugin(selection + ": " + path + " must be a string"))
 
     let private validateAuthor selection (value: JsonElement) =
         if value.ValueKind <> JsonValueKind.Object then

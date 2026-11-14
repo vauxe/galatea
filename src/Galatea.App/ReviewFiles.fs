@@ -8,6 +8,7 @@ open Microsoft.Win32.SafeHandles
 open System.Text.Json
 open System.Threading
 open Galatea.Core
+open Galatea.Json
 open Galatea.Runtime
 open Galatea.App.ResultWorkflow
 

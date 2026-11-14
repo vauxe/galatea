@@ -132,6 +132,7 @@ module ExecutionEnvironment =
             with
             | :? OperationCanceledException when cancellation.IsCancellationRequested ->
                 return raise (OperationCanceledException(cancellation))
+            // boundary: Command launch/wait classifies pre-start failure as Refused and post-start failure as Indeterminate.
             | failure ->
                 return
                     Error(
@@ -178,6 +179,7 @@ module ExecutionEnvironment =
                     with
                     | :? OperationCanceledException when cancellation.IsCancellationRequested ->
                         return raise (OperationCanceledException(cancellation))
+                    // boundary: Host file read converts filesystem I/O failures into CommandFailure.Indeterminate.
                     | failure -> return Error(CommandFailure.Indeterminate failure.Message)
                 | ExecutionEnvironment.DockerSandbox _ ->
                     let path =

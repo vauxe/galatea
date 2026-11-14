@@ -7,6 +7,7 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open Galatea.Core
+open Galatea.Json
 open Galatea.Runtime
 
 /// Protocol decoders preserve native facts; Runtime owns recovery and accounting.
@@ -37,8 +38,8 @@ module internal ProviderErrors =
 
     let private requestId (root: JsonElement) =
         if root.ValueKind = JsonValueKind.Object then
-            JsonValue.field root "request_id"
-            |> Option.bind JsonValue.tryString
+            ProviderJson.field root "request_id"
+            |> Option.bind StrictJson.text
             |> Option.filter (String.IsNullOrWhiteSpace >> not)
         else
             None
@@ -55,7 +56,7 @@ module internal ProviderErrors =
             sub "error" root
             |> Option.orElseWith (fun () -> sub "response" root |> Option.bind (sub "error"))
             |> Option.orElseWith (fun () ->
-                if JsonValue.optionalString root "type" = Some "error" then
+                if ProviderJson.optionalString root "type" = Some "error" then
                     Some root
                 else
                     None)
@@ -162,9 +163,9 @@ module internal ProviderErrors =
     let private decode status root =
         errorObject root
         |> Option.map (fun value ->
-            let code = JsonValue.optionalString value "code"
-            let kind = JsonValue.optionalString value "type"
-            let message = JsonValue.optionalString value "message"
+            let code = ProviderJson.optionalString value "code"
+            let kind = ProviderJson.optionalString value "type"
+            let message = ProviderJson.optionalString value "message"
             let blank = Option.forall String.IsNullOrWhiteSpace
 
             if
@@ -172,7 +173,7 @@ module internal ProviderErrors =
                 && blank message
                 && Option.forall (fun k -> String.IsNullOrWhiteSpace k || k = "error") kind
             then
-                raise (JsonValue.InvalidJson "Provider error has no type, code, or message.")
+                raise (ProviderJson.InvalidJson "Provider error has no type, code, or message.")
 
             let detail = Option.defaultValue "Provider returned an error." message
 
@@ -180,7 +181,7 @@ module internal ProviderErrors =
                 status = status
                 code = code
                 errorType = kind
-                parameter = JsonValue.optionalString value "param"
+                parameter = ProviderJson.optionalString value "param"
                 requestId = requestId root },
             detail)
 
@@ -235,7 +236,7 @@ module internal ProviderErrors =
                 |> Option.defaultWith (fun () -> fallback (requestId root))
             with
             | :? JsonException
-            | JsonValue.InvalidJson _ -> fallback None
+            | ProviderJson.InvalidJson _ -> fallback None
 
         let execution =
             if status >= 400 && status < 500 && status <> 408 then
@@ -257,7 +258,7 @@ module internal ProviderErrors =
 
         match error with
         | Failure(error, execution, detail) -> Some(error, execution, detail)
-        | JsonValue.InvalidJson detail -> unknown ProviderErrorKind.InvalidResponse detail
+        | ProviderJson.InvalidJson detail -> unknown ProviderErrorKind.InvalidResponse detail
         | :? JsonException
         | :? InvalidDataException -> unknown ProviderErrorKind.InvalidResponse error.Message
         | :? HttpRequestException
@@ -281,8 +282,8 @@ module internal ProviderErrors =
     let rec generated (value: JsonElement) =
         value.ValueKind = JsonValueKind.Object
         && (let kind =
-                JsonValue.field value "type"
-                |> Option.bind JsonValue.tryString
+                ProviderJson.field value "type"
+                |> Option.bind StrictJson.text
                 |> Option.defaultValue ""
 
             kind.StartsWith("response.output", StringComparison.Ordinal)
@@ -291,10 +292,10 @@ module internal ProviderErrors =
             || kind.StartsWith("response.function_call", StringComparison.Ordinal)
             || kind = "content_block_start"
             || kind = "content_block_delta"
-            || Option.exists generated (JsonValue.field value "response")
+            || Option.exists generated (ProviderJson.field value "response")
             || [ "output"; "content"; "choices" ]
                |> List.exists (fun name ->
-                   JsonValue.field value name
+                   ProviderJson.field value name
                    |> Option.exists (fun f -> f.ValueKind = JsonValueKind.Array && f.GetArrayLength() > 0)))
 
     let private describe (error: ProviderError) message =
@@ -333,6 +334,7 @@ module internal ProviderErrors =
             with
             | :? OperationCanceledException when cancellation.IsCancellationRequested ->
                 return raise (OperationCanceledException cancellation)
+            // boundary: Provider invocation normalizes recognized HTTP/transport errors into CallOutcome and rethrows bugs.
             | error ->
                 match normalize error with
                 | None -> return raise error

@@ -92,8 +92,13 @@ module internal Serialization =
         if value.Length > 2048 then
             Dispatch.reject (name + " cursor is too large.")
 
+        let buffer = Array.zeroCreate<byte> ((value.Length * 3) / 4 + 4)
+        let mutable written = 0
+
+        if not (Convert.TryFromBase64String(value, Span buffer, &written)) then
+            Dispatch.reject (name + " cursor is malformed.")
+
         try
-            Convert.FromBase64String value |> decode<'a>
-        with
-        | :? FormatException
-        | :? JsonException -> Dispatch.reject (name + " cursor is malformed.")
+            decode<'a> (buffer[0 .. written - 1])
+        with :? JsonException ->
+            Dispatch.reject (name + " cursor is malformed.")

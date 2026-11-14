@@ -67,7 +67,7 @@ Runtime receives confirmed completion or a reason containing unresolved handles.
 | [ClientWorkspace.fs](ClientWorkspace.fs), [ClientSettings.fs](ClientSettings.fs) | Authorize file and Git inspection. Capture references and update configuration. |
 | [ClientHistory.fs](ClientHistory.fs) | Read retained history and authorized content. Fit captured pages to the response limit. |
 | [ClientProjection.fs](ClientProjection.fs), [GoalPresentation.fs](GoalPresentation.fs), [AgentContext.fs](AgentContext.fs) | Project backend records for clients and assemble model instructions with optional note paths. |
-| [Json.fs](Json.fs), [UnicodeText.fs](UnicodeText.fs), [BoundedIO.fs](BoundedIO.fs), [HttpBody.fs](HttpBody.fs), [ContentMedia.fs](ContentMedia.fs) | Parse data and process text and media. Bound I/O operations and HTTP body reads. |
+| [UnicodeText.fs](UnicodeText.fs), [BoundedIO.fs](BoundedIO.fs), [HttpBody.fs](HttpBody.fs), [ContentMedia.fs](ContentMedia.fs) | Process text and media. Bound I/O operations and HTTP body reads. |
 
 Start with `Program` and `AgentHost`.
 Then follow the required adapter or client path.

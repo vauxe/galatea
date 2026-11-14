@@ -4,6 +4,7 @@ open System
 open System.Text.Json
 open System.Threading
 open Galatea.Core
+open Galatea.Json
 open StoreRecords
 
 /// The stored form of a user's answer to an approval question.

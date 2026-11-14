@@ -7,7 +7,7 @@ open System.Text
 open Galatea.Avatar
 open Galatea.App.ResultWorkflow
 open Galatea.Protocol
-open Galatea.Runtime
+open Galatea.Json
 open System.Threading
 
 type ClientAppearance =
@@ -321,8 +321,8 @@ module ClientPreferences =
             try
                 if not helper.HasExited then
                     helper.Kill(true)
+            // boundary: Best-effort cleanup after a failed helper; the helper failure is already recorded.
             with _ ->
-                // Best-effort cleanup after a failed helper; the helper failure is already recorded.
                 ())
 
     /// One helper attempt. An external program can fail in many ways, so every failure is kept as evidence.
@@ -332,6 +332,7 @@ module ClientPreferences =
         try
             runHelper (startInfo executable arguments) text launched
             |> Result.mapError (fun reason -> executable + ": " + reason)
+        // boundary: Clipboard helper process attempt stops its subprocess and returns failure evidence.
         with failure ->
             stop launched
             Error(executable + ": " + failure.Message)

@@ -3,7 +3,7 @@ namespace Galatea.Protocol
 open System.Text.Json
 open System.Text.Json.Nodes
 open Galatea.App.ResultWorkflow
-open Galatea.Runtime
+open Galatea.Json
 
 /// A detached conversation page retains the storage snapshot used for pagination.
 type HistoryPage =
@@ -23,17 +23,12 @@ type HistoryReply =
     | RecordText of RecordTextSlice
     | ContentBytes of ContentSlice
 
-/// Shapes of the `input_draft` and `conversation` replies. Field names are the JSON member names.
+/// Shape of the `input_draft` reply. Field names are the JSON member names.
 module HistoryReplyWire =
     type InputDraft =
-        { input: string
+        { input: RecordId
           text: string
           references: WorkspaceReplyWire.Capture list }
-
-    type Conversation =
-        { snapshot: int64 option
-          entries: HistoryItemWire.Item list
-          cursor: string option }
 
 module HistoryReply =
     open ReplyChecks
@@ -79,36 +74,30 @@ module HistoryReply =
         result {
             do! check (wire.references.Length <= 128) "$.references has more than 128 items."
             let! references = traverseAt "$" "references" capture wire.references
-            let! input = recordId "$" "input" wire.input
 
             return
                 HistoryReply.InputDraft
-                    { input = input.value
+                    { input = wire.input.value
                       text = wire.text
                       references = references }
         }
 
-    let private conversation (wire: HistoryReplyWire.Conversation) =
+    let private conversation (page: HistoryPage) =
         result {
             do!
                 check
-                    (wire.snapshot |> Option.forall (fun value -> value >= 0L))
+                    (page.snapshot |> Option.forall (fun value -> value >= 0L))
                     "$.snapshot must be a nonnegative integer."
 
-            let! entries = traverseAt "$" "entries" HistoryItem.fromWire wire.entries
-
-            return
-                HistoryReply.Conversation
-                    { snapshot = wire.snapshot
-                      entries = entries
-                      cursor = wire.cursor }
+            let! _ = traverseAt "$" "entries" HistoryItem.validate page.entries
+            return HistoryReply.Conversation page
         }
 
     /// Decodes the `items` of a history reply for its `view`. Error paths start at `$`.
     let decode (view: string) (root: JsonElement) : Result<HistoryReply, string> =
         match view with
         | "input_draft" -> wire<HistoryReplyWire.InputDraft> "$" root |> Result.bind inputDraft
-        | "conversation" -> wire<HistoryReplyWire.Conversation> "$" root |> Result.bind conversation
+        | "conversation" -> wire<HistoryPage> "$" root |> Result.bind conversation
         | "record_text" -> RecordTextSlice.tryDecode root |> Result.map HistoryReply.RecordText
         | "content_bytes" -> ContentSlice.tryDecode root |> Result.map HistoryReply.ContentBytes
         | _ -> Error "$ is not a reply for a known history view."
