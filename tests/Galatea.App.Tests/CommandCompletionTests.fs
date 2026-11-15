@@ -3,55 +3,64 @@ module Galatea.App.CommandCompletionTests
 open Expecto
 open Galatea.Tui
 
-let private choice command =
-    { command = command
-      name = command
-      description = command
+let private choice name =
+    { name = name
+      description = name
       disabledReason = None
       run = ignore }
 
 let private choices = [ choice "copy"; choice "compact"; choice "continue" ]
 
-let private update text cursor (completion: CommandCompletion) =
-    completion.Update(text, cursor, choices)
+let private update query (completion: CommandCompletion) = completion.UpdateQuery(query, choices)
 
 let tests =
     testList
         "command completion"
         [ testList
               "unit"
-              [ testCase "dismissing suggestions survives unrelated edits after the same command token"
+              [ testCase "querying matches choices by prefix, description, and subsequence"
                 <| fun _ ->
-                    let dismissed =
-                        CommandCompletion()
-                        |> update "/copy" 5
-                        |> fun completion -> completion.Dismiss()
+                    let initial = CommandCompletion() |> update "co"
 
-                    Expect.isFalse dismissed.Visible "Escape hides suggestions for the current token"
+                    Expect.equal
+                        (initial.Matches |> Array.map _.name)
+                        [| "copy"; "compact"; "continue" |]
+                        "prefix matches rank in order"
 
-                    let edited =
-                        dismissed.TextChanged("/copy first argument") |> update "/copy first argument" 5
+                    let narrowed = initial |> update "cm"
 
-                    Expect.isFalse edited.Visible "editing after the command name keeps the dismissal"
+                    Expect.equal
+                        (narrowed.Selected |> Option.map _.name)
+                        (Some "compact")
+                        "subsequence matches choice characters"
 
-                    let editedAgain =
-                        edited.TextChanged("/copy a different argument")
-                        |> update "/copy a different argument" 5
+                    let exact = initial |> update "copy"
 
-                    Expect.isFalse editedAgain.Visible "later suffix edits do not revive suggestions"
-                testCase "changing or deleting the command token resets dismissal"
+                    Expect.equal
+                        (exact.Selected |> Option.map _.name)
+                        (Some "copy")
+                        "exact match selects case-insensitively"
+
+                    let slashQuery = initial |> update "/copy"
+
+                    Expect.isEmpty slashQuery.Matches "leading slash is not stripped in omni search"
+
+                testCase "moving and updating query preserves selected choice when choices reorder"
                 <| fun _ ->
-                    let dismissed =
-                        CommandCompletion()
-                        |> update "/copy" 5
-                        |> fun completion -> completion.Dismiss()
+                    let moved = (CommandCompletion() |> update "").Move 1
+                    Expect.equal (moved.Selected |> Option.map _.name) (Some "compact") "Move shifts selection"
 
-                    let changed = dismissed.TextChanged("/comp") |> update "/comp" 5
+                    let reordered =
+                        moved.UpdateQuery("", [ choice "continue"; choice "copy"; choice "compact" ])
 
-                    Expect.isTrue changed.Visible "changing the command token offers matching commands"
+                    Expect.equal
+                        (reordered.Selected |> Option.map _.name)
+                        (Some "compact")
+                        "empty re-query retains selected identity across reorder"
 
-                    let deleted = dismissed.TextChanged("copy") |> update "copy" 4
-                    Expect.isFalse deleted.Visible "removing the slash ends command completion"
+                    let removed = reordered.UpdateQuery("", [ choice "continue"; choice "copy" ])
 
-                    let restored = deleted.TextChanged("/copy") |> update "/copy" 5
-                    Expect.isTrue restored.Visible "restoring a command after deletion starts a new token" ] ]
+                    Expect.equal
+                        (removed.Selected |> Option.map _.name)
+                        (Some "continue")
+                        "removing selected choice resets selection to top" ] ]

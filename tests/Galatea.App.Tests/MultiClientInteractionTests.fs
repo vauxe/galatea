@@ -379,24 +379,8 @@ let tests =
                                                     running.IsCompleted
                                                     "terminal stays active after backend disconnect"
 
-                                                do! presentation.TabToRegion("composer", cancellation.Token)
-
-                                                presentation.Push("\u001b[H")
-
-                                                do! presentation.WaitForEditorCursor(0, cancellation.Token)
-
-                                                presentation.Push("/")
-
-                                                do! presentation.WaitForEditorCursor(1, cancellation.Token)
-
-
-                                                Expect.equal
-                                                    presentation.FocusedRegion
-                                                    (Some "composer")
-                                                    "completion stays in the editor"
-
-                                                presentation.Push("reconnect")
-                                                do! waitFor presentation "/reconnect —" cancellation.Token
+                                                presentation.Push("\u0010reconnect")
+                                                do! waitFor presentation "Reconnect —" cancellation.Token
                                                 presentation.Push("\r")
                                                 let secondReader = secondPeer
                                                 let secondWriter = secondPeer
@@ -413,18 +397,12 @@ let tests =
                                                     (presentation.ScreenContains "uncertain-payload")
                                                     "reconnect retains the pending text"
 
-                                                do! presentation.TabToMetric("composer", cancellation.Token)
-
-                                                presentation.Push("\u001b[H")
-
-                                                do! presentation.WaitForEditorCursor(0, cancellation.Token)
-
-                                                presentation.Push("/retry admission")
+                                                presentation.Push("\u0010retry admission")
 
                                                 do!
                                                     waitFor
                                                         presentation
-                                                        "/retry admission · uncertain-payload"
+                                                        "Retry admission · uncertain-payload"
                                                         cancellation.Token
 
                                                 presentation.Push("\r")
@@ -442,13 +420,14 @@ let tests =
                                                     original.text
                                                     "explicit retry preserves the original text"
 
-                                                do! presentation.WaitForEditorCursor(0, cancellation.Token)
+                                                do! presentation.TabToMetric("composer", cancellation.Token)
+                                                do! presentation.WaitForEditorCursor(17, cancellation.Token)
 
 
                                                 return
                                                     Expect.equal
                                                         presentation.FocusedEditor
-                                                        (Some("uncertain-payload", 0))
+                                                        (Some("uncertain-payload", 17))
                                                         "retry command leaves the original pending draft intact"
                                             })
                                         (fun () ->

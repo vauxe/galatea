@@ -270,10 +270,13 @@ Other expression and standard bone bindings retain their existing behavior.
 
 The conversation reserves space for normal input padding, status, required controls, and at least four reading rows.
 The composer grows with explicit newlines or wrapped text, up to six visible input rows.
-The avatar uses the remaining height, with no fixed maximum stage height.
-It requires at least 60 columns and 13 remaining rows.
-Insufficient space hides the avatar and suspends rendering before reducing the conversation area.
-Client panels, settings, and other work views temporarily use the full terminal.
+Stage placement adapts to viewport geometry through `AvatarLayout`:
+- `LeftStage`: on wide viewports (`>= 110` columns and `>= 18` rows), the stage docks on the left (`28`–`38` columns) separated by a structural vertical hairline so the conversation and composer retain full vertical height.
+- `TopCameo`: on medium viewports (`60`–`109` columns) with at least `12` rows remaining above the minimum conversation area, the stage docks above the conversation, capped at `14` rows, and yields height as the multiline composer grows.
+- `Hidden`: insufficient width or height hides the avatar and pauses its animation clock before crowding the conversation area.
+Client panels, settings, and other work views temporarily suspend the docked stage when full-screen or split space requires it.
+
+Session-state choreography drives subtle gaze, expression, and nodding cues from the selected Session snapshot (`Idle`, `Thinking`, `Tool`, `Streaming`, `Question`, `Failed`), while `F1`–`F5` provide manual framing, expression, and action overrides.
 
 Left drag orbits the camera; right drag pans it; the wheel changes zoom.
 Clicking the head triggers a happy nod; clicking the body triggers a wave.
@@ -290,7 +293,7 @@ Double-click resets the camera.
 | F6 | Toggle warm tint and background palette |
 | F7 | Pause or resume |
 | F8 | Restore the default camera |
-| F9 | Toggle help and renderer information |
+| F9 | Toggle help and renderer diagnostic overlay |
 
 These shortcuts operate while the terminal avatar is visible.
 Client key bindings and focused editor bindings take precedence.
@@ -298,7 +301,7 @@ Click the avatar to focus its canvas.
 With canvas focus, Tab switches framing, Ctrl+arrows orbit or zoom, and Alt+arrows pan.
 Enter or Esc returns focus to the composer without sending its draft.
 
-The overlay shows framing, action, expression, render rate, and render duration.
+By default the stage renders clean artwork without HUD text (`PAUSED · F7` or loading labels appear only when paused or awaiting frames). Pressing `F9` toggles the diagnostic overlay showing framing, action, expression, render rate, and render duration.
 The rate counts GPU frames; it does not measure physical screen refresh.
 Render duration includes communication with the renderer process; the first frame also includes initialization.
 Set `GALATEA_FRAME_METRICS` to an output file before launch to record frame timing on exit.

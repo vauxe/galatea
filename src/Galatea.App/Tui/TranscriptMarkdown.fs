@@ -243,6 +243,49 @@ module internal TranscriptMarkdown =
         lines.Add(source.Substring(start), start, false)
         lines |> Seq.toList
 
+    let private codeHeaderCells simpleSymbols (info: string) =
+        let label = info.Trim()
+
+        let display =
+            (if simpleSymbols then "-- " else "─ ") + (if label = "" then "code" else label)
+
+        clusters display 0
+        |> Array.map (fun cell ->
+            { cell with
+                copyText = ""
+                sourceStart = -1
+                sourceEnd = -1 })
+
+    let private tableDividerCells simpleSymbols (widths: int array) =
+        let rule = if simpleSymbols then "-" else "─"
+        let junction = if simpleSymbols then "-+-" else "─┼─"
+
+        [| for column = 0 to widths.Length - 1 do
+               let w = max 1 widths[column]
+
+               for _ = 1 to w do
+                   yield
+                       { text = rule
+                         copyText = ""
+                         width = 1
+                         sourceStart = -1
+                         sourceEnd = -1
+                         emphasis = InlineStyle.None
+                         token = Plain
+                         link = "" }
+
+               if column + 1 < widths.Length then
+                   for ch in junction do
+                       yield
+                           { text = string<char> ch
+                             copyText = ""
+                             width = 1
+                             sourceStart = -1
+                             sourceEnd = -1
+                             emphasis = InlineStyle.None
+                             token = Plain
+                             link = "" } |]
+
     let private tableCells
         simpleSymbols
         (source: string)
@@ -407,7 +450,9 @@ module internal TranscriptMarkdown =
         let code = Array.create lines.Length false
         let skipped = Array.create lines.Length false
         let tokens: TokenKind array option array = Array.create lines.Length None
+        let codeHeaders = Dictionary<int, string>()
         let tables = Dictionary<int, (string * int) list * int array>()
+        let tableDividers = Dictionary<int, int array>()
         let offsets = lines |> Array.map (fun (_, offset, _) -> offset)
 
         let lineAt position =
@@ -445,7 +490,10 @@ module internal TranscriptMarkdown =
                 // Markdig distinguishes an actual closer from a different
                 // marker in the body. Keep an unfinished opener readable.
                 if fence.ClosingFencedCharCount > 0 then
-                    skipped[first] <- true
+                    skipped[first] <- false
+                    styles[first] <- CodeHeader
+                    code[first] <- true
+                    codeHeaders[first] <- fence.Info |> Option.ofObj |> Option.defaultValue ""
                     skipped[last] <- true
 
                 let language = fence.Info |> Option.ofObj |> Option.bind CodeHighlight.language
@@ -467,9 +515,10 @@ module internal TranscriptMarkdown =
                     code[index] <- true
             | :? HeadingBlock as heading ->
                 let first, last = lineRange heading
+                let headingStyle = if heading.Level <= 2 then Heading else Subheading
 
                 for index = first to last do
-                    styles[index] <- Heading
+                    styles[index] <- headingStyle
 
                 match heading.Inline |> Option.ofObj with
                 | Some content when content.Span.End < content.Span.Start ->
@@ -511,8 +560,19 @@ module internal TranscriptMarkdown =
 
                 for index, parts in rows do
                     skipped[index] <- false
-                    styles[index] <- Table
+                    styles[index] <- if index = first then TableHeader else Table
                     tables[index] <- parts, widths
+
+                if
+                    not rows.IsEmpty
+                    && widths.Length > 0
+                    && first + 1 <= last
+                    && first + 1 < lines.Length
+                    && not (tables.ContainsKey(first + 1))
+                then
+                    skipped[first + 1] <- false
+                    styles[first + 1] <- TableDivider
+                    tableDividers[first + 1] <- widths
             | :? LinkReferenceDefinitionGroup as definitions ->
                 for child in definitions do
                     let first, last = lineRange child
@@ -534,22 +594,30 @@ module internal TranscriptMarkdown =
             else
                 let cells =
                     match styles[index] with
+                    | CodeHeader -> codeHeaderCells simpleSymbols codeHeaders[index]
+                    | TableHeader
                     | Table ->
                         let parts, widths = tables[index]
                         tableCells simpleSymbols source parts widths markup
+                    | TableDivider -> tableDividerCells simpleSymbols tableDividers[index]
                     | Code ->
                         match tokens[index] with
                         | Some kinds -> codeCells line offset kinds
                         | None -> clusters line offset
                     | _ -> lineCells line offset markup
 
+                let isPresentation = styles[index] = CodeHeader || styles[index] = TableDivider
+
                 Some(
                     cells,
-                    hardBreak,
-                    code[index] || styles[index] = Table,
+                    (if isPresentation then false else hardBreak),
+                    code[index]
+                    || styles[index] = Table
+                    || styles[index] = TableHeader
+                    || styles[index] = TableDivider,
                     styles[index],
-                    offset,
-                    offset + line.Length
+                    (if isPresentation then -1 else offset),
+                    (if isPresentation then -1 else offset + line.Length)
                 ))
         |> Array.choose id
         |> Array.toList

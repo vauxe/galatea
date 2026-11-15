@@ -31,14 +31,12 @@ type TerminalPanels(actions: TerminalPanelActions) =
             ?persistPreferences: bool,
             ?prepareReader: ReaderKey -> TranscriptState -> unit
         ) : Element =
-        let pageId =
-            pageId
-            |> Option.orElseWith (fun () -> if panel.IsNone then state.activePanel else None)
-
         let panel = panel |> Option.defaultWith (fun () -> state.panel.Value)
 
-        if pageId.IsNone && panel.name <> PanelKind.Reader then
-            invalidArg "pageId" "An interactive page requires its navigation identity."
+        let pageId =
+            pageId
+            |> Option.orElse state.activePanel
+            |> Option.defaultValue panel.viewIdentity
 
         if panel.name <> PanelKind.Diagnostics then
             details.Clear()
@@ -61,17 +59,10 @@ type TerminalPanels(actions: TerminalPanelActions) =
 
         renderMissingMetadata frame
         renderHeading frame
-        renderReaderActionsHeading frame
 
-        let state = frame.state
         let panel = frame.panel
         let rows = frame.rows
         let metricName = renderMetricName frame
-        let inspected = (ClientState.conversation state).reader
-
-        let captured =
-            inspected |> Option.exists (fun reader -> reader.kind = PanelKind.Reference)
-
 
         match panel.state with
         | PanelState.Reference _ -> ReferencePanel.view frame
@@ -79,19 +70,17 @@ type TerminalPanels(actions: TerminalPanelActions) =
         | PanelState.Preferences -> PreferencesPanel.view frame
         | PanelState.Item
         | PanelState.Diagnostics -> ItemPanel.view frame
-        | PanelState.Notice
-        | PanelState.Status -> NoticePanel.view frame
+        | PanelState.Notice -> NoticePanel.view frame
+        | PanelState.Status -> StatusPanel.view frame
         | PanelState.Help -> HelpPanel.view frame
         | PanelState.Rename -> RenamePanel.view frame
         | PanelState.Sessions _ -> SessionsPanel.view frame
         | PanelState.Search _ -> HistorySearchPanel.view frame
         | PanelState.References -> ReferencesPanel.view frame
-        | PanelState.Reader _
-        | PanelState.ReaderActions _ when captured -> ReaderPanel.view frame
+        | PanelState.Reader { source = ReaderSource.Capture } -> ReaderPanel.view frame
         | PanelState.Files _
         | PanelState.Changes _
-        | PanelState.Reader _
-        | PanelState.ReaderActions _ -> WorkspacePanel.view frame
+        | PanelState.Reader _ -> WorkspacePanel.view frame
         | PanelState.Model _ -> ModelPanel.view frame
         | PanelState.Settings _ -> SettingsPanel.view frame
         | PanelState.Setup _ -> SetupPanel.view frame

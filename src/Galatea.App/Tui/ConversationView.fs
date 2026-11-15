@@ -41,7 +41,7 @@ module ConversationView =
         | Meta -> Some palette.Muted
 
     /// How a cell is drawn from its row style and its own emphasis and token.
-    let private cellStyle (palette: TerminalPalette) (row: Style) (cell: TranscriptCell) =
+    let private cellStyle (palette: TerminalPalette) promoteStrong (row: Style) (cell: TranscriptCell) =
         let has flag = cell.emphasis.HasFlag flag
 
         let attributes =
@@ -73,7 +73,7 @@ module ConversationView =
             else
                 tokenColor palette cell.token
                 |> Option.defaultValue (
-                    if has InlineStyle.Strong && row.Foreground = palette.Foreground then
+                    if promoteStrong && has InlineStyle.Strong && row.Foreground = palette.Foreground then
                         palette.Accent
                     else
                         row.Foreground
@@ -102,9 +102,77 @@ module ConversationView =
             Attributes = attributes
             Link = link }
 
-    let private draw (palette: TerminalPalette) (state: TranscriptState) (painter: Painter) =
-        let state = state.Layout(painter.Width, painter.Height)
+    let private drawSigil (palette: TerminalPalette) simpleSymbols (workspace: string) (painter: Painter) =
+        let mark =
+            if simpleSymbols then
+                "+  G A L A T E A"
+            else
+                "◇  G A L A T E A"
+
+        let folder =
+            let trimmed = workspace.TrimEnd('/', '\\')
+
+            if String.IsNullOrWhiteSpace trimmed then
+                ""
+            else
+                match System.IO.Path.GetFileName trimmed with
+                | null
+                | "" -> trimmed
+                | name -> name
+
+        let hints =
+            if simpleSymbols then
+                "Ctrl+P commands; @ attach; ! shell"
+            else
+                "Ctrl+P commands · @ attach · ! shell"
+
+        let lines =
+            [ yield mark, Style.foreground palette.Accent |> Style.withAttributes TextAttributes.Bold
+              if folder <> "" then
+                  yield folder, Style.foreground palette.Muted
+              if painter.Width >= 24 then
+                  let ruleLen = min 32 (max 12 (painter.Width / 3))
+                  yield String.replicate ruleLen (if simpleSymbols then "-" else "─"), Style.foreground palette.Hairline
+              if painter.Width >= 48 then
+                  yield hints, Style.foreground palette.Muted ]
+
+        let startY = max 0 ((painter.Height - lines.Length) / 2)
+
+        for index = 0 to lines.Length - 1 do
+            let text, style = lines[index]
+            let y = startY + index
+
+            if y >= 0 && y < painter.Height then
+                let measured = TextWidth.measure text
+                let x = max 0 ((painter.Width - measured) / 2)
+                painter.Write(x, y, text, style) |> ignore
+
+    let private draw
+        (palette: TerminalPalette)
+        (emptySigil: string option)
+        (spineTip: Span list option)
+        (state: TranscriptState)
+        (painter: Painter)
+        =
+        let hasActiveTip =
+            spineTip |> Option.exists (fun spans -> not spans.IsEmpty && state.Follow)
+
+        let transcriptHeight =
+            if hasActiveTip && not state.Entries.IsEmpty && painter.Height > 1 then
+                painter.Height - 1
+            else
+                painter.Height
+
+        let state = state.Layout(painter.Width, transcriptHeight)
         let rows = state.VisibleRows
+
+        if
+            state.Entries.IsEmpty
+            && emptySigil.IsSome
+            && painter.Height >= 4
+            && painter.Width >= 20
+        then
+            drawSigil palette state.SimpleSymbols emptySigil.Value painter
 
         let cursorPosition = state.Cursor
 
@@ -130,7 +198,10 @@ module ConversationView =
 
             let attributes =
                 match row.style with
-                | Heading -> TextAttributes.Bold
+                | Heading
+                | Subheading
+                | TableHeader -> TextAttributes.Bold
+                | CodeHeader -> TextAttributes.Italic
                 | DetailHeader when not secondary -> TextAttributes.Bold
                 | _ -> TextAttributes.None
 
@@ -140,6 +211,10 @@ module ConversationView =
                 | Heading when row.kind = TranscriptKind.Notice && policy.needsAttention -> palette.Attention
                 | Heading when row.kind = TranscriptKind.Notice -> palette.Accent
                 | Heading when row.kind <> TranscriptKind.Reasoning -> palette.Accent
+                | Subheading -> palette.Foreground
+                | TableHeader -> palette.Accent
+                | TableDivider -> palette.Hairline
+                | CodeHeader -> palette.Muted
                 | DetailHeader when not secondary && failed -> palette.Error
                 | DetailHeader when not secondary && policy.needsAttention -> palette.Attention
                 | DetailHeader when not secondary && policy.active -> palette.Accent
@@ -151,10 +226,17 @@ module ConversationView =
             // Added and removed diff lines tint their whole row.
             let rowBackground =
                 match row.style, row.FirstToken with
+                | CodeHeader, _ -> palette.RecessedWell
                 | Code, Some Added -> palette.AddedBackground
                 | Code, Some Removed -> palette.RemovedBackground
-                | Code, _ -> palette.Surface
-                | _ when row.kind = UserMessage && (row.sourceStart >= 0 || row.style = InputPadding) -> palette.Surface
+                | Code, _ -> palette.RecessedWell
+                | TableHeader, _ -> palette.Surface
+                | _ when
+                    row.kind = UserMessage
+                    && row.style <> DetailHeader
+                    && (row.sourceStart >= 0 || row.DisplayWidth > 0)
+                    ->
+                    palette.Surface
                 | _ -> palette.Background
 
             let rowStyle =
@@ -178,7 +260,7 @@ module ConversationView =
                     y,
                     String.replicate painter.Width (if state.SimpleSymbols then "-" else "─"),
                     { rowStyle with
-                        Foreground = palette.Outline
+                        Foreground = palette.Hairline
                         Attributes = TextAttributes.Dim }
                 )
                 |> ignore
@@ -201,16 +283,39 @@ module ConversationView =
 
                     let isSelected = selected ranges row cell
 
+                    let promoteStrong = not failed && not policy.needsAttention && row.kind <> Reasoning
+
                     let drawn =
-                        let normal = cellStyle palette rowStyle cell
+                        let normal = cellStyle palette promoteStrong rowStyle cell
 
                         let normal =
-                            if row.kind = Reasoning && cell.token = Plain && cell.link = "" then
+                            if
+                                row.kind = Reasoning
+                                && cell.token = Plain
+                                && cell.link = ""
+                                && cell.sourceStart >= 0
+                            then
                                 { normal with
                                     Foreground = palette.Muted }
                             elif row.kind = UserMessage && cell.sourceStart < 0 then
                                 { normal with
                                     Foreground = palette.Accent }
+                            elif row.style = Quote && cell.sourceStart < 0 && x < 6 then
+                                { normal with
+                                    Foreground = palette.Accent }
+                            elif row.kind = Source && cell.sourceStart < 0 then
+                                { normal with
+                                    Foreground = palette.Hairline }
+                            elif secondary && row.style = DetailHeader && cell.sourceStart < 0 && x < 3 then
+                                { normal with
+                                    Foreground =
+                                        if failed then palette.Error
+                                        elif policy.needsAttention then palette.Attention
+                                        elif policy.active then palette.Accent
+                                        else palette.Hairline }
+                            elif secondary && cell.sourceStart < 0 then
+                                { normal with
+                                    Foreground = palette.Hairline }
                             else
                                 normal
 
@@ -231,14 +336,7 @@ module ConversationView =
 
                     let style =
                         if isSelected then
-                            { rowStyle with
-                                Foreground = palette.SelectedText
-                                Background = palette.Selection
-                                Attributes =
-                                    if palette.Selection = Color.Default && palette.SelectedText = Color.Default then
-                                        rowStyle.Attributes ||| TextAttributes.Reverse
-                                    else
-                                        rowStyle.Attributes }
+                            TerminalTheme.selectionStyle palette drawn
                         elif cursor then
                             { drawn with
                                 Attributes = drawn.Attributes ||| TextAttributes.Reverse }
@@ -268,6 +366,26 @@ module ConversationView =
                         Attributes = TextAttributes.Reverse }
                 )
                 |> ignore
+
+        match spineTip with
+        | Some spans when hasActiveTip && painter.Height > 0 ->
+            let tipY = min (painter.Height - 1) rows.Length
+
+            painter.Fill(
+                0,
+                tipY,
+                painter.Width,
+                1,
+                { Style.Default with
+                    Background = palette.Background }
+            )
+
+            let mutable tipX = 0
+
+            for part in spans do
+                if tipX < painter.Width then
+                    tipX <- painter.Write(tipX, tipY, part.Text, part.Style)
+        | _ -> ()
 
     let private configureReadingKeys
         (state: unit -> TranscriptState)
@@ -510,9 +628,8 @@ module ConversationView =
                                 finishSelection () })
 
 
-    /// A focusable reading surface for a transcript. The caller supplies
-    /// clipboard behavior; completing a pointer selection copies it.
-    let element
+    /// A focusable reading surface for a transcript with optional zero-state sigil and active spine tip.
+    let elementWithChrome
         (key: string)
         (palette: TerminalPalette)
         (current: unit -> TranscriptState)
@@ -524,6 +641,8 @@ module ConversationView =
         (onLink: string -> unit)
         (onBlankClick: unit -> unit)
         (configureKeys: Bindings -> unit)
+        (emptySigil: string option)
+        (spineTip: Span list option)
         : Element =
         let expand id =
             (current ()).Entries
@@ -555,8 +674,38 @@ module ConversationView =
             configureKeys bindings
 
         Ui.canvas
-            { Draw = draw palette snapshot
+            { Draw = draw palette emptySigil spineTip snapshot
               Measure = fun _ -> 0
               Focusable = true }
         |> Ui.key key
         |> Ui.bind configure
+
+    /// A focusable reading surface for a transcript. The caller supplies
+    /// clipboard behavior; completing a pointer selection copies it.
+    let element
+        (key: string)
+        (palette: TerminalPalette)
+        (current: unit -> TranscriptState)
+        (onChange: TranscriptState -> unit)
+        (onCopy: string -> unit)
+        (onCopySelection: unit -> unit)
+        (onExpand: string -> unit)
+        (onLoadEarlier: unit -> unit)
+        (onLink: string -> unit)
+        (onBlankClick: unit -> unit)
+        (configureKeys: Bindings -> unit)
+        : Element =
+        elementWithChrome
+            key
+            palette
+            current
+            onChange
+            onCopy
+            onCopySelection
+            onExpand
+            onLoadEarlier
+            onLink
+            onBlankClick
+            configureKeys
+            None
+            None

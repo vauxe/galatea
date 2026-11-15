@@ -14,6 +14,7 @@ module internal TranscriptSummaryLayout =
 
     type private SummarySpec =
         { text: string
+          copyText: string
           sourceStart: int
           sourceEnd: int }
 
@@ -54,6 +55,7 @@ module internal TranscriptSummaryLayout =
 
               yield
                   { text = text
+                    copyText = text
                     sourceStart = part.start + start
                     sourceEnd = part.start + start + text.Length } ]
 
@@ -66,6 +68,7 @@ module internal TranscriptSummaryLayout =
         [ for character in marker do
               yield
                   { text = string character
+                    copyText = ""
                     sourceStart = -1
                     sourceEnd = -1 } ]
 
@@ -115,21 +118,43 @@ module internal TranscriptSummaryLayout =
 
         if simpleSymbols then
             [ { text = ";"
+                copyText = ";"
                 sourceStart = start + 1
                 sourceEnd = start + 2 }
               { text = " "
+                copyText = " "
                 sourceStart = start + 2
                 sourceEnd = start + 3 } ]
         else
             [ { text = " "
+                copyText = " "
                 sourceStart = start
                 sourceEnd = start + 1 }
               { text = "·"
+                copyText = "·"
                 sourceStart = start + 1
                 sourceEnd = start + 2 }
               { text = " "
+                copyText = " "
                 sourceStart = start + 2
                 sourceEnd = start + 3 } ]
+
+    let private tabularGap simpleSymbols (next: SummaryPart) totalSpaces =
+        let start = next.start - summarySeparator.Length
+        let sepCopy = if simpleSymbols then "; " else summarySeparator
+        let spaces = max 1 totalSpaces
+
+        [ yield
+              { text = " "
+                copyText = sepCopy
+                sourceStart = start
+                sourceEnd = start + summarySeparator.Length }
+          for _ = 2 to spaces do
+              yield
+                  { text = " "
+                    copyText = ""
+                    sourceStart = -1
+                    sourceEnd = -1 } ]
 
     let private joinParts simpleSymbols (rendered: (SummaryPart * SummarySpec list) list) =
         let nonempty = rendered |> List.filter (fun (_, specs) -> not specs.IsEmpty)
@@ -228,8 +253,75 @@ module internal TranscriptSummaryLayout =
             else
                 rendered
 
-        joinParts simpleSymbols rendered
-        |> clipSpecs simpleSymbols (width - TextWidth.measure marker) false
+        let avail = max 0 (width - TextWidth.measure marker)
+
+        let tabularSpecs =
+            if avail >= 56 && status.IsNone then
+                match rendered with
+                | [ (actionPart, actionSpecs); (subjectPart, subjectSpecs); (outcomePart, outcomeSpecs) ] when
+                    actionPart.role = ActionPart
+                    && subjectPart.role = SubjectPart
+                    && outcomePart.role = OutcomePart
+                    ->
+                    let actionWidth = specWidth actionSpecs
+                    let outcomeWidth = specWidth outcomeSpecs
+                    let subjectStartCol = max 12 (actionWidth + 2)
+                    let maxSubjectWidth = avail - subjectStartCol - 2 - outcomeWidth
+
+                    if maxSubjectWidth >= 8 then
+                        let fittedSubject =
+                            if specWidth subjectSpecs <= maxSubjectWidth then
+                                subjectSpecs
+                            else
+                                clipSpecs
+                                    simpleSymbols
+                                    maxSubjectWidth
+                                    (subjectPart.text.Contains('/') || subjectPart.text.Contains('\\'))
+                                    (elements subjectPart)
+
+                        let gap1 = subjectStartCol - actionWidth
+                        let gap2 = avail - subjectStartCol - specWidth fittedSubject - outcomeWidth
+
+                        Some(
+                            actionSpecs
+                            @ tabularGap simpleSymbols subjectPart gap1
+                            @ fittedSubject
+                            @ tabularGap simpleSymbols outcomePart gap2
+                            @ outcomeSpecs
+                        )
+                    else
+                        None
+                | [ (actionPart, actionSpecs); (secondPart, secondSpecs) ] when actionPart.role = ActionPart ->
+                    let actionWidth = specWidth actionSpecs
+                    let secondWidth = specWidth secondSpecs
+
+                    match secondPart.role with
+                    | OutcomePart ->
+                        let gap = avail - actionWidth - secondWidth
+
+                        if gap >= 2 then
+                            Some(actionSpecs @ tabularGap simpleSymbols secondPart gap @ secondSpecs)
+                        else
+                            None
+                    | SubjectPart ->
+                        let subjectStartCol = max 12 (actionWidth + 2)
+
+                        if subjectStartCol + secondWidth <= avail then
+                            Some(
+                                actionSpecs
+                                @ tabularGap simpleSymbols secondPart (subjectStartCol - actionWidth)
+                                @ secondSpecs
+                            )
+                        else
+                            None
+                    | _ -> None
+                | _ -> None
+            else
+                None
+
+        tabularSpecs
+        |> Option.defaultWith (fun () -> joinParts simpleSymbols rendered)
+        |> clipSpecs simpleSymbols avail false
 
     let summaryGlyphs simpleSymbols width marker (entry: TranscriptEntry) =
         let parts, _ = model entry
@@ -249,7 +341,10 @@ module internal TranscriptSummaryLayout =
                     spec.text
 
             { text = text
-              copyText = if spec.sourceStart < 0 then "" else text
+              copyText =
+                if spec.sourceStart < 0 then ""
+                elif spec.text |> Seq.exists Char.IsControl then text
+                else spec.copyText
               width = max 1 (TextWidth.measure text)
               sourceStart = spec.sourceStart
               sourceEnd = spec.sourceEnd

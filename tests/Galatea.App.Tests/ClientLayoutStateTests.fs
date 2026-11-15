@@ -90,6 +90,17 @@ let private withSession sessionState runningCalls blockedCalls =
                     session = Some session.session }
             ) }
 
+let private readerFor target (state: ClientSnapshot) =
+    state.panel
+    |> Option.filter (fun panel -> panel.owner = target && panel.name = PanelKind.Reader)
+    |> Option.orElseWith (fun () ->
+        state.panels
+        |> Map.values
+        |> Seq.tryFind (fun panel -> panel.owner = target && panel.name = PanelKind.Reader))
+    |> Option.orElseWith (fun () ->
+        state.panelStates.TryFind target
+        |> Option.bind (fun model -> model.browserCache.browsers.TryFind PanelKind.Reader))
+
 let tests =
     testList
         "client layout state"
@@ -104,9 +115,8 @@ let tests =
 
                     let firstId = sentId effects
 
-                    Expect.isNone requested.panel "the file picker closes when selection starts"
-                    Expect.isTrue (ClientState.conversation requested).readerVisible "reader becomes active"
-                    Expect.equal (ClientState.conversation requested).reader.Value.path "src/One.fs" "path retained"
+                    Expect.equal requested.panel.Value.name PanelKind.Reader "preview opens unified Reader panel"
+                    Expect.equal requested.panel.Value.reader.Value.path "src/One.fs" "path retained"
 
                     let picker, _ = act (ClientAction.OpenPanel PanelKind.Sessions) requested
                     let dismissed, _ = act ClientAction.ClosePanel picker
@@ -115,19 +125,19 @@ let tests =
 
                     let received = reply "workspace" firstId data dismissed
 
-                    Expect.isNone received.panel "late reply does not reopen a picker"
+                    Expect.equal received.panel.Value.name PanelKind.Reader "closing overlay returns to reader"
 
                     Expect.equal
-                        ((ClientState.conversation received).reader.Value.data
+                        (received.panel.Value.data
                          |> Option.bind ClientPanelData.workspaceText
                          |> Option.bind _.text)
                         (Some "module One")
                         "reply updates retained reader"
 
-                    let closed, _ = act ClientAction.CloseReader received
+                    let closed, _ = act ClientAction.ClosePanel received
+                    Expect.isNone closed.panel "reader closes back to conversation"
                     let restored, _ = act ClientAction.OpenWorkspace closed
-                    Expect.isTrue (ClientState.conversation restored).readerVisible "Workspace restores last reader"
-                    Expect.isNone restored.panel "restoration needs no picker"
+                    Expect.equal restored.panel.Value.name PanelKind.Reader "Workspace restores last reader"
                 testCase "responses stay with the originating Session and request"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
@@ -147,19 +157,16 @@ let tests =
 
                     Expect.equal stale.selected "second" "late response does not switch Session"
 
-                    Expect.equal
-                        (ClientState.conversation stale).reader.Value.path
-                        "src/Two.fs"
-                        "second reader retained"
+                    Expect.equal stale.panel.Value.reader.Value.path "src/Two.fs" "second reader retained"
 
-                    Expect.isNone (ClientState.conversation stale).reader.Value.data "second reader unchanged"
+                    Expect.isNone stale.panel.Value.data "second reader unchanged"
 
                     let secondReply = reply "workspace" secondId (previewData "src/Two.fs" "two") stale
 
                     let returned, _ = act (ClientAction.SelectSession "first") secondReply
 
                     Expect.equal
-                        ((ClientState.conversation returned).reader.Value.data
+                        ((readerFor "first" returned).Value.data
                          |> Option.bind ClientPanelData.workspaceText
                          |> Option.bind _.text)
                         (Some "one")
@@ -198,10 +205,7 @@ let tests =
 
                     Expect.isNone failed.notice "obsolete error does not replace current notice"
 
-                    Expect.equal
-                        (ClientState.conversation failed).reader.Value.request
-                        (Some(sentId secondEffects))
-                        "current file stays pending"
+                    Expect.equal failed.panel.Value.request (Some(sentId secondEffects)) "current file stays pending"
                 testCase "attachment preview stays in its reference picker"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
@@ -215,9 +219,7 @@ let tests =
                     Expect.equal preview.panel.Value.name PanelKind.Reference "attachment picker remains open"
                     Expect.equal preview.panel.Value.request (Some id) "picker owns request"
 
-                    Expect.isNone
-                        (ClientState.conversation preview).reader
-                        "attachment preview is not the Workspace reader"
+                    Expect.isNone (readerFor "first" preview) "attachment preview is not the Workspace reader"
 
                     let received = reply "workspace" id (previewData "src/One.fs" "module One") preview
 
@@ -230,29 +232,48 @@ let tests =
                 testCase "settings survives a picker and does not steal the view on response"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
-                    let settings, effects = act ClientAction.OpenSettings initial
+                    let settings, effects = act (ClientAction.OpenPanel PanelKind.Settings) initial
                     let requestId = sentId effects
-                    Expect.equal settings.workView ClientWorkView.Settings "settings owns work area"
-                    Expect.isNone settings.panel "settings is not a picker"
-
-                    let picker, _ = act (ClientAction.OpenPanel PanelKind.Sessions) settings
-                    let dismissed, _ = act ClientAction.ClosePanel picker
-                    let conversation, _ = act ClientAction.ShowConversation dismissed
-                    let received = reply "settings" requestId (json {| version = "1" |}) conversation
-
-                    Expect.equal received.workView ClientWorkView.Conversation "late response leaves active view"
-                    Expect.isNone received.panel "late response leaves picker closed"
 
                     Expect.equal
-                        (received.settings.data
+                        (settings.panel |> Option.map _.name)
+                        (Some PanelKind.Settings)
+                        "settings opens as a panel"
+
+                    let settingsId = settings.activePanel.Value
+
+                    let picker, _ = act (ClientAction.OpenPanel PanelKind.Sessions) settings
+                    Expect.equal (picker.panel |> Option.map _.name) (Some PanelKind.Sessions) "picker covers settings"
+
+                    let receivedWhileCovered =
+                        reply "settings" requestId (json {| version = "1" |}) picker
+
+                    Expect.equal
+                        (receivedWhileCovered.panel |> Option.map _.name)
+                        (Some PanelKind.Sessions)
+                        "late response does not steal active panel"
+
+                    let restored, _ = act ClientAction.ClosePanel receivedWhileCovered
+                    Expect.equal restored.activePanel (Some settingsId) "closing picker restores settings"
+
+                    Expect.equal
+                        (restored.panel
+                         |> Option.bind _.data
                          |> Option.bind ClientPanelData.settings
                          |> Option.map _.version)
                         (Some "1")
-                        "settings retained"
-                testCase "settings apply keeps its receipt and failure on the settings view"
+                        "settings retained across picker"
+
+                    let dismissed, _ = act ClientAction.ShowConversation restored
+
+                    let receivedDismissed =
+                        reply "settings" requestId (json {| version = "2" |}) dismissed
+
+                    Expect.isNone receivedDismissed.panel "late response does not reopen dismissed settings"
+                testCase "settings apply keeps its receipt and failure on the settings panel"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
-                    let opened, getEffects = act ClientAction.OpenSettings initial
+                    let opened, getEffects = act (ClientAction.OpenPanel PanelKind.Settings) initial
 
                     let loaded =
                         reply "settings" (sentId getEffects) (json {| version = "old" |}) opened
@@ -265,21 +286,21 @@ let tests =
                     let applying, applyEffects = act apply loaded
                     let applyId = sentId applyEffects
                     Expect.isTrue (applying.pending.ContainsKey applyId) "the pending operation owns the save"
-                    Expect.isNone applying.settings.request "saving does not replace the settings read"
+                    Expect.isNone applying.panel.Value.request "saving does not replace the settings read"
 
                     let saved = reply "settings" applyId (json {| version = "new" |}) applying
 
                     Expect.equal
-                        (saved.settings.data
+                        (saved.panel.Value.data
                          |> Option.bind ClientPanelData.settings
                          |> Option.map _.version)
                         (Some "new")
                         "version advances"
 
-                    Expect.isSome saved.settings.notice "save is confirmed"
+                    Expect.isSome saved.panel.Value.notice "save is confirmed"
 
                     let retrying, retryEffects = act apply saved
-                    Expect.isNone retrying.settings.notice "another save clears the previous confirmation"
+                    Expect.isNone retrying.panel.Value.notice "another save clears the previous confirmation"
 
                     let failed, _ =
                         (ClientTransition.update 120 40)
@@ -291,12 +312,12 @@ let tests =
                             ))
                             retrying
 
-                    Expect.isNone failed.settings.request "failure clears pending marker"
+                    Expect.isNone failed.panel.Value.request "failure clears pending marker"
                     Expect.isFalse (failed.pending.ContainsKey(sentId retryEffects)) "failure finishes the write"
                     Expect.equal failed.notice (Some "conflict") "the write failure stays visible"
 
                     Expect.equal
-                        (failed.settings.data
+                        (failed.panel.Value.data
                          |> Option.bind ClientPanelData.settings
                          |> Option.map _.version)
                         (Some "new")
@@ -331,36 +352,31 @@ let tests =
                     let firstAgain, _ = act (ClientAction.SelectSession "first") received
                     let inspected, effects = act (ClientAction.InspectReference "ref-1") firstAgain
                     Expect.isEmpty effects "inspection uses the retained capture"
-                    Expect.isNone inspected.panel "inspection opens the reader"
+                    Expect.equal inspected.panel.Value.name PanelKind.Reader "inspection opens the reader"
 
                     Expect.equal
-                        (ClientState.conversation inspected).reader.Value.kind
-                        PanelKind.Reference
+                        inspected.panel.Value.reader.Value.source
+                        ReaderSource.Capture
                         "reference reader is selected"
 
                     Expect.equal
-                        ((ClientState.conversation inspected).reader.Value.data
+                        (inspected.panel.Value.data
                          |> Option.bind ClientPanelData.workspace
                          |> Option.bind (function
                              | WorkspaceReply.Capture capture -> capture.preview
                              | _ -> None))
                         (Some "source excerpt")
                         "captured preview is retained"
-                testCase "reader changes arrangement at both cell thresholds"
+                testCase "reader drawer appears at both cell thresholds"
                 <| fun _ ->
-                    let beside = TerminalLayout.calculate 109 19 1 false false false false
-                    let tooShort = TerminalLayout.calculate 109 18 1 false false false false
-                    let below = TerminalLayout.calculate 108 30 1 false false false false
-                    let tooShortForStack = TerminalLayout.calculate 108 29 1 false false false false
+                    let beside = TerminalLayout.calculate 108 16 1 false false false false
+                    let tooShort = TerminalLayout.calculate 108 15 1 false false false false
+                    let tooNarrow = TerminalLayout.calculate 107 24 1 false false false false
 
-                    Expect.equal
-                        beside.reader
-                        (ReaderLayout.Beside 48)
-                        "109 columns and ten content rows fit side by side"
+                    Expect.equal beside.drawerColumns (Some 47) "108 columns and ten content rows open the right drawer"
 
-                    Expect.equal tooShort.reader ReaderLayout.Single "wide screen still needs ten content rows"
-                    Expect.equal below.reader (ReaderLayout.Below 8) "stacked layout needs twenty-one content rows"
-                    Expect.equal tooShortForStack.reader ReaderLayout.Single "short narrow screen uses one region"
+                    Expect.isNone tooShort.drawerColumns "wide screen still needs ten content rows"
+                    Expect.isNone tooNarrow.drawerColumns "narrow screen uses modal reader instead of right drawer"
                 testCase "composer keeps work area readable as rows disappear"
                 <| fun _ ->
                     let ordinary = TerminalLayout.calculate 80 30 6 false false false false
@@ -383,12 +399,22 @@ let tests =
                     Expect.equal compact.supportingRows 0 "compact layout omits routine hints"
                     Expect.equal compact.bottomPaddingRows 0 "compact layout reclaims outer padding"
                     Expect.isTrue (compact.workRows >= 4) "compact editor leaves four work rows"
-                testCase "slash commands and menu actions share the registry"
+                testCase "omni-palette registry entries have unique names and match via CommandCompletion"
                 <| fun _ ->
+                    let choices =
+                        ClientCommands.registry
+                        |> List.map (fun entry ->
+                            { name = entry.name
+                              description = entry.purpose
+                              disabledReason = None
+                              run = ignore })
+
+                    let names = ClientCommands.registry |> List.map _.name
+                    Expect.equal (List.distinct names).Length names.Length "command names are unique"
+
                     for entry in ClientCommands.registry do
-                        match entry.slash with
-                        | Some slash -> Expect.equal (ClientCommands.parse slash) (Some entry.action) slash
-                        | None -> ()
+                        let updated = (CommandCompletion()).UpdateQuery(entry.name, choices)
+                        Expect.equal (updated.Selected |> Option.map _.name) (Some entry.name) entry.name
                 testCase "uncreated and ended Sessions explain unavailable controls"
                 <| fun _ ->
                     let draft = ClientState.create (absolutePath "/project") "first"

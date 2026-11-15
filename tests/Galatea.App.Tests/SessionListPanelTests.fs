@@ -103,7 +103,7 @@ let private withSessionPanel entries check =
                     let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
                     state <- next
                     invalidate ())
-              palette = (fun () -> TerminalTheme.create None)
+              palette = (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
               openLink = ignore
               reconnect = ignore
               revealResult = ignore }
@@ -300,7 +300,8 @@ let tests =
                         { target = "draft"
                           current = (fun () -> initial)
                           dispatch = (fun action -> dispatched <- action :: dispatched)
-                          palette = (fun () -> TerminalTheme.create None)
+                          palette =
+                            (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
                           openLink = ignore
                           reconnect = ignore
                           revealResult = ignore }
@@ -320,8 +321,7 @@ let tests =
                                 viewSequence = 1L
                                 panels =
                                     Map.ofList
-                                        [ 0L, initial.settings
-                                          1L,
+                                        [ 1L,
                                           { saveOnClose = true
                                             view = PanelViewState.Empty
                                             viewIdentity = 0L
@@ -457,7 +457,7 @@ let tests =
                         [ "root-b"; "root-c"; "root-a"; "child-a" ]
                         "explicit disclosure reveals the child under its parent"
 
-                    Expect.stringStarts expanded[3].label "  ↳ Inspect" "child label shows nesting"
+                    Expect.stringStarts expanded[3].label " ╰─ Inspect" "child label shows nesting"
 
                     let blockedCall =
                         { session = "child-a"
@@ -501,7 +501,7 @@ let tests =
 
                     Expect.stringStarts
                         simple[3].label
-                        "    New session"
+                        " '- New session"
                         "live snapshot overrides the loaded title and simple mode omits the child glyph"
 
                 testCase "pagination intent is preserved until a correlated response arrives"
@@ -600,7 +600,7 @@ let tests =
                             initial
 
                     let reading, _ = (ClientTransition.update 120 40) (ClientEvent.Act preview) initial
-                    let requestId = (ClientState.conversation reading).reader.Value.request.Value
+                    let requestId = reading.panel.Value.request.Value
 
                     let covered, _ =
                         (ClientTransition.update 120 40)
@@ -625,11 +625,13 @@ let tests =
 
                     Expect.equal received.panel.Value.name PanelKind.Files "picker remains open"
 
+                    let readerPanel =
+                        received.panels
+                        |> Map.values
+                        |> Seq.find (fun panel -> panel.owner = "draft" && panel.name = PanelKind.Reader)
+
                     Expect.equal
-                        ((ClientState.conversation received).reader.Value.data
-                         |> Option.bind ClientPanelData.workspaceText
-                         |> Option.get)
-                            .path
+                        (readerPanel.data |> Option.bind ClientPanelData.workspaceText |> Option.get).path
                         (absolutePath "/project/note.txt")
                         "reader cache follows its own response" ]
           testList
@@ -665,7 +667,8 @@ let tests =
                                     let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
                                     state <- next
                                     invalidate ())
-                              palette = (fun () -> TerminalTheme.create None)
+                              palette =
+                                (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
                               openLink = ignore
                               reconnect = ignore
                               revealResult = ignore }
@@ -747,8 +750,7 @@ let tests =
                                 viewSequence = 1L
                                 panels =
                                     Map.ofList
-                                        [ 0L, initial.settings
-                                          1L,
+                                        [ 1L,
                                           { saveOnClose = true
                                             view = PanelViewState.Empty
                                             viewIdentity = 0L
@@ -773,7 +775,8 @@ let tests =
                                     let next, _ = ClientTransition.update 100 24 (ClientEvent.Act action) state
                                     state <- next
                                     invalidate ())
-                              palette = (fun () -> TerminalTheme.create None)
+                              palette =
+                                (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
                               openLink = ignore
                               reconnect = ignore
                               revealResult = ignore }

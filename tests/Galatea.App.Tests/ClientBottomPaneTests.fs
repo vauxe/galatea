@@ -23,7 +23,7 @@ let private focus region (state: ClientSnapshot) =
                         FocusedRegion = region } } }
 
 let private footer columns state =
-    ClientBottomPane.supporting columns (CommandCompletion()) state
+    ClientBottomPane.supporting columns state
 
 let tests =
     testList
@@ -44,39 +44,32 @@ let tests =
                                     Expect.equal shared.bottomPaddingRows full.bottomPaddingRows "bottom margin"
                                     Expect.equal shared.supportingRows full.supportingRows "supporting controls"
                                     Expect.isGreaterThanOrEqual shared.workRows 4 "readable conversation"
-                testCase "completion hints advertise navigation and fit narrow overlays"
+                testCase "idle footer advertises Ctrl+P commands without slash duplication"
                 <| fun _ ->
-                    let state = draft "/"
+                    let empty = draft ""
+                    let wide = footer 80 empty
+                    Expect.stringContains wide.text "Ctrl+P commands" "idle footer advertises Ctrl+P commands"
+                    Expect.isFalse (wide.text.Contains "/ commands") "slash command hint is removed"
 
-                    let choice =
-                        { command = "help"
-                          name = "Help"
-                          description = ""
-                          disabledReason = None
-                          run = ignore }
+                    let narrow = footer 40 empty
+                    Expect.stringContains narrow.text "Ctrl+P commands" "40-column idle footer retains Ctrl+P commands"
 
-                    let completion = (CommandCompletion()).Update("/", 1, [ choice ])
-                    let shown = ClientBottomPane.completionHint 80 completion state
-                    Expect.stringContains shown "↑↓ select" "arrow navigation is advertised"
-                    let compact = ClientBottomPane.completionHint 24 completion state
-                    Expect.stringContains compact "Enter run" "narrow hints preserve the primary action"
-                    Expect.stringContains compact "Esc back" "narrow hints preserve dismissal"
-                    Expect.isLessThanOrEqual (TextWidth.measure compact) 24 "whole hints fit the overlay"
-                testCase "completion and send hints belong to the editor rather than its region"
+                    Expect.isLessThanOrEqual
+                        (TextWidth.measure narrow.text)
+                        38
+                        "narrow hint fits available footer width"
+                testCase "send hints belong to the editor rather than its region"
                 <| fun _ ->
-                    let state = draft "/"
-
                     let references =
-                        { state with
+                        let baseState = draft "/"
+
+                        { baseState with
                             interaction =
-                                { state.interaction with
+                                { baseState.interaction with
                                     terminal =
-                                        { state.interaction.terminal with
+                                        { baseState.interaction.terminal with
                                             FocusedKey = "composer.references"
                                             FocusedRegion = "composer" } } }
-
-                    Expect.isTrue (ClientComposer.completionVisible state) "the focused editor offers commands"
-                    Expect.isFalse (ClientComposer.completionVisible references) "a button does not own completion"
 
                     Expect.equal
                         (footer 80 references).text
@@ -132,7 +125,7 @@ let tests =
                                             FocusedRegion = "" } } }
 
                     Expect.equal (footer 40 focused) shown "recovery remains available while its button has focus"
-                testCase "discovery uses simple symbols"
+                testCase "empty composer hints omit redundant Left Sessions shortcut"
                 <| fun _ ->
                     let state = draft ""
 
@@ -144,8 +137,9 @@ let tests =
                                         { state.interaction.preferences with
                                             simpleSymbols = true } } }
 
-                    Expect.isTrue (ClientComposer.canOpenSessions state) "Left opens Sessions from an empty composer"
-                    Expect.stringContains (footer 80 state).text "Left Sessions" "simple symbols name the key"
+                    let text = (footer 80 state).text
+                    Expect.isFalse (text.Contains("Left Sessions")) "simple symbols omit Left Sessions"
+                    Expect.isFalse (text.Contains("← Sessions")) "rich symbols omit ← Sessions"
                 testCase "complete hints fit narrow windows without partial key labels"
                 <| fun _ ->
                     for width in [ 20; 28; 40; 60; 80 ] do

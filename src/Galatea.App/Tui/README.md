@@ -173,8 +173,8 @@ Configuration drafts record edited field names and the reviewed version; submiss
 Cursor movement alone does not stage a configuration edit.
 Refreshing settings replaces untouched field text and preserves edited fields, including their cursor and undo history.
 
-The active work view and temporary picker are independent.
-Opening a picker over a file preserves the file view. The client derives layout from size.
+Conversation state, file reading, and active panels stay independent.
+Opening an overlay or drawer over a file preserves the inspected file state, and the client derives surface layout from terminal size.
 
 One interface can manage multiple Sessions with separate drafts and reading positions.
 Switching views preserves ongoing execution.
@@ -345,11 +345,10 @@ Accepted response handlers update browser state directly; no later pass interpre
 Covered panels receive results through the same response path as visible panels.
 Return navigation restores the saved view without applying its last response again.
 
-Panels and Settings use one navigation stack, with each frame retaining its Session, page identity, and focus.
-The stack contains no response data. Navigation does not process replies.
-A Settings frame bounds panel returns.
-Closing Settings discards frames above it and restores its saved view.
-The client releases page data when no active view, navigation frame, or search return retains that page.
+Panels share one navigation stack (`PanelReturn`), with each frame retaining its Session, page identity, and focus.
+The stack contains no response data, and navigation does not process replies.
+Opening or closing panels and the file reader preserves `panelOrigin` focus for dismissal back to the originating surface.
+The client releases page data when no active panel, navigation frame, or search return retains that page.
 When a pending request retires, its page stops showing that request as loading.
 Saved panels use the same response ownership and directory-request reconciliation as visible panels.
 
@@ -413,7 +412,7 @@ The host supplies terminal interaction and layout measurements without replacing
 Tui selects semantic focus from the available controls.
 The terminal host applies that selection through internal terminal primitives.
 
-`ClientComposer` derives composer eligibility, completion visibility, and geometry from the committed snapshot.
+`ClientComposer` derives composer eligibility, omni-palette visibility, and geometry from the committed snapshot.
 Input routing, reader reconciliation, and frame composition use these same rules.
 Editor measurement reserves the two prompt cells and the insertion cursor.
 Layout reads the follow flag without materializing hidden transcript content.
@@ -737,8 +736,8 @@ Field editors own text and editing history. Configuration drafts identify edited
 | [ClientFeedback.fs](ClientFeedback.fs) | Track unresolved conditions and derive displayed notices. |
 | [ClientDispatch.fs](ClientDispatch.fs), [ClientDrafts.fs](ClientDrafts.fs), [ClientNotifications.fs](ClientNotifications.fs), [ClientState.fs](ClientState.fs) | Own shared queries and composer transitions, manage draft admission and recovery, apply backend notifications, and dispatch client actions. |
 | [ClientNavigation.fs](ClientNavigation.fs) | Manage focus, nested return paths, and restoration of browser scroll positions. |
-| [ClientComposer.fs](ClientComposer.fs), [ClientBottomPane.fs](ClientBottomPane.fs) | Share composer eligibility and geometry across input and presentation. Select contextual hints and compose the bottom pane without host resources. |
-| [ClientPresentation.fs](ClientPresentation.fs), [ClientChrome.fs](ClientChrome.fs) | Consume explicitly changed conversation targets and prepare the current frame's reader layouts. Derive shared context and status. |
+| [ClientComposer.fs](ClientComposer.fs), [ClientBottomPane.fs](ClientBottomPane.fs) | Share composer eligibility and geometry across input and presentation. Compose the North-Star top ribbon (`header.ribbon`), horizon gauge (`composer.horizon`), mode-beamed composer, and contextual hints without host resources. |
+| [ClientPresentation.fs](ClientPresentation.fs), [ClientChrome.fs](ClientChrome.fs) | Consume explicitly changed conversation targets and prepare the current frame's reader layouts. Derive the top status ribbon, token/context horizon gauge without currency estimates, zero-state silence, and activity labels. |
 | [ClientEffects.fs](ClientEffects.fs) | Use App's injected communication interface. Serialize connection sends and report completion. |
 | [ClientGit.fs](ClientGit.fs), [UserShell.fs](UserShell.fs) | Read local branch metadata and run client-owned noninteractive commands with bounded capture and cancellation. |
 | [TranscriptTypes.fs](TranscriptTypes.fs), [TranscriptSummaryLayout.fs](TranscriptSummaryLayout.fs) | Define transcript entries, source positions, row geometry, and semantic summary layout. |
@@ -748,13 +747,13 @@ Field editors own text and editing history. Configuration drafts identify edited
 | [PanelContracts.fs](PanelContracts.fs), [PanelControls.fs](PanelControls.fs) | Define frame inputs, navigation-safe controls, source readers, and the owned tool-details cache. |
 | [SessionsPanel.fs](SessionsPanel.fs), [WorkspacePanel.fs](WorkspacePanel.fs), [HistorySearchPanel.fs](HistorySearchPanel.fs), [ReferencePanel.fs](ReferencePanel.fs), [ReaderPanel.fs](ReaderPanel.fs) | Present independent browsers and readers under their page identities. |
 | [QuestionPanel.fs](QuestionPanel.fs), [ItemPanel.fs](ItemPanel.fs), [SettingsPanel.fs](SettingsPanel.fs), [ModelPanel.fs](ModelPanel.fs), [SetupPanel.fs](SetupPanel.fs) | Present typed question, retained-item, and configuration state without owning editor storage. |
-| [GoalPanel.fs](GoalPanel.fs), [BudgetPanel.fs](BudgetPanel.fs), [ToolsPanel.fs](ToolsPanel.fs), [CallPanel.fs](CallPanel.fs) | Present Session controls and execution facts. The other focused panel modules present preferences, references, notices, and navigation. |
+| [GoalPanel.fs](GoalPanel.fs), [BudgetPanel.fs](BudgetPanel.fs), [ToolsPanel.fs](ToolsPanel.fs), [CallPanel.fs](CallPanel.fs) | Present Session controls and execution facts. [StatusPanel.fs](StatusPanel.fs), [NoticePanel.fs](NoticePanel.fs), and [PreferencesPanel.fs](PreferencesPanel.fs) present Session status, unresolved notices, and interface preferences alongside the other focused panel modules. |
 | [CommandAvailability.fs](CommandAvailability.fs), [CommandCompletion.fs](CommandCompletion.fs), [ConversationLinks.fs](ConversationLinks.fs) | Define command prerequisites and suggestions. Interpret external and workspace links. |
-| [TerminalLayout.fs](TerminalLayout.fs), [TerminalTheme.fs](TerminalTheme.fs), [ElementExtensions.fs](ElementExtensions.fs) | Define screen geometry, styles, and fluent element configuration. |
-| [ClientPreferences.fs](ClientPreferences.fs), [TerminalKeys.fs](TerminalKeys.fs), [TerminalInput.fs](TerminalInput.fs) | Manage display preferences and clipboard helpers. Define the fixed key bindings and normalize terminal key aliases. |
-| [AvatarView.fs](AvatarView.fs) | Own optional character presentation, map assistant streaming to animation, and retain conversation operation after renderer failure. |
-| [TerminalClientRuntime.fs](TerminalClientRuntime.fs) | Own the current snapshot, connection, and running effects. Commit events and coordinate resource shutdown. |
-| [TerminalClientView.fs](TerminalClientView.fs) | Prepare each frame's composer, commands, panels, and layers from its snapshot and live action callbacks. |
+| [TerminalLayout.fs](TerminalLayout.fs), [TerminalTheme.fs](TerminalTheme.fs), [ElementExtensions.fs](ElementExtensions.fs) | Define responsive screen geometry (`AvatarLayout`, `PanelSurface`: `DockedGate`, `RightDrawer`, `ReferencePopup`, `CenteredModal`), the five-tier surface palette (`RecessedWell`, `Surface`, `FloatingSurface`, `Scrim`, `SelectionTint`), and fluent element configuration. |
+| [ClientPreferences.fs](ClientPreferences.fs), [TerminalKeys.fs](TerminalKeys.fs), [TerminalInput.fs](TerminalInput.fs) | Manage display preferences and clipboard helpers. Define the fixed key bindings (including `Shift+Enter` and `Ctrl+P`) and normalize terminal key aliases. |
+| [AvatarView.fs](AvatarView.fs) | Own optional character presentation (`RenderStage`), drive session-state choreography (`Idle`, `Thinking`, `Tool`, `Streaming`, `Question`, `Failed`), gate diagnostic HUD behind `F9`, and retain conversation operation after renderer failure. |
+| [TerminalClientRuntime.fs](TerminalClientRuntime.fs) | Own the current snapshot, connection, active-only 100 ms pulse timer, and running effects. Commit events and coordinate resource shutdown. |
+| [TerminalClientView.fs](TerminalClientView.fs) | Prepare each frame's composer, `Ctrl+P` modal omni-palette, docked Question gate, right drawers, centered scrim modals, and dockable avatar stage from its snapshot. |
 | [TerminalClient.fs](TerminalClient.fs) | Assemble the terminal client's resource lifetimes and run it. |
 
 ```text

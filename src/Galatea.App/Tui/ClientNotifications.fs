@@ -119,7 +119,6 @@ module internal ClientNotifications =
             && question.IsSome
             && previousQuestion <> (question |> Option.map _.id)
             && next.panel.IsNone
-            && next.workView = ClientWorkView.Conversation
             && not view.shellMode
             && view.references.IsEmpty
             && (editor |> Option.forall (fun value -> value.Length = 0))
@@ -524,6 +523,7 @@ module internal ClientNotifications =
                 []
 
     let private receivedProblem (problem: ProtocolProblem) (state: ClientSnapshot) =
+        let initialState = state
         let pending = problem.id |> Option.bind state.pending.TryFind
 
         let state =
@@ -556,15 +556,14 @@ module internal ClientNotifications =
         | Some request ->
             let applies =
                 if request.context = RequestContext.Configuration then
-                    currentDefaults request state
+                    currentDefaults request initialState
                 elif
                     (match request.request with
                      | Request.Workspace(_, { action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ }) -> true
                      | _ -> false)
                 then
-                    state.conversations.TryFind request.target
-                    |> Option.bind _.reader
-                    |> Option.exists (fun reader -> reader.request = problem.id)
+                    problem.id
+                    |> Option.exists (fun id -> ClientPanels.pending request.target id initialState |> Option.isSome)
                 else
                     true
 
@@ -586,7 +585,8 @@ module internal ClientNotifications =
                     request.target
                     (fun v ->
                         let failedDefaults =
-                            request.context = RequestContext.Configuration && currentDefaults request state
+                            request.context = RequestContext.Configuration
+                            && currentDefaults request initialState
 
                         { v with
                             modelChoice =
@@ -598,16 +598,7 @@ module internal ClientNotifications =
                                 if failedDefaults then
                                     v.effortChoice.withDefault None
                                 else
-                                    v.effortChoice
-                            reader =
-                                v.reader
-                                |> Option.map (fun reader ->
-                                    if reader.request = problem.id then
-                                        { reader with
-                                            request = None
-                                            notice = Some problem.text }
-                                    else
-                                        reader) })
+                                    v.effortChoice })
                     next
 
             match request.request with
@@ -746,7 +737,7 @@ module internal ClientNotifications =
                     { next with
                         feedback =
                             if (settings.effective.kind = ProviderKind.Stub) && pending.target = next.selected then
-                                ClientFeedback.progress "Demo echo · /settings for a real model." next.feedback
+                                ClientFeedback.progress "Demo echo · Ctrl+P Settings" next.feedback
                             else
                                 next.feedback },
                     []
@@ -874,8 +865,7 @@ module internal ClientNotifications =
                     []
             | WorkspaceReply.Preview _
             | WorkspaceReply.GitDiff _ ->
-                match pending.view with
-                | Some _ ->
+                let replied =
                     ClientPanels.reply
                         pending
                         id
@@ -883,25 +873,11 @@ module internal ClientNotifications =
                             { ClientPanel.withData (Some panelData) panel with
                                 request = None
                                 notice = None })
-                        next,
-                    []
-                | _ ->
-                    change
-                        pending.target
-                        (fun view ->
-                            { view with
-                                reader =
-                                    view.reader
-                                    |> Option.map (fun reader ->
-                                        if reader.request = Some id then
-                                            { reader with
-                                                request = None
-                                                data = Some panelData
-                                                notice = None }
-                                        else
-                                            reader) })
-                        next,
-                    []
+                        next
+
+                { replied with
+                    presentationUpdates = replied.presentationUpdates.Add pending.target },
+                []
             | _ -> browserReply pending id panelData state next, []
 
     let private receivedHistory id (reply: HistoryReply) (state: ClientSnapshot) =
@@ -1185,19 +1161,13 @@ module internal ClientNotifications =
     let private receivedRenamed id (state: ClientSnapshot) =
         match state.pending.TryFind id with
         | None -> state, []
-        | Some pending ->
+        | Some _ ->
             let next =
                 { state with
                     pending = state.pending.Remove id }
 
-            let title =
-                match pending.request with
-                | Request.Rename(_, request) -> request.title
-                | _ -> ""
-
             { next with
-                feedback = ClientFeedback.progress "Session renamed." next.feedback }
-            |> clearRenameDraft pending.target title,
+                feedback = ClientFeedback.progress "Session renamed." next.feedback },
             []
 
     let private receivedDelta session turn reasoning text (state: ClientSnapshot) =
@@ -1582,15 +1552,6 @@ module internal ClientNotifications =
                         historyRequest = None
                         desiredHistoryTarget = None
                         reveal = None
-                        reader =
-                            view.reader
-                            |> Option.map (fun reader ->
-                                if reader.request |> Option.exists (fun id -> not (retained.ContainsKey id)) then
-                                    { reader with
-                                        request = None
-                                        notice = Some "Read interrupted by disconnection. Refresh to retry." }
-                                else
-                                    reader)
                         items =
                             view.items
                             |> Map.map (fun _ item ->
@@ -1605,9 +1566,40 @@ module internal ClientNotifications =
                                 else
                                     item) })
 
+            let panels =
+                next.panels
+                |> Map.map (fun _ panel ->
+                    if
+                        panel.name = PanelKind.Reader
+                        && (panel.request |> Option.exists (fun id -> not (retained.ContainsKey id)))
+                    then
+                        { panel with
+                            request = None
+                            notice = Some "Read interrupted by disconnection. Refresh to retry." }
+                    else
+                        panel)
+
+            let panelStates =
+                next.panelStates
+                |> Map.map (fun _ model ->
+                    match model.browserCache.browsers.TryFind PanelKind.Reader with
+                    | Some panel when panel.request |> Option.exists (fun id -> not (retained.ContainsKey id)) ->
+                        let updated =
+                            { panel with
+                                request = None
+                                notice = Some "Read interrupted by disconnection. Refresh to retry." }
+
+                        { model with
+                            browserCache =
+                                { model.browserCache with
+                                    browsers = model.browserCache.browsers.Add(PanelKind.Reader, updated) } }
+                    | _ -> model)
+
             let next =
                 { next with
                     conversations = views
+                    panels = panels
+                    panelStates = panelStates
                     presentationUpdates = Set.union next.presentationUpdates (views |> Map.keys |> Set.ofSeq) }
 
             let next =

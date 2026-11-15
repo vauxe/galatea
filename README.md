@@ -29,7 +29,7 @@ Optional [host execution](docs/shell.md#host-execution) reviews each command and
 Docker Sandbox enforces the configured task scope. Approved host commands use the backend account permissions and inherited environment.
 Keep backend programs and application data outside writable sandbox mounts.
 
-Enter `/` to find actions. Use `/quit` to exit.
+Press `Ctrl+P` to find actions. Choose **Quit** to exit.
 Default launch owns the backend; exiting stops its execution.
 The [operations guide](docs/operations.md) explains shared hosts, tool setup, goals, and recovery.
 The [terminal guide](docs/terminal-client.md) describes shortcuts and local commands.

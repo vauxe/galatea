@@ -143,7 +143,7 @@ See the [new interface contract](client.md#inbound-objects) for the intended adm
 
 The terminal client saves display preferences in `tui.json` in the same application directory.
 It accepts `appearance`, `color_enabled`, `simple_symbols`, and `avatar`; key bindings are fixed.
-Change them through `/settings` → Interface.
+Change them through **Settings** (`Ctrl+P`) → Interface.
 They apply immediately in that client and load when another client starts.
 This file contains no model credentials or backend settings.
 Its optional `avatar` field configures client-local 3D presentation at startup.

@@ -1293,6 +1293,14 @@ let tests =
                                 (fun device _ renderer _ _ ->
                                     task {
                                         do! waitFor "avatar frame" (fun () -> device.Contains "AAAAAAAA")
+                                        device.Resize(100, 29)
+
+                                        do!
+                                            waitFor "compact cameo" (fun () ->
+                                                renderer.Request.Rows = 14
+                                                && (app.Value.Bounds "footer.padding"
+                                                    |> Option.exists (fun b -> b.Y = 28)))
+
                                         let initialRows = renderer.Request.Rows
 
                                         let editorHeight () =
@@ -1400,7 +1408,12 @@ let tests =
                             withClient true false (fun device _ renderer _ _ ->
                                 task {
                                     do! waitFor "avatar stage" (fun () -> device.Contains "AAAAAAAA")
-                                    Expect.equal renderer.Request.Rows 33 "normal composer retains its space"
+
+                                    Expect.equal
+                                        renderer.Request.Rows
+                                        14
+                                        "TopCameo caps height to preserve conversation space"
+
                                     device.Push "retained draft"
                                     do! waitFor "draft" (fun () -> device.Contains "retained draft")
 
@@ -1447,12 +1460,12 @@ let tests =
 
 
                                     do!
-                                        key "\u001b[<0;21;10M\u001b[<0;21;10m" (fun state ->
+                                        key "\u001b[<0;21;4M\u001b[<0;21;4m" (fun state ->
                                             state.Action = Galatea.Avatar.Action.Nod && state.Gaze <> Vector2.Zero)
 
 
                                     do!
-                                        key "\u001b[<0;25;30M\u001b[<0;25;30m" (fun state ->
+                                        key "\u001b[<0;25;11M\u001b[<0;25;11m" (fun state ->
                                             state.Action = Galatea.Avatar.Action.Wave)
 
                                     device.Push "\u001b[<0;3;12M\u001b[<0;3;12m\u001b[1;3C"
@@ -1481,7 +1494,7 @@ let tests =
                             withClientPreferences ClientPreferences.defaults true false (fun device _ _ _ _ ->
                                 task {
                                     do! waitFor "avatar frame" (fun () -> device.Contains "AAAAAAAA")
-                                    device.Push "/settings\r"
+                                    device.Push "\u0010settings\r"
 
                                     do!
                                         waitFor "settings replace avatar" (fun () ->

@@ -108,7 +108,7 @@ let private inspectSized columns lines state verify =
                 { target = "draft"
                   current = (fun () -> current)
                   dispatch = act
-                  palette = (fun () -> TerminalTheme.create None)
+                  palette = (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
                   reconnect = ignore
                   openLink = ignore
                   revealResult = ignore }
@@ -119,24 +119,7 @@ let private inspectSized columns lines state verify =
         let app, running =
             startView
                 presentation
-                (fun () ->
-                    let displayed =
-                        if current.panel.IsNone && current.workView = ClientWorkView.Settings then
-                            { current with
-                                activePanel = Some current.settingsView }
-                        else
-                            current
-
-                    let reader =
-                        if displayed.panel.IsNone && displayed.workView = ClientWorkView.Conversation then
-                            ClientState.readerPanel displayed
-                            |> Option.map (fun panel ->
-                                { panel with
-                                    state = PanelState.Reader(panel.data |> Option.bind ClientPanelData.workspace) })
-                        else
-                            None
-
-                    panels.Render(displayed, ?panel = reader, width = columns, height = lines))
+                (fun () -> panels.Render(current, width = columns, height = lines))
                 cancellation.Token
 
         invalidate <- app.Invalidate
@@ -206,21 +189,14 @@ let tests =
                     task {
                         let initialState = initial PanelKind.Preferences
                         let composer = TextEditor "unsent draft"
-                        let completion = CommandCompletion()
                         let history = [| "older draft" |], 0
 
                         let state =
                             { initialState with
-                                workView = ClientWorkView.Settings
                                 interaction =
                                     { initialState.interaction with
                                         editors =
                                             initialState.interaction.editors.Add((EditorKey.Message "draft"), composer)
-                                        completions =
-                                            initialState.interaction.completions.Add(
-                                                (EditorKey.Message "draft"),
-                                                completion
-                                            )
                                         historyPositions =
                                             initialState.interaction.historyPositions.Add(
                                                 (EditorKey.Message "draft"),
@@ -270,13 +246,6 @@ let tests =
                                                     composer
                                                 ))
                                                 "composer editor is untouched"
-
-                                            Expect.isTrue
-                                                (obj.ReferenceEquals(
-                                                    current.interaction.completions[(EditorKey.Message "draft")],
-                                                    completion
-                                                ))
-                                                "composer completion is untouched"
 
                                             return
                                                 Expect.equal
@@ -554,7 +523,7 @@ let tests =
                                                 (Map.ofList [ SettingField.Model, "next-echo" ])
                                                 "only edited text is submitted"
 
-                                            act ClientAction.OpenSettings
+                                            act (ClientAction.OpenPanel PanelKind.Settings)
 
                                             act (
                                                 ClientAction.UpdatePanel(
@@ -659,12 +628,10 @@ let tests =
 
                     }
 
-                testCaseTask "reader actions submit the byte offset belonging to the displayed file"
+                testCaseTask "reader submits the byte offset belonging to the displayed file"
                 <| fun () ->
                     task {
                         for file, offset in [ "/report/a.txt", 2L; "/report/b.txt", 5L ] do
-                            let state = initial PanelKind.ReaderActions
-
                             let page =
                                 { path = file
                                   version = "v1"
@@ -676,29 +643,21 @@ let tests =
                                   mediaType = Some "text/plain"
                                   lineStart = Some 1L }
 
-                            let reader =
-                                { kind = PanelKind.Files
-                                  path = file
-                                  request = None
-                                  data = Some((WorkspaceReply.Preview >> ClientPanelData.Workspace) page)
-                                  notice = None }
-
-                            let model = ConversationPanelState.empty
+                            let baseState = initial PanelKind.Reader
 
                             let state =
-                                state
+                                { baseState with
+                                    panels =
+                                        baseState.panels
+                                        |> Map.map (fun _ panel ->
+                                            { panel with
+                                                state =
+                                                    PanelState.Reader
+                                                        { source = ReaderSource.File
+                                                          path = file
+                                                          data = Some(WorkspaceReply.Preview page) } }) }
                                 |> ClientEditors.setPanelText "draft" (PanelField.ByteOffset "/report/a.txt") "2"
                                 |> ClientEditors.setPanelText "draft" (PanelField.ByteOffset "/report/b.txt") "5"
-
-                            let view =
-                                { state.conversations["draft"] with
-                                    reader = Some reader
-                                    readerVisible = true }
-
-                            let state =
-                                { state with
-                                    panelStates = Map.ofList [ "draft", model ]
-                                    conversations = state.conversations.Add("draft", view) }
 
                             do!
                                 inspectSized 110 50 state (fun presentation token _ _ snapshot ->
@@ -706,7 +665,7 @@ let tests =
                                         return!
                                             task {
                                                 do! shown presentation token "Go to byte"
-                                                do! click presentation token "reader-actions:button:Go"
+                                                do! click presentation token "reader:button:Go"
 
                                                 let! submitted =
                                                     Galatea.TestSupport.TestWait.Until(

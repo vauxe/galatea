@@ -67,23 +67,25 @@ module internal SessionsPanel =
                     |> Option.defaultValue (row.snapshot.preview)
                     |> fun value -> Regex.Replace(value, @"\s+", " ").Trim()
 
-                let details =
-                    [ "Selected Session · " + title
-                      "ID: " + id
-                      "Directory: " + directory
-                      "Activity: " + activity
-                      "Parent: " + parent ]
-                    @ (if preview = "" then
-                           []
-                       else
-                           let columns = if width >= 100 then 120 else max 12 (width - 12)
+                let pairs =
+                    [ "ID:", id
+                      "Directory:", directory
+                      "Activity:", activity
+                      "Parent:", parent
+                      if preview <> "" then
+                          let columns = if width >= 100 then 120 else max 12 (width - 12)
 
-                           let excerpt =
-                               ClientChrome.abbreviateWithSymbols (preferences ()).simpleSymbols columns preview
+                          let excerpt =
+                              ClientChrome.abbreviateWithSymbols (preferences ()).simpleSymbols columns preview
 
-                           [ "Excerpt: " + excerpt ])
+                          "Excerpt:", excerpt ]
 
-                text (String.concat "\n" details), details.Length))
+                let card =
+                    Ui.vertical
+                        [ renderSectionHeader frame ("Selected Session · " + title)
+                          renderKvGrid frame pairs ]
+
+                card, 1 + pairs.Length))
 
     let renderSessionList
         (frame: PanelRenderFrame)
@@ -158,6 +160,44 @@ module internal SessionsPanel =
 
         sessionList
 
+    let private attentionDestination (state: ClientSnapshot) (sessionRows: SessionListEntry list) (id: string) =
+        let snapshot = state.sessions.TryFind id
+        let listed = sessionRows |> List.tryFind (fun entry -> entry.snapshot.session = id)
+
+        let blocked =
+            snapshot
+            |> Option.bind (fun selected -> selected.blocked_calls |> List.tryHead)
+            |> Option.orElseWith (fun () ->
+                state.calls
+                |> Map.toSeq
+                |> Seq.map snd
+                |> Seq.tryFind (fun call -> call.session = id && call.state = CallRunState.Blocked)
+                |> Option.map _.call)
+
+        let waiting =
+            snapshot
+            |> Option.bind _.goal
+            |> Option.exists (fun goal -> goal.state = GoalRunState.Waiting)
+
+        let needsAttention =
+            blocked.IsSome
+            || waiting
+            || (snapshot
+                |> Option.exists (fun selected ->
+                    selected.state = SessionRunState.Paused
+                    || selected.state = SessionRunState.Stopped))
+            || (listed |> Option.exists (fun row -> row.priority = 0L))
+
+        if needsAttention then
+            Some(
+                match blocked with
+                | Some call -> ClientAction.OpenCall call
+                | None when waiting -> ClientAction.OpenPanel PanelKind.Goal
+                | None -> ClientAction.OpenPanel PanelKind.Status
+            )
+        else
+            None
+
     let renderSessionFooter
         (frame: PanelRenderFrame)
         (values: SessionListRow list)
@@ -197,42 +237,10 @@ module internal SessionsPanel =
 
         focusedSessionId
         |> Option.iter (fun id ->
-            let snapshot = state.sessions.TryFind id
-            let listed = sessionRows |> List.tryFind (fun entry -> entry.snapshot.session = id)
-
-            let blocked =
-                snapshot
-                |> Option.bind (fun selected -> selected.blocked_calls |> List.tryHead)
-                |> Option.orElseWith (fun () ->
-                    state.calls
-                    |> Map.toSeq
-                    |> Seq.map snd
-                    |> Seq.tryFind (fun call -> call.session = id && call.state = CallRunState.Blocked)
-                    |> Option.map _.call)
-
-            let waiting =
-                snapshot
-                |> Option.bind _.goal
-                |> Option.exists (fun goal -> goal.state = GoalRunState.Waiting)
-
-            let needsAttention =
-                blocked.IsSome
-                || waiting
-                || (snapshot
-                    |> Option.exists (fun selected ->
-                        selected.state = SessionRunState.Paused
-                        || selected.state = SessionRunState.Stopped))
-                || (listed |> Option.exists (fun row -> row.priority = 0L))
-
-            if needsAttention then
+            attentionDestination state sessionRows id
+            |> Option.iter (fun destination ->
                 rows.Add(
                     button "Open attention reason" (fun () ->
-                        let destination =
-                            match blocked with
-                            | Some call -> ClientAction.OpenCall call
-                            | None when waiting -> ClientAction.OpenPanel PanelKind.Goal
-                            | None -> ClientAction.OpenPanel PanelKind.Status
-
                         if
                             id
                             <> (ClientState.selectedSession (current ())
@@ -242,7 +250,7 @@ module internal SessionsPanel =
                             dispatch (ClientAction.VisitSession(id, destination))
                         else
                             dispatch destination)
-                ))
+                )))
 
         followUpParent
         |> Option.iter (fun selected ->
@@ -365,14 +373,17 @@ module internal SessionsPanel =
 
         let selectedDetails = renderSessionDetails frame focusedSessionId valueIds
 
+        let needsAttention =
+            focusedSessionId
+            |> Option.exists (fun id -> (attentionDestination state sessionRows id).IsSome)
+
         let footerRows =
             (if showChildren then 1 else 0)
+            + (if needsAttention then 1 else 0)
             + (if followUpParent.IsSome then 1 else 0)
             + (if cursor <> "" then 1 else 0)
 
-        let noticeRows = if panel.notice.IsSome || panel.request.IsSome then 1 else 0
-
-        let availableRows = defaultArg height 18 - 7 - footerRows - noticeRows
+        let availableRows = defaultArg height 18 - rows.Count - footerRows
 
         let detailRows =
             match selectedDetails with

@@ -117,7 +117,7 @@ let private referenceList state dispatch =
         { target = state.selected
           current = (fun () -> state)
           dispatch = dispatch
-          palette = (fun () -> TerminalTheme.create None)
+          palette = (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
           openLink = ignore
           reconnect = ignore
           revealResult = ignore }
@@ -193,7 +193,8 @@ let tests =
                             { target = returned.selected
                               current = (fun () -> returned)
                               dispatch = ignore
-                              palette = (fun () -> TerminalTheme.create None)
+                              palette =
+                                (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
                               openLink = ignore
                               reconnect = ignore
                               revealResult = ignore }
@@ -317,7 +318,8 @@ let tests =
                         { target = "main"
                           current = (fun () -> state)
                           dispatch = (fun action -> state <- act action state |> fst)
-                          palette = (fun () -> TerminalTheme.create None)
+                          palette =
+                            (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
                           openLink = ignore
                           reconnect = ignore
                           revealResult = (fun target -> revealed <- Some target) }
@@ -407,7 +409,8 @@ let tests =
                         { target = state.selected
                           current = (fun () -> state)
                           dispatch = queued.Add
-                          palette = (fun () -> TerminalTheme.create None)
+                          palette =
+                            (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
                           openLink = ignore
                           reconnect = ignore
                           revealResult = ignore }
@@ -458,12 +461,12 @@ let tests =
                 <| fun () ->
                     let settings =
                         ClientState.create (absolutePath "/project") "draft"
-                        |> act ClientAction.OpenSettings
+                        |> act (ClientAction.OpenPanel PanelKind.Settings)
                         |> fst
 
                     let edit =
                         ClientAction.FromPage(
-                            settings.settingsView,
+                            settings.activePanel.Value,
                             [ ClientAction.UpdatePanel(
                                   PanelOwner.Conversation(settings.selected),
                                   PanelAction.SetFieldText(PanelField.Model, "candidate")
@@ -738,8 +741,8 @@ let tests =
                     let status = initial |> act (ClientAction.OpenPanel PanelKind.Status) |> fst
                     let goal = status |> act (ClientAction.OpenPanel PanelKind.Goal) |> fst
                     let call = goal |> act (ClientAction.OpenCall "call-id") |> fst
-                    let settings = call |> act ClientAction.OpenSettings |> fst
-                    let backCall = settings |> act ClientAction.CloseSettings |> fst
+                    let settings = call |> act (ClientAction.OpenPanel PanelKind.Settings) |> fst
+                    let backCall = settings |> act ClientAction.ClosePanel |> fst
 
                     Expect.equal
                         (backCall.panel |> Option.map _.name)
@@ -833,8 +836,7 @@ let tests =
                             viewSequence = 1L
                             panels =
                                 Map.ofList
-                                    [ 0L, state.settings
-                                      1L,
+                                    [ 1L,
                                       { saveOnClose = true
                                         view = PanelViewState.Empty
                                         viewIdentity = 0L
@@ -847,7 +849,8 @@ let tests =
                         { target = "draft"
                           current = (fun () -> state)
                           dispatch = (fun action -> state <- act action state |> fst)
-                          palette = (fun () -> TerminalTheme.create None)
+                          palette =
+                            (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
                           openLink = ignore
                           reconnect = ignore
                           revealResult = ignore }
@@ -885,7 +888,7 @@ let tests =
                     refreshed.OnActivate refreshed.Selected
 
                     Expect.equal
-                        ((ClientState.conversation state).reader.Value.data.Value
+                        (state.panel.Value.data.Value
                          |> ClientPanelData.workspace
                          |> Option.bind (function
                              | WorkspaceReply.Capture captured -> Some captured.token
@@ -971,7 +974,11 @@ let tests =
                             selected
 
                     let reading, previewEffects = act preview selected
-                    Expect.isNone reading.panel "reader closes the browser"
+
+                    Expect.equal
+                        (reading.panel |> Option.map _.name)
+                        (Some PanelKind.Reader)
+                        "reader replaces the active browser"
 
                     let reading =
                         reply
@@ -1001,7 +1008,10 @@ let tests =
                     Expect.isNonEmpty reopened.panel.Value.tree.pages "cached list remains visible during refresh"
 
                     Expect.equal
-                        (ClientState.conversation reopened).reader.Value.path
+                        (reopened.panels
+                         |> Map.values
+                         |> Seq.find (fun panel -> panel.owner = "first" && panel.name = PanelKind.Reader)
+                         |> _.reader.Value.path)
                         "src/One.fs"
                         "reader remains retained"
 
@@ -1047,7 +1057,9 @@ let tests =
                         4
                         "first Session scroll survives"
 
-                    Expect.isNone (ClientState.conversation restored).reader.Value.request "reader stays loaded"
+                    Expect.isNone
+                        ((ClientState.panelState restored).browserCache.browsers[PanelKind.Reader].request)
+                        "reader stays loaded"
                 testCase "Files search query and result identity survive a reader"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "first"
@@ -1422,7 +1434,8 @@ let tests =
                         { target = "first"
                           current = (fun () -> waiting)
                           dispatch = ignore
-                          palette = (fun () -> TerminalTheme.create None)
+                          palette =
+                            (fun () -> TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
                           openLink = ignore
                           reconnect = ignore
                           revealResult = ignore }

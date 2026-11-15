@@ -182,9 +182,8 @@ let tests =
                             ))
                             initial
 
-                    let parsed = ClientCommands.parse "/rename 中文标题 🌟"
-                    Expect.equal parsed (Some(ClientAction.RenameSession "中文标题 🌟")) "direct command keeps title"
-                    let pending, effects = act parsed.Value bound
+                    let pending, effects =
+                        (ClientTransition.update 120 40) (ClientEvent.Act(ClientAction.RenameSession "中文标题 🌟")) bound
 
                     let request =
                         effects
@@ -196,10 +195,11 @@ let tests =
                     Expect.equal body.session_id "s" "route by ID"
                     Expect.equal body.title "中文标题 🌟" "preserve Unicode"
 
-                    Expect.equal
-                        (ClientCommands.parse "/rename")
-                        (Some(ClientAction.OpenPanel PanelKind.Rename))
-                        "empty command opens editor"
+                    let renameEntry =
+                        ClientCommands.registry
+                        |> List.find (fun entry -> entry.action = ClientAction.OpenPanel PanelKind.Rename)
+
+                    Expect.equal renameEntry.name "Rename session" "registry advertises rename panel"
 
                     let wire = ClientProtocol.encode (Request.Rename(id, body))
 
@@ -888,7 +888,7 @@ let tests =
                             (ClientEvent.Received(Notification.Session session))
                             (ClientState.create "/tmp" "main")
 
-                    let opened, _ = act ClientAction.OpenSettings bound
+                    let opened, _ = act (ClientAction.OpenPanel PanelKind.Settings) bound
 
                     let requesting, effects =
                         act
@@ -908,14 +908,14 @@ let tests =
                             | ClientEffect.Send request -> Some(Request.id request)
                             | _ -> None)
 
-                    Expect.equal requesting.settings.request (Some id) "settings shows pending admission"
+                    Expect.equal requesting.panel.Value.request (Some id) "settings shows pending admission"
 
                     let accepted, _ =
                         (ClientTransition.update 120 40)
                             (ClientEvent.Received(Notification.Accepted(id, "s", "control-input", 9L)))
                             requesting
 
-                    Expect.isNone accepted.settings.request "admission clears the pending indicator"
+                    Expect.isNone accepted.panel.Value.request "admission clears the pending indicator"
 
                     Expect.equal
                         accepted.sessions["s"].binding

@@ -685,16 +685,21 @@ type UiApp
                 UiLayout.arrange (interaction ()).View (interaction ()).FocusedKey element bounds bounds
 
             let before = (interaction ()).FocusedKey
+            let beforeRegion = (interaction ()).FocusedRegion
             resolveFocus first
 
-            // Re-arrange when focus moved so a scrolling area can reveal it.
+            // Re-arrange when focus moved so a scrolling area and focus-dependent views reflect it.
             let root =
-                if (interaction ()).FocusedKey <> before then
+                if
+                    (interaction ()).FocusedKey <> before
+                    || (interaction ()).FocusedRegion <> beforeRegion
+                then
                     updateInteraction (fun state ->
                         { state with
                             View = state.View.ClearManualScrolls() })
 
-                    UiLayout.arrange (interaction ()).View (interaction ()).FocusedKey element bounds bounds
+                    let refreshed = view ()
+                    UiLayout.arrange (interaction ()).View (interaction ()).FocusedKey refreshed bounds bounds
                 else
                     first
 

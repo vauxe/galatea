@@ -97,6 +97,7 @@
     <Compile Include="InteractionContractTests.fs" />
     <Compile Include="QuestionInteractionTests.fs" />
     <Compile Include="RequestValidationTests.fs" />
+    <Compile Include="TuiRedesignTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

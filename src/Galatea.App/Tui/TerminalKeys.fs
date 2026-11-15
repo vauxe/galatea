@@ -20,12 +20,14 @@ type KeyActionId =
     | PanelPreviousControl
     | ConversationSelect
     | ConversationClearSelection
+    | OmniPalette
 
 [<RequireQualifiedAccess>]
 type KeyScope =
     | Composer
     | Panel
     | Conversation
+    | Global
 
 type ClientKeyAction =
     { id: KeyActionId
@@ -52,7 +54,8 @@ module ClientKeys =
               KeyActionId.ComposerNewline
               KeyScope.Composer
               "Insert newline"
-              [ KeyPress.Of(Key.Enter, Modifiers.Alt) ]
+              [ KeyPress.Of(Key.Enter, Modifiers.Shift)
+                KeyPress.Of(Key.Enter, Modifiers.Alt) ]
           action KeyActionId.ComposerInterrupt KeyScope.Composer "Interrupt, clear input, or quit" [ ctrl "C" ]
           action KeyActionId.ComposerExit KeyScope.Composer "Exit or delete forward" [ ctrl "D" ]
           action KeyActionId.ComposerStartLine KeyScope.Composer "Start of line" [ ctrl "A" ]
@@ -78,7 +81,8 @@ module ClientKeys =
               KeyActionId.ConversationClearSelection
               KeyScope.Conversation
               "Clear selection"
-              [ KeyPress.Of Key.Escape ] ]
+              [ KeyPress.Of Key.Escape ]
+          action KeyActionId.OmniPalette KeyScope.Global "Open command palette" [ ctrl "P" ] ]
 
     let private actionsById =
         actions |> List.map (fun item -> item.id, item) |> Map.ofList
@@ -124,6 +128,7 @@ module TerminalKeys =
     let configureNavigation (bindings: Bindings) =
         for id in
             [ KeyActionId.ComposerInterrupt
+              KeyActionId.OmniPalette
               KeyActionId.PanelNextControl
               KeyActionId.PanelPreviousControl ] do
             for press in ClientKeys.pressesFor id do

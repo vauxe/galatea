@@ -88,7 +88,8 @@ let tests =
                           Expect.isError (ClientPreferences.load path) (key + " rejects " + invalid))
           testCase "Auto without a background uses terminal semantic colors on the default canvas"
           <| fun () ->
-              let palette = TerminalTheme.createWithAppearance Auto None
+              let palette =
+                  TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
 
               Expect.equal palette.Accent (Indexed 6uy) "accent uses terminal cyan"
               Expect.equal palette.Attention (Indexed 3uy) "attention uses terminal yellow"
@@ -99,7 +100,7 @@ let tests =
                   [ palette.Background
                     palette.Foreground
                     palette.Surface
-                    palette.Outline
+                    palette.Hairline
                     palette.Muted
                     palette.Selection
                     palette.SelectedText
@@ -126,7 +127,7 @@ let tests =
 
                   Expect.equal selected palette (sprintf "Auto semantics survive %A output" depth)
 
-              let theme = TerminalTheme.theme palette
+              let theme = TerminalTheme.theme false palette
               Expect.isTrue (theme.Selected.Attributes.HasFlag TextAttributes.Reverse) "selection uses reverse video"
               Expect.isTrue (theme.FocusedBorder.Attributes.HasFlag TextAttributes.Bold) "focus remains visible"
               Expect.isTrue (theme.Attention.Attributes.HasFlag TextAttributes.Bold) "attention retains a non-color cue"
@@ -147,17 +148,26 @@ let tests =
                   >= 4.5
 
               for appearance in [ HighContrastDark; HighContrastLight ] do
-                  let palette = TerminalTheme.createWithAppearance appearance None
-
-                  Expect.equal
-                      palette
-                      (TerminalTheme.createWithAppearance appearance (Some(117uy, 94uy, 81uy)))
-                      "explicit appearance ignores reported terminal changes"
-
-                  Expect.notEqual palette.Background Default "explicit canvas has a known background"
-                  Expect.notEqual palette.Surface Default "input and code surfaces are painted"
-
                   for depth in [ TrueColor; Palette256; Palette16 ] do
+                      let palette =
+                          TerminalTheme.createForPreferences
+                              { ClientPreferences.defaults with
+                                  appearance = appearance }
+                              depth
+                              None
+
+                      Expect.equal
+                          palette
+                          (TerminalTheme.createForPreferences
+                              { ClientPreferences.defaults with
+                                  appearance = appearance }
+                              depth
+                              (Some(117uy, 94uy, 81uy)))
+                          "explicit appearance ignores reported terminal changes"
+
+                      Expect.notEqual palette.Background Default "explicit canvas has a known background"
+                      Expect.notEqual palette.Surface Default "input and code surfaces are painted"
+
                       for surface in [ palette.Background; palette.Surface ] do
                           for color in
                               [ palette.Foreground
@@ -213,7 +223,7 @@ let tests =
                     palette.Foreground
                     palette.Surface
                     palette.Accent
-                    palette.Outline
+                    palette.Hairline
                     palette.Muted
                     palette.Attention
                     palette.Error
@@ -234,7 +244,7 @@ let tests =
                     palette.Hunk ] do
                   Expect.equal color Default "Off never emits an application color"
 
-              let theme = TerminalTheme.theme palette
+              let theme = TerminalTheme.theme false palette
               Expect.isTrue (theme.Selected.Attributes.HasFlag TextAttributes.Reverse) "selection stays visible"
               Expect.isTrue (theme.Error.Attributes.HasFlag TextAttributes.Bold) "errors keep a non-color cue"
               Expect.isTrue (theme.FocusedBorder.Attributes.HasFlag TextAttributes.Bold) "focus stays visible"

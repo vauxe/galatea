@@ -188,7 +188,8 @@ let tests =
                                   kind = Source } ]
 
                     let row = view.Rows[0]
-                    let visible = row.VisibleCells(262144, 5) |> Seq.toList
+                    // Source entries at >= 16 cols carry a 5-column " 1 │ " decoration gutter.
+                    let visible = row.VisibleCells(262149, 5) |> Seq.toList
 
                     Expect.equal
                         (visible |> List.map (fun (x, cell) -> x, cell.text))
@@ -206,7 +207,7 @@ let tests =
                     let before = System.GC.GetAllocatedBytesForCurrentThread()
 
                     for _ = 1 to 20 do
-                        row.VisibleCells(262044, 80) |> Seq.length |> ignore
+                        row.VisibleCells(262049, 80) |> Seq.length |> ignore
 
                     let allocated = System.GC.GetAllocatedBytesForCurrentThread() - before
                     Expect.isLessThan allocated (1024L * 1024L) "offscreen glyphs do not become display cells"
@@ -480,11 +481,11 @@ let tests =
                         |> fun view -> view.SetCursor cursor
 
                     let simple = selected.SetSimpleSymbols(true).Layout(24, 8)
-                    Expect.stringStarts original.Rows[0].text "  ▾ " "Unicode mode uses its inset disclosure marker"
+                    Expect.stringStarts original.Rows[0].text "╶─ ▾ " "Unicode mode uses its inset disclosure marker"
 
                     Expect.stringStarts
                         simple.Rows[0].text
-                        "  [-] "
+                        "-- [-] "
                         "simple mode uses its wider inset disclosure marker"
 
                     Expect.equal
@@ -513,7 +514,7 @@ let tests =
                     Expect.isTrue (tight.Rows[0].DisplayWidth <= 8) "the inset header remains bounded at eight columns"
 
                     let restored = tight.SetSimpleSymbols(false).Layout(24, 8)
-                    Expect.stringStarts restored.Rows[0].text "  ▾ " "Unicode mode can be restored"
+                    Expect.stringStarts restored.Rows[0].text "╶─ ▾ " "Unicode mode can be restored"
 
                     Expect.equal
                         restored.SelectedText
@@ -557,7 +558,8 @@ let tests =
 
                     let code = state 12 4 [ entry "code" "```text\n\tX\n```" ]
                     let selectedCode = select code (position "code" 8) (position "code" 10)
-                    Expect.equal selectedCode.Rows[0].text "    X" "fenced tab remains expanded on screen"
+                    Expect.equal selectedCode.Rows[0].text "─ text" "fenced header renders its language tag"
+                    Expect.equal selectedCode.Rows[1].text "    X" "fenced tab remains expanded on screen"
                     Expect.equal selectedCode.SelectedText "\tX" "fenced copy retains the source tab once"
                 testCase "tool outcome badges preserve failures and uncertainty states"
                 <| fun _ ->
@@ -728,7 +730,7 @@ let tests =
                             expanded = false }
 
                     let view = state 100 2 [ item ]
-                    Expect.equal view.Rows[0].text ("  " + failed.text) "header retains the failure"
+                    Expect.equal view.Rows[0].text ("╶─ " + failed.text) "header retains the failure"
                     Expect.equal view.Rows[1].text "  └ full retained output" "short result is visible"
                     Expect.equal (view.HitDisclosure(0, 0)) None "short output needs no disclosure"
                 testCase "tool summaries keep state and useful fields visible at narrow widths"
@@ -1025,45 +1027,41 @@ let tests =
 
                         Expect.equal
                             (view.Rows |> Array.map _.text)
-                            [| ""
-                               "> Request"
+                            [| "┃ Request"
                                ""
-                               ""
-                               "  Thinking"
-                               "    check one"
-                               ""
-                               "  Read source"
+                               "╭─ Thinking"
+                               "│   check one"
+                               "╰─ Read source"
                                "  └ first result"
                                "    second result"
                                ""
-                               "• Answer ready" |]
+                               "  Answer ready" |]
                             "speakers and related detail have distinct spacing and indentation"
 
                         Expect.all view.Rows (fun row -> row.DisplayWidth <= width) "every row fits the viewport"
 
-                        Expect.equal view.Rows[0].style InputPadding "top user padding is a separate surface row"
-                        Expect.equal view.Rows[2].style InputPadding "bottom user padding is a separate surface row"
-                        Expect.equal view.Rows[3].style Prose "entry spacing remains ordinary background"
+                        Expect.equal view.Rows[0].style Prose "user beam stays compact without padding rows"
+                        Expect.equal view.Rows[1].style Prose "entry spacing remains ordinary background"
 
-                        for rowIndex in [ 0; 2; 3; 6; 10 ] do
+                        for rowIndex in [ 1; 7 ] do
                             Expect.isNone (view.HitTest(0, rowIndex)) "a spacer is not a click target"
 
-                        Expect.isNone (view.HitTest(0, 7)) "tool inset is outside summary text"
+                        Expect.isNone (view.HitTest(0, 4)) "tool spine inset is outside summary text"
 
                         Expect.equal
-                            (view.HitTest(2, 7))
+                            (view.HitTest(3, 4))
                             (Some(TranscriptPosition.Summary(position "tool" 0)))
                             "tool text remains the summary hit target"
 
                         Expect.equal
-                            (view.Rows[8].cells |> List.take 4 |> List.map _.sourceStart)
+                            (view.Rows[5].cells |> List.take 4 |> List.map _.sourceStart)
                             [ -1; -1; -1; -1 ]
                             "the tool branch is decoration"
 
                         Expect.equal
-                            (view.Rows[11].cells |> List.take 2 |> List.map _.sourceStart)
+                            (view.Rows[8].cells |> List.take 2 |> List.map _.sourceStart)
                             [ -1; -1 ]
-                            "the assistant marker is decoration"
+                            "the assistant inset is decoration"
 
                         for item in [ user; reason; tool; answer ] do
                             let copied = select view (position item.id 0) (position item.id item.text.Length)
@@ -1087,9 +1085,9 @@ let tests =
                             summary = { parts = [ ActionPart, "Run" ] } }
 
                     let simple = (state 40 8 [ tool; answer ]).SetSimpleSymbols(true).Layout(40, 8)
-                    Expect.equal simple.Rows[0].text "  Run" "simple symbols retain the tool inset"
+                    Expect.equal simple.Rows[0].text "-- Run" "simple symbols retain the tool spine inset"
                     Expect.equal simple.Rows[1].text "  | abcdef" "simple symbols retain the tool branch"
-                    Expect.equal simple.Rows[3].text "* abcdef" "simple symbols retain the assistant marker"
+                    Expect.equal simple.Rows[3].text "  abcdef" "simple symbols retain the assistant inset"
 
                     for width in [ 2; 3; 5 ] do
                         for item in [ tool; answer ] do
@@ -1128,15 +1126,14 @@ let tests =
                            "You"
                            "alpha"
                            ""
-                           "  Read source"
-                           "  └ hidden"
-                           ""
-                           "  Run tests"
+                           "╭─ Read source"
+                           "│   hidden"
+                           "╰─ Run tests"
                            "  └ unshown"
                            ""
                            "Assistant"
                            "omega" |]
-                        "adjacent labelled blocks are spaced, and short tool output is inline"
+                        "adjacent labelled blocks connect via activity spine, and short tool output is inline"
 
                     view <- select view { entryId = "user"; offset = 1 } { entryId = "assistant"; offset = 3 }
 
@@ -1156,7 +1153,7 @@ let tests =
                         view.SetEntries [ entry "plain" "preface"; user; { read with expanded = true }; run; assistant ]
 
                     view <- view.Layout(16, 12)
-                    Expect.equal view.Rows[4].text "  Read source" "short output has no disclosure marker"
+                    Expect.equal view.Rows[4].text "╭─ Read source" "short output has no disclosure marker"
 
                     Expect.equal
                         view.SelectedText
@@ -1254,21 +1251,24 @@ let tests =
 
                     Expect.equal
                         (view.Rows |> Array.map _.text)
-                        [| "let x = 1"; "~~~"; "let y = 2" |]
+                        [| "─ fsharp"; "let x = 1"; "~~~"; "let y = 2" |]
                         "tilde stays inside backtick fence"
 
-                    Expect.all view.Rows (fun row -> row.style = Code) "all content remains code"
+                    Expect.equal view.Rows[0].style CodeHeader "fenced code opens with a language header"
+                    Expect.all (view.Rows |> Array.skip 1) (fun row -> row.style = Code) "all content remains code"
                 testCase "code and diff colors retain exact visible signs and source text"
                 <| fun _ ->
                     let code = state 80 5 [ entry "code" "```fsharp\nlet value = \"x\"\n```" ]
 
+                    Expect.equal code.Rows[0].style CodeHeader "fenced header separates language label"
+
                     Expect.isTrue
-                        (code.Rows[0].cells
+                        (code.Rows[1].cells
                          |> List.exists (fun cell -> cell.text = "l" && cell.token = Keyword))
                         "language keyword receives its lexical role"
 
                     Expect.isTrue
-                        (code.Rows[0].cells
+                        (code.Rows[1].cells
                          |> List.exists (fun cell -> cell.text = "x" && cell.token = Literal))
                         "string content receives its lexical role"
 
@@ -1387,17 +1387,10 @@ let tests =
 
                         Expect.equal incremental.SelectedText first.text "append preserves the selected source range"
 
-                        Expect.equal
-                            (incremental.Rows
-                             |> Array.filter (fun row -> row.text.StartsWith "• ")
-                             |> Array.length)
-                            1
-                            "only the first rendered row carries the assistant marker"
-
                         Expect.all
-                            (incremental.Rows |> Array.skip 1)
+                            incremental.Rows
                             (fun row -> row.text.StartsWith "  ")
-                            "continuation rows keep the two-column inset"
+                            "all rows keep the clean two-column assistant inset"
 
                     let completed =
                         incremental.SetEntries
@@ -1547,7 +1540,16 @@ let tests =
                 <| fun _ ->
                     let view = state 40 6 [ entry "quoted" "> ```text\n> body" ]
                     let body = view.Rows |> Array.last
-                    Expect.equal body.text "body" "physical quote markers are not reintroduced by code classification"
+
+                    Expect.equal
+                        body.text
+                        "▎ body"
+                        "physical quote markers become a synthetic rail without reintroducing '> '"
+
+                    let copied =
+                        select view (position "quoted" body.sourceStart) (position "quoted" body.sourceEnd)
+
+                    Expect.equal copied.SelectedText "body" "quote rail stays out of copied source"
                 testCase "joined glyph slices preserve nonzero leaf offsets"
                 <| fun _ ->
                     let glyph text start : TranscriptGlyph =
@@ -1681,8 +1683,10 @@ let tests =
                     let markdown = "| Name | Value |\n| --- | --- |\n| A | longer |"
                     let mutable view = state 40 5 [ entry "table" markdown ]
                     let rows = view.Rows |> Array.map _.text
-                    Expect.equal rows.Length 2 "delimiter row is presentation syntax"
-                    Expect.equal (rows[0].IndexOf('│')) (rows[1].IndexOf('│')) "same column boundary"
+                    Expect.equal rows.Length 3 "header, divider, and body rows render"
+                    Expect.equal view.Rows[1].style TableDivider "divider row renders below header"
+                    Expect.equal (rows[0].IndexOf('│')) (rows[2].IndexOf('│')) "same column boundary"
+                    Expect.equal (rows[1].IndexOf('┼')) (rows[0].IndexOf('│')) "divider junction aligns with separator"
 
                     view <- select view (position "table" 0) (position "table" markdown.Length)
 
@@ -1694,8 +1698,9 @@ let tests =
                 <| fun _ ->
                     let source = "| **A** | B |\n| --- | --- |\n| x\\|y | `a|b` |"
                     let mutable view = state 80 6 [ entry "table" source ]
-                    Expect.equal view.Rows.Length 2 "delimiter row is hidden"
-                    Expect.stringContains view.Rows[1].text "x|y │ a|b" "escaped and code pipes do not split cells"
+                    Expect.equal view.Rows.Length 3 "header divider replaces raw delimiter syntax"
+                    Expect.equal view.Rows[1].style TableDivider "divider separates header from body"
+                    Expect.stringContains view.Rows[2].text "x|y │ a|b" "escaped and code pipes do not split cells"
 
                     Expect.isTrue
                         (view.Rows[0].cells
@@ -1709,8 +1714,8 @@ let tests =
                 <| fun _ ->
                     let source = "| A | B |\n| --- | --- |\n| | |"
                     let mutable view = state 80 6 [ entry "table" source ]
-                    Expect.equal view.Rows.Length 2 "empty row is retained after the delimiter"
-                    Expect.stringContains view.Rows[1].text "│" "blank cells still have a divider"
+                    Expect.equal view.Rows.Length 3 "empty row is retained after the divider"
+                    Expect.stringContains view.Rows[2].text "│" "blank cells still have a divider"
 
                     view <- select view (position "table" 0) (position "table" source.Length)
 
@@ -1722,8 +1727,8 @@ let tests =
 
                     Expect.equal
                         (view.Rows |> Array.map _.text)
-                        [| "    let number = 42" |]
-                        "fence is hidden, code remains unwrapped"
+                        [| "─ fsharp"; "    let number = 42" |]
+                        "fence header renders above unwrapped code"
 
                     view <- view.MoveToStart()
 
@@ -1799,7 +1804,7 @@ let tests =
 
                     Expect.equal
                         (view.Rows |> Array.map _.text)
-                        [| "  Reasoning"; "    hidden" |]
+                        [| "╶─ Reasoning"; "    hidden" |]
                         "short body is visible"
 
                     Expect.equal (view.HitDisclosure(0, 0)) None "short detail has no disclosure"
@@ -1808,13 +1813,13 @@ let tests =
 
                     Expect.equal
                         (view.Rows |> Array.map _.text)
-                        [| "  Reasoning"; "    hidden" |]
+                        [| "╶─ Reasoning"; "    hidden" |]
                         "expansion has no effect"
 
                     Expect.equal
                         (view.Rows[0].cells |> List.map _.sourceStart)
-                        [ -1; -1; 0; 1; 2; 3; 4; 5; 6; 7; 8 ]
-                        "header text stays selectable after the decorative marker"
+                        [ -1; -1; -1; 0; 1; 2; 3; 4; 5; 6; 7; 8 ]
+                        "header text stays selectable after the decorative spine"
                 testCase "tool and reasoning previews start only after twenty rendered body rows"
                 <| fun _ ->
                     for kind in [ Tool; Reasoning ] do
@@ -1834,13 +1839,13 @@ let tests =
 
                         let exactlyTwenty = state 80 25 [ item ]
                         Expect.equal exactlyTwenty.Rows.Length 21 "twenty body rows are shown in full"
-                        Expect.equal exactlyTwenty.Rows[0].text ("  " + label) "short header has no disclosure"
+                        Expect.equal exactlyTwenty.Rows[0].text ("╶─ " + label) "short header has no disclosure"
                         Expect.equal (exactlyTwenty.HitDisclosure(0, 0)) None "full output has no disclosure"
                         Expect.equal exactlyTwenty.Rows[20].text finalBodyRow "last full row stays visible"
 
                         let preview = state 80 25 [ { item with text = lines 21 } ]
                         Expect.equal preview.Rows.Length 22 "long output has twenty rows and an omission"
-                        Expect.equal preview.Rows[0].text ("  ▸ " + label) "long output has a disclosure"
+                        Expect.equal preview.Rows[0].text ("╶─ ▸ " + label) "long output has a disclosure"
                         Expect.equal preview.Rows[20].text finalBodyRow "preview keeps its first twenty rows"
                         Expect.equal preview.Rows[21].style Omission "omission is a separate row"
 
@@ -1849,15 +1854,15 @@ let tests =
                             "    … 1 more line (expand)"
                             "omission reports the number of hidden rendered rows"
 
-                        Expect.equal (preview.HitDisclosure(0, 0)) None "header inset is not disclosure"
-                        Expect.equal (preview.HitDisclosure(2, 0)) (Some "detail") "long output can expand"
-                        Expect.equal (preview.HitDisclosure(4, 0)) None "summary starts after the disclosure"
+                        Expect.equal (preview.HitDisclosure(2, 0)) None "header spine inset is not disclosure"
+                        Expect.equal (preview.HitDisclosure(3, 0)) (Some "detail") "long output can expand"
+                        Expect.equal (preview.HitDisclosure(5, 0)) None "summary starts after the disclosure"
 
                         let simple = preview.SetSimpleSymbols(true).Layout(80, 25)
-                        Expect.equal simple.Rows[0].text ("  [+] " + label) "simple disclosure keeps its inset"
-                        Expect.equal (simple.HitDisclosure(1, 0)) None "simple inset is not disclosure"
-                        Expect.equal (simple.HitDisclosure(5, 0)) (Some "detail") "full simple marker is clickable"
-                        Expect.equal (simple.HitDisclosure(6, 0)) None "simple summary is not disclosure"
+                        Expect.equal simple.Rows[0].text ("-- [+] " + label) "simple disclosure keeps its inset"
+                        Expect.equal (simple.HitDisclosure(2, 0)) None "simple inset is not disclosure"
+                        Expect.equal (simple.HitDisclosure(6, 0)) (Some "detail") "full simple marker is clickable"
+                        Expect.equal (simple.HitDisclosure(7, 0)) None "simple summary is not disclosure"
 
                         let expanded =
                             state
@@ -1868,7 +1873,7 @@ let tests =
                                       expanded = true } ]
 
                         Expect.equal expanded.Rows.Length 22 "expansion restores the whole body"
-                        Expect.equal expanded.Rows[0].text ("  ▾ " + label) "expanded header marks the state"
+                        Expect.equal expanded.Rows[0].text ("╶─ ▾ " + label) "expanded header marks the state"
                         Expect.equal expanded.Rows[21].text expandedFinalRow "last source row is reachable"
                 testCase "preview limit counts wrapped rows and retains source across stream append"
                 <| fun _ ->
@@ -1935,12 +1940,12 @@ let tests =
                             expanded = false }
 
                     let view = (state 90 5 [ item ]).MoveToStart()
-                    Expect.equal (view.HitDisclosure(1, 0)) None "header inset is not the disclosure"
-                    Expect.equal (view.HitDisclosure(2, 0)) (Some "reason") "disclosure has its own hit target"
-                    Expect.equal (view.HitTest(2, 0)) None "disclosure is not text"
+                    Expect.equal (view.HitDisclosure(2, 0)) None "header spine inset is not the disclosure"
+                    Expect.equal (view.HitDisclosure(3, 0)) (Some "reason") "disclosure has its own hit target"
+                    Expect.equal (view.HitTest(3, 0)) None "disclosure is not text"
 
                     Expect.equal
-                        (view.HitTestAfter(4, 0))
+                        (view.HitTestAfter(5, 0))
                         (Some(TranscriptPosition.Summary(position "reason" 1)))
                         "rightward drag moves within the summary"
                 testCase "summary selection is independent of a changed body"
@@ -2072,18 +2077,19 @@ let tests =
 
                     Expect.equal
                         (message.Rows |> Array.map _.text)
-                        [| ""; "> **literal**"; "  next"; "" |]
+                        [| "┃ **literal**"; "┃ next" |]
                         "user source stays literal"
 
                     Expect.equal
                         (message.Rows |> Array.map _.style)
-                        [| InputPadding; Prose; Prose; InputPadding |]
-                        "input surface padding stays distinct from literal body rows"
+                        [| Prose; Prose |]
+                        "user beam renders directly without blank padding rows"
 
                     Expect.all
-                        [ message.Rows[0]; message.Rows[3] ]
-                        (fun row -> row.sourceStart = -1 && row.sourceEnd = -1 && row.cells.IsEmpty)
-                        "padding has no source characters"
+                        [ yield! message.Rows[0].cells |> List.take 2
+                          yield! message.Rows[1].cells |> List.take 2 ]
+                        (fun cell -> cell.sourceStart = -1 && cell.sourceEnd = -1)
+                        "beam has no source characters"
 
                     Expect.equal
                         (select message (position "user" 0) (position "user" user.text.Length)).SelectedText
@@ -2094,23 +2100,27 @@ let tests =
 
                     Expect.equal
                         (wrapped.Rows |> Array.map _.text)
-                        [| ""; "> abcd"; "  efg"; "  next"; "" |]
-                        "hard and soft continuations share the input inset"
-
-                    Expect.equal (wrapped.HitTest(0, 0)) None "top padding has no source hit target"
-                    Expect.equal (wrapped.HitTest(0, 4)) None "bottom padding has no source hit target"
+                        [| "┃ abcd"; "┃ efg"; "┃ next" |]
+                        "hard and soft continuations share the input beam"
 
                     Expect.equal
-                        (wrapped.HitTest(2, 2))
+                        (wrapped.HitTest(0, 0))
+                        (Some(TranscriptPosition.Text(position "user" 0)))
+                        "clicking the left beam margin anchors to the start of the row"
+
+                    Expect.all
+                        (wrapped.Rows[0].cells |> List.take 2)
+                        (fun cell -> cell.sourceStart = -1 && cell.sourceEnd = -1)
+                        "beam cells remain synthetic decoration"
+
+                    Expect.equal
+                        (wrapped.HitTest(2, 1))
                         (Some(TranscriptPosition.Text(position "user" 4)))
                         "wrapped source keeps its offset"
 
                     let narrow = state 3 8 [ { user with text = "abcd" } ]
 
-                    Expect.equal
-                        (narrow.Rows |> Array.map _.text)
-                        [| ""; "abc"; "d"; "" |]
-                        "narrow rows omit the prompt"
+                    Expect.equal (narrow.Rows |> Array.map _.text) [| "abc"; "d" |] "narrow rows omit the beam"
 
                     Expect.equal
                         (select narrow (position "user" 0) (position "user" 4)).SelectedText
@@ -2182,7 +2192,7 @@ let tests =
                         state 80 1 [ entry "before" "earlier"; folded; entry "after" "later" ]
 
                     view <- view.Reveal "tool"
-                    Expect.equal view.VisibleRows[0].text "  ▸ Read · src/Auth.fs · 21 lines" "revealed preview row"
+                    Expect.equal view.VisibleRows[0].text "╶─ ▸ Read · src/Auth.fs · 21 lines" "revealed preview row"
 
                     view <-
                         view.SetEntries
@@ -2192,7 +2202,7 @@ let tests =
 
                     Expect.equal
                         view.VisibleRows[0].text
-                        "  ▾ Read · src/Auth.fs · 21 lines"
+                        "╶─ ▾ Read · src/Auth.fs · 21 lines"
                         "expansion keeps header at its row"
 
                     view <- view.Scroll 1

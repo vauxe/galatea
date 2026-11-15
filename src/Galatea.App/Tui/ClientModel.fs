@@ -194,18 +194,6 @@ module ClientPanelData =
     let workspaceText data =
         workspace data |> Option.bind WorkspaceReply.text
 
-type ClientReader =
-    { kind: PanelKind
-      path: string
-      request: string option
-      data: ClientPanelData option
-      notice: string option }
-
-[<RequireQualifiedAccess>]
-type ClientWorkView =
-    | Conversation
-    | Settings
-
 [<RequireQualifiedAccess>]
 type BindingChoice =
     | Inherited of string option
@@ -259,9 +247,7 @@ type Conversation =
       shareShell: bool
       shellRunning: string option
       shellPending: bool
-      references: CapturedContent list
-      reader: ClientReader option
-      readerVisible: bool }
+      references: CapturedContent list }
 
     member this.model = this.modelChoice.value
     member this.effort = this.effortChoice.value
@@ -429,6 +415,28 @@ type WorkspacePanelState =
           searchSource = None }
 
 [<RequireQualifiedAccess>]
+type ReaderSource =
+    | File
+    | Diff
+    | Capture
+
+    member this.key =
+        match this with
+        | ReaderSource.File -> "files"
+        | ReaderSource.Diff -> "changes"
+        | ReaderSource.Capture -> "reference"
+
+type ReaderPanelState =
+    { source: ReaderSource
+      path: string
+      data: WorkspaceReply option }
+
+    static member Empty =
+        { source = ReaderSource.File
+          path = ""
+          data = None }
+
+[<RequireQualifiedAccess>]
 type PanelState =
     | Settings of SettingsSnapshot option
     | Model of SettingsSnapshot option
@@ -439,8 +447,7 @@ type PanelState =
     | Search of HistoryPage option
     | Rewind of HistoryPage option
     | Question of QuestionSnapshot option
-    | Reader of WorkspaceReply option
-    | ReaderActions of WorkspaceReply option
+    | Reader of ReaderPanelState
     | References
     | Sessions of SessionPage option
     | Status
@@ -468,7 +475,6 @@ type PanelState =
         | PanelState.Rewind _ -> PanelKind.Rewind
         | PanelState.Question _ -> PanelKind.Question
         | PanelState.Reader _ -> PanelKind.Reader
-        | PanelState.ReaderActions _ -> PanelKind.ReaderActions
         | PanelState.References -> PanelKind.References
         | PanelState.Sessions _ -> PanelKind.Sessions
         | PanelState.Status -> PanelKind.Status
@@ -496,8 +502,7 @@ module PanelState =
         | PanelKind.Search -> PanelState.Search None
         | PanelKind.Rewind -> PanelState.Rewind None
         | PanelKind.Question -> PanelState.Question None
-        | PanelKind.Reader -> PanelState.Reader None
-        | PanelKind.ReaderActions -> PanelState.ReaderActions None
+        | PanelKind.Reader -> PanelState.Reader ReaderPanelState.Empty
         | PanelKind.References -> PanelState.References
         | PanelKind.Sessions -> PanelState.Sessions None
         | PanelKind.Status -> PanelState.Status
@@ -525,8 +530,7 @@ module PanelState =
         | PanelState.Rewind value -> value |> Option.map ClientPanelData.History
         | PanelState.Question value -> value |> Option.map ClientPanelData.Question
         | PanelState.Sessions value -> value |> Option.map ClientPanelData.Sessions
-        | PanelState.Reader value
-        | PanelState.ReaderActions value -> value |> Option.map ClientPanelData.Workspace
+        | PanelState.Reader value -> value.data |> Option.map ClientPanelData.Workspace
         | _ -> None
 
     let withData value state =
@@ -556,9 +560,13 @@ module PanelState =
                     | _ -> None)
             )
         | PanelState.Sessions _ -> PanelState.Sessions(value |> Option.bind ClientPanelData.sessions)
-        | PanelState.Reader _ -> PanelState.Reader workspace
-        | PanelState.ReaderActions _ -> PanelState.ReaderActions workspace
+        | PanelState.Reader current -> PanelState.Reader { current with data = workspace }
         | _ -> state
+
+    let reader =
+        function
+        | PanelState.Reader value -> Some value
+        | _ -> None
 
     let workspace =
         function
@@ -586,6 +594,7 @@ type ClientPanel =
 
     member this.name = this.state.kind
     member this.data = PanelState.data this.state
+    member this.reader = PanelState.reader this.state
 
     member this.tree =
         this.state
@@ -850,8 +859,19 @@ module SavedBrowserCache =
         if cache.workspaceOwner = Some owner then
             cache
         else
+            let keepReader =
+                cache.browsers.TryFind PanelKind.Reader
+                |> Option.bind _.reader
+                |> Option.exists (fun reader -> reader.source = ReaderSource.Capture)
+
+            let browsers = cache.browsers.Remove(PanelKind.Files).Remove(PanelKind.Changes)
+
             { workspaceOwner = Some owner
-              browsers = cache.browsers.Remove(PanelKind.Files).Remove(PanelKind.Changes) }
+              browsers =
+                if keepReader then
+                    browsers
+                else
+                    browsers.Remove PanelKind.Reader }
 
 type ConversationPanelState =
     { item: ItemInspectionState
@@ -1076,35 +1096,9 @@ type ClipboardPending =
       target: string
       selection: (ReaderKey * TranscriptState) option }
 
-[<RequireQualifiedAccess>]
-type NavigationFrame =
-    | Panel of owner: string * panel: int64 * focus: ClientFocus
-    | Settings of owner: string * panel: int64 option * focus: ClientFocus
-
-module NavigationFrame =
-    let panelReturn =
-        function
-        | NavigationFrame.Panel(owner, panel, focus) :: _ ->
-            Some
-                { owner = owner
-                  pageId = panel
-                  focus = focus }
-        | _ -> None
-
-    let settingsReturn frames =
-        match
-            frames
-            |> List.skipWhile (function
-                | NavigationFrame.Panel _ -> true
-                | _ -> false)
-        with
-        | NavigationFrame.Settings(owner, panel, focus) :: rest -> Some(owner, panel, focus, rest)
-        | _ -> None
-
-    let panels =
-        function
-        | NavigationFrame.Panel(_, panel, _) -> [ panel ]
-        | NavigationFrame.Settings(_, panel, _) -> Option.toList panel
+type OmniPaletteState =
+    { editor: TextEditor
+      completion: CommandCompletion }
 
 type TerminalInteractionState =
     { backtrackPrimed: bool
@@ -1114,20 +1108,20 @@ type TerminalInteractionState =
       preferencesNotice: string option
       terminal: UiInteractionState
       editors: Map<EditorKey, TextEditor>
-      completions: Map<EditorKey, CommandCompletion>
+      omniPalette: OmniPaletteState option
+      omniOrigin: ClientFocus option
       readers: Map<ReaderKey, TranscriptState>
       historyPositions: Map<EditorKey, string array * int>
       shellHistory: Map<string, string list>
-      lastReadingRegion: Map<string, FocusRegion>
       unreadConversations: Set<string>
-      navigation: NavigationFrame list
+      navigation: PanelReturn list
       preferencesDraft: ClientPreferences option
       panelOrigin: ClientFocus option
       browserFocus: Map<string * PanelKind, ClientFocus>
       searchReturn: SearchReturn option
       referenceOrigin: (string * int) option }
 
-    member this.panelReturn = NavigationFrame.panelReturn this.navigation
+    member this.panelReturn = List.tryHead this.navigation
 
 module TerminalInteractionState =
     let empty =
@@ -1138,11 +1132,11 @@ module TerminalInteractionState =
           preferencesNotice = None
           terminal = UiInteractionState.Empty
           editors = Map.empty
-          completions = Map.empty
+          omniPalette = None
+          omniOrigin = None
           readers = Map.empty
           historyPositions = Map.empty
           shellHistory = Map.empty
-          lastReadingRegion = Map.empty
           unreadConversations = Set.empty
           navigation = []
           preferencesDraft = None
@@ -1175,10 +1169,8 @@ type ClientSnapshot =
         pendingCopy: PendingCopy option
         conversationDefaults: SettingsSnapshot option
         capabilities: Map<string, CapabilityView>
-        workView: ClientWorkView
         viewSequence: int64
         panels: Map<int64, ClientPanel>
-        settingsView: int64
         activePanel: int64 option
         panelStates: Map<string, ConversationPanelState>
         interaction: TerminalInteractionState
@@ -1192,7 +1184,6 @@ type ClientSnapshot =
     member this.retainedNewerDrafts = this.drafts.retainedNewer
     member this.notice = this.feedback.notice
     member this.panel = this.activePanel |> Option.bind this.panels.TryFind
-    member this.settings = this.panels[this.settingsView]
 
     member this.focusOrigin =
         { key =
@@ -1231,10 +1222,11 @@ type ClientAction =
     | SubmitComposer
     | RefreshLayout
     | SetReader of key: ReaderKey * reader: TranscriptState
-    | SetCompletion of key: EditorKey * completion: CommandCompletion
+    | OpenOmniPalette
+    | SetOmniPalette of OmniPaletteState
+    | CloseOmniPalette
     | LoadPreferences of Result<ClientPreferences, string>
     | EditPreferences of ClientPreferences option
-    | ReadingRegionChanged of FocusRegion
     | RevealSearchResult of HistoryTarget
     | ReturnToSearch
     | InsertComposerText of string
@@ -1243,10 +1235,7 @@ type ClientAction =
     | RestorePanel of int64
     | OpenWorkspace
     | InspectReference of string
-    | CloseReader
     | ShowConversation
-    | OpenSettings
-    | CloseSettings
     | SendMessage of id: string * text: string
     | SubmitDraft of
         id: string *
@@ -1337,15 +1326,7 @@ module internal ClientPanels =
     let configurationNames = [ PanelKind.Settings; PanelKind.Model; PanelKind.Setup ]
 
     let isActive id (state: ClientSnapshot) =
-        let active =
-            state.activePanel
-            |> Option.orElseWith (fun () ->
-                if state.workView = ClientWorkView.Settings then
-                    Some state.settingsView
-                else
-                    None)
-
-        active = Some id
+        state.activePanel = Some id
         && (state.panels.TryFind id
             |> Option.exists (fun panel -> panel.owner = state.selected))
 
@@ -1363,6 +1344,18 @@ module internal ClientPanels =
         let panel =
             (if reuse then
                  model.browserCache.browsers.TryFind name
+                 |> Option.orElseWith (fun () ->
+                     if TerminalLayout.isBrowser name || name = PanelKind.Reader then
+                         state.panels
+                         |> Map.values
+                         |> Seq.tryFind (fun p -> p.owner = state.selected && p.name = name)
+                         |> Option.map (fun p ->
+                             if name = PanelKind.Reader then
+                                 p
+                             else
+                                 { p with request = None })
+                     else
+                         None)
              else
                  None)
             |> Option.defaultWith (fun () ->
@@ -1413,19 +1406,63 @@ module internal ClientPanels =
         state.pending.TryFind id
         |> Option.filter (fun request -> request.target = target)
         |> Option.bind _.view
-        |> Option.bind state.panels.TryFind
+        |> Option.bind (fun view ->
+            state.panels.TryFind view
+            |> Option.orElseWith (fun () ->
+                state.panels
+                |> Map.values
+                |> Seq.tryFind (fun p -> p.owner = target && p.name = PanelKind.Reader && p.viewIdentity = view))
+            |> Option.orElseWith (fun () ->
+                state.panelStates.TryFind target
+                |> Option.bind (fun m -> m.browserCache.browsers.TryFind PanelKind.Reader)
+                |> Option.filter (fun p -> p.viewIdentity = view)))
         |> Option.filter (fun panel -> panel.request = Some id)
 
     let reply (pending: PendingRequest) id transform state =
         match pending.view with
-        | Some view -> update view (fun panel -> if panel.request = Some id then transform panel else panel) state
+        | Some view ->
+            if state.panels.ContainsKey view then
+                update view (fun panel -> if panel.request = Some id then transform panel else panel) state
+            else
+                match
+                    state.panels
+                    |> Map.tryPick (fun k p ->
+                        if
+                            p.owner = pending.target
+                            && p.name = PanelKind.Reader
+                            && p.viewIdentity = view
+                            && p.request = Some id
+                        then
+                            Some k
+                        else
+                            None)
+                with
+                | Some k -> update k transform state
+                | None ->
+                    { state with
+                        panelStates =
+                            state.panelStates
+                            |> Map.change
+                                pending.target
+                                (Option.map (fun model ->
+                                    match model.browserCache.browsers.TryFind PanelKind.Reader with
+                                    | Some panel when panel.viewIdentity = view && panel.request = Some id ->
+                                        { model with
+                                            browserCache =
+                                                { model.browserCache with
+                                                    browsers =
+                                                        model.browserCache.browsers.Add(
+                                                            PanelKind.Reader,
+                                                            transform panel
+                                                        ) } }
+                                    | _ -> model)) }
         | None -> state
 
     let retain (state: ClientSnapshot) =
         let live =
-            [ yield state.settingsView
-              yield! Option.toList state.activePanel
-              yield! state.interaction.navigation |> List.collect NavigationFrame.panels
+            [ yield! Option.toList state.activePanel
+              for frame in state.interaction.navigation do
+                  yield frame.pageId
               match state.interaction.searchReturn with
               | Some returning -> yield returning.pageId
               | None -> () ]
@@ -1445,7 +1482,7 @@ module internal ClientPanels =
             ||> Map.fold (fun models _ panel ->
                 if
                     panel.saveOnClose
-                    && TerminalLayout.isBrowser panel.name
+                    && (TerminalLayout.isBrowser panel.name || panel.name = PanelKind.Reader)
                     && not (owners.Contains(panel.owner, panel.name))
                 then
                     let model =
@@ -1457,7 +1494,13 @@ module internal ClientPanels =
                             browserCache =
                                 { model.browserCache with
                                     browsers =
-                                        model.browserCache.browsers.Add(panel.name, { panel with request = None }) } }
+                                        model.browserCache.browsers.Add(
+                                            panel.name,
+                                            if panel.name = PanelKind.Reader then
+                                                panel
+                                            else
+                                                { panel with request = None }
+                                        ) } }
                     )
                 else
                     models)
@@ -1498,122 +1541,93 @@ module internal ClientPanels =
 type ClientCommand =
     { name: string
       purpose: string
-      slash: string option
       action: ClientAction }
 
 module ClientCommands =
     let registry =
         [ { name = "New session"
             purpose = "Start a new conversation; keep history and running work"
-            slash = Some "/clear"
             action = ClientAction.NewSession "" }
           { name = "Sessions"
             purpose = "Find a root or child conversation"
-            slash = Some "/sessions"
             action = ClientAction.OpenPanel PanelKind.Sessions }
           { name = "Rename session"
             purpose = "Give the current Session a title"
-            slash = Some "/rename"
             action = ClientAction.OpenPanel PanelKind.Rename }
           { name = "Workspace"
             purpose = "Open the last inspected file or browse files"
-            slash = None
             action = ClientAction.OpenWorkspace }
           { name = "Files"
             purpose = "Browse workspace files"
-            slash = None
             action = ClientAction.OpenPanel PanelKind.Files }
           { name = "Changes"
-            purpose = "Review Git changes"
-            slash = Some "/diff"
+            purpose = "Review Git changes and diffs"
             action = ClientAction.OpenPanel PanelKind.Changes }
           { name = "Status"
             purpose = "Inspect current Session, connection, model, and usage"
-            slash = Some "/status"
             action = ClientAction.OpenPanel PanelKind.Status }
           { name = "Answer question"
             purpose = "Choose an answer or enter your own text"
-            slash = None
             action = ClientAction.OpenPanel PanelKind.Question }
           { name = "Tools and access"
             purpose = "Inspect selected tools, availability, and access"
-            slash = Some "/tools"
             action = ClientAction.OpenPanel PanelKind.Tools }
           { name = "Warnings"
             purpose = "Inspect unresolved notices and failures"
-            slash = Some "/warnings"
             action = ClientAction.OpenPanel PanelKind.Notice }
           { name = "Search"
             purpose = "Find messages in this conversation"
-            slash = Some "/search"
             action = ClientAction.OpenPanel PanelKind.Search }
           { name = "Model"
             purpose = "Choose model and reasoning effort"
-            slash = Some "/model"
             action = ClientAction.OpenPanel PanelKind.Model }
           { name = "Settings"
             purpose = "Session, defaults, and interface preferences"
-            slash = Some "/settings"
-            action = ClientAction.OpenSettings }
+            action = ClientAction.OpenPanel PanelKind.Settings }
           { name = "Copy reply"
             purpose = "Copy last reply"
-            slash = Some "/copy"
             action = ClientAction.CopyLatest }
           { name = "Shell"
             purpose = "Run your own local command"
-            slash = None
             action = ClientAction.SetShellMode true }
           { name = "Message"
             purpose = "Return to agent messages"
-            slash = None
             action = ClientAction.SetShellMode false }
           { name = "Pause"
             purpose = "Stop starting new agent work"
-            slash = None
             action = ClientAction.PauseAgent }
           { name = "Resume"
             purpose = "Continue paused agent work"
-            slash = None
             action = ClientAction.ResumeAgent }
           { name = "Stop"
             purpose = "Cancel agent execution"
-            slash = None
             action = ClientAction.StopAgent }
           { name = "Close session"
             purpose = "End this Session"
-            slash = None
             action = ClientAction.OpenPanel PanelKind.Close }
           { name = "Goal"
             purpose = "Set or clear automatic continuation"
-            slash = Some "/goal"
             action = ClientAction.OpenPanel PanelKind.Goal }
           { name = "Budget"
             purpose = "Set the Session token budget"
-            slash = None
             action = ClientAction.OpenPanel PanelKind.Budget }
           { name = "Edit previous prompt"
             purpose = "Choose a turn to rewind and edit"
-            slash = Some "/rewind"
             action = ClientAction.OpenPanel PanelKind.Rewind }
           { name = "Fork conversation"
             purpose = "Continue in a new Session, keeping this one"
-            slash = Some "/fork"
             action = ClientAction.ForkConversation }
           { name = "Compact context"
             purpose = "Summarize model context"
-            slash = Some "/compact"
             action = ClientAction.CompactContext }
           { name = "Help"
             purpose = "Keys and interaction guidance"
-            slash = Some "/help"
             action = ClientAction.OpenPanel PanelKind.Help }
           { name = "Quit agent"
             purpose = "Stop this agent and all its Sessions"
-            slash = Some "/quit-agent"
             action = ClientAction.QuitAgent }
           { name = "Quit"
             purpose = "Leave this client; host lifetime depends on launch mode"
-            slash = Some "/quit"
             action = ClientAction.Quit } ]
 
     let forState (state: ClientSnapshot) =
@@ -1628,16 +1642,3 @@ module ClientCommands =
                         | Some HostMode.Standalone -> "Stop this agent and all its Sessions"
                         | Some HostMode.Shared -> "Disconnect; shared agent work continues"
                         | None -> "Leave this client; host lifetime is unavailable" })
-
-    let parse (text: string) =
-        let command = text.Trim()
-
-        if command.StartsWith("/rename ", StringComparison.Ordinal) then
-            Some(ClientAction.RenameSession(command.Substring(8)))
-        else
-            registry
-            |> List.tryPick (fun entry ->
-                if entry.slash = Some command then
-                    Some entry.action
-                else
-                    None)

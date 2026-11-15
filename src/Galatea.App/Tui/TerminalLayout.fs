@@ -1,21 +1,28 @@
 namespace Galatea.Tui
 
 [<RequireQualifiedAccess>]
-type ReaderLayout =
-    | Beside of conversationColumns: int
-    | Below of conversationRows: int
-    | Single
+type PanelSurface =
+    | DockedGate
+    | RightDrawer
+    | ReferencePopup
+    | CenteredModal
+
+[<RequireQualifiedAccess>]
+type AvatarLayout =
+    | LeftStage of stageColumns: int
+    | TopCameo of stageRows: int
+    | Hidden
 
 type TerminalLayout =
-    { composerRows: int
+    { headerRows: int
+      horizonRows: int
+      composerRows: int
       composerGapRows: int
       supportingRows: int
       bottomPaddingRows: int
       minimumRows: int
       workRows: int
-      reader: ReaderLayout
-      pickerWidth: int
-      pickerRows: int }
+      drawerColumns: int option }
 
 module TerminalLayout =
     let isFileBrowser name =
@@ -24,24 +31,61 @@ module TerminalLayout =
     let isBrowser name =
         isFileBrowser name || name = PanelKind.Sessions || name = PanelKind.Search
 
-    let isWorkArea name =
-        List.contains
-            name
-            [ PanelKind.Diagnostics
-              PanelKind.Question
-              PanelKind.Help
-              PanelKind.Status
-              PanelKind.Tools
-              PanelKind.Call
-              PanelKind.Notice
-              PanelKind.Preferences
-              PanelKind.Goal
-              PanelKind.Budget
-              PanelKind.Rewind
-              PanelKind.Close
-              PanelKind.Setup ]
+    let panelSurface =
+        function
+        | PanelKind.Question -> PanelSurface.DockedGate
+        | PanelKind.Reference -> PanelSurface.ReferencePopup
+        | PanelKind.Reader
+        | PanelKind.Files
+        | PanelKind.Changes
+        | PanelKind.Call
+        | PanelKind.Item
+        | PanelKind.Diagnostics -> PanelSurface.RightDrawer
+        | PanelKind.Settings
+        | PanelKind.Model
+        | PanelKind.Setup
+        | PanelKind.References
+        | PanelKind.Sessions
+        | PanelKind.Search
+        | PanelKind.Status
+        | PanelKind.Goal
+        | PanelKind.Budget
+        | PanelKind.Tools
+        | PanelKind.Help
+        | PanelKind.Notice
+        | PanelKind.Preferences
+        | PanelKind.Rename
+        | PanelKind.Close
+        | PanelKind.Rewind -> PanelSurface.CenteredModal
 
-    let isInline name = name = PanelKind.Rename
+    let isDockedGate name =
+        panelSurface name = PanelSurface.DockedGate
+
+    let isRightDrawer name =
+        panelSurface name = PanelSurface.RightDrawer
+
+    let isCenteredModal name =
+        panelSurface name = PanelSurface.CenteredModal
+
+    let coversConversation (layout: TerminalLayout) (panelOpt: PanelKind option) =
+        match panelOpt with
+        | Some name ->
+            match panelSurface name with
+            | PanelSurface.CenteredModal -> true
+            | PanelSurface.RightDrawer -> layout.drawerColumns.IsNone
+            | PanelSurface.DockedGate
+            | PanelSurface.ReferencePopup -> false
+        | None -> false
+
+    let avatarStageLayout columns rows conversationRows avatarEnabled =
+        if not avatarEnabled then
+            AvatarLayout.Hidden
+        elif columns >= 110 && rows >= 18 then
+            AvatarLayout.LeftStage(min 38 (max 28 (columns * 26 / 100)))
+        elif columns >= 60 && rows - conversationRows >= 12 then
+            AvatarLayout.TopCameo(min 14 (rows - conversationRows))
+        else
+            AvatarLayout.Hidden
 
     /// Reserve actual chrome before choosing a readable arrangement. Layout is
     /// derived from terminal cells; it never owns document or navigation state.
@@ -65,26 +109,22 @@ module TerminalLayout =
 
         let composerRows = max 1 (min (min 6 draftRows) (available - 4))
         let workRows = max 0 (available - composerRows)
-        // The reader's heading and controls occupy three rows in either layout.
-        let contentRows = max 0 (workRows - 3)
 
-        let reader =
-            if columns >= 109 && contentRows >= 10 then
-                ReaderLayout.Beside(max 48 (min 84 (min (columns - 61) (columns * 2 / 5))))
-            elif contentRows >= 21 then
-                ReaderLayout.Below(max 8 (min (contentRows - 13) (contentRows * 2 / 5)))
+        let drawerColumns =
+            if columns >= 108 && workRows >= 10 then
+                Some(min 68 (max 42 (columns * 44 / 100)))
             else
-                ReaderLayout.Single
+                None
 
-        { composerRows = composerRows
+        { headerRows = 1
+          horizonRows = composerGapRows
+          composerRows = composerRows
           composerGapRows = composerGapRows
           supportingRows = supportingRows
           bottomPaddingRows = bottomPaddingRows
           minimumRows = max 6 (essentialRows + 2)
           workRows = workRows
-          reader = reader
-          pickerWidth = max 1 (min 72 columns)
-          pickerRows = max 1 (min 18 workRows) }
+          drawerColumns = drawerColumns }
 
     /// Keep normal composer decoration and four reading rows when sharing the terminal.
-    let minimumConversationRows rows (layout: TerminalLayout) = max 12 (rows - layout.workRows + 4)
+    let minimumConversationRows rows (layout: TerminalLayout) = max 12 (rows - layout.workRows + 5)

@@ -165,8 +165,8 @@ Expose these actions consistently:
 | Switch Session or view | Change navigation without stopping execution. |
 | Terminate the host or close its owning terminal | Enter shutdown when the operating system delivers the event. A forced kill can bypass cleanup. |
 
-In a standalone TUI, `/quit` exits the application and stops its Runtime.
-In an attached TUI, `/quit` closes that client only.
+In a standalone TUI, **Quit** (`Ctrl+P`) exits the application and stops its Runtime.
+In an attached TUI, **Quit** (`Ctrl+P`) closes that client only.
 Quit agent is a separate host action that any authorized client can request.
 Its label states that all Sessions on the connected host will stop.
 Ctrl+C in the conversation composer interrupts the selected running Session in either mode.

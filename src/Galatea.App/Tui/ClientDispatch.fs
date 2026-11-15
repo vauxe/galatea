@@ -133,10 +133,8 @@ module internal ClientDispatch =
           pendingCopy = None
           conversationDefaults = None
           capabilities = Map.empty
-          workView = ClientWorkView.Conversation
           viewSequence = 0L
-          settingsView = 0L
-          panels = Map.ofList [ 0L, ClientPanel.create selector PanelKind.Settings None ]
+          panels = Map.empty
           activePanel = None
           panelStates = Map.empty
           interaction = TerminalInteractionState.empty
@@ -165,13 +163,6 @@ module internal ClientDispatch =
         match view.gitBranchCache with
         | Some(directory, session, branch) when directory = view.workdir && session = view.session -> branch
         | _ -> None
-
-    let readerPanel state =
-        (conversation state).reader
-        |> Option.map (fun reader ->
-            { ClientPanel.create state.selected reader.kind reader.data with
-                request = reader.request
-                notice = reader.notice })
 
     let selectedSession state =
         match (conversation state).session with
@@ -254,18 +245,7 @@ module internal ClientDispatch =
             || selectedSession state
                |> Option.exists (fun session -> session.running_calls > 0)
 
-    let completionVisible (state: ClientSnapshot) =
-        let current = composerEditor state
-
-        let completion =
-            state.interaction.completions.TryFind(composerKey state)
-            |> Option.defaultWith (fun () -> CommandCompletion())
-
-        state.panel
-        |> Option.forall (fun panel -> TerminalLayout.isWorkArea panel.name || TerminalLayout.isInline panel.name)
-        && not (conversation state).shellMode
-        && (completion.Update(current.Text, current.Cursor, [])).Visible
-        && composerFocused state
+    let omniPaletteVisible (state: ClientSnapshot) = state.interaction.omniPalette.IsSome
 
     /// Admission belongs to the request, even after the shared question resolves or its panel closes.
     let pendingAnswers (state: ClientSnapshot) =
@@ -408,21 +388,30 @@ module internal ClientDispatch =
             sendBackground target None RequestContext.SessionMetadata request next
 
     let sendRequest context request (state: ClientSnapshot) =
-        let view =
-            match request, context with
-            | Request.Settings(_, SettingsRequest.SetDefaults _), _
-            | _, RequestContext.Configuration -> None
-            | Request.Workspace(_, { action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ }), _ when
+        let activeReaderPage =
+            match request with
+            | Request.Workspace(_, { action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ }) when
                 state.panel |> Option.forall (fun panel -> panel.name <> PanelKind.Reference)
                 ->
-                None
-            | _ ->
-                state.activePanel
-                |> Option.orElseWith (fun () ->
-                    if state.workView = ClientWorkView.Settings then
-                        Some state.settingsView
-                    else
-                        None)
+                let existingActive =
+                    state.panel
+                    |> Option.filter (fun panel -> panel.name = PanelKind.Reader && panel.owner = state.selected)
+                    |> Option.bind (fun panel -> state.activePanel |> Option.map (fun id -> id, panel))
+
+                let targetPageId =
+                    existingActive
+                    |> Option.map fst
+                    |> Option.defaultWith (fun () -> state.viewSequence + 1L)
+
+                Some(targetPageId, existingActive)
+            | _ -> None
+
+        let view =
+            match request, context, activeReaderPage with
+            | Request.Settings(_, SettingsRequest.SetDefaults _), _, _
+            | _, RequestContext.Configuration, _ -> None
+            | _, _, Some(targetPageId, _) -> Some targetPageId
+            | _ -> state.activePanel
 
         let next, effects = sendAs state.selected view context request state
 
@@ -432,43 +421,73 @@ module internal ClientDispatch =
             let id = Request.id request
 
             let next =
-                match request with
-                | Request.Settings(_, SettingsRequest.SetDefaults _) ->
+                match request, activeReaderPage with
+                | Request.Settings(_, SettingsRequest.SetDefaults _), _ ->
                     ClientPanels.mapConfiguration (fun _ panel -> { panel with notice = None }) next
-                | Request.Workspace(_, { action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ }) when
-                    next.panel |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
-                    ->
-                    next
-                | Request.Workspace(_, ({ action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ } as payload)) ->
-                    let kind =
+                | Request.Workspace(_, ({ action = WorkspaceAction.Preview _ | WorkspaceAction.GitDiff _ } as payload)),
+                  Some(targetPageId, existingActive) ->
+                    let source =
                         match payload.action with
-                        | WorkspaceAction.Preview _ -> PanelKind.Files
-                        | _ -> PanelKind.Changes
+                        | WorkspaceAction.Preview _ -> ReaderSource.File
+                        | _ -> ReaderSource.Diff
 
                     let path = WorkspaceAction.path payload.action
 
-                    let next =
+                    let previousReader =
+                        existingActive
+                        |> Option.bind (snd >> _.reader)
+                        |> Option.orElseWith (fun () ->
+                            (panelState next).browserCache.browsers.TryFind PanelKind.Reader
+                            |> Option.bind _.reader)
+                        |> Option.orElseWith (fun () ->
+                            next.panels
+                            |> Map.values
+                            |> Seq.tryFind (fun panel -> panel.owner = next.selected && panel.name = PanelKind.Reader)
+                            |> Option.bind _.reader)
+
+                    let keptData =
+                        previousReader
+                        |> Option.filter (fun reader -> reader.source = source && reader.path = path)
+                        |> Option.bind _.data
+
+                    let readerState =
+                        PanelState.Reader
+                            { source = source
+                              path = path
+                              data = keptData }
+
+                    match existingActive with
+                    | Some _ ->
+                        ClientPanels.update
+                            targetPageId
+                            (fun panel ->
+                                { panel with
+                                    state = readerState
+                                    request = Some id
+                                    notice = None })
+                            next
+                    | None ->
+                        let readerPanel =
+                            { ClientPanel.create next.selected PanelKind.Reader None with
+                                viewIdentity = targetPageId
+                                saveOnClose = true
+                                state = readerState
+                                request = Some id }
+
+                        let model = panelState next
+
                         { next with
-                            workView = ClientWorkView.Conversation
-                            activePanel = None }
-
-                    change
-                        next.selected
-                        (fun view ->
-                            let previous =
-                                view.reader
-                                |> Option.filter (fun reader -> reader.kind = kind && reader.path = path)
-
-                            { view with
-                                readerVisible = true
-                                reader =
-                                    Some
-                                        { kind = kind
-                                          path = path
-                                          request = Some id
-                                          data = previous |> Option.bind _.data
-                                          notice = None } })
-                        next
+                            viewSequence = targetPageId
+                            activePanel = Some targetPageId
+                            panels = next.panels.Add(targetPageId, readerPanel)
+                            panelStates =
+                                next.panelStates.Add(
+                                    next.selected,
+                                    { model with
+                                        browserCache =
+                                            { model.browserCache with
+                                                browsers = model.browserCache.browsers.Remove PanelKind.Reader } }
+                                ) }
                 | _ -> next
 
             next, effects
@@ -705,10 +724,6 @@ module internal ClientDispatch =
         if obj.ReferenceEquals(current, updated) then
             state
         else
-            let completion =
-                state.interaction.completions.TryFind key
-                |> Option.defaultWith (fun () -> CommandCompletion())
-
             let textChanged = current.Text <> updated.Text
 
             { state with
@@ -719,29 +734,7 @@ module internal ClientDispatch =
                             if textChanged then
                                 state.interaction.historyPositions.Remove key
                             else
-                                state.interaction.historyPositions
-                        completions =
-                            if textChanged then
-                                state.interaction.completions.Add(key, completion.TextChanged(updated.Text))
-                            else
-                                state.interaction.completions } }
-
-    let clearRenameDraft (target: string) (title: string) (state: ClientSnapshot) =
-        let key = (EditorKey.composer target false)
-
-        updateEditor
-            key
-            (fun editor ->
-                let command = editor.Text.Trim()
-
-                if
-                    command.StartsWith("/rename ", StringComparison.Ordinal)
-                    && command.Substring(8) = title
-                then
-                    editor.Replace ""
-                else
-                    editor)
-            state
+                                state.interaction.historyPositions } }
 
     let applyTransition event transition (state: ClientSnapshot) =
         let input =
@@ -781,11 +774,7 @@ module internal ClientDispatch =
         let (next: ClientSnapshot), effects = transition input
 
         let next =
-            if
-                next.selected <> input.selected
-                || next.workView <> input.workView
-                || next.activePanel <> input.activePanel
-            then
+            if next.selected <> input.selected || next.activePanel <> input.activePanel then
                 { next with
                     pending =
                         next.pending
@@ -925,7 +914,6 @@ module internal ClientDispatch =
             { next with
                 selected = key
                 pendingCopy = None
-                workView = ClientWorkView.Conversation
                 activePanel = None
                 feedback = { next.feedback with transient = None } }
 

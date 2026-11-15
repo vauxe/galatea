@@ -280,8 +280,7 @@ let tests =
 
                                             do! Task.Delay(20, lifetime.Token)
 
-                                        terminal.Push "/quit"
-                                        terminal.Push "\r"
+                                        terminal.Push "\u0010quit\r"
 
                                         do!
                                             terminal.WaitFor(
@@ -369,7 +368,7 @@ let tests =
                                         do! terminal.WaitFor("newer draft", lifetime.Token)
                                         peer.Disconnect()
                                         do! terminal.WaitFor("Disconnected", lifetime.Token)
-                                        terminal.Push "\u0015/warnings\r"
+                                        terminal.Push "\u0015\u0010warnings\r"
                                         do! terminal.WaitFor("Restore recovered message", lifetime.Token)
                                         terminal.Push "\u001b"
                                         do! terminal.WaitForFocusedRegion("composer", lifetime.Token)
@@ -387,7 +386,7 @@ let tests =
 
                                         terminal.Push "\u001b"
                                         do! terminal.WaitForFocusedRegion("composer", lifetime.Token)
-                                        terminal.Push "/quit\r"
+                                        terminal.Push "\u0010quit\r"
                                         return! running.WaitAsync(TimeSpan.FromSeconds 5.)
                                     })
                                 (fun () ->

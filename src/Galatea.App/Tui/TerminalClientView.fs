@@ -20,36 +20,23 @@ module internal TerminalClientView =
     type PreparedFrame(host: ClientRun, snapshot: ClientSnapshot) =
         let conversation = ClientState.conversation snapshot
         let editor = ClientComposer.editor snapshot
-        let columns, lines = (let struct (w, h) = host.Device.Size in max 1 w, max 1 h)
-        let avatarRows = host.AvatarHeight columns lines
-        let lines = lines - avatarRows
+
+        let fullColumns, fullLines =
+            (let struct (w, h) = host.Device.Size in max 1 w, max 1 h)
+
+        let avatarStage = host.AvatarStage(fullColumns, fullLines)
+
+        let columns, lines =
+            match avatarStage with
+            | AvatarLayout.LeftStage stageCols when fullColumns > stageCols + 1 ->
+                max 1 (fullColumns - stageCols - 1), fullLines
+            | AvatarLayout.TopCameo stageRows when fullLines > stageRows -> fullColumns, max 1 (fullLines - stageRows)
+            | _ -> fullColumns, fullLines
 
         let editorKey = ClientComposer.key snapshot
         let setEditor = host.SetEditor editorKey
 
         let mutable commandChoices: CommandSuggestion list = []
-
-        let completionFor (source: ClientSnapshot) =
-            let key = ClientComposer.key source
-            let current = ClientComposer.editor source
-
-            let saved =
-                source.interaction.completions.TryFind key
-                |> Option.defaultWith (fun () -> CommandCompletion())
-
-            saved.Update(current.Text, current.Cursor, commandChoices)
-
-        let completion () = completionFor host.State
-
-        let changeCompletion change =
-            host.Act(ClientAction.SetCompletion(editorKey, change (completion ())))
-
-
-        let completionVisible () =
-            ClientComposer.completionVisible host.State
-
-        let canOpenSessionsFromComposer () =
-            ClientComposer.canOpenSessions host.State
 
         let readerKey = ReaderKey.Conversation snapshot.selected
 
@@ -58,16 +45,8 @@ module internal TerminalClientView =
             |> Option.defaultWith (fun () -> TranscriptState())
 
         let setReader = host.SetReader readerKey
-        let jump = ClientComposer.jumpVisible snapshot
 
         let layout = ClientComposer.layout columns lines snapshot
-
-        let composerTop =
-            layout.workRows
-            + layout.composerGapRows
-            + (if conversation.references.IsEmpty then 0 else 1)
-            + (if conversation.shellMode then 1 else 0)
-            + (if jump then 1 else 0)
 
         let bindAction bindings name callback =
             TerminalKeys.bindAction bindings name callback
@@ -75,13 +54,28 @@ module internal TerminalClientView =
         let context id =
             host.Act(ClientAction.InspectConversationItem id)
 
-        let button key label action =
-            Ui.button label action |> Ui.key key |> Ui.bind (TerminalKeys.configureControl)
-
         let escape () = host.Act ClientAction.Escape
 
+        let simple = snapshot.interaction.preferences.simpleSymbols
+
+        let emptySigil =
+            if conversation.session.IsNone && (host.ReaderFor readerKey).Entries.IsEmpty then
+                Some conversation.workdir
+            else
+                None
+
+        let spineTip =
+            match ClientChrome.activity snapshot with
+            | Some(_, desc) when reader.Follow ->
+                let glyph = ClientChrome.pulseGlyph simple host.PulseTick
+
+                Some
+                    [ Ui.span ("  " + glyph + " ") (TerminalTheme.foreground host.Palette.Accent)
+                      Ui.span desc (TerminalTheme.foreground host.Palette.Muted) ]
+            | _ -> None
+
         let conversationWidget =
-            ConversationView.element
+            ConversationView.elementWithChrome
                 "conversation"
                 host.Palette
                 (fun () -> host.ReaderFor readerKey)
@@ -112,21 +106,12 @@ module internal TerminalClientView =
                     if reader.Selection.IsSome then
                         bindAction bindings KeyActionId.ConversationClearSelection (fun () ->
                             setReader ((host.ReaderFor readerKey).ClearSelection())))
+                emptySigil
+                spineTip
             |> Ui.inRegion FocusRegion.Conversation
             |> Ui.fill
 
         let interrupt () = host.Act ClientAction.HandleInterrupt
-
-        let acceptCompletion choice =
-            match choice with
-            | Some choice when choice.disabledReason.IsSome -> host.Act(ClientAction.Notice choice.disabledReason.Value)
-            | Some choice ->
-                let ending = editor.Cursor
-                setEditor (((editor.SetCursor 0).SetCursor(ending, true)).DeleteBackward())
-                changeCompletion (fun value -> value.Dismiss())
-                choice.run ()
-            | None ->
-                host.Act(ClientAction.Notice "No matching command. Edit the command or remove / to send a message.")
 
         let referenceCandidates () =
             ClientComposer.referenceCandidates host.State
@@ -144,27 +129,11 @@ module internal TerminalClientView =
             |> Option.iter host.Act
 
         let submitMessage () =
-            let current = ClientState.conversation host.State
-            let active = host.CurrentEditor()
-
-            let blockingPanel =
-                host.State.panel
-                |> Option.filter (fun panel ->
-                    not (TerminalLayout.isWorkArea panel.name || TerminalLayout.isInline panel.name))
-
-            match blockingPanel with
+            match host.State.panel with
             | Some panel when panel.name = PanelKind.Reference ->
                 actReference (fun _ -> ClientAction.SearchReferences snapshot.selected)
-            | Some _ -> ()
-            | None when
-                not current.shellMode
-                && active.Text.StartsWith("/rename ", StringComparison.Ordinal)
-                ->
-                host.Act ClientAction.SubmitComposer
-                changeCompletion (fun value -> value.Dismiss())
-            | None when completionVisible () -> acceptCompletion (completion ()).Selected
-            | None when not current.shellMode && (completion ()).Exact.IsSome -> acceptCompletion (completion ()).Exact
-            | None -> host.Act ClientAction.SubmitComposer
+            | panelOpt when TerminalLayout.coversConversation layout (panelOpt |> Option.map _.name) -> ()
+            | _ -> host.Act ClientAction.SubmitComposer
 
         let submit () =
             if
@@ -244,22 +213,9 @@ module internal TerminalClientView =
                                             candidates[next].path
                                         )
                                     ))
-                        elif completionVisible () then
-                            changeCompletion (fun value -> value.Move(-direction))
                         elif not (host.BrowseInput direction) then
                             original |> Option.iter (fun action -> action ())
                 )
-
-            let left = bindings.TryFind(KeyPress.Of Key.Left)
-
-            bindings.Bind(
-                KeyPress.Of Key.Left,
-                fun () ->
-                    if canOpenSessionsFromComposer () then
-                        host.Act(ClientAction.OpenPanel PanelKind.Sessions)
-                    else
-                        left |> Option.iter (fun action -> action ())
-            )
 
             let tab = bindings.TryFind(KeyPress.Of Key.Tab)
 
@@ -271,13 +227,6 @@ module internal TerminalClientView =
                         |> Option.exists (fun panel -> panel.name = PanelKind.Reference)
                     then
                         acceptReference ()
-                    elif completionVisible () then
-                        (completion ()).Selected
-                        |> Option.iter (fun choice ->
-                            let ending = editor.Cursor
-
-                            setEditor (((editor.SetCursor 0).SetCursor(ending, true)).Insert("/" + choice.command)))
-
                     else
                         tab |> Option.iter (fun action -> action ())
             )
@@ -310,8 +259,7 @@ module internal TerminalClientView =
                     match host.State.panel with
                     | Some panel when panel.name = PanelKind.Reference ->
                         host.SetCurrentEditor((host.CurrentEditor()).Insert part)
-                    | Some panel when not (TerminalLayout.isWorkArea panel.name || TerminalLayout.isInline panel.name) ->
-                        ()
+                    | panelOpt when TerminalLayout.coversConversation layout (panelOpt |> Option.map _.name) -> ()
                     | _ -> host.Act(ClientAction.InsertComposerText part)
 
                     true)
@@ -329,8 +277,7 @@ module internal TerminalClientView =
                     match host.State.panel with
                     | Some panel when panel.name = PanelKind.Reference ->
                         host.SetCurrentEditor((host.CurrentEditor()).Insert text)
-                    | Some panel when not (TerminalLayout.isWorkArea panel.name || TerminalLayout.isInline panel.name) ->
-                        ()
+                    | panelOpt when TerminalLayout.coversConversation layout (panelOpt |> Option.map _.name) -> ()
                     | _ -> host.SetCurrentEditor((host.CurrentEditor()).Insert text))
 
             bindings.Paste <-
@@ -349,8 +296,6 @@ module internal TerminalClientView =
 
                         setEditor (editor.Insert(pasted.Replace("\r\n", "\n").Replace("\r", "\n")))
 
-                        changeCompletion (fun value -> value.Dismiss())
-
                     true)
 
             bindAction bindings KeyActionId.ComposerSend submit
@@ -359,10 +304,20 @@ module internal TerminalClientView =
             Ui.editor
                 { Editor = editor
                   OnChange = setEditor
-                  Prompt = if conversation.shellMode then "! " else "> "
+                  Prompt =
+                    if conversation.shellMode then
+                        if simple then "! " else "┃! "
+                    elif ClientComposer.executionActive snapshot then
+                        if simple then "> " else "┃· "
+                    elif simple then
+                        "> "
+                    else
+                        "┃ "
                   PromptStyle =
                     TerminalTheme.foreground (
-                        if ClientComposer.focused snapshot then
+                        if conversation.shellMode then
+                            host.Palette.Attention
+                        elif ClientComposer.focused snapshot then
                             host.Palette.Accent
                         else
                             host.Palette.Foreground
@@ -387,8 +342,7 @@ module internal TerminalClientView =
             |> Ui.bind configureComposer
 
         let suggestion disabledReason (name: string, description, run) =
-            { command = name.ToLowerInvariant()
-              name = name
+            { name = name
               description = description
               disabledReason = disabledReason
               run = run }
@@ -453,12 +407,6 @@ module internal TerminalClientView =
                         fun () -> host.Act(ClientAction.ReturnNewerDraft id)
                     ))
 
-        let openNotice () =
-            host.Act(ClientAction.OpenPanel PanelKind.Notice)
-
-        let openStatus () =
-            host.Act(ClientAction.OpenPanel PanelKind.Status)
-
         let contextualActions =
             [ match reader.FocusedEntryId with
               | Some id ->
@@ -470,13 +418,6 @@ module internal TerminalClientView =
                       |> Option.defaultValue "Selection"
 
                   yield "Message actions", label, (fun () -> context id)
-              | _ -> ()
-              match conversation.reader with
-              | Some inspected when conversation.readerVisible ->
-                  yield
-                      "File actions",
-                      inspected.path,
-                      (fun () -> host.Act(ClientAction.OpenPanel PanelKind.ReaderActions))
               | _ -> () ]
 
         let extraActions =
@@ -486,10 +427,7 @@ module internal TerminalClientView =
                       "refresh backend state",
                       (fun () ->
                           if host.Reconnect.CurrentCount = 0 then
-                              host.Reconnect.Release() |> ignore)
-              yield
-                  "Attach file", "find workspace context", (fun () -> host.Act(ClientAction.OpenPanel PanelKind.Files))
-              yield "Insert literal !", "", (fun () -> host.Act(ClientAction.AppendToComposer(snapshot.selected, "!"))) ]
+                              host.Reconnect.Release() |> ignore) ]
             @ recoveries
             @ retainedDrafts
             @ (if
@@ -516,11 +454,7 @@ module internal TerminalClientView =
                        | ClientAction.SetShellMode shell -> shell <> conversation.shellMode
                        | _ -> true)
                    |> List.map (fun command ->
-                       { command =
-                           command.slash
-                           |> Option.map (fun value -> value.TrimStart('/'))
-                           |> Option.defaultValue (command.name.ToLowerInvariant())
-                         name = command.name
+                       { name = command.name
                          description = command.purpose
                          disabledReason = CommandAvailability.reason snapshot command.action
                          run =
@@ -531,38 +465,88 @@ module internal TerminalClientView =
                                | action -> host.Act action }))
                 @ (extraActions |> List.map (suggestion None))
 
-        let frameCompletion = completionFor snapshot
+        let currentOmni () =
+            match host.State.interaction.omniPalette with
+            | Some state -> state
+            | None ->
+                { editor = TextEditor()
+                  completion = CommandCompletion() }
 
+        let omniActive = ClientComposer.omniPaletteVisible snapshot
 
-        let panelWidget pageId (panel: ClientPanel) =
+        let frameOmniCompletion =
+            snapshot.interaction.omniPalette
+            |> Option.map (fun palette -> palette.completion.UpdateQuery(palette.editor.Text, commandChoices))
+
+        let effectiveWorkRows = max 1 layout.workRows
+
+        let dockedGateRows =
+            if effectiveWorkRows >= 12 then
+                min 11 (max 6 (effectiveWorkRows * 45 / 100))
+            else
+                effectiveWorkRows
+
+        let drawerPanel =
+            layout.drawerColumns
+            |> Option.bind (fun _ ->
+                match snapshot.panel, snapshot.activePanel with
+                | Some panel, Some pageId when TerminalLayout.isRightDrawer panel.name -> Some(pageId, panel)
+                | _ -> None)
+
+        let centeredModalSize (panel: ClientPanel) =
+            let wide =
+                panel.name = PanelKind.Settings
+                || panel.name = PanelKind.Reader
+                || panel.name = PanelKind.Rewind
+                || TerminalLayout.isBrowser panel.name
+
+            let maxH =
+                if lines <= 20 then
+                    max 8 (lines - 2)
+                else
+                    max 10 (lines - 4)
+
+            if wide then
+                let modalW = max 28 (min (columns - 4) 104)
+                let modalH = min maxH (max 18 (lines - 6))
+                modalW, max 8 modalH
+            else
+                let modalW = max 28 (min (columns - 4) 76)
+                modalW, maxH
+
+        let panelWidget (pageId: int64) (panel: ClientPanel) =
+            let width =
+                match drawerPanel, layout.drawerColumns with
+                | Some(_, active), Some drawerWidth when active.name = panel.name -> max 1 (drawerWidth - 2)
+                | _ ->
+                    match TerminalLayout.panelSurface panel.name with
+                    | PanelSurface.DockedGate -> columns
+                    | PanelSurface.ReferencePopup -> max 1 (columns - 6)
+                    | PanelSurface.CenteredModal
+                    | PanelSurface.RightDrawer ->
+                        let modalW, _ = centeredModalSize panel
+                        max 1 (modalW - 4)
+
+            let height =
+                match drawerPanel, layout.drawerColumns with
+                | Some(_, active), Some _ when active.name = panel.name -> effectiveWorkRows
+                | _ ->
+                    match TerminalLayout.panelSurface panel.name with
+                    | PanelSurface.DockedGate -> dockedGateRows
+                    | PanelSurface.ReferencePopup -> max 1 (min 18 effectiveWorkRows - 2)
+                    | PanelSurface.CenteredModal
+                    | PanelSurface.RightDrawer ->
+                        let _, modalH = centeredModalSize panel
+                        max 1 (modalH - 2)
+
             (host.Panels())
                 .Render(
                     snapshot,
                     panel = panel,
-                    ?pageId = pageId,
+                    pageId = pageId,
                     prepareReader = host.PrepareReader,
-                    width =
-                        (if TerminalLayout.isBrowser panel.name then
-                             columns - 2
-                         elif panel.name = PanelKind.Settings || TerminalLayout.isWorkArea panel.name then
-                             columns
-                         elif panel.name = PanelKind.Reader then
-                             match layout.reader with
-                             | ReaderLayout.Beside width -> columns - width - 1
-                             | _ -> columns
-                         else
-                             layout.pickerWidth - 5),
-                    height =
-                        (if TerminalLayout.isBrowser panel.name then
-                             max 1 (lines - 4)
-                         elif panel.name = PanelKind.Settings || TerminalLayout.isWorkArea panel.name then
-                             layout.workRows
-                         elif panel.name = PanelKind.Reader then
-                             match layout.reader with
-                             | ReaderLayout.Below rows -> layout.workRows - rows - 1
-                             | _ -> layout.workRows
-                         else
-                             layout.pickerRows - 2),
+                    width = width,
+                    height = height,
                     unread = snapshot.interaction.unreadConversations.Contains snapshot.selected,
                     capabilities =
                         (host.App
@@ -572,12 +556,11 @@ module internal TerminalClientView =
                 )
 
         let conversationView =
-            let padding = if layout.workRows >= 8 then 1 else 0
-            let horizontal = if conversation.readerVisible then 0 else 1
+            let padding = if effectiveWorkRows >= 8 then 1 else 0
 
-            Ui.pad horizontal horizontal padding padding conversationWidget |> Ui.fill
+            Ui.pad 1 1 padding padding conversationWidget |> Ui.fill
 
-        let renderPanel (region: FocusRegion) scrolling pageId panel =
+        let renderPanel (region: FocusRegion) scrolling (pageId: int64) panel =
             let content = panelWidget pageId panel
 
             let content =
@@ -601,66 +584,62 @@ module internal TerminalClientView =
         let content =
             if
                 snapshot.panel
-                |> Option.exists (fun panel -> TerminalLayout.isWorkArea panel.name)
+                |> Option.exists (fun panel -> TerminalLayout.isDockedGate panel.name)
             then
-                renderPanel FocusRegion.Panel true snapshot.activePanel snapshot.panel.Value
-            elif snapshot.workView = ClientWorkView.Settings then
-                renderPanel FocusRegion.Settings true (Some snapshot.settingsView) snapshot.settings
-            elif
-                snapshot.panel
-                |> Option.exists (fun panel -> TerminalLayout.isInline panel.name)
-            then
-                Ui.vertical
-                    [ conversationView
-                      renderPanel FocusRegion.Panel false snapshot.activePanel snapshot.panel.Value
-                      |> Ui.fixedHeight 5 ]
+                let gatePanel = snapshot.panel.Value
+                let activePageId = snapshot.activePanel.Value
+
+                if effectiveWorkRows >= 12 then
+                    let divider =
+                        let ruleChar = if simple then "-" else "─"
+
+                        Ui.spans
+                            Clip
+                            [ [ Ui.span
+                                    (String.replicate (max 1 columns) ruleChar)
+                                    (TerminalTheme.foreground host.Palette.Attention) ] ]
+                        |> Ui.fixedHeight 1
+
+                    Ui.vertical
+                        [ conversationView |> Ui.fill
+                          divider
+                          renderPanel FocusRegion.Panel false activePageId gatePanel
+                          |> Ui.fixedHeight dockedGateRows ]
+                    |> Ui.fill
+                else
+                    renderPanel FocusRegion.Panel true activePageId gatePanel
+            elif drawerPanel.IsSome && layout.drawerColumns.IsSome then
+                let activePageId, active = drawerPanel.Value
+                let drawerWidth = layout.drawerColumns.Value
+                let separator = TerminalTheme.foreground host.Palette.Hairline
+
+                let divider =
+                    Ui.styled separator (String.replicate (max 1 effectiveWorkRows) (if simple then "|\n" else "│\n"))
+                    |> Ui.fixedWidth 1
+                    |> Ui.fillHeight
+
+                let drawerBody =
+                    let inner =
+                        let scrolling =
+                            not (TerminalLayout.isBrowser active.name) && active.name <> PanelKind.Reader
+
+                        renderPanel FocusRegion.Panel scrolling activePageId active
+
+                    Ui.pad 1 1 0 0 inner
+                    |> fun body ->
+                        if host.Palette.Surface <> Color.Default then
+                            Ui.paint
+                                { Style.Default with
+                                    Background = host.Palette.Surface }
+                                body
+                        else
+                            body
+                    |> Ui.fixedWidth drawerWidth
+
+                Ui.horizontal [ conversationView |> Ui.fillWidth; divider; drawerBody ]
                 |> Ui.fill
             else
-                match ClientState.readerPanel snapshot with
-                | Some saved when conversation.readerVisible ->
-                    let readerPanel =
-                        { saved with
-                            state = PanelState.Reader(saved.data |> Option.bind ClientPanelData.workspace) }
-
-                    let readerView = renderPanel FocusRegion.Reader false None readerPanel
-                    let separator = TerminalTheme.foreground host.Palette.Outline
-
-                    match layout.reader with
-                    | ReaderLayout.Beside width ->
-                        Ui.horizontal
-                            [ conversationView.FixedWidth(width)
-                              (Ui.styled
-                                  separator
-                                  (String.replicate
-                                      (max 1 layout.workRows)
-                                      (if snapshot.interaction.preferences.simpleSymbols then
-                                           "|\n"
-                                       else
-                                           "│\n")))
-                                  .FixedWidth(1)
-                                  .FillHeight()
-                              readerView.FillWidth() ]
-                        |> Ui.fill
-                    | ReaderLayout.Below height ->
-                        Ui.vertical
-                            [ conversationView.FixedHeight(height)
-                              (Ui.styled
-                                  separator
-                                  (String(
-                                      (if snapshot.interaction.preferences.simpleSymbols then
-                                           '-'
-                                       else
-                                           '─'),
-                                      max 1 columns
-                                  )))
-                                  .FixedHeight(1)
-                              readerView.FillHeight() ]
-                        |> Ui.fill
-                    | ReaderLayout.Single ->
-                        match snapshot.interaction.lastReadingRegion.TryFind snapshot.selected with
-                        | Some FocusRegion.Conversation -> conversationView
-                        | _ -> readerView
-                | _ -> conversationView
+                conversationView
 
         let screen =
             ClientBottomPane.render
@@ -669,7 +648,7 @@ module internal TerminalClientView =
                 layout
                 snapshot
                 reader
-                frameCompletion
+                host.PulseTick
                 content
                 editorWidget
                 { dispatch = host.Act
@@ -684,28 +663,52 @@ module internal TerminalClientView =
             columns < (if conversation.shellMode then 28 else 20)
             || lines < layout.minimumRows
 
-        let commandOverlay () =
-            let count = frameCompletion.Matches.Length
-            let height = min (max 1 (composerTop - 1)) (min 8 (max 1 count) + 1)
-            let visibleRows = max 1 (height - 1)
-            let first = max 0 (frameCompletion.Index - visibleRows + 1)
-            let top = composerTop - height
+        let acceptOmni (choice: CommandSuggestion option) =
+            match choice with
+            | Some selectedChoice when selectedChoice.disabledReason.IsSome ->
+                host.Act ClientAction.CloseOmniPalette
+                host.Act(ClientAction.Notice selectedChoice.disabledReason.Value)
+            | Some selectedChoice ->
+                host.Act ClientAction.CloseOmniPalette
+                selectedChoice.run ()
+            | None -> ()
 
-            let draw (painter: Painter) =
+        let moveOmni delta =
+            let active = currentOmni ()
+
+            let updated =
+                active.completion.UpdateQuery(active.editor.Text, commandChoices).Move delta
+
+            host.Act(ClientAction.SetOmniPalette { active with completion = updated })
+
+        let renderOmniPalette (paletteEditor: TextEditor) (activeCompletion: CommandCompletion) =
+            let count = activeCompletion.Matches.Length
+            let cardWidth = max 28 (min (columns - 4) 88)
+            let innerWidth = max 12 (cardWidth - 4)
+            let visibleRows = max 1 (min (max 3 (lines - 8)) (min 10 (max 1 count)))
+            let height = min (max 5 (lines - 2)) (visibleRows + 5)
+            let listRows = max 1 (height - 5)
+            let first = max 0 (activeCompletion.Index - listRows + 1)
+            let left = max 0 ((columns - cardWidth) / 2)
+            let top = max 0 ((lines - height) / 2)
+
+            let drawResults (painter: Painter) =
                 for y = 0 to painter.Height - 1 do
                     let index = first + y
-                    let selected = y < visibleRows && index = frameCompletion.Index && count > 0
-                    let hint = y = painter.Height - 1 && height > 1
+                    let selected = index = activeCompletion.Index && count > 0
 
                     let style =
                         { Style.Default with
                             Foreground =
-                                if selected then host.Palette.SelectedText
-                                elif hint then host.Palette.Muted
-                                else host.Palette.Foreground
+                                if selected then
+                                    host.Palette.SelectedText
+                                else
+                                    host.Palette.Foreground
                             Background =
                                 if selected then
                                     host.Palette.Selection
+                                elif host.Palette.FloatingSurface <> Color.Default then
+                                    host.Palette.FloatingSurface
                                 else
                                     host.Palette.Surface
                             Attributes =
@@ -723,13 +726,11 @@ module internal TerminalClientView =
 
                     painter.Fill(0, y, painter.Width, 1, style)
 
-                    let text =
-                        if hint then
-                            ClientBottomPane.completionHint painter.Width frameCompletion snapshot
-                        elif count = 0 then
-                            "No matching commands"
+                    let lineText =
+                        if count = 0 then
+                            "  No matching commands"
                         elif index < count then
-                            let choice = frameCompletion.Matches[index]
+                            let choice = activeCompletion.Matches[index]
 
                             let description =
                                 match choice.disabledReason with
@@ -737,134 +738,208 @@ module internal TerminalClientView =
                                 | None when choice.description = "" -> ""
                                 | None -> " — " + choice.description
 
-                            (if selected then
-                                 (if snapshot.interaction.preferences.simpleSymbols then
-                                      "> "
-                                  else
-                                      "› ")
-                             else
-                                 "  ")
-                            + "/"
-                            + choice.command
+                            (if selected then (if simple then "> " else "› ") else "  ")
+                            + choice.name
                             + description
                         else
                             ""
 
-                    painter.Write(0, y, safe text, style) |> ignore
+                    painter.Write(0, y, safe lineText, style) |> ignore
 
-            Ui.placed
-                0
-                (max 0 top)
-                (Ui.canvas
-                    { Draw = draw
-                      Measure = fun _ -> height
+            let headerBar =
+                let setPaletteEditor nextEditor =
+                    let active = currentOmni ()
+
+                    host.Act(
+                        ClientAction.SetOmniPalette
+                            { editor = nextEditor
+                              completion = active.completion.UpdateQuery(nextEditor.Text, commandChoices) }
+                    )
+
+                Ui.editor
+                    { Editor = paletteEditor
+                      OnChange = setPaletteEditor
+                      Prompt = if simple then "> " else "› "
+                      PromptStyle = TerminalTheme.foreground host.Palette.Accent
+                      Placeholder = "Type a command or search actions" + (if simple then "..." else "…")
+                      Wrap = false
+                      Multiline = false
+                      MaximumRows = 1 }
+                |> Ui.key "omni:editor"
+                |> Ui.inRegion FocusRegion.Omni
+                |> Ui.bind (fun bindings ->
+                    TerminalKeys.configureEditing
+                        paletteEditor
+                        setPaletteEditor
+                        (fun () -> host.Act ClientAction.CloseOmniPalette)
+                        ignore
+                        (fun () -> host.Act ClientAction.CloseOmniPalette)
+                        bindings
+
+                    TerminalKeys.configureEditorAccept
+                        (fun () ->
+                            let active = currentOmni ()
+
+                            let chosen =
+                                active.completion.UpdateQuery(active.editor.Text, commandChoices).Selected
+
+                            acceptOmni chosen)
+                        bindings
+
+                    bindings.Bind(KeyPress.Of Key.Up, fun () -> moveOmni -1)
+                    bindings.Bind(KeyPress.Of Key.Down, fun () -> moveOmni 1)
+                    bindAction bindings KeyActionId.OmniPalette (fun () -> host.Act ClientAction.CloseOmniPalette))
+                |> Ui.fixedHeight 1
+
+            let divider =
+                Ui.spans
+                    Clip
+                    [ [ Ui.span
+                            (String.replicate innerWidth (if simple then "-" else "─"))
+                            (TerminalTheme.foreground host.Palette.Hairline) ] ]
+                |> Ui.fixedHeight 1
+
+            let resultsCanvas =
+                Ui.canvas
+                    { Draw = drawResults
+                      Measure = fun _ -> listRows
                       Focusable = false }
-                 |> Ui.key "command-completion"
-                 |> Ui.fixedHeight height
-                 |> Ui.bind (fun bindings ->
-                     bindings.Click <-
-                         Some(fun args ->
-                             let row = args.LocalRow
+                |> Ui.fixedHeight listRows
+                |> Ui.bind (fun bindings ->
+                    bindings.Click <-
+                        Some(fun args ->
+                            let row = args.LocalRow
 
-                             if row >= 0 && row < visibleRows && first + row < count then
-                                 acceptCompletion ((completion ()).Select(first + row)).Selected
-                             else
-                                 host.Act(ClientAction.FocusRegion FocusRegion.Composer))
+                            if row >= 0 && row < listRows && first + row < count then
+                                let selectedChoice = (activeCompletion.Select(first + row)).Selected
+                                acceptOmni selectedChoice)
 
-                     bindings.Wheel <-
-                         Some(fun delta _ -> changeCompletion (fun value -> value.Move(if delta < 0 then -1 else 1)))))
+                    bindings.Wheel <- Some(fun delta _ -> moveOmni (if delta < 0 then -1 else 1)))
+
+            let footerHint =
+                let hintText =
+                    if simple then
+                        "Enter run; Up/Down select; Esc close"
+                    else
+                        "Enter run · ↑↓ select · Esc close"
+
+                Ui.spans Clip [ [ Ui.span hintText (TerminalTheme.foreground host.Palette.Muted) ] ]
+                |> Ui.fixedHeight 1
+
+            let card =
+                Ui.vertical [ headerBar; divider; resultsCanvas; footerHint ]
+                |> Ui.pad 1 1 0 0
+                |> Ui.border
+                    { Style = TerminalTheme.foreground host.Palette.Hairline
+                      FocusedStyle = None
+                      Title = "" }
+                |> TerminalTheme.floating host.Palette
+                |> Ui.key "omni-palette"
+                |> Ui.fixedWidth cardWidth
+                |> Ui.fixedHeight height
+
+            Ui.placed left top card
+
+        let renderCenteredModal
+            (region: FocusRegion)
+            (scrolling: bool)
+            (pageId: int64)
+            (panel: ClientPanel)
+            dismissAction
+            =
+            let modalW, maxModalH = centeredModalSize panel
+
+            let body = renderPanel region scrolling pageId panel
+
+            let decorated =
+                TerminalTheme.floating
+                    host.Palette
+                    (Ui.border
+                        { Style = TerminalTheme.foreground host.Palette.Hairline
+                          FocusedStyle = None
+                          Title = "" }
+                        (Ui.pad 1 1 0 0 body))
+
+            let modalH =
+                if
+                    TerminalLayout.isBrowser panel.name
+                    || panel.name = PanelKind.Settings
+                    || panel.name = PanelKind.Reader
+                    || panel.name = PanelKind.Rewind
+                then
+                    maxModalH
+                else
+                    let measured = UiMeasure.height (panelWidget pageId panel) (max 1 (modalW - 4))
+                    max 6 (min maxModalH (measured + 3))
+
+            let left = max 0 ((columns - modalW) / 2)
+            let top = max 0 ((lines - modalH) / 2)
+
+            [ Ui.layer screen
+              Ui.scrimModal
+                  (Some dismissAction)
+                  (Ui.placed left top (decorated |> Ui.key "modal" |> Ui.fixedWidth modalW |> Ui.fixedHeight modalH)) ]
 
         let layers =
-            match snapshot.panel with
-            | _ when tooSmall -> [ Ui.layer (Ui.wrapped "Resize terminal to continue." |> Ui.fill) ]
-            | _ when ClientComposer.completionVisible snapshot && layout.workRows > 0 ->
-                [ Ui.layer screen; Ui.layer (commandOverlay ()) ]
-            | None -> [ Ui.layer screen ]
-            | Some panel when TerminalLayout.isWorkArea panel.name || TerminalLayout.isInline panel.name ->
-                [ Ui.layer screen ]
-            | Some panel when panel.name = PanelKind.Reference ->
-                let height =
-                    min
-                        (max 1 layout.workRows)
-                        (UiMeasure.height (panelWidget snapshot.activePanel panel) (columns - 2) + 2)
+            if tooSmall then
+                [ Ui.layer (Ui.wrapped "Resize terminal to continue." |> Ui.fill) ]
+            elif omniActive && frameOmniCompletion.IsSome && lines >= 6 then
+                let paletteEditor = currentOmni().editor
 
                 [ Ui.layer screen
-                  Ui.layer (
-                      Ui.placed
-                          1
-                          (max 0 (layout.workRows - height))
-                          (TerminalTheme.raised host.Palette (panelWidget snapshot.activePanel panel)
-                           |> Ui.fixedWidth (max 1 (columns - 2))
-                           |> Ui.fixedHeight height)
-                  ) ]
-            | Some panel when TerminalLayout.isBrowser panel.name ->
-                let backKeys =
-                    [ KeyActionId.PanelDismiss; KeyActionId.ComposerInterrupt ]
-                    |> List.collect ClientKeys.keysFor
-                    |> List.distinct
-                    |> String.concat " / "
+                  Ui.scrimModal
+                      (Some(fun () -> host.Act ClientAction.CloseOmniPalette))
+                      (renderOmniPalette paletteEditor frameOmniCompletion.Value) ]
+            else
+                match snapshot.panel with
+                | None -> [ Ui.layer screen ]
+                | Some panel ->
+                    let activePageId = snapshot.activePanel.Value
 
-                [ Ui.modal
-                      None
-                      (Ui.border
-                          { Style = TerminalTheme.foreground host.Palette.Outline
-                            FocusedStyle = None
-                            Title = "" }
-                          (Ui.vertical
-                              [ Ui.spans Clip [ ClientChrome.statusSpans host.Palette (max 1 (columns - 2)) snapshot ]
-                                |> Ui.fixedHeight 1
-                                renderPanel FocusRegion.Panel false snapshot.activePanel panel
-                                Ui.flow
-                                    [ button "browser.status" "Status" openStatus
-                                      if snapshot.notice.IsSome || not snapshot.feedback.conditions.IsEmpty then
-                                          button "browser.notice" "Notice" openNotice
-                                      if not snapshot.attention.IsEmpty then
-                                          button
-                                              "browser.attention"
-                                              (sprintf "Sessions (%d)" snapshot.attention.Count)
-                                              (fun () -> host.Act ClientAction.OpenAttention)
-                                      TerminalTheme.line [ TerminalTheme.secondary host.Palette (backKeys + " back") ] ]
-                                |> Ui.inRegion FocusRegion.Panel ])
-                       |> Ui.key "file-browser"
-                       |> Ui.fill) ]
-            | Some panel ->
-                let pickerContent =
-                    TerminalTheme.raised
-                        host.Palette
-                        (Ui.border
-                            { Style = TerminalTheme.foreground host.Palette.Outline
-                              FocusedStyle = None
-                              Title = "" }
-                            (Ui.pad 1 1 0 0 (renderPanel FocusRegion.Panel true snapshot.activePanel panel)))
+                    match TerminalLayout.panelSurface panel.name with
+                    | PanelSurface.DockedGate -> [ Ui.layer screen ]
+                    | PanelSurface.RightDrawer when drawerPanel.IsSome -> [ Ui.layer screen ]
+                    | PanelSurface.ReferencePopup ->
+                        let height =
+                            min
+                                (max 1 layout.workRows)
+                                (UiMeasure.height (panelWidget activePageId panel) (columns - 2) + 2)
 
-                let height =
-                    min
-                        (max 3 (lines - (lines - layout.workRows)))
-                        (UiMeasure.height (panelWidget snapshot.activePanel panel) (layout.pickerWidth - 4)
-                         + 2)
-                    |> max 3
+                        [ Ui.layer screen
+                          Ui.layer (
+                              Ui.placed
+                                  1
+                                  (max 0 (layout.workRows - height))
+                                  (TerminalTheme.floating host.Palette (panelWidget activePageId panel)
+                                   |> Ui.fixedWidth (max 1 (columns - 2))
+                                   |> Ui.fixedHeight height)
+                          ) ]
+                    | PanelSurface.RightDrawer
+                    | PanelSurface.CenteredModal ->
+                        let scrolling =
+                            not (TerminalLayout.isBrowser panel.name) && panel.name <> PanelKind.Reader
 
-                // Short choices are anchored immediately above their input surface.
-                let left = min 1 (max 0 (columns - layout.pickerWidth))
-                let top = max 0 (layout.workRows - height)
-
-                [ Ui.layer screen
-                  Ui.modal
-                      (Some escape)
-                      (Ui.placed
-                          left
-                          top
-                          (pickerContent
-                           |> Ui.key "picker"
-                           |> Ui.fixedWidth layout.pickerWidth
-                           |> Ui.fixedHeight height)) ]
+                        renderCenteredModal FocusRegion.Panel scrolling activePageId panel escape
 
 
         member _.Render() =
             Ui.layers layers
             |> fun content ->
-                match host.Avatar with
-                | Some value when avatarRows > 0 -> Ui.vertical [ value.Element avatarRows; content |> Ui.fill ]
+                match host.Avatar, avatarStage with
+                | Some value, AvatarLayout.LeftStage stageCols when fullColumns > stageCols + 1 ->
+                    let separator = TerminalTheme.foreground host.Palette.Hairline
+
+                    let divider =
+                        Ui.styled separator (String.replicate (max 1 fullLines) (if simple then "|\n" else "│\n"))
+                        |> Ui.fixedWidth 1
+                        |> Ui.fixedHeight fullLines
+
+                    Ui.horizontal
+                        [ value.RenderStage(stageCols, fullLines, host.Palette)
+                          divider
+                          content |> Ui.fill ]
+                | Some value, AvatarLayout.TopCameo stageRows when stageRows > 0 && fullLines > stageRows ->
+                    Ui.vertical [ value.RenderStage(fullColumns, stageRows, host.Palette); content |> Ui.fill ]
                 | _ -> content
             |> Ui.paint
                 { Style.Default with
@@ -872,9 +947,15 @@ module internal TerminalClientView =
             |> Ui.bind (fun bindings ->
                 TerminalKeys.configureNavigation bindings
 
-                if avatarRows > 0 then
+                if avatarStage <> AvatarLayout.Hidden then
                     host.Avatar
                     |> Option.iter (fun value -> value.BindShortcuts(bindings, ClientKeys.reservedPresses))
+
+                bindAction bindings KeyActionId.OmniPalette (fun () ->
+                    if ClientComposer.omniPaletteVisible host.State then
+                        host.Act ClientAction.CloseOmniPalette
+                    else
+                        host.Act ClientAction.OpenOmniPalette)
 
                 bindAction bindings KeyActionId.PanelDismiss escape
 

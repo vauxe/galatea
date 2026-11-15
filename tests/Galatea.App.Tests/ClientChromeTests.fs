@@ -51,6 +51,9 @@ let private state () =
                     modelChoice = BindingChoice.Inherited(Some "fixture") }
             ) }
 
+let private spanText (spans: Span list) =
+    spans |> List.map _.Text |> String.concat ""
+
 let tests =
     testList
         "client chrome"
@@ -119,10 +122,15 @@ let tests =
                             "mode updates retain drafts"
 
                         for width in [ 32; 80; 120 ] do
-                            Expect.stringContains
-                                (ClientChrome.status width current)
-                                label
-                                "launch mode stays in the status line"
+                            let ribbon =
+                                ClientChrome.topRibbonSpans
+                                    (TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
+                                    width
+                                    current
+                                |> List.map _.Text
+                                |> String.concat ""
+
+                            Expect.stringContains ribbon label "launch mode stays in the top ribbon"
 
                         let quit =
                             ClientCommands.forState current
@@ -159,33 +167,44 @@ let tests =
                             (Some "new")
                             "new connection establishes its own instance"
 
-                testCase "status colors distinguish fields and keep disconnection local to its label"
+                testCase "top ribbon and horizon colors distinguish fields and keep disconnection local"
                 <| fun _ ->
                     let current = state ()
-                    let palette = TerminalTheme.createWithAppearance HighContrastDark None
-                    let spans = ClientChrome.statusSpans palette 100 current
 
-                    let field text =
-                        spans |> List.find (fun span -> span.Text = text)
+                    let palette =
+                        TerminalTheme.createForPreferences
+                            { ClientPreferences.defaults with
+                                appearance = HighContrastDark }
+                            TrueColor
+                            None
 
-                    Expect.equal (field "working").Style.Foreground palette.Accent "activity uses the accent"
-                    Expect.equal (field "fixture").Style.Foreground palette.Accent "model is distinct from path"
-                    Expect.equal (field "/project").Style.Foreground palette.Muted "directory stays secondary"
+                    let ribbon = ClientChrome.topRibbonSpans palette 100 current
+                    let horizon = ClientChrome.horizonSpans palette 100 0 true current
+
+                    let field list (text: string) =
+                        list |> List.find (fun (span: Span) -> span.Text = text)
+
+                    Expect.isTrue
+                        ((horizon
+                          |> List.exists (fun span ->
+                              span.Text.Contains "Working" && span.Style.Foreground = palette.Accent)))
+                        "live activity in horizon uses accent"
+
+                    Expect.equal (field horizon "fixture").Style.Foreground palette.Accent "model uses accent"
+                    Expect.equal (field ribbon "/project").Style.Foreground palette.Muted "directory stays secondary"
 
                     let offline = { current with connected = false }
-                    let spans = ClientChrome.statusSpans palette 100 offline
-                    let label = spans |> List.find (fun span -> span.Text = "Disconnected")
-                    let identity = spans |> List.find (fun span -> span.Text.Contains "#abcd-o")
+                    let offlineRibbon = ClientChrome.topRibbonSpans palette 100 offline
+                    let label = field offlineRibbon "Disconnected"
+                    let identity = offlineRibbon |> List.find (fun span -> span.Text.Contains "#abcd-o")
                     Expect.equal label.Style.Foreground palette.Attention "connection problem has attention color"
                     Expect.equal identity.Style.Foreground palette.Foreground "identity keeps the primary foreground"
                     Expect.equal identity.Style.Attributes TextAttributes.None "identity does not use bold"
 
                     for width in [ 1; 2; 18; 38; 78 ] do
-                        let spans = ClientChrome.statusSpans palette width offline
-                        let text = spans |> List.map _.Text |> String.concat ""
-                        Expect.equal text (ClientChrome.status width offline) "styled and plain presentations agree"
-                        Expect.isLessThanOrEqual (TextWidth.measure text) width "styles do not change cell budget"
-                testCase "optional status fields use distinct semantic colors"
+                        let text = ClientChrome.topRibbonSpans palette width offline |> spanText
+                        Expect.isLessThanOrEqual (TextWidth.measure text) width "top ribbon respects cell budget"
+                testCase "optional horizon and ribbon fields use distinct semantic colors"
                 <| fun _ ->
                     let original = state ()
 
@@ -209,50 +228,68 @@ let tests =
                                         gitBranchCache = Some("/project", Some "abcd-one", Some "topic") }
                                 ) }
 
-                    let palette = TerminalTheme.createWithAppearance HighContrastDark None
-                    let spans = ClientChrome.statusSpans palette 180 current
+                    let palette =
+                        TerminalTheme.createForPreferences
+                            { ClientPreferences.defaults with
+                                appearance = HighContrastDark }
+                            TrueColor
+                            None
 
-                    let field text =
-                        spans |> List.find (fun span -> span.Text = text)
+                    let horizon = ClientChrome.horizonSpans palette 180 0 false current
+                    let ribbon = ClientChrome.topRibbonSpans palette 180 current
 
-                    Expect.equal (field "fixture").Style.Foreground palette.Accent "model uses accent"
-                    Expect.equal (field "high").Style.Foreground palette.Muted "reasoning is secondary"
+                    let field list (text: string) =
+                        list |> List.find (fun (span: Span) -> span.Text = text)
 
-                    Expect.equal
-                        (field "Context ~62%").Style.Foreground
-                        palette.Foreground
-                        "ordinary context is primary"
+                    Expect.equal (field horizon "fixture").Style.Foreground palette.Accent "model uses accent"
+                    Expect.equal (field horizon "effort high").Style.Foreground palette.Muted "reasoning is secondary"
+                    Expect.equal (field horizon "62%").Style.Foreground palette.Muted "ordinary context is secondary"
+                    Expect.equal (field horizon " · ").Style.Foreground palette.Muted "separator is secondary"
 
-                    Expect.equal (field "/project").Style.Foreground palette.Muted "directory is secondary"
-                    Expect.equal (field "git:topic").Style.Foreground palette.Muted "branch is secondary"
-                    Expect.equal (field " · ").Style.Foreground palette.Muted "separator is secondary"
+                    Expect.equal (field ribbon "/project").Style.Foreground palette.Muted "directory is secondary"
+                    Expect.equal (field ribbon "⌥ topic").Style.Foreground palette.Muted "branch is secondary"
 
-                    let identity = spans |> List.find (fun span -> span.Text.Contains "#abcd-o")
+                    let identity = ribbon |> List.find (fun span -> span.Text.Contains "#abcd-o")
                     Expect.equal identity.Style.Foreground palette.Foreground "identity uses primary foreground"
                     Expect.equal identity.Style.Attributes TextAttributes.None "identity uses ordinary weight"
 
                     Expect.all
-                        spans
+                        (ribbon @ horizon)
                         (fun span -> span.Style.Attributes = TextAttributes.None)
-                        "status uses color, not bold"
+                        "chrome uses color, not bold"
 
                     for width in [ 18; 38; 80; 180 ] do
-                        let spans = ClientChrome.statusSpans palette width current
-                        let text = spans |> List.map _.Text |> String.concat ""
-                        Expect.equal text (ClientChrome.status width current) "color does not change status text"
-                        Expect.isLessThanOrEqual (TextWidth.measure text) width "colored status fits"
-                testCase "context color follows its displayed percentage at 80 and 95"
+                        Expect.isLessThanOrEqual
+                            (ClientChrome.topRibbonSpans palette width current
+                             |> spanText
+                             |> TextWidth.measure)
+                            width
+                            "colored ribbon fits"
+
+                        Expect.isLessThanOrEqual
+                            (ClientChrome.horizonSpans palette width 0 false current
+                             |> spanText
+                             |> TextWidth.measure)
+                            width
+                            "colored horizon fits"
+                testCase "horizon context gauge color follows thresholds at 70, 85, and 95"
                 <| fun _ ->
                     let original = state ()
-                    let palette = TerminalTheme.createWithAppearance HighContrastDark None
+
+                    let palette =
+                        TerminalTheme.createForPreferences
+                            { ClientPreferences.defaults with
+                                appearance = HighContrastDark }
+                            TrueColor
+                            None
 
                     for estimated, displayed, color in
-                        [ 790L, "Context ~79%", palette.Foreground
-                          796L, "Context ~80%", palette.Attention
-                          800L, "Context ~80%", palette.Attention
-                          940L, "Context ~94%", palette.Attention
-                          946L, "Context ~95%", palette.Error
-                          950L, "Context ~95%", palette.Error ] do
+                        [ 690L, "69%", palette.Muted
+                          700L, "70%", palette.Accent
+                          840L, "84%", palette.Accent
+                          850L, "85%", palette.Attention
+                          940L, "94%", palette.Attention
+                          950L, "95%", palette.Error ] do
                         let snapshot =
                             { original.sessions["abcd-one"] with
                                 context =
@@ -263,18 +300,19 @@ let tests =
                             { original with
                                 sessions = original.sessions.Add("abcd-one", snapshot) }
 
-                        let spans = ClientChrome.statusSpansWithActivity palette 120 true current
+                        let spans = ClientChrome.horizonSpans palette 120 0 false current
                         let context = spans |> List.find (fun span -> span.Text = displayed)
                         Expect.equal context.Style.Foreground color (sprintf "context at %d tokens" estimated)
-
-                        Expect.equal
-                            (spans |> List.map _.Text |> String.concat "")
-                            (ClientChrome.statusWithActivity 120 true current)
-                            "threshold styling keeps the displayed text"
                 testCase "state labels keep their colors independently of context"
                 <| fun _ ->
                     let original = state ()
-                    let palette = TerminalTheme.createWithAppearance HighContrastDark None
+
+                    let palette =
+                        TerminalTheme.createForPreferences
+                            { ClientPreferences.defaults with
+                                appearance = HighContrastDark }
+                            TrueColor
+                            None
 
                     let waiting =
                         { revision = 1L
@@ -289,7 +327,7 @@ let tests =
                           "paused", [], None, true, "Paused", palette.Attention
                           "stopped", [], None, true, "Stopped", palette.Attention
                           "working", [ "call-one" ], None, true, "Blocked", palette.Attention
-                          "working", [], Some waiting, true, "Waiting", palette.Attention
+                          "working", [], Some waiting, true, "◎ Wait", palette.Attention
                           "failed", [], None, false, "Disconnected", palette.Attention ] do
                         let snapshot =
                             { original.sessions["abcd-one"] with
@@ -305,17 +343,13 @@ let tests =
                                 connected = connected
                                 sessions = original.sessions.Add("abcd-one", snapshot) }
 
-                        let spans = ClientChrome.statusSpansWithActivity palette 120 true current
+                        let ribbon = ClientChrome.topRibbonSpans palette 120 current
+                        let horizon = ClientChrome.horizonSpans palette 120 0 false current
 
-                        let field text =
-                            spans |> List.find (fun span -> span.Text = text)
-
-                        Expect.equal (field label).Style.Foreground color (label + " keeps its color")
-
-                        Expect.equal
-                            (field "Context ~96%").Style.Foreground
-                            palette.Error
-                            "critical context stays red independently"
+                        let badge = ribbon |> List.find (fun span -> span.Text = label)
+                        let pct = horizon |> List.find (fun span -> span.Text = "96%")
+                        Expect.equal badge.Style.Foreground color (label + " keeps its color")
+                        Expect.equal pct.Style.Foreground palette.Error "critical context stays red independently"
 
                     let mono =
                         { original.interaction.preferences with
@@ -333,30 +367,29 @@ let tests =
                         { original with
                             sessions = original.sessions.Add("abcd-one", snapshot) }
 
-                    let spans = ClientChrome.statusSpansWithActivity mono 120 true current
+                    let monoRibbon = ClientChrome.topRibbonSpans mono 120 current
+                    let monoHorizon = ClientChrome.horizonSpans mono 120 0 false current
 
-                    let field text =
-                        spans |> List.find (fun span -> span.Text = text)
-
-                    Expect.equal (field "Failed").Style.Foreground Default "monochrome state uses terminal foreground"
-
-                    Expect.equal
-                        (field "Context ~96%").Style.Foreground
-                        Default
-                        "monochrome context uses terminal foreground"
+                    let failedSpan = monoRibbon |> List.find (fun span -> span.Text = "Failed")
+                    let pctSpan = monoHorizon |> List.find (fun span -> span.Text = "96%")
+                    Expect.equal failedSpan.Style.Foreground Default "monochrome state uses terminal foreground"
+                    Expect.equal pctSpan.Style.Foreground Default "monochrome context uses terminal foreground"
 
                     Expect.equal
-                        (field "Failed").Style.Attributes
+                        failedSpan.Style.Attributes
                         TextAttributes.None
                         "state text remains unbolded when color is disabled"
 
                     Expect.equal
-                        (field "Context ~96%").Style.Attributes
+                        pctSpan.Style.Attributes
                         TextAttributes.None
                         "critical context stays unbolded when color is disabled"
-                testCase "attention survives narrow layouts and optional footer preferences"
+                testCase "top ribbon and details expose failure details and root budget owner"
                 <| fun _ ->
                     let original = state ()
+
+                    let palette =
+                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
 
                     for connected in [ true; false ] do
                         for simple in [ true; false ] do
@@ -371,8 +404,7 @@ let tests =
                                                     simpleSymbols = simple } } }
 
                             for width in [ 38; 78; 118 ] do
-                                let line = ClientChrome.status width current
-                                Expect.stringContains line "!2" "attention does not depend on color or optional fields"
+                                let line = ClientChrome.topRibbonSpans palette width current |> spanText
                                 Expect.isLessThanOrEqual (TextWidth.measure line) width "fits terminal cells"
 
                             Expect.stringContains
@@ -492,12 +524,15 @@ let tests =
                         (ClientChrome.details first)
                         firstId
                         "full backend identity remains inspectable"
-                testCase "compact status retains target and disconnection and exposes last known details"
+                testCase "compact ribbon retains target and disconnection and exposes last known details"
                 <| fun _ ->
                     let disconnected = { state () with connected = false }
 
+                    let palette =
+                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+
                     for width in [ 18; 38; 78; 118 ] do
-                        let line = ClientChrome.status width disconnected
+                        let line = ClientChrome.topRibbonSpans palette width disconnected |> spanText
                         Expect.isLessThanOrEqual (TextWidth.measure line) width "fits the available columns"
                         Expect.stringContains line "#abcd-o" "target survives every supported compact width"
 
@@ -509,9 +544,12 @@ let tests =
                         (ClientChrome.details disconnected)
                         "Last known execution: working"
                         "execution is not asserted current"
-                testCase "long unicode paths fit without taking over supporting hints"
+                testCase "long unicode paths fit without displacing target or horizon metrics"
                 <| fun _ ->
                     let initial = state ()
+
+                    let palette =
+                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
 
                     let updated =
                         { initial with
@@ -522,28 +560,34 @@ let tests =
                                         workdir = "/项目/" + System.String('界', 80) }
                                 ) }
 
-                    let line = ClientChrome.status 108 updated
-                    Expect.isLessThanOrEqual (TextWidth.measure line) 108 "wide text fits cell budget"
-                    Expect.stringContains line "#abcd-o" "directory does not displace target"
+                    let ribbon = ClientChrome.topRibbonSpans palette 108 updated |> spanText
+                    let horizon = ClientChrome.horizonSpans palette 108 0 false updated |> spanText
+                    Expect.isLessThanOrEqual (TextWidth.measure ribbon) 108 "wide ribbon fits cell budget"
+                    Expect.stringContains ribbon "#abcd-o" "directory does not displace target"
 
-                    Expect.stringContains line "fixture" "shortened directory leaves room for model"
+                    Expect.stringContains horizon "fixture" "horizon retains active model"
 
                     Expect.stringContains
                         (ClientChrome.details updated)
                         updated.conversations["main"].workdir
                         "full path is available in Status"
-                testCase "target precedes activity and ordinary paths fit without overflow"
+                testCase "ribbon and horizon omit idle label and suppress redundant live activity"
                 <| fun _ ->
                     let current = state ()
-                    let line = ClientChrome.status 80 current
-                    Expect.isTrue (line.StartsWith("/project ·")) "actual directory leads context"
-                    Expect.stringContains line "#abcd-o" "compact identity retains the distinguishing ID"
-                    Expect.stringContains line "fixture" "model uses available context space"
-                    Expect.stringContains line "working" "activity is available when main work is not visible"
+
+                    let palette =
+                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+
+                    let ribbon = ClientChrome.topRibbonSpans palette 80 current |> spanText
+                    let shownHorizon = ClientChrome.horizonSpans palette 80 0 true current |> spanText
+                    let quietHorizon = ClientChrome.horizonSpans palette 80 0 false current |> spanText
+                    Expect.stringContains ribbon "#abcd-o" "compact identity retains the distinguishing ID"
+                    Expect.stringContains quietHorizon "fixture" "model uses horizon space"
+                    Expect.stringContains shownHorizon "Working" "activity appears when main work is not visible"
 
                     Expect.isFalse
-                        ((ClientChrome.statusWithActivity 80 true current).Contains "working")
-                        "visible main activity does not repeat in the status"
+                        (quietHorizon.Contains "Working")
+                        "visible main activity does not repeat in the horizon"
 
                     let idle =
                         { current with
@@ -556,19 +600,33 @@ let tests =
                                 ) }
 
                     Expect.isFalse
-                        (ClientChrome.status 80 idle |> fun text -> text.Contains "Idle")
-                        "idle adds no status label"
+                        (ClientChrome.topRibbonSpans palette 80 idle
+                         |> spanText
+                         |> fun text -> text.Contains "Idle")
+                        "idle adds no ribbon label"
                 testCase "a draft is identified as a new conversation without a fabricated Session title"
                 <| fun _ ->
                     let draft = ClientState.create "/project" "main"
-                    Expect.stringContains (ClientChrome.status 78 draft) "New conversation" "new target is explicit"
 
-                    Expect.isFalse
-                        ((ClientChrome.status 78 draft).Contains "#main")
-                        "selector is not presented as a backend Session"
-                testCase "default fields include full model ID, reasoning, and known context percentage"
+                    let palette =
+                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+
+                    let ribbon =
+                        ClientChrome.topRibbonSpans palette 78 draft
+                        |> List.map _.Text
+                        |> String.concat ""
+
+                    Expect.stringContains ribbon "New conversation" "new target is explicit"
+
+                    Expect.isFalse (ribbon.Contains "#main") "selector is not presented as a backend Session"
+                testCase
+                    "horizon renders model, reasoning effort, and context percentage while details expose full model ID"
                 <| fun _ ->
                     let original = state ()
+
+                    let palette =
+                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+
                     let fullModel = "vendor/gpt-6-luna-2026-09-29"
 
                     let snapshot =
@@ -585,22 +643,24 @@ let tests =
                         { original with
                             sessions = original.sessions.Add("abcd-one", snapshot) }
 
-                    let wide = ClientChrome.statusWithActivity 160 true current
-                    Expect.stringContains wide fullModel "the complete configured model ID is used"
+                    let wide = ClientChrome.horizonSpans palette 160 0 false current |> spanText
                     Expect.stringContains wide "high" "the selected reasoning effort is shown"
-                    Expect.stringContains wide "Context ~62%" "context is an approximate percentage"
+                    Expect.stringContains wide "62%" "context is an approximate percentage"
 
-                    let narrow = ClientChrome.statusWithActivity 80 true current
+                    let narrow = ClientChrome.horizonSpans palette 80 0 false current |> spanText
                     Expect.isLessThanOrEqual (TextWidth.measure narrow) 80 "fits ordinary terminal width"
-                    Expect.stringContains narrow "Context ~62%" "context survives a narrow footer"
-                    Expect.stringContains narrow fullModel "the full model ID fits this ordinary width"
-                    Expect.isFalse (narrow.Contains " · working") "main activity stays in the conversation"
+                    Expect.stringContains narrow "62%" "context survives an ordinary horizon"
+                    Expect.isFalse (narrow.Contains "working") "main activity stays in the conversation"
                     Expect.stringContains (ClientChrome.details current) fullModel "full ID is inspectable in Status"
                 testCase "unknown context stays hidden and failures keep priority"
                 <| fun _ ->
                     let original = state ()
-                    let unknown = ClientChrome.statusWithActivity 80 true original
-                    Expect.isFalse (unknown.Contains "Context") "unknown estimate creates no percentage"
+
+                    let palette =
+                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+
+                    let unknown = ClientChrome.horizonSpans palette 80 0 false original |> spanText
+                    Expect.isFalse (unknown.Contains "%") "unknown estimate creates no percentage"
 
                     let zeroWindow =
                         { original with
@@ -614,7 +674,7 @@ let tests =
                                 ) }
 
                     Expect.isFalse
-                        ((ClientChrome.statusWithActivity 80 true zeroWindow).Contains "Context")
+                        ((ClientChrome.horizonSpans palette 80 0 false zeroWindow |> spanText).Contains "%")
                         "a zero window never creates a percentage"
 
                     let failed =
@@ -629,14 +689,18 @@ let tests =
                                               window_tokens = 1000L } }
                                 ) }
 
-                    let line = ClientChrome.statusWithActivity 38 true failed
-                    Expect.stringContains line "Failed" "failure is visible at compact width"
-                    Expect.stringContains line "Context ~62%" "context remains visible with the failure"
-                    Expect.isLessThanOrEqual (TextWidth.measure line) 38 "fits the row"
-                    Expect.isFalse (line.Contains "Context ~6…") "the numeric value is never clipped"
-                testCase "model, reasoning, and context render in a fixed order"
+                    let ribbon = ClientChrome.topRibbonSpans palette 38 failed |> spanText
+                    let horizon = ClientChrome.horizonSpans palette 38 0 false failed |> spanText
+                    Expect.stringContains ribbon "Failed" "failure is visible at compact width"
+                    Expect.stringContains horizon "62%" "context remains visible with the failure"
+                    Expect.isLessThanOrEqual (TextWidth.measure ribbon) 38 "ribbon fits the row"
+                    Expect.isLessThanOrEqual (TextWidth.measure horizon) 38 "horizon fits the row"
+                testCase "model, reasoning, and context render in a fixed order in horizon"
                 <| fun _ ->
                     let original = state ()
+
+                    let palette =
+                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
 
                     let current =
                         { original with
@@ -652,9 +716,9 @@ let tests =
                                                 reasoning_effort = Some "high" } }
                                 ) }
 
-                    let line = ClientChrome.statusWithActivity 120 true current
-                    Expect.isTrue (line.IndexOf("fixture") < line.IndexOf("high")) "model precedes reasoning"
-                    Expect.isTrue (line.IndexOf("high") < line.IndexOf("Context ~62%")) "reasoning precedes context"
+                    let line = ClientChrome.horizonSpans palette 120 0 false current |> spanText
+                    Expect.isTrue (line.IndexOf("fixture") < line.IndexOf("effort high")) "model precedes reasoning"
+                    Expect.isTrue (line.IndexOf("effort high") < line.IndexOf("62%")) "reasoning precedes context"
 
                     let ended =
                         { current with
@@ -666,12 +730,16 @@ let tests =
                                 ) }
 
                     Expect.stringContains
-                        (ClientChrome.statusWithActivity 80 true ended)
+                        (ClientChrome.topRibbonSpans palette 80 ended |> spanText)
                         "Ended"
-                        "ended state remains explicit when activity is visible"
-                testCase "long title and path do not displace a full model at 80 columns"
+                        "ended state remains explicit in top ribbon"
+                testCase "long title and path keep session identity and fit within 80 columns"
                 <| fun _ ->
                     let original = state ()
+
+                    let palette =
+                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+
                     let fullModel = "vendor/gpt-6-luna-2026-09-29"
 
                     let current =
@@ -698,14 +766,18 @@ let tests =
                                             Some("/very/long/nested/project", Some "abcd-one", Some "topic") }
                                 ) }
 
-                    let line = ClientChrome.statusWithActivity 80 true current
-                    Expect.isTrue (line.StartsWith("…/project ·")) "directory stays first and keeps basename"
-                    Expect.stringContains line "#abcd-o" "title abbreviation keeps Session identity"
-                    Expect.stringContains line fullModel "full model ID has priority over the branch"
-                    Expect.isLessThanOrEqual (TextWidth.measure line) 80 "all fields fit"
+                    let ribbon = ClientChrome.topRibbonSpans palette 80 current |> spanText
+                    let horizon = ClientChrome.horizonSpans palette 80 0 false current |> spanText
+                    Expect.stringContains ribbon "#abcd-o" "title abbreviation keeps Session identity"
+                    Expect.stringContains horizon "vendor/gpt-6-lu" "horizon displays active model"
+                    Expect.isLessThanOrEqual (TextWidth.measure ribbon) 80 "ribbon fits"
+                    Expect.isLessThanOrEqual (TextWidth.measure horizon) 80 "horizon fits"
                 testCase "git branch is a separate field after the actual directory"
                 <| fun _ ->
                     let original = state ()
+
+                    let palette =
+                        TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
 
                     let current =
                         { original with
@@ -716,8 +788,8 @@ let tests =
                                         gitBranchCache = Some("/project", Some "abcd-one", Some "topic") }
                                 ) }
 
-                    let line = ClientChrome.statusWithActivity 100 true current
-                    Expect.isTrue (line.StartsWith("/project · git:topic ·")) "path and branch are distinct"
+                    let line = ClientChrome.topRibbonSpans palette 100 current |> spanText
+                    Expect.stringContains line "/project · ⌥ topic" "path and branch are distinct"
 
                     Expect.stringContains
                         (ClientChrome.details current)

@@ -110,6 +110,7 @@
     <Compile Include="Tui/PreferencesPanel.fs" />
     <Compile Include="Tui/ItemPanel.fs" />
     <Compile Include="Tui/NoticePanel.fs" />
+    <Compile Include="Tui/StatusPanel.fs" />
     <Compile Include="Tui/HelpPanel.fs" />
     <Compile Include="Tui/RenamePanel.fs" />
     <Compile Include="Tui/SessionsPanel.fs" />

@@ -1097,12 +1097,26 @@ module internal UiDraw =
             children inherited
         | Button spec ->
             let style =
-                if isFocused then theme.Selected
-                elif hovered then theme.Hover
-                else spec.Style |> Option.defaultValue theme.Text
+                if isFocused then
+                    theme.Selected
+                elif hovered then
+                    theme.Hover
+                else
+                    match spec.Style with
+                    | Some explicitStyle -> explicitStyle
+                    | None when theme.Surface <> Default && inherited.Background = Default ->
+                        { theme.Text with
+                            Background = theme.Surface }
+                    | None -> theme.Text
                 |> resolve inherited
 
-            painter.Write(0, 0, UiLayout.buttonText spec.Label, style) |> ignore
+            let label =
+                if theme.Surface <> Default then
+                    " " + spec.Label + " "
+                else
+                    UiLayout.buttonText spec.Label
+
+            painter.Write(0, 0, label, style) |> ignore
             ValueNone
         | ListBox spec ->
             let count = spec.Items.Length
@@ -1229,9 +1243,19 @@ module internal UiDraw =
         | Canvas spec ->
             spec.Draw painter
             ValueNone
+        | Layers layers ->
+            List.zip layers arranged.Children
+            |> List.fold
+                (fun cursor (layer, child) ->
+                    if layer.Modal then
+                        buffer.Dim(theme.Scrim, 0.52)
+
+                    match draw theme state focused focusWithin hover inherited buffer child with
+                    | ValueSome position -> ValueSome position
+                    | ValueNone -> cursor)
+                ValueNone
         | Stack _
         | Flow _
-        | Layers _
         | Padded _
         | Scroll _
         | Placed _ -> children inherited

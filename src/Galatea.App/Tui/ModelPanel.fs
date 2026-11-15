@@ -138,5 +138,5 @@ module internal ModelPanel =
                        else
                            "Use for this conversation")
                       apply
-                  button "More settings" (fun () -> dispatch ClientAction.OpenSettings) ]
+                  button "More settings" (fun () -> dispatch (ClientAction.OpenPanel PanelKind.Settings)) ]
         )

@@ -75,12 +75,8 @@ module internal ClientWorkspaceReads =
                     return page
                 else
                     match
-                        (ClientPanels.pending pending.target (Request.id pending.request) state
-                         |> Option.bind _.data
-                         |> Option.orElseWith (fun () ->
-                             view.reader
-                             |> Option.filter (fun reader -> reader.request = Some(Request.id pending.request))
-                             |> Option.bind _.data))
+                        ClientPanels.pending pending.target (Request.id pending.request) state
+                        |> Option.bind _.data
                         |> Option.bind ClientPanelData.workspaceText
                     with
                     | Some previous when

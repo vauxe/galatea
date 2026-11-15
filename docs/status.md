@@ -22,11 +22,11 @@ Retain the matching build for old history, or select a fresh data directory.
   A query-work fixture checks that unrelated Sessions do not increase selected-path traversal work.
   A fork can also select the current prefix when tool pairing is complete.
   Mid-turn guidance cannot be selected independently.
-  Double Esc and `/rewind` open the turn picker; `/fork` branches the current conversation.
+  Double Esc and **Edit previous prompt** (`Ctrl+P`) open the turn picker; **Fork conversation** (`Ctrl+P`) branches the current conversation.
   With no active interaction, Esc interrupts running work and preserves the draft.
   Pause, Resume, Stop, and Compact execute directly; Close retains confirmation.
   Accepted prompt edits restore complete text and saved attachments through scoped capture tokens.
-  Unconfirmed edits remain in the turn picker; repeating `/fork` confirms an unconfirmed fork without creating another branch.
+  Unconfirmed edits remain in the turn picker; repeating **Fork conversation** confirms an unconfirmed fork without creating another branch.
   Prepared image parts cannot currently be restored into the composer.
   Keyboard fixtures provide automated evidence; human real-terminal acceptance remains separate.
   Missing retained source data prevents selection instead of reconstructing it from a later summary.
@@ -165,7 +165,8 @@ The [client architecture](../src/Galatea.App/Tui/README.md) and [terminal scope]
 - Shell output sharing has a message-size limit below the combined capture limit; oversized results remain local and the refusal is visible.
   See [local shell commands](terminal-client.md#local-shell-commands) for the sharing boundary.
 - Some generated labels still contain Unicode punctuation when simple symbols are selected.
-  Glyph width, font fallback, contrast, clipboard interoperability, and accessibility require real-terminal acceptance.
+  Automated unit, interaction, and Linux PTY fixtures cover the five-tier surface palette, backdrop scrim overlays, draft-preserving `Ctrl+P` omni-palette, responsive right drawers (`>= 108` columns) versus centered scrim modals, docked `Question` gate deck, zero-USD horizon context/token gauges, connected audit spines, and dockable `LeftStage`/`TopCameo` avatar stage (`F9` HUD toggle).
+  Glyph width, font fallback, contrast, clipboard interoperability, and accessibility still require real-terminal acceptance.
 
 ### Terminal rendering and performance
 

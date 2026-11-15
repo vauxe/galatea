@@ -535,13 +535,12 @@ let tests =
                     let initial = ClientState.create "/project" "draft"
 
                     let replace text (state: ClientSnapshot) =
-                        let reader =
-                            { kind = PanelKind.Files
+                        let reader: ReaderPanelState =
+                            { source = ReaderSource.File
                               path = "sample.txt"
-                              request = None
                               data =
                                 Some(
-                                    (WorkspaceReply.Preview >> ClientPanelData.Workspace)
+                                    WorkspaceReply.Preview
                                         { path = "sample.txt"
                                           version = text
                                           text = Some text
@@ -551,16 +550,17 @@ let tests =
                                           mediaType = Some "text/plain"
                                           comparison = None
                                           lineStart = None }
-                                )
-                              notice = None }
+                                ) }
+
+                        let panel =
+                            { ClientPanel.create "draft" PanelKind.Reader None with
+                                viewIdentity = 1L
+                                state = PanelState.Reader reader }
 
                         { state with
-                            conversations =
-                                state.conversations.Add(
-                                    "draft",
-                                    { state.conversations["draft"] with
-                                        reader = Some reader }
-                                ) }
+                            viewSequence = 1L
+                            activePanel = Some 1L
+                            panels = state.panels.Add(1L, panel) }
                         |> ClientPresentationFixture.prepareSources
 
                     let loaded = replace "before" initial
@@ -602,14 +602,12 @@ let tests =
                         "restoring text does not restore old selection"
                 testCase "reader identity distinguishes versions and ranges while preserving append selections"
                 <| fun () ->
-                    let reader version start text =
-                        { kind = PanelKind.Files
+                    let reader version start text : ReaderPanelState =
+                        { source = ReaderSource.File
                           path = "sample.txt"
-                          request = None
-                          notice = None
                           data =
                             Some(
-                                (WorkspaceReply.Preview >> ClientPanelData.Workspace)
+                                WorkspaceReply.Preview
                                     { path = "sample.txt"
                                       version = version
                                       text = Some text
@@ -656,7 +654,8 @@ let tests =
 
                     let captured value =
                         { reader "v1" 0L "abc" with
-                            data = Some(ClientPanelData.Workspace(WorkspaceReply.Capture value)) }
+                            source = ReaderSource.Capture
+                            data = Some(WorkspaceReply.Capture value) }
                         |> TerminalPanelState.sourceEntry
                         |> Option.get
 
@@ -675,8 +674,7 @@ let tests =
                             viewSequence = 1L
                             panels =
                                 Map.ofList
-                                    [ 0L, current.settings
-                                      1L,
+                                    [ 1L,
                                       { saveOnClose = true
                                         view = PanelViewState.Empty
                                         viewIdentity = 0L
@@ -690,7 +688,12 @@ let tests =
                             { target = "main"
                               current = (fun () -> current)
                               dispatch = ignore
-                              palette = (fun () -> TerminalTheme.create None)
+                              palette =
+                                (fun () ->
+                                    TerminalTheme.createForPreferences
+                                        ClientPreferences.defaults
+                                        Galatea.Terminal.TrueColor
+                                        None)
                               reconnect = ignore
                               openLink = ignore
                               revealResult = ignore }
@@ -1280,8 +1283,12 @@ let tests =
                     Expect.isFalse (isMaterialized visible) "creating a hidden-capable reader stays deferred"
 
                     let hidden =
-                        { visible with
-                            workView = ClientWorkView.Settings }
+                        ClientTransition.update
+                            80
+                            24
+                            (ClientEvent.Act(ClientAction.OpenPanel PanelKind.Settings))
+                            visible
+                        |> fst
                         |> ClientPresentationFixture.refresh visible 80 24
 
                     Expect.isFalse

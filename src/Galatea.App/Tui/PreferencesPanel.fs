@@ -38,20 +38,29 @@ module internal PreferencesPanel =
 
         let capabilities = defaultArg capabilities TerminalCapabilities.Unknown
 
-        let previewPalette =
-            TerminalTheme.createForPreferences draft capabilities.Output.ColorDepth capabilities.Background
+        let previewPalette = TerminalTheme.createForCapabilities draft capabilities
 
         let controls =
-            [ button "Back" (fun () -> dispatch ClientAction.ClosePanel)
+            [ renderSectionHeader frame "Interface & Accessibility"
+              button "Back" (fun () -> dispatch ClientAction.ClosePanel)
               text (state.interaction.preferencesNotice |> Option.defaultValue "")
-              button ("Color: " + if draft.colorEnabled then "Auto" else "Off") (fun () ->
-                  editPreferences (fun draft ->
-                      { draft with
-                          colorEnabled = not draft.colorEnabled }))
-              button ("Symbols: " + if draft.simpleSymbols then "Simple" else "Unicode") (fun () ->
-                  editPreferences (fun draft ->
-                      { draft with
-                          simpleSymbols = not draft.simpleSymbols }))
+              renderToggleRow
+                  frame
+                  ("Color: " + if draft.colorEnabled then "Auto" else "Off")
+                  draft.colorEnabled
+                  (fun () ->
+                      editPreferences (fun draft ->
+                          { draft with
+                              colorEnabled = not draft.colorEnabled }))
+              renderToggleRow
+                  frame
+                  ("Symbols: " + if draft.simpleSymbols then "Simple" else "Unicode")
+                  (not draft.simpleSymbols)
+                  (fun () ->
+                      editPreferences (fun draft ->
+                          { draft with
+                              simpleSymbols = not draft.simpleSymbols }))
+              renderSectionHeader frame "Appearance"
               for appearance, label in
                   [ ClientAppearance.Auto, "Auto"
                     ClientAppearance.HighContrastDark, "High contrast dark"
@@ -61,7 +70,7 @@ module internal PreferencesPanel =
                        + label
                        + if draft.appearance = appearance then " · selected" else "")
                       (fun () -> editPreferences (fun draft -> { draft with appearance = appearance }))
-              Ui.text "Preview — unapplied preferences"
+              renderSectionHeader frame "Preview — unapplied preferences"
               if not draft.colorEnabled then
                   Ui.text "Color Off: appearance colors are inactive; symbols and text remain visible."
               Ui.vertical
@@ -83,10 +92,12 @@ module internal PreferencesPanel =
                         "Selected text"
                     Ui.spans
                         Clip
-                        [ Ui.span "Status: " (TerminalTheme.foreground previewPalette.Muted)
-                          :: ClientChrome.statusSpans
+                        [ Ui.span "Horizon: " (TerminalTheme.foreground previewPalette.Muted)
+                          :: ClientChrome.horizonSpans
                               previewPalette
-                              (max 1 (width - 12))
+                              (max 1 (width - 13))
+                              0
+                              false
                               { state with
                                   interaction =
                                       { state.interaction with

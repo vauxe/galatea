@@ -39,6 +39,7 @@ type internal AvatarView
     let mutable paused = false
     let mutable help = false
     let mutable reported = false
+    let mutable lastChoreography = ""
     let fpsWindow = Stopwatch.StartNew()
     let mutable lastSequence = 0L
     let mutable renderFps, renderMs = 0, 0.
@@ -82,7 +83,7 @@ type internal AvatarView
 
     let pause () =
         paused <- not paused
-        clock.Paused <- paused || rows < 13
+        clock.Paused <- paused || rows < 6 || columns < 20
         publish ()
         invalidate ()
 
@@ -118,6 +119,7 @@ type internal AvatarView
     member _.Start() = coordinator.Start()
     member _.Options = options
     member _.Failed = coordinator.Failure.IsSome
+    member _.Choreography = lastChoreography
 
     /// Client preferences and focused editor bindings take precedence over avatar shortcuts.
     member _.BindShortcuts(bindings: Bindings, reserved: Set<KeyPress>) =
@@ -142,13 +144,64 @@ type internal AvatarView
                 items
                 |> Map.exists (fun _ item -> item.kind = ItemKind.Assistant && item.state = ItemState.Streaming)
 
+        let sessionOpt =
+            (ClientState.conversation snapshot).session
+            |> Option.bind snapshot.sessions.TryFind
+
+        let hasQuestion = sessionOpt |> Option.bind _.question |> Option.isSome
+
+        let hasFailure =
+            sessionOpt |> Option.exists (fun s -> s.state = SessionRunState.Failed)
+
+        let activityDesc = ClientChrome.activity snapshot |> Option.map snd
+
+        let choreography =
+            if hasFailure then
+                "Failed"
+            elif hasQuestion then
+                "Question"
+            elif assistantStreaming then
+                "Streaming"
+            elif
+                activityDesc
+                |> Option.exists (fun desc -> desc.StartsWith("Running ", StringComparison.Ordinal))
+            then
+                "Tool"
+            elif activityDesc.IsSome then
+                "Thinking"
+            else
+                "Idle"
+
+        let choreographed =
+            if choreography <> lastChoreography then
+                lastChoreography <- choreography
+
+                match choreography with
+                | "Failed" -> Some(Expression.Surprise, Vector2(-0.12f, -0.18f), None)
+                | "Question" -> Some(Expression.Happy, Vector2(0.0f, 0.14f), Some Galatea.Avatar.Action.Nod)
+                | "Streaming" -> Some(Expression.Happy, Vector2(0.0f, 0.08f), None)
+                | "Tool" -> Some(Expression.Neutral, Vector2(0.18f, -0.06f), None)
+                | "Thinking" -> Some(Expression.Shy, Vector2(-0.15f, 0.12f), None)
+                | _ -> Some(Expression.Neutral, Vector2.Zero, None)
+            else
+                None
+
         columns <- width
         rows <- height
-        clock.Paused <- paused || rows < 13
+        clock.Paused <- paused || rows < 6 || columns < 20
 
         scene <-
-            { scene with
-                SpeakingUntil = if assistantStreaming then Double.MaxValue else 0. }
+            match choreographed with
+            | Some(expression, gaze, actionOpt) ->
+                { scene with
+                    SpeakingUntil = if assistantStreaming then Double.MaxValue else 0.
+                    Expression = expression
+                    Gaze = gaze
+                    Action = defaultArg actionOpt scene.Action
+                    ActionStart = if actionOpt.IsSome then clock.Time else scene.ActionStart }
+            | None ->
+                { scene with
+                    SpeakingUntil = if assistantStreaming then Double.MaxValue else 0. }
 
         publish ()
 
@@ -183,15 +236,30 @@ type internal AvatarView
     member _.FrameCompleted(timing) =
         measurements |> Option.iter (fun value -> value.Observe timing)
 
-    member _.Element(height) =
+    member _.RenderStage(width: int, height: int, ?palette: TerminalPalette) =
         let displayed =
             image
-            |> Option.filter (fun frame -> frame.Width = columns && frame.Height = height)
+            |> Option.filter (fun frame -> frame.Width = width && frame.Height = height)
 
         let state = inputs.Capture().State
-        let muted = Rgb(144uy, 164uy, 184uy)
-        let accent = Rgb(99uy, 224uy, 200uy)
-        let background = Rgb(7uy, 12uy, 19uy)
+
+        let muted =
+            palette
+            |> Option.map _.Muted
+            |> Option.filter ((<>) Color.Default)
+            |> Option.defaultValue (Rgb(144uy, 164uy, 184uy))
+
+        let accent =
+            palette
+            |> Option.map _.Accent
+            |> Option.filter ((<>) Color.Default)
+            |> Option.defaultValue (Rgb(99uy, 224uy, 200uy))
+
+        let background =
+            palette
+            |> Option.map _.RecessedWell
+            |> Option.filter ((<>) Color.Default)
+            |> Option.defaultValue (Rgb(7uy, 12uy, 19uy))
 
         Ui.canvas
             { Measure = fun _ -> height
@@ -203,35 +271,31 @@ type internal AvatarView
                     | None -> painter.FillAll(Style.Default |> Style.withBackground background)
 
                     let label x y text color =
-                        let bg =
-                            displayed
-                            |> Option.map (fun frame ->
-                                frame.Background(Math.Clamp(x, 0, frame.Width - 1), Math.Clamp(y, 0, frame.Height - 1)))
-                            |> Option.defaultValue background
+                        if y >= 0 && y < painter.Height && x >= 0 && x < painter.Width then
+                            let bg =
+                                displayed
+                                |> Option.map (fun frame ->
+                                    frame.Background(
+                                        Math.Clamp(x, 0, frame.Width - 1),
+                                        Math.Clamp(y, 0, frame.Height - 1)
+                                    ))
+                                |> Option.defaultValue background
 
-                        painter.Write(x, y, text, Style.foreground color |> Style.withBackground bg)
-                        |> ignore
-
-                    label 2 1 "GALATEA / AVATAR" accent
-                    label (max 22 (columns - 35)) 1 (sprintf "GPU %d fps / %.1f ms" renderFps renderMs) muted
-                    label 2 2 (sprintf "%A / %.0f%%" state.Composition (state.Zoom * 100.f)) muted
-                    label 2 3 (sprintf "%A / %A" state.Action state.Expression) muted
-
-                    label
-                        2
-                        4
-                        (if displayed.IsNone then
-                             if image.IsNone then
-                                 "Loading avatar..."
-                             else
-                                 "Resizing avatar..."
-                         elif paused then
-                             "PAUSED / F7 Resume"
-                         else
-                             "LIVE 3D / F9 Help")
-                        muted
+                            painter.Write(x, y, text, Style.foreground color |> Style.withBackground bg)
+                            |> ignore
 
                     if help then
+                        let statusText =
+                            if displayed.IsNone then
+                                if image.IsNone then
+                                    "Loading avatar..."
+                                else
+                                    "Resizing avatar..."
+                            elif paused then
+                                "PAUSED / F7 Resume"
+                            else
+                                "LIVE 3D / F9 Help"
+
                         let lines =
                             [| "F1 Portrait/close  F2 Full  F3 Wave"
                                "F4 Expression  F5 Dance  F6 Tint"
@@ -244,10 +308,47 @@ type internal AvatarView
                                "Renderer: " + renderer.Description
                                "FPS counts rendered frames, not screen refresh." |]
 
-                        for index in 0 .. min (lines.Length - 1) (height - 7) do
-                            label 2 (6 + index) lines[index] muted }
+                        if height < 18 then
+                            label 2 0 "GALATEA / AVATAR" accent
+                            label (max 22 (width - 35)) 0 (sprintf "GPU %d fps / %.1f ms" renderFps renderMs) muted
+
+                            label
+                                2
+                                1
+                                (sprintf
+                                    "%A / %.0f%% · %A / %A · %s"
+                                    state.Composition
+                                    (state.Zoom * 100.f)
+                                    state.Action
+                                    state.Expression
+                                    statusText)
+                                muted
+
+                            for index in 0 .. min (lines.Length - 1) (max -1 (height - 3)) do
+                                label 2 (2 + index) lines[index] muted
+                        else
+                            label 2 1 "GALATEA / AVATAR" accent
+                            label (max 22 (width - 35)) 1 (sprintf "GPU %d fps / %.1f ms" renderFps renderMs) muted
+                            label 2 2 (sprintf "%A / %.0f%%" state.Composition (state.Zoom * 100.f)) muted
+                            label 2 3 (sprintf "%A / %A" state.Action state.Expression) muted
+                            label 2 4 statusText muted
+
+                            for index in 0 .. min (lines.Length - 1) (height - 7) do
+                                label 2 (6 + index) lines[index] muted
+                    elif displayed.IsNone then
+                        label
+                            2
+                            (max 0 (height - 2))
+                            (if image.IsNone then
+                                 "Loading avatar..."
+                             else
+                                 "Resizing avatar...")
+                            muted
+                    elif paused then
+                        label 2 (max 0 (height - 2)) "PAUSED · F7" muted }
         |> Ui.key "avatar-stage"
-        |> Ui.fixedHeight height
+        |> Ui.fixedWidth (max 1 width)
+        |> Ui.fixedHeight (max 1 height)
         |> Ui.bind (fun bindings ->
             bindings.Bind(KeyPress.Of Key.Tab, composition)
             bindings.Bind(KeyPress.Of Key.Enter, fun () -> bindings.Focus.Focus ComposerControl.Editor.key)
@@ -326,6 +427,8 @@ type internal AvatarView
 
             bindings.Drag <- Some(drag false)
             bindings.RightDrag <- Some(drag true))
+
+    member this.Element(height: int) = this.RenderStage(columns, height)
 
     interface IDisposable with
         member _.Dispose() =

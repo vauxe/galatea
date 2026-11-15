@@ -20,7 +20,7 @@ Distinguish Docker execution, unrestricted host account access, and separately r
 Preserve the original scope when displaying historical native resource requests.
 Verify that redraw and inspection never execute a command or submit an answer.
 Include lost answer receipts followed by panel closure and a resolved or replaced shared question.
-Verify the Question panel at 120×40, 80×24, and 40×12, including long question text.
+Verify the Question panel at 120×40 (docked below the scrollable transcript), 80×24, and 40×12 (compact fallback), including long question text.
 Read the full question and distinguish choices whose only differences occur beyond the first visible line.
 The baseline still requires path or attachment input, source inspection, and read-only diff display.
 
@@ -90,27 +90,27 @@ current verification boundaries.
 | search and request independence | Test matches in hidden reasoning, tool text, and across page boundaries. Reveal the matching source, then return to the original folds and anchor. With identical backend input, verify identical request fixtures after display, inspection, and appearance changes. |
 | Markdown and geometry | Test growing tables with widening columns, late reference definitions, open fences, open links, and changed confirmation. Test horizontal reading, cache eviction, reflow, and height-only resize. Test full parsing when an append cannot preserve the existing layout. Verify correct preservation or invalidation of source-based selections. |
 | input ownership | Test Enter during execution, pending cancellation, empty Enter, and empty Tab. Test field, list, and completion focus, plus every arrow and history boundary. Test multiline soft wraps, long-short-long rows, CJK, combining characters, emoji, and resize. Verify one action per key, the fixed shortcut table, and terminal key aliases. |
-| history editing | Test double Esc, prompt selection, pagination, cancellation, and accepted restoration at compact widths. Verify complete text, saved attachments, fork prefixes, stale replies, and newer drafts. After disconnection, confirm the retained prompt through the picker, even when refreshed history excludes it. Repeat `/fork` and verify that it confirms the original fork. Verify that preparation failures leave history unchanged. |
-| paste and completion | With a menu open, send a bracketed paste containing multiline text, `/`, `!`, and `@`. Verify one undo step and full refusal when the paste exceeds its limit. Test completion before a suffix, dismissal of individual occurrences, and stale token or directory results. Verify that completion does not implicitly create references, upload content, or send messages. |
-| browsers and navigation | Verify full available list height in Sessions, Files, Changes, and Search. Test preservation of filters, scroll, and identity through return and refresh. Distinguish child disclosure from Right and Open. Test the guarded empty-composer Left action and one anchored menu. Test consumed outside-dismissal clicks, nested return, and removal of the origin. Verify that hidden controls receive no input. |
+| history editing | Test double Esc, prompt selection, pagination, cancellation, and accepted restoration at compact widths. Verify complete text, saved attachments, fork prefixes, stale replies, and newer drafts. After disconnection, confirm the retained prompt through the picker, even when refreshed history excludes it. Repeat **Fork conversation** via `Ctrl+P` and verify that it confirms the original fork. Verify that preparation failures leave history unchanged. |
+| paste and completion | With `@` completion open, send a bracketed paste containing multiline text, `/`, `!`, and `@`. Verify one undo step and full refusal when the paste exceeds its limit. Test completion before a suffix, dismissal of individual occurrences, and stale token or directory results. Verify that completion does not implicitly create references, upload content, or send messages, and that typing leading `/` text remains literal without opening a command overlay. |
+| browsers and navigation | Verify full available list height in Sessions, Files, Changes, and Search. Test preservation of filters, scroll, and identity through return and refresh. Distinguish child disclosure from Right and Open. Test one anchored menu. Test consumed outside-dismissal clicks, nested return, and removal of the origin. Verify that hidden controls receive no input. |
 | workspace and references | Test directory queries and capture before Session creation, identical filenames, changed previews, diff bases, byte limits, and redelivery. Verify that capture stays with its original draft and blocks only that draft's submission. Verify that browsing never attaches content and sending never rereads a path. |
 | settings | Test current values, candidates, defaults, complete Goal objectives, locale independence, explicit scope, and Apply. Test preview, Discard, default restoration, and preserved fields after failure. Test serialized saves, stale completions, and explicit retry. Verify that saving establishes neither authority nor connection readiness. |
 | user shell | Test EOF input, absence of a terminal, local-directory refusal, and target and sharing choices captured at launch. Test separate stderr, nonzero exits, empty results, interruption, exit, and descendants. Test output controls, screen omissions, capture limits, and incomplete pipes. Test the 64 KiB message boundary with the descriptive prefix included. Above that limit, verify a visible refusal and retained local output. Verify that delivery retry neither reruns the command nor wakes the model. Verify that local-only content stays outside backend history and application logs. |
-| selection and clipboard | In views that support text selection, test summaries, bodies, blank separators, pages, wide content, soft wraps, code, and literal formulas. Test pointer and keyboard paths. Verify one copy per release or double-click, and no clipboard writes from empty clicks or redraws. Distinguish selection gestures from disclosure and control activation. Verify that right-click clears only its matching selection after success. Without a selection, it must preserve the cursor and open no menu. Verify that failure and late feedback preserve newer selections. Test `/copy` with missing, referenced, and unfinished replies. |
+| selection and clipboard | In views that support text selection, test summaries, bodies, blank separators, pages, wide content, soft wraps, code, and literal formulas. Test pointer and keyboard paths. Verify one copy per release or double-click, and no clipboard writes from empty clicks or redraws. Distinguish selection gestures from disclosure and control activation. Verify that right-click clears only its matching selection after success. Without a selection, it must preserve the cursor and open no menu. Verify that failure and late feedback preserve newer selections. Test **Copy reply** (`Ctrl+P`) with missing, referenced, and unfinished replies. |
 | appearance and hints | Test dark, light, and unknown backgrounds, Color Off, and palette reduction. Verify that selection, focus, and state remain clear without color. Test theme and symbol changes, the fixed bindings, and hints for current actions and unavailability. Test quantized contrast, grapheme clipping, CJK punctuation, and glyphs with ambiguous widths. |
 
 Exercise layout at 120×40, 80×24, 60×40, 160×16, and 40×12, plus both sides of
 split thresholds. Include long paths, six-line drafts, references, Shell
-controls, notices, menus, and empty startup. Verify readers beside the
-conversation, below it, and in a single region. Verify that every control
+controls, notices, menus, and empty startup. Verify readers in the right split
+drawer and in the centered scrim modal. Verify that every control
 remains reachable. Verify preservation of the source cursor, reading anchor, and
 selection.
 
 Check that focus changes preserve the composer's size. Check symmetric input
-padding, one shared supporting row, and the blank outer bottom row. Short
-windows reclaim decoration before required controls. Optional telemetry cannot
-displace identity/problems/attention. Full values remain in Status, and
-fullscreen views retain inspectable conditions.
+padding, one shared supporting row, the full-width horizon gauge (`context %` and token counts without currency estimates), and the blank outer bottom row.
+Short windows reclaim decoration before required controls. Optional telemetry cannot
+displace identity/problems/attention. Inspection panels (`Reader`, `Files`, `Changes`, `Call`, `Item`, `Diagnostics`) open in a right split drawer at `108` or more columns (`>= 10` work rows) and centered scrim modals below that width, while the `Ctrl+P` omni-palette preserves composer drafts and keeps the composer strictly for messages, `@` attachments, and `!` shell commands. Full values remain in Status, and
+fullscreen or modal views retain inspectable conditions.
 
 Composer and bottom-pane regressions also check these observable contracts:
 

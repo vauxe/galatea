@@ -279,12 +279,12 @@ let tests =
                     Expect.equal (ClientComposer.editor ignored).Text "" "cancelled input is not restored"
 
                     for navigation in
-                        [ ClientAction.OpenSettings
+                        [ ClientAction.OpenPanel PanelKind.Settings
                           ClientAction.OpenWorkspace
                           ClientAction.ShowConversation
                           ClientAction.NewSession "other" ] do
                         let left, _ = apply navigation preparing
-                        let returned, _ = apply ClientAction.CloseSettings left
+                        let returned, _ = apply ClientAction.ClosePanel left
 
                         let _, effects =
                             step
@@ -440,11 +440,21 @@ let tests =
                             (ClientEvent.Received(Notification.Session session))
                             (ClientState.create (absolutePath "/project") "main")
 
-                    let initial =
-                        { initial with connected = true }
-                        |> withEditor (EditorKey.Message "main") (TextEditor("/fork"))
+                    let initial = { initial with connected = true }
 
-                    let pending, effects = apply ClientAction.SubmitComposer initial
+                    let literalSlash, literalEffects =
+                        initial
+                        |> withEditor (EditorKey.Message "main") (TextEditor("/etc/hosts"))
+                        |> apply ClientAction.SubmitComposer
+
+                    Expect.equal
+                        (message literalEffects).text
+                        "/etc/hosts"
+                        "leading slash in composer sends literal message"
+
+                    Expect.isNone literalSlash.notice "leading slash triggers no command error"
+
+                    let pending, effects = apply ClientAction.ForkConversation initial
 
                     let id =
                         effects
@@ -2338,12 +2348,11 @@ let tests =
                             interaction =
                                 { visited.interaction with
                                     navigation =
-                                        [ NavigationFrame.Panel(
-                                              "main",
-                                              origin.activePanel.Value,
+                                        [ { owner = "main"
+                                            pageId = origin.activePanel.Value
+                                            focus =
                                               { key = None
-                                                region = FocusRegion.Panel }
-                                          ) ] } }
+                                                region = FocusRegion.Panel } } ] } }
 
                     let closed, _ = apply ClientAction.ClosePanel returning
                     Expect.equal closed.selected "main" "Back restores the original Session before panel navigation"
@@ -2548,8 +2557,8 @@ let tests =
                         "sessions:list"
                         "identity focus survives inspection"
 
-                    let settings = step ClientAction.OpenSettings browser
-                    let restored = step ClientAction.CloseSettings settings
+                    let settings = step (ClientAction.OpenPanel PanelKind.Settings) browser
+                    let restored = step ClientAction.ClosePanel settings
 
                     Expect.equal
                         (restored.panel |> Option.map _.name)
@@ -2560,15 +2569,19 @@ let tests =
                     let conversation = step ClientAction.ShowConversation settings
                     Expect.isNone conversation.panel "explicit conversation destination does not restore a browser"
                     Expect.isEmpty conversation.interaction.navigation "explicit destination consumes origin"
-                    let settingsFromStatus = step ClientAction.OpenSettings status
+                    let settingsFromStatus = step (ClientAction.OpenPanel PanelKind.Settings) status
 
                     let preferences =
                         step (ClientAction.OpenPanel PanelKind.Preferences) settingsFromStatus
 
                     let settingsAgain = step ClientAction.ClosePanel preferences
-                    Expect.isNone settingsAgain.panel "closing preferences stays in Settings"
-                    Expect.equal settingsAgain.workView ClientWorkView.Settings "Settings remains the active work area"
-                    let statusAgain = step ClientAction.CloseSettings settingsAgain
+
+                    Expect.equal
+                        (settingsAgain.panel |> Option.map _.name)
+                        (Some PanelKind.Settings)
+                        "closing preferences returns to Settings"
+
+                    let statusAgain = step ClientAction.ClosePanel settingsAgain
 
                     Expect.equal
                         (statusAgain.panel |> Option.map _.name)
@@ -2588,14 +2601,28 @@ let tests =
                         |> step (ClientAction.OpenPanel PanelKind.Status)
 
                     let received, _ = (ClientTransition.update 120 40) response covered
-                    let restored = step ClientAction.CloseSettings received
+                    let afterStatus = step ClientAction.ClosePanel received
 
                     Expect.equal
-                        (restored.panel |> Option.map _.name)
-                        (Some PanelKind.Status)
-                        "closing Settings discards its open utility panels"
+                        (afterStatus.panel |> Option.map _.name)
+                        (Some PanelKind.Preferences)
+                        "closing covered status returns through the panel stack"
 
-                    let restored = step ClientAction.ClosePanel restored
+                    let afterPrefs = step ClientAction.ClosePanel afterStatus
+
+                    Expect.equal
+                        (afterPrefs.panel |> Option.map _.name)
+                        (Some PanelKind.Settings)
+                        "closing preferences returns to Settings"
+
+                    let afterSettings = step ClientAction.ClosePanel afterPrefs
+
+                    Expect.equal
+                        (afterSettings.panel |> Option.map _.name)
+                        (Some PanelKind.Status)
+                        "closing Settings returns to Status"
+
+                    let restored = step ClientAction.ClosePanel afterSettings
 
                     Expect.equal
                         (restored.panel |> Option.map _.name)
@@ -2612,7 +2639,7 @@ let tests =
                 testCase "opening settings requests its Back control before tab navigation"
                 <| fun _ ->
                     let initial = ClientState.create (absolutePath "/project") "main"
-                    let opened, _ = apply ClientAction.OpenSettings initial
+                    let opened, _ = apply (ClientAction.OpenPanel PanelKind.Settings) initial
 
                     let focused = opened
 
@@ -2623,21 +2650,18 @@ let tests =
                           IsEditor = region = "composer" }
 
                     let targets =
-                        [ target "settings:button:Back" "settings"
-                          target "settings:button:Current Session" "settings"
-                          target "settings:button:New Session defaults" "settings"
-                          target "settings:button:Interface" "settings"
+                        [ target "settings:button:Back" "panel"
+                          target "settings:button:Current Session" "panel"
+                          target "settings:button:New Session defaults" "panel"
+                          target "settings:button:Interface" "panel"
                           target "main:message" "composer" ]
 
-                    Expect.equal
-                        focused.interaction.terminal.FocusedRegion
-                        "settings"
-                        "settings is the requested region"
+                    Expect.equal focused.interaction.terminal.FocusedRegion "panel" "panel is the requested region"
 
                     Expect.equal focused.interaction.terminal.FocusedKey "" "old composer key is cleared"
 
                     Expect.equal
-                        (ClientNavigation.fallback focused "settings" targets |> Option.map _.Key)
+                        (ClientNavigation.fallback focused "panel" targets |> Option.map _.Key)
                         (Some "settings:button:Back")
                         "the first Settings tab stop is Back"
 

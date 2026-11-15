@@ -61,6 +61,7 @@ module TerminalClient =
 
             run.Attach(ui, attach)
             use _gitClock = run.CreateGitClock()
+            run.CreatePulseClock()
             do! run.Run(ui, receive)
         }
 

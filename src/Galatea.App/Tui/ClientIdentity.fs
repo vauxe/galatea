@@ -11,7 +11,6 @@ type PanelKind =
     | Reference
     | References
     | Reader
-    | ReaderActions
     | Sessions
     | Search
     | Status
@@ -39,7 +38,6 @@ type PanelKind =
         | PanelKind.Reference -> "reference"
         | PanelKind.References -> "references"
         | PanelKind.Reader -> "reader"
-        | PanelKind.ReaderActions -> "reader-actions"
         | PanelKind.Sessions -> "sessions"
         | PanelKind.Search -> "search"
         | PanelKind.Status -> "status"
@@ -242,29 +240,26 @@ type CopyContent =
 
 [<RequireQualifiedAccess>]
 type FocusRegion =
-    | Settings
+    | Omni
     | Composer
     | Conversation
-    | Reader
     | Panel
     | Other of string
 
     member this.key =
         match this with
-        | FocusRegion.Settings -> "settings"
+        | FocusRegion.Omni -> "omni"
         | FocusRegion.Composer -> "composer"
         | FocusRegion.Conversation -> "conversation"
-        | FocusRegion.Reader -> "reader"
         | FocusRegion.Panel -> "panel"
         | FocusRegion.Other value -> value
 
     static member ofKey =
         function
-        | "settings" -> FocusRegion.Settings
+        | "omni" -> FocusRegion.Omni
         | ""
         | "composer" -> FocusRegion.Composer
         | "conversation" -> FocusRegion.Conversation
-        | "reader" -> FocusRegion.Reader
         | "panel" -> FocusRegion.Panel
         | value -> FocusRegion.Other value
 

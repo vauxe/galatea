@@ -391,53 +391,74 @@ module ClientChrome =
         | Attention
         | Error
 
-    type private StatusField =
-        { order: int
-          role: StatusRole
-          value: string
-          limit: int
-          minimum: int
-          whole: bool }
+    let formatTokens (count: int64) =
+        let n = max 0L count
 
-    let private statusParts columns mainActivityVisible (state: ClientSnapshot) =
+        if n < 1000L then
+            string<int64> n
+        elif n < 10000L then
+            let scaled = Math.Round(float n / 100.0) / 10.0
+            sprintf "%.1fk" scaled
+        elif n < 1_000_000L then
+            sprintf "%.0fk" (Math.Round(float n / 1000.0))
+        else
+            sprintf "%.1fM" (Math.Round(float n / 100_000.0) / 10.0)
+
+    let pulseGlyph simple (pulseFrame: int) =
+        let frames =
+            if simple then
+                [| "-"; "\\"; "|"; "/" |]
+            else
+                [| "⠋"; "⠙"; "⠹"; "⠸"; "⠼"; "⠴"; "⠦"; "⠧"; "⠇"; "⠏" |]
+
+        let index = ((pulseFrame % frames.Length) + frames.Length) % frames.Length
+        frames[index]
+
+    let private roleColor (palette: TerminalPalette) role =
+        match role with
+        | StatusRole.Primary -> palette.Foreground
+        | StatusRole.Accent -> palette.Accent
+        | StatusRole.Secondary -> palette.Muted
+        | StatusRole.Attention -> palette.Attention
+        | StatusRole.Error -> palette.Error
+
+    let topRibbonSpans (palette: TerminalPalette) columns (state: ClientSnapshot) =
+        let columns = max 1 columns
         let simple = state.interaction.preferences.simpleSymbols
         let abbreviate = abbreviateWithSymbols simple
-        let separator = if simple then "; " else " · "
-        let columns = max 1 columns
+        let sep = if simple then "; " else " · "
+        let arrow = if simple then " > " else " › "
         let conversation = ClientState.conversation state
         let session = selected state
 
-        let model =
-            match session with
-            | Some value -> Some value.binding.model
-            | None when conversation.session.IsNone -> conversation.model
-            | None -> None
+        let breadcrumb =
+            let selfLabel = identity (max 8 (min 28 (columns / 4))) state
 
-        let reasoning =
-            match session with
-            | Some value -> value.binding.reasoning_effort
-            | None when conversation.session.IsNone -> conversation.effort
-            | None -> None
+            match session |> Option.bind _.parent with
+            | Some parentId ->
+                let parentLabel =
+                    state.sessions.TryFind parentId
+                    |> Option.bind _.title
+                    |> Option.map singleLine
+                    |> Option.filter (String.IsNullOrWhiteSpace >> not)
+                    |> Option.map (abbreviate 14)
+                    |> Option.defaultValue ("#" + shortId state parentId)
 
-        let context =
-            session
-            |> Option.bind (fun value ->
-                match value.context.estimated_tokens with
-                | Some estimated when value.context.window_tokens > 0L ->
-                    let percent =
-                        Math.Round(100.0 * float estimated / float value.context.window_tokens)
+                abbreviate (max 12 (min 36 (columns / 3))) (parentLabel + arrow + selfLabel)
+            | None -> selfLabel
 
-                    let role =
-                        if percent >= 95.0 then StatusRole.Error
-                        elif percent >= 80.0 then StatusRole.Attention
-                        else StatusRole.Primary
+        let childCount =
+            match conversation.session with
+            | Some currentId ->
+                state.sessions
+                |> Map.toSeq
+                |> Seq.filter (fun (_, s) -> s.parent = Some currentId && s.state <> SessionRunState.Ended)
+                |> Seq.length
+            | None -> 0
 
-                    Some(sprintf "Context ~%.0f%%" percent, role)
-                | _ -> None)
-
-        let exceptionState =
+        let exceptionBadge =
             if not state.connected then
-                Some(StatusRole.Attention, if columns < 32 then "Offline" else "Disconnected")
+                Some(StatusRole.Attention, if columns < 40 then "Offline" else "Disconnected")
             else
                 match session with
                 | Some value when value.state = SessionRunState.Failed -> Some(StatusRole.Error, "Failed")
@@ -445,184 +466,306 @@ module ClientChrome =
                 | Some value when value.state = SessionRunState.Stopped -> Some(StatusRole.Attention, "Stopped")
                 | Some value when value.state = SessionRunState.Blocked || not value.blocked_calls.IsEmpty ->
                     Some(StatusRole.Attention, "Blocked")
-                | Some value when value.goal |> Option.exists (fun goal -> goal.state = GoalRunState.Waiting) ->
-                    Some(StatusRole.Attention, "Waiting")
-                | Some value when value.goal |> Option.exists (fun goal -> goal.state = GoalRunState.Verifying) ->
-                    Some(StatusRole.Secondary, "Verifying")
                 | Some value when value.state = SessionRunState.Ended -> Some(StatusRole.Secondary, "Ended")
                 | None when conversation.session.IsSome -> Some(StatusRole.Attention, "Unavailable")
                 | _ -> None
 
-        let ordinaryActivity =
-            if mainActivityVisible || exceptionState.IsSome then
+        let goalBadge =
+            session
+            |> Option.bind _.goal
+            |> Option.map (fun goal ->
+                let glyph = if simple then "+" else "◎"
+
+                let role =
+                    match goal.state with
+                    | GoalRunState.Active
+                    | GoalRunState.Verifying -> StatusRole.Accent
+                    | GoalRunState.Waiting -> StatusRole.Attention
+                    | GoalRunState.Failed -> StatusRole.Error
+                    | GoalRunState.Completed
+                    | GoalRunState.Cancelled
+                    | GoalRunState.Other _ -> StatusRole.Secondary
+
+                role,
+                glyph
+                + " "
+                + abbreviate (max 10 (min 36 (columns / 3))) (singleLine goal.objective))
+
+        let childrenBadge =
+            if childCount > 0 then
+                let glyph = if simple then "*" else "◈"
+                Some(StatusRole.Accent, glyph + " " + string<int> childCount)
+            else
                 None
-            elif conversation.shellRunning.IsSome then
+
+        let gitText =
+            ClientState.gitBranch state
+            |> Option.map (fun branch ->
+                (if simple then "git:" else "⌥ ")
+                + abbreviate (min 18 (max 6 (columns / 6))) (singleLine branch))
+
+        let dirLimit = min 24 (max 8 (columns / 5))
+        let dirText = directory simple dirLimit conversation.workdir
+
+        let rightSegments =
+            [ if dirText <> "" then
+                  StatusRole.Secondary, dirText
+              match gitText with
+              | Some branch -> StatusRole.Secondary, branch
+              | None -> ()
+              match state.host with
+              | Some host ->
+                  StatusRole.Secondary,
+                  (match host.mode with
+                   | HostMode.Standalone -> "Standalone"
+                   | HostMode.Shared -> "Shared")
+              | None -> () ]
+
+        let historyBadge =
+            historyProgress state
+            |> Option.map (fun (failed, label, _) ->
+                (if failed then
+                     StatusRole.Attention
+                 else
+                     StatusRole.Secondary),
+                label)
+
+        let leftSegments =
+            [ yield StatusRole.Primary, breadcrumb
+              match exceptionBadge with
+              | Some badge -> yield badge
+              | None -> ()
+              match historyBadge with
+              | Some badge -> yield badge
+              | None -> ()
+              match goalBadge with
+              | Some badge -> yield badge
+              | None -> ()
+              match childrenBadge with
+              | Some badge -> yield badge
+              | None -> () ]
+
+        let renderList segments =
+            let mutable used = 0
+            let acc = ResizeArray<StatusRole * string>()
+
+            for role, text in segments do
+                let sepWidth = if used = 0 then 0 else TextWidth.measure sep
+                let room = columns - used - sepWidth
+                let width = TextWidth.measure text
+
+                if room >= 3 then
+                    let fitted = if width <= room then text else abbreviate room text
+
+                    if fitted <> "" then
+                        if used > 0 then
+                            acc.Add(StatusRole.Secondary, sep)
+                            used <- used + sepWidth
+
+                        acc.Add(role, fitted)
+                        used <- used + TextWidth.measure fitted
+
+            List.ofSeq acc, used
+
+        let leftOut, leftUsed = renderList leftSegments
+
+        let rightRoom = columns - leftUsed - 2
+
+        let rightOut, rightUsed =
+            if rightRoom < 6 || rightSegments.IsEmpty then
+                [], 0
+            else
+                let mutable used = 0
+                let chosen = ResizeArray<StatusRole * string>()
+
+                for role, text in rightSegments do
+                    let sepWidth = if used = 0 then 0 else TextWidth.measure sep
+                    let w = TextWidth.measure text
+
+                    if used + sepWidth + w <= rightRoom then
+                        if used > 0 then
+                            chosen.Add(StatusRole.Secondary, sep)
+                            used <- used + sepWidth
+
+                        chosen.Add(role, text)
+                        used <- used + w
+
+                if chosen.Count = 0 then
+                    let role, text = rightSegments.Head
+                    let fitted = abbreviate rightRoom text
+
+                    if fitted <> "" then
+                        chosen.Add(role, fitted)
+                        used <- TextWidth.measure fitted
+
+                List.ofSeq chosen, used
+
+        let combined =
+            if rightUsed > 0 then
+                let gap = max 1 (columns - leftUsed - rightUsed)
+                leftOut @ [ StatusRole.Secondary, String(' ', gap) ] @ rightOut
+            else
+                leftOut
+
+        combined
+        |> List.map (fun (role, text) -> Ui.span text (TerminalTheme.foreground (roleColor palette role)))
+
+    let horizonSpans (palette: TerminalPalette) columns (pulseFrame: int) (showActivity: bool) (state: ClientSnapshot) =
+        let columns = max 1 columns
+        let simple = state.interaction.preferences.simpleSymbols
+        let sep = if simple then "; " else " · "
+        let conversation = ClientState.conversation state
+        let session = selected state
+
+        let ratioOpt =
+            session
+            |> Option.bind (fun value ->
+                match value.context.estimated_tokens with
+                | Some estimated when value.context.window_tokens > 0L ->
+                    Some(Math.Clamp(float estimated / float value.context.window_tokens, 0.0, 1.0))
+                | _ -> None)
+
+        let gaugeRole =
+            match ratioOpt with
+            | Some r when r >= 0.95 -> StatusRole.Error
+            | Some r when r >= 0.85 -> StatusRole.Attention
+            | Some r when r >= 0.70 -> StatusRole.Accent
+            | _ -> StatusRole.Secondary
+
+        let gaugeColor = roleColor palette gaugeRole
+
+        let pctText = ratioOpt |> Option.map (fun r -> sprintf "%.0f%%" (r * 100.0))
+
+        let tokText =
+            match session with
+            | Some value when value.budget_limit.IsSome ->
+                Some(sprintf "%s/%s tok" (formatTokens value.tokens_charged) (formatTokens value.budget_limit.Value))
+            | Some value when value.tokens_charged > 0L -> Some(sprintf "%s tok" (formatTokens value.tokens_charged))
+            | _ -> None
+
+        let modelText =
+            if columns >= 32 then
+                let maxModelWidth = if columns >= 72 then 18 else 12
+
+                match session with
+                | Some value -> Some value.binding.model
+                | None when conversation.session.IsNone -> conversation.model
+                | None -> None
+                |> Option.map (singleLine >> abbreviateWithSymbols simple maxModelWidth)
+            else
+                None
+
+        let effortText =
+            if columns >= 48 then
+                match session with
+                | Some value -> value.binding.reasoning_effort
+                | None when conversation.session.IsNone -> conversation.effort
+                | None -> None
+                |> Option.map (fun r -> "effort " + singleLine r |> abbreviateWithSymbols simple 16)
+            else
+                None
+
+        let metricRole = if ratioOpt.IsSome then gaugeRole else StatusRole.Secondary
+
+        let buildSuffix (parts: (StatusRole * string) option list) =
+            let chosen = parts |> List.choose id
+
+            if chosen.IsEmpty then
+                [], 0
+            else
+                let spans =
+                    [ yield StatusRole.Secondary, " "
+                      for i, part in chosen |> List.indexed do
+                          if i > 0 then
+                              yield StatusRole.Secondary, sep
+
+                          yield part
+                      if columns >= 12 then
+                          yield StatusRole.Secondary, " " ]
+
+                let width = spans |> List.sumBy (fun (_, text) -> TextWidth.measure text)
+                spans, width
+
+        let modelPart = modelText |> Option.map (fun value -> StatusRole.Accent, value)
+        let effortPart = effortText |> Option.map (fun value -> StatusRole.Secondary, value)
+        let pctPart = pctText |> Option.map (fun value -> metricRole, value)
+        let tokPart = tokText |> Option.map (fun value -> metricRole, value)
+
+        let suffixSegments, suffixWidth =
+            let full, fullW = buildSuffix [ modelPart; effortPart; pctPart; tokPart ]
+
+            if fullW <= columns - 4 then
+                full, fullW
+            else
+                let withoutEffort, withoutEffortW = buildSuffix [ modelPart; pctPart; tokPart ]
+
+                if withoutEffortW <= columns - 4 then
+                    withoutEffort, withoutEffortW
+                else
+                    let mid, midW = buildSuffix [ pctPart; tokPart ]
+
+                    if midW <= columns - 4 then
+                        mid, midW
+                    else
+                        buildSuffix [ pctPart ]
+
+        let liveActivity =
+            if conversation.shellRunning.IsSome then
                 Some(execution state)
             else
-                session
-                |> Option.bind (fun value ->
-                    if
-                        value.running_calls > 0
-                        || List.contains
-                            value.state
-                            [ SessionRunState.Running; SessionRunState.Working; SessionRunState.Runnable ]
-                    then
-                        Some(execution state)
-                    else
-                        None)
+                activity state |> Option.map snd
 
-        let field order role limit minimum whole value =
-            value
-            |> Option.filter (String.IsNullOrWhiteSpace >> not)
-            |> Option.map (fun value ->
-                { order = order
-                  role = role
-                  value = singleLine value
-                  limit = limit
-                  minimum = minimum
-                  whole = whole })
+        let prefixSpans, prefixWidth =
+            match liveActivity with
+            | Some desc when showActivity && state.connected && columns - suffixWidth >= 12 ->
+                let glyph = pulseGlyph simple pulseFrame
+                let maxDesc = min 24 (columns - suffixWidth - 8)
 
-        let contextField =
-            field
-                5
-                (context |> Option.map snd |> Option.defaultValue StatusRole.Primary)
-                columns
-                3
-                true
-                (context |> Option.map fst)
+                if maxDesc >= 4 then
+                    let prefixPad = if columns >= 12 then " " else ""
 
-        let optional =
-            [ field 3 StatusRole.Accent columns 3 false model
-              field 4 StatusRole.Secondary columns 3 true reasoning
-              contextField ]
-            |> List.choose id
+                    let label =
+                        prefixPad + glyph + " " + abbreviateWithSymbols simple maxDesc desc + " "
 
-        let contextFirst =
-            if exceptionState.IsSome then
-                Option.toList contextField
+                    [ Ui.span label (TerminalTheme.foreground palette.Accent) ], TextWidth.measure label
+                else
+                    [], 0
+            | _ -> [], 0
+
+        let trackWidth = max 0 (columns - prefixWidth - suffixWidth)
+
+        let trackSpans =
+            if trackWidth >= 4 then
+                let filled =
+                    match ratioOpt with
+                    | Some r -> max 0 (min trackWidth (int (Math.Round(r * float trackWidth))))
+                    | None -> 0
+
+                let fillChar = if simple then "=" else "━"
+                let headChar = if simple then ">" else "╸"
+                let emptyChar = if simple then "-" else "─"
+
+                [ if filled = 0 then
+                      Ui.span (String.replicate trackWidth emptyChar) (TerminalTheme.foreground palette.Hairline)
+                  elif filled >= trackWidth then
+                      Ui.span (String.replicate trackWidth fillChar) (TerminalTheme.foreground gaugeColor)
+                  else
+                      if filled > 1 then
+                          Ui.span (String.replicate (filled - 1) fillChar) (TerminalTheme.foreground gaugeColor)
+
+                      Ui.span headChar (TerminalTheme.foreground gaugeColor)
+
+                      let remaining = trackWidth - filled
+
+                      if remaining > 0 then
+                          Ui.span (String.replicate remaining emptyChar) (TerminalTheme.foreground palette.Hairline) ]
+            elif trackWidth > 0 then
+                [ Ui.span (String(' ', trackWidth)) (TerminalTheme.foreground palette.Hairline) ]
             else
                 []
 
-        // Choose compact fields by importance, then put the model, reasoning,
-        // and context fields back in that order. Numbers are either complete or absent.
-        let candidates =
-            [ field
-                  101
-                  StatusRole.Attention
-                  columns
-                  2
-                  true
-                  (if state.attention.IsEmpty then
-                       None
-                   else
-                       Some("!" + string state.attention.Count))
-              exceptionState
-              |> Option.bind (fun (role, value) -> field 100 role columns 4 true (Some value))
-              historyProgress state
-              |> Option.bind (fun (failed, label, _) ->
-                  let role =
-                      if failed then
-                          StatusRole.Attention
-                      else
-                          StatusRole.Secondary
+        let suffixSpans =
+            suffixSegments
+            |> List.map (fun (role, text) -> Ui.span text (TerminalTheme.foreground (roleColor palette role)))
 
-                  field 102 role columns 4 true (Some label))
-              field
-                  -1
-                  StatusRole.Primary
-                  columns
-                  6
-                  true
-                  (state.host
-                   |> Option.map (fun host ->
-                       match host.mode with
-                       | HostMode.Standalone -> "Standalone"
-                       | HostMode.Shared -> "Shared"))
-              field
-                  2
-                  StatusRole.Primary
-                  (if conversation.session.IsNone then
-                       16
-                   else
-                       min 20 (max 8 (columns / 6)))
-                  4
-                  false
-                  (Some(identity 160 state)) ]
-            |> List.choose id
-            |> fun essential ->
-                essential
-                @ contextFirst
-                @ (field 0 StatusRole.Secondary (min 20 (max 8 (columns / 5))) 4 false (Some conversation.workdir)
-                   |> Option.toList)
-                @ (optional
-                   |> List.filter (fun candidate -> not (List.contains candidate contextFirst)))
-                @ (field
-                    1
-                    StatusRole.Secondary
-                    (min 16 (max 8 (columns / 6)))
-                    5
-                    false
-                    (ClientState.gitBranch state |> Option.map (fun value -> "git:" + value))
-                   |> Option.toList)
-                @ (field 100 StatusRole.Accent 18 4 true ordinaryActivity |> Option.toList)
-
-        let mutable used = 0
-
-        let selected =
-            [ for candidate in candidates do
-                  let room = columns - used - (if used = 0 then 0 else TextWidth.measure separator)
-                  let width = min candidate.limit room
-
-                  if width >= candidate.minimum then
-                      let value =
-                          if candidate.order = 0 then
-                              directory simple width candidate.value
-                          elif candidate.order = 2 then
-                              identity width state
-                          elif candidate.whole && TextWidth.measure candidate.value > width then
-                              ""
-                          else
-                              abbreviate width candidate.value
-
-                      if value <> "" then
-                          used <-
-                              used
-                              + TextWidth.measure value
-                              + (if used = 0 then 0 else TextWidth.measure separator)
-
-                          yield candidate.order, candidate.role, value ]
-            |> List.sortBy (fun (order, _, _) -> order)
-
-        if selected.IsEmpty then
-            [ StatusRole.Secondary, prefix columns (if simple then "..." else "…") ]
-        else
-            [ for index, (_, role, value) in selected |> List.indexed do
-                  if index > 0 then
-                      yield StatusRole.Secondary, separator
-
-                  yield role, value ]
-
-    let status columns state =
-        statusParts columns false state |> List.map snd |> String.concat ""
-
-    let statusWithActivity columns mainActivityVisible state =
-        statusParts columns mainActivityVisible state
-        |> List.map snd
-        |> String.concat ""
-
-    /// Keep semantic colors attached to fields through abbreviation and clipping.
-    let statusSpansWithActivity (palette: TerminalPalette) columns mainActivityVisible state =
-        statusParts columns mainActivityVisible state
-        |> List.map (fun (role, text) ->
-            let color =
-                match role with
-                | StatusRole.Primary -> palette.Foreground
-                | StatusRole.Accent -> palette.Accent
-                | StatusRole.Secondary -> palette.Muted
-                | StatusRole.Attention -> palette.Attention
-                | StatusRole.Error -> palette.Error
-
-            Ui.span text (TerminalTheme.foreground color))
-
-    let statusSpans (palette: TerminalPalette) columns state =
-        statusSpansWithActivity palette columns false state
+        prefixSpans @ trackSpans @ suffixSpans

@@ -7,8 +7,8 @@ This document defines interaction principles and controls.
 [Status](status.md#client-architecture) records implementation and acceptance gaps.
 Use [README](../README.md) to launch and [keys and commands](#keys-and-commands) for controls.
 
-Standalone launch owns Runtime; `/quit` stops it. Closing an attached client leaves its shared host running.
-`/quit-agent` stops the host and all its Sessions. Each window owns its drafts, selection, and reading position.
+Standalone launch owns Runtime; **Quit** (`Ctrl+P`) stops it. Closing an attached client leaves its shared host running.
+**Quit agent** (`Ctrl+P`) stops the host and all its Sessions. Each window owns its drafts, selection, and reading position.
 
 ## Scope
 
@@ -40,7 +40,7 @@ Drafts and recovery:
 
 - Preserve local drafts and reading positions through navigation, refresh, resize, and shared Session updates. Invalidate a source selection only when its source changes or disappears.
 - Submission clears only the draft revision it sent. Rejection or uncertainty restores it only while that editor is untouched; otherwise offer separate recovery that keeps both drafts.
-- Unsent references, unresolved recoveries, and unconfirmed history changes prevent guarded keyboard exit; `/quit` remains available.
+- Unsent references, unresolved recoveries, and unconfirmed history changes prevent guarded keyboard exit; **Quit** (`Ctrl+P`) remains available.
 
 Content and sources:
 
@@ -74,14 +74,15 @@ traverse visible controls/readers and stay within an open menu. Passive status t
 
 | key | effect |
 |---|---|
-| Enter | run the selected command suggestion, otherwise send a message or execute in Shell mode; apply the focused panel action |
-| Alt+Enter | newline inside the editor |
-| Esc | Dismiss the active interaction first, or return focus to the composer. From the composer, interrupt running work without clearing the draft. Leave idle Shell mode. From an empty, idle message composer, press twice to edit a previous prompt. |
-| Ctrl+C | Dismiss command suggestions, a menu, browser, or utility view first. Otherwise, interrupt execution, clear composer text, or exit an empty composer under the rules below. |
+| Enter | run the selected omni-palette action, otherwise send a message or execute in Shell mode; apply the focused panel action |
+| Alt+Enter, Shift+Enter | insert a newline inside the editor (when the terminal reports the chord) |
+| Ctrl+P | toggle the modal omni-palette without changing the composer draft |
+| Esc | Dismiss the active interaction first (including the omni-palette or `@` completion), or return focus to the composer. From the composer, interrupt running work without clearing the draft. Leave idle Shell mode. From an empty, idle message composer, press twice to edit a previous prompt. |
+| Ctrl+C | Dismiss the omni-palette, `@` completion, a menu, browser, or utility view first. Otherwise, interrupt execution, clear composer text, or exit an empty composer under the rules below. |
 | Ctrl+D | Exit from an empty, focused conversation composer with no unsent references or open picker. Otherwise, delete the character at the cursor in a focused editor. |
-| Tab, Shift+Tab | move between visible controls and reading areas; stay inside an open menu; Tab completes a visible command suggestion |
-| Up, Down | If command suggestions are visible, select one. Otherwise, navigate the focused list or editor, or browse history from an empty composer. |
-| Left, Right | Move by a user-perceived character in an editor. Without Shift, collapse a selection to its corresponding edge. The guarded empty-composer Left entry opens Sessions. |
+| Tab, Shift+Tab | move between visible controls and reading areas; stay inside an open menu; Tab attaches the selected candidate during `@` reference completion |
+| Up, Down | Select an omni-palette match when open, navigate the focused list or editor, or browse history from an empty composer. |
+| Left, Right | Move by a user-perceived character in an editor. Without Shift, collapse a selection to its corresponding edge. |
 | Ctrl+Left, Ctrl+Right | move by a word in an editor |
 | Shift+arrows | extend the focused editor or reader selection when the terminal reports the chord; never replace text with a recalled input |
 | Home, End | reach the current logical editor line boundary; Ctrl+Home/End reach the draft boundary |
@@ -94,12 +95,13 @@ traverse visible controls/readers and stay within an open menu. Passive status t
 
 | composer input | behavior |
 |---|---|
-| `/` at message start | up to eight command suggestions; Up/Down selects, Tab completes, Enter/click accepts |
+| `/` in composer | sent as literal message text (paths such as `/etc/hosts` trigger no command layer) |
 | `!` at composer start | enter local Shell mode, preserving both drafts |
 | `@` at message start or after whitespace | permitted file completion outside code, paste, and Shell; capture before attaching |
+| `Enter` / trailing `\` | `Enter` submits the message; a trailing `\` stays literal text. Use `Shift+Enter` or `Alt+Enter` to insert a newline. |
 | bracketed paste | one literal undoable insertion, including `/`, `!`, `@`, and newlines |
 
-Ctrl+C first dismisses completion, menus, browsers, Settings, or utility readers without
+Ctrl+C first dismisses the omni-palette, `@` completion, menus, browsers, Settings, or utility readers without
 interrupting execution or discarding edits. In the conversation it interrupts the selected agent
 or local Shell command. While interruption is pending it cannot clear or exit.
 When idle it clears focused composer text with undo, or exits an empty eligible composer.
@@ -112,37 +114,48 @@ Message and Shell histories remain separate, and recall never reattaches referen
 
 ### Contextual key hints
 
-Derive hints from the same focus, mode, bindings, and availability as dispatch.
-They describe current actions, including completion, sending, reference acceptance, dismissal,
-and local-shell interruption. Keep them in the supporting row or owning panel, with the full
-list in Help. Omit unavailable hints; suggestions retain unavailable actions with reasons.
+- Derive hints from the same focus, mode, bindings, and availability as dispatch.
+  They describe current actions, including `@` completion, omni-palette navigation, sending, reference acceptance, dismissal,
+  and local-shell interruption. Keep them in the supporting row or owning panel, with the full
+  list in Help. Omit unavailable hints; the omni-palette retains unavailable actions with reasons.
+- Chrome separates a single-row top ribbon (Session identity breadcrumb, problems, history sync progress, Goal badge, child count, working directory, Git branch, host mode) from a full-width composer horizon gauge showing active progress while scrolled, context window percentage, model, active reasoning effort, and charged/budgeted token counts without currency estimates. Routine `Idle` and zero-token states remain silent, and `Answer question` appears in the supporting row when a structured `Question` cannot dock.
+- Inspection panels (`Reader`, `Files`, `Changes`, `Call`, `Item`, `Diagnostics`) open as a split right drawer on wide terminals (`>= 108` columns and `>= 10` work rows) and fall back to centered scrim modals on narrower screens; management and action panels (`Sessions`, `Rewind`, `Settings`, `Preferences`, `Model`, `Goal`, `Budget`, `Status`, `Tools`, `Help`, `Notice`, `Close`, `Search`, `References`, `Setup`, `Rename`) open as centered scrim modals. Structured `Question` gates dock below the scrollable conversation transcript when vertical room permits, and `@` `Reference` completion opens as a floating popup anchored above the composer.
 
-### Direct commands
+### Omni-palette commands
+
+Press `Ctrl+P` to filter and run commands without modifying composer drafts:
 
 | command | action |
 |---|---|
-| `/clear` | start an empty conversation; keep history and running work; choose directory and model before sending |
-| `/sessions` | find and switch Sessions in one list |
-| `/rename [title]` | edit or set the current Session's display title: a nonblank single line of at most 80 text elements |
-| `/status` | inspect current Session, connection, model, and usage details |
-| `/tools` | inspect selected tools, available capabilities, activation sources, and access scope |
-| `/warnings` | inspect unresolved notices and failures |
-| `/diff` | open the Changes browser for the current workspace |
-| `/search` | search the current conversation |
-| `/model` | choose a model and supported reasoning effort |
-| `/copy` | copy the latest completed agent reply in the current Session |
-| `/rewind` | choose a previous prompt, rewind before its turn, and restore it for editing |
-| `/fork` | create and select a new Session from the current conversation |
-| `/compact` | request context compaction directly |
-| `/goal` | inspect the objective, decision, and observations; explicitly edit, resume, or clear continued work |
-| `/settings` | edit current-Session settings, defaults, and interface preferences with explicit scope |
-| `/help` | show shortcuts and basic interaction guidance |
-| `/quit-agent` | shut down the connected host and all its Sessions |
-| `/quit` | exit standalone mode and stop its Runtime, or close an attached TUI without stopping the shared host |
+| `New session` | start an empty conversation; keep history and running work; choose directory and model before sending |
+| `Sessions` | find and switch Sessions in one list |
+| `Rename session` | open the title editor for the current Session (nonblank single line, at most 80 text elements) |
+| `Workspace` | open the last inspected file or browse workspace files |
+| `Files` | browse workspace files |
+| `Changes` | open the Changes browser for the current workspace |
+| `Status` | inspect current Session, connection, model, and usage details |
+| `Answer question` | open the active structured Question panel |
+| `Tools and access` | inspect selected tools, available capabilities, activation sources, and access scope |
+| `Warnings` | inspect unresolved notices and failures |
+| `Search` | search the current conversation |
+| `Model` | choose a model and supported reasoning effort |
+| `Settings` | edit current-Session settings, defaults, and interface preferences with explicit scope |
+| `Copy reply` | copy the latest completed agent reply in the current Session |
+| `Shell` / `Message` | switch between local Shell mode and agent messages |
+| `Pause` / `Resume` / `Stop` | pause starting new agent work, resume paused work, or cancel execution |
+| `Close session` | end this Session after confirmation |
+| `Goal` | inspect the objective, decision, and observations; explicitly edit, resume, or clear continued work |
+| `Budget` | set the Session token budget |
+| `Edit previous prompt` | choose a previous prompt, rewind before its turn, and restore it for editing |
+| `Fork conversation` | create and select a new Session from the current conversation |
+| `Compact context` | request context compaction directly |
+| `Help` | show shortcuts and basic interaction guidance |
+| `Quit agent` | shut down the connected host and all its Sessions |
+| `Quit` | exit standalone mode and stop its Runtime, or close an attached TUI without stopping the shared host |
 
 Goal reactivation remains separate from Session resume. Backend rules remain authoritative after
 selection, including controls for idle Sessions. Read-only Status and Warnings remain usable offline.
-`/clear` does not erase scrollback, cancel execution, or request a model.
-`/copy` copies committed agent Markdown without reasoning, tool output, or decoration, and reports
+**New session** does not erase scrollback, cancel execution, or request a model.
+**Copy reply** copies committed agent Markdown without reasoning, tool output, or decoration, and reports
 absent, unfinished, or failed output without claiming success.
-Unknown commands fail locally; paste never invokes them. `!<command>` is local Shell input, not a slash command or model tool.
+Composer text starting with `/` submits as an ordinary literal message; `!<command>` is local Shell input, not an omni-palette action or model tool.

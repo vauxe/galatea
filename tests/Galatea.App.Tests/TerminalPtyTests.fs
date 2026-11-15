@@ -585,17 +585,17 @@ let private run () =
                     let rows = screen.Rows
 
                     let composerY =
-                        rows |> Array.findIndexBack (fun row -> row.TrimStart().StartsWith("> "))
+                        rows |> Array.findIndexBack (fun row -> row.TrimStart().StartsWith("┃ "))
 
                     backgroundSearch > 0
-                    && rows[22].Contains "/ commands"
+                    && rows[22].Contains "Ctrl+P commands"
                     && String.IsNullOrWhiteSpace rows[23]
-                    && String.IsNullOrWhiteSpace rows[composerY - 1]
+                    && not (String.IsNullOrWhiteSpace rows[composerY - 1])
                     && String.IsNullOrWhiteSpace rows[composerY + 1])
                 "reported light background and stable idle footer"
 
             let initialRows = screen.Rows
-            let initialStatus = initialRows[21]
+            let initialRibbon = initialRows[0]
 
             let directoryName =
                 Path.GetFileName(repository.TrimEnd(Path.DirectorySeparatorChar))
@@ -604,35 +604,32 @@ let private run () =
 
             Expect.isGreaterThan backgroundSearch 0 "the real console adapter queried its host background"
             Expect.isFalse (screen.Contains "New session") "the draft has no placeholder session title"
-            Expect.isTrue (String.IsNullOrWhiteSpace initialRows[0]) "there is no top heading"
-            Expect.isFalse (initialStatus.Contains "Idle") "PTY idle status omits routine state"
-            Expect.stringContains initialStatus directoryName "PTY bottom row identifies the working directory"
-            let statusY = 21
-            let statusX = initialStatus.IndexOf(directoryName, StringComparison.Ordinal)
-            Expect.equal statusY 21 "status stays above the reserved hint and outer blank rows"
+            Expect.isFalse (initialRibbon.Contains "Idle") "PTY top ribbon omits routine state"
+            Expect.stringContains initialRibbon directoryName "PTY top ribbon identifies the working directory"
+            Expect.stringContains initialRibbon "Shared" "PTY top ribbon identifies shared host mode"
+            let ribbonX = initialRibbon.IndexOf(directoryName, StringComparison.Ordinal)
 
             Expect.equal
-                (screen.Cell(statusX, statusY)).Background
+                (screen.Cell(ribbonX, 0)).Background
                 (Nullable())
-                "status leaves the host background visible"
+                "top ribbon leaves the host background visible in Auto mode"
 
             Expect.isFalse (screen.Contains "Describe what you want to do.") "PTY startup has no introduction"
-
-            Expect.isTrue
-                (initialRows |> Array.take 18 |> Array.forall String.IsNullOrWhiteSpace)
-                "empty conversation has no synthetic content"
+            Expect.stringContains initialRibbon "New conversation" "PTY top ribbon shows draft title"
 
             Expect.equal (screen.Cell(0, 0)).Background (Nullable()) "empty space leaves background to the host"
             Expect.isFalse (screen.Contains "/sessions to resume") "PTY startup omits the old history hint"
 
             let composerY =
-                initialRows |> Array.findIndexBack (fun row -> row.TrimStart().StartsWith("> "))
+                initialRows |> Array.findIndexBack (fun row -> row.TrimStart().StartsWith("┃ "))
 
-            Expect.equal composerY (statusY - 2) "borderless editor leaves a blank row before context"
-            Expect.isTrue (String.IsNullOrWhiteSpace initialRows[statusY - 1]) "PTY composer gap is blank"
-            Expect.isTrue (String.IsNullOrWhiteSpace initialRows[composerY - 1]) "PTY composer has top padding"
+            let initialHorizon = initialRows[composerY - 1]
+            Expect.isFalse (initialHorizon.Contains "Idle") "PTY idle horizon omits routine state"
+            Expect.equal composerY 20 "borderless editor leaves a blank row before footer hints"
+            Expect.isTrue (String.IsNullOrWhiteSpace initialRows[composerY + 1]) "PTY composer gap is blank"
+            Expect.isTrue (initialRows[composerY - 1].StartsWith("─")) "PTY horizon draws a full-width rule"
             Expect.isFalse (initialRows |> Array.exists isComposerBorder) "input has no enclosing border"
-            Expect.stringContains initialRows[22] "/ commands" "idle footer advertises command discovery"
+            Expect.stringContains initialRows[22] "Ctrl+P commands" "idle footer advertises command discovery"
             Expect.isTrue (String.IsNullOrWhiteSpace initialRows[23]) "PTY outer footer row stays blank"
             write "hello\r"
             let! first = nextWorkRequest ()
@@ -691,17 +688,20 @@ let private run () =
             let activeRows = screen.Rows
 
             let activeComposerY =
-                activeRows |> Array.findIndexBack (fun row -> row.TrimStart().StartsWith("> "))
+                activeRows
+                |> Array.findIndexBack (fun row ->
+                    row.StartsWith("┃ ", StringComparison.Ordinal)
+                    || row.StartsWith("┃· ", StringComparison.Ordinal))
 
             Expect.isFalse (screen.Contains "Describe what you want to do.") "conversation contains no introduction"
 
-            let activeStatus =
-                activeRows
-                |> Array.find (fun row -> row.Contains "Fix login" && row.Contains "fake")
+            let activeRibbon = activeRows[0]
+            let activeHorizon = activeRows[activeComposerY - 1]
 
-            Expect.stringContains activeStatus "Fix login" "the actual Session title appears in the bottom status"
-            Expect.stringContains activeStatus "fake" "wide status keeps the configured model"
-            Expect.isFalse (activeStatus.Contains "working") "routine work state stays out of status"
+            Expect.stringContains activeRibbon "Fix login" "the actual Session title appears in the top ribbon"
+            Expect.stringContains activeHorizon "fake" "wide horizon keeps the configured model"
+            Expect.isFalse (activeRibbon.Contains "working") "routine work state stays out of ribbon"
+            Expect.isFalse (activeHorizon.Contains "working") "routine work state stays out of horizon"
             Expect.stringContains activeRows[22] "Demo echo" "the notice takes priority over key hints"
             clickTextButton "Details"
             until (fun () -> screen.Contains "Hide notice") "notice details"
@@ -714,11 +714,10 @@ let private run () =
             Expect.isGreaterThan activeComposerY 17 "accepted message keeps editor at bottom"
             Expect.isFalse (activeRows |> Array.exists isComposerBorder) "active editor remains borderless"
 
-            Expect.equal
-                (activeRows
-                 |> Array.findIndex (fun row -> row.Contains "Fix login" && row.Contains "fake"))
-                statusY
-                "active context reuses the same status row"
+            Expect.isTrue
+                (screen.Rows[0].Contains "Fix login"
+                 && screen.Rows[activeComposerY - 1].Contains "fake")
+                "active context reuses top ribbon and composer horizon"
 
             write "\u001b[<64;5;5MX"
 
@@ -801,9 +800,14 @@ let private run () =
                 (fun () ->
                     let rows = screen.Rows
 
+                    let composerY =
+                        rows
+                        |> Array.tryFindIndexBack (fun row -> row.StartsWith("┃", StringComparison.Ordinal))
+
                     let ready =
                         rows.Length >= 18
-                        && rows[15].Contains "#s"
+                        && rows[0].Contains "Fix login"
+                        && (composerY |> Option.exists (fun y -> y > 0 && rows[y - 1].Contains "fake"))
                         && not (rows |> Array.exists isComposerBorder)
 
                     if ready then
@@ -812,18 +816,30 @@ let private run () =
                     ready)
                 "narrow status"
 
-            let narrowStatus = narrowRows[15]
-            Expect.isFalse (narrowRows[0].Contains "New session") "PTY narrow view has no placeholder heading"
+            let narrowRibbon = narrowRows[0]
+
+            let narrowComposerY =
+                narrowRows
+                |> Array.findIndexBack (fun row -> row.StartsWith("┃", StringComparison.Ordinal))
+
+            let narrowHorizonY = narrowComposerY - 1
+            let narrowStatus = narrowRows[narrowHorizonY]
+            Expect.isFalse (narrowRibbon.Contains "New session") "PTY narrow view has no placeholder heading"
+            Expect.isFalse (narrowRibbon.Contains "working") "PTY narrow ribbon omits routine execution state"
             Expect.isFalse (narrowStatus.Contains "working") "PTY narrow status omits routine execution state"
-            Expect.stringContains narrowStatus "Fix" "narrow status retains the start of the Session title"
-            Expect.stringContains narrowStatus "#s" "narrow status keeps the Session identity after abbreviation"
-            Expect.stringContains narrowStatus "fake" "abbreviated directory leaves room for the optional model"
+            Expect.stringContains narrowRibbon "Fix login" "narrow top ribbon retains the Session title"
+            Expect.stringContains narrowRibbon "Shared" "narrow top ribbon retains shared host mode"
+            Expect.stringContains narrowStatus "fake" "narrow status leaves room for the configured model"
 
             Expect.isTrue
-                (narrowRows[13].Contains "second line")
+                (narrowRows[narrowComposerY + 1].Contains "second line")
                 "PTY narrow multiline editor remains above the composer gap"
 
-            Expect.isTrue (String.IsNullOrWhiteSpace narrowRows[14]) "narrow composer gap is blank"
+            Expect.isTrue
+                (String.IsNullOrWhiteSpace narrowRows[narrowComposerY + 2]
+                 || narrowRows[narrowComposerY + 2].StartsWith("─", StringComparison.Ordinal))
+                "narrow composer boundary sits below the editor"
+
             Expect.isTrue (String.IsNullOrWhiteSpace narrowRows[17]) "narrow outer footer row is blank"
             write "\r"
             let! submitted = nextWorkRequest ()
@@ -888,7 +904,7 @@ let private run () =
                 while DateTime.UtcNow < deadline do
                     pump false
 
-            write "/files\r"
+            write "\u0010files\r"
             let! browser = nextWorkRequest ()
             Expect.equal (requireText browser "kind") "workspace" "Files opens while work is active"
             Expect.equal (requireText browser "operation") "list" "Files requests a directory listing"
@@ -913,7 +929,8 @@ let private run () =
                 (fun () ->
                     let rows = screen.Rows
 
-                    rows[rows.Length - 5].StartsWith("> ", StringComparison.Ordinal)
+                    (rows[rows.Length - 4].StartsWith("┃ ", StringComparison.Ordinal)
+                     || rows[rows.Length - 4].StartsWith("┃· ", StringComparison.Ordinal))
                     && not (rows |> hasComposerBorder)
                     && not (screen.Contains "Path or name"))
                 "Ctrl+C leaves Files"
@@ -938,7 +955,7 @@ let private run () =
                     + ",\"session\":\"s\",\"input\":\"cancel-input\",\"sequence\":6}"
                 )
 
-            write "/clear\r"
+            write "\u0010new session\r"
             shortWait ()
             write "first draft\r"
             let! refused = nextWorkRequest ()
@@ -961,7 +978,7 @@ let private run () =
             let! secondRetry = nextWorkRequest ()
             Expect.equal (requireText secondRetry "text") "second draft" "newer queued message remains its own draft"
             Expect.equal (requireText secondRetry "workdir") repository "rejected selector retains its directory"
-            write "/warnings\r"
+            write "\u0010warnings\r"
 
             until
                 (fun () -> screen.Contains "Restore recovered message" && screen.Contains "first draft")
@@ -974,7 +991,7 @@ let private run () =
             until
                 (fun () ->
                     let rows = screen.Rows
-                    rows[rows.Length - 5].Contains "first draft")
+                    rows[rows.Length - 4].Contains "first draft")
                 "restored first draft in composer"
 
             write "\r"
@@ -1244,22 +1261,26 @@ let private runKeyboardWorkflow () =
 
                 expectRequest
 
-            until (fun () -> screen.Contains "/ commands" && screen.Contains "Shared") "initial render"
+            until (fun () -> screen.Contains "Ctrl+P commands" && screen.Contains "Shared") "initial render"
             let startupRows = screen.Rows
 
             let startupComposerY =
-                startupRows |> Array.findIndex (fun row -> row.StartsWith("> "))
+                startupRows |> Array.findIndex (fun row -> row.StartsWith("┃ "))
 
             let rule = String.replicate 90 "─"
-            Expect.equal startupRows[startupComposerY - 1] rule "unknown PTY background gets a top input rule"
+
+            Expect.isTrue
+                (startupRows[startupComposerY - 1].StartsWith("─"))
+                "unknown PTY background keeps horizon rule"
+
             Expect.equal startupRows[startupComposerY + 1] rule "unknown PTY background gets a bottom input rule"
-            Expect.stringContains startupRows[22] "/ commands" "PTY idle footer keeps command discovery"
+            Expect.stringContains startupRows[22] "Ctrl+P commands" "PTY idle footer keeps command discovery"
             Expect.isTrue (String.IsNullOrWhiteSpace startupRows[23]) "PTY idle footer has an outer blank row"
             let! startupSettings = expectRequest "startup settings" (fun request -> text "kind" request = "settings")
             do! respond "settings" (text "id" startupSettings) settings
-            write "/clear\r"
+            write "\u0010new session\r"
             settle ()
-            write "/model\r"
+            write "\u0010model\r"
 
             let! modelQuery =
                 expectRequest "model settings" (fun request ->
@@ -1288,7 +1309,7 @@ let private runKeyboardWorkflow () =
             write "\r"
             write "\u001b"
             settle ()
-            write "/files\r"
+            write "\u0010files\r"
 
             let! files =
                 expectRequest "draft workspace list" (fun request ->
@@ -1421,7 +1442,7 @@ let private runKeyboardWorkflow () =
             do! send (Notification.Reply("workflow-session", "reply-call", 2L, "reply selection marker", None))
 
             until (fun () -> screen.Contains "reply selection marker") "visible reply"
-            write "/search\r"
+            write "\u0010search\r"
             settle ()
             write "selection\r"
 
@@ -1446,7 +1467,7 @@ let private runKeyboardWorkflow () =
                 (TimeSpan.FromMilliseconds 250.)
                 "search dismissed"
 
-            write "/copy\r"
+            write "\u0010copy\r"
 
             let! copyRead =
                 expectRequest "copy retained reply" (fun request ->
@@ -1467,7 +1488,7 @@ let private runKeyboardWorkflow () =
                 "fake clipboard captured complete reply"
 
             Expect.equal (File.ReadAllText clipboard) "reply selection marker" "fake clipboard receives exact reply"
-            write "/changes\r"
+            write "\u0010changes\r"
 
             let! changes =
                 expectRequest "Git changes" (fun request ->
@@ -1527,11 +1548,12 @@ let private runKeyboardWorkflow () =
             write "\u001b"
             until (fun () -> not (screen.Contains "workflow diff marker")) "diff reader dismissed"
             write "\u001b"
+            settle ()
 
             until
                 (fun () ->
                     screen.Cursor
-                    |> Option.exists (fun struct (_, row) -> screen.Rows[row].Contains('>')))
+                    |> Option.exists (fun struct (_, row) -> screen.Rows[row].Contains('┃')))
                 "composer cursor after dismissing the diff"
 
             write "@note\r"
@@ -1560,22 +1582,19 @@ let private runKeyboardWorkflow () =
             settle ()
             write "\r"
             until (fun () -> screen.Contains "workspace reference") "captured reference reader"
+            until (fun () -> screen.Contains "Remove reference") "reference actions"
 
             for _ in 1..2 do
                 write "\t"
                 settle ()
 
             write "\r"
-            until (fun () -> screen.Contains "Remove reference") "reference actions"
 
-            for _ in 1..4 do
-                write "\t"
-                settle ()
-
-            write "\r"
-            until (fun () -> not (screen.Contains "References (1)")) "reference removed"
-            write "\u001b"
-            settle ()
+            until
+                (fun () ->
+                    not (screen.Contains "Remove reference")
+                    && not (screen.Contains "References (1)"))
+                "reference removed"
 
             let child =
                 { snapshot with
@@ -1585,7 +1604,7 @@ let private runKeyboardWorkflow () =
                     parent = Some "workflow-session" }
 
             do! send (Notification.Session child)
-            write "/sessions\r"
+            write "\u0010sessions\r"
             let! sessionList = expectRequest "session list" (fun request -> text "kind" request = "sessions")
 
             let sessionsBody =
@@ -1622,7 +1641,7 @@ let private runKeyboardWorkflow () =
 
             Expect.isTrue (disclosureFocused ()) "keyboard focus reaches the child disclosure"
             write "\r"
-            until (fun () -> screen.Contains "↳") "explicitly revealed child conversation"
+            until (fun () -> screen.Contains "╰─") "explicitly revealed child conversation"
             write "\u001b[Z"
             settle ()
             write "\u001b[B"
@@ -1670,7 +1689,7 @@ let private runKeyboardWorkflow () =
             Expect.isFalse (screen.Contains "inspection argument marker") "ordinary expansion omits argument detail"
             write "\t"
             settle ()
-            write "/message actions\r"
+            write "\u0010message actions\r"
             until (fun () -> screen.Contains "Copy displayed output") "tool context action"
             clickTextButton 0 "Details"
             until (fun () -> screen.Contains "Copy exact arguments") "diagnostics controls"
@@ -1680,7 +1699,7 @@ let private runKeyboardWorkflow () =
             until (fun () -> screen.Contains "Copy displayed output") "tool context restored"
             write "\u001b"
             settle ()
-            write "/settings\r"
+            write "\u0010settings\r"
             let! settingsQuery = expectRequest "session settings" (fun request -> text "kind" request = "settings")
             do! respond "settings" (text "id" settingsQuery) settings
             settle ()

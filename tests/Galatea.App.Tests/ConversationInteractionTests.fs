@@ -166,7 +166,7 @@ let private withConversationActions width height entries visible withButton onLi
     task {
         return!
             withConversationActionsWithPalette
-                (TerminalTheme.create None)
+                (TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None)
                 width
                 height
                 entries
@@ -524,7 +524,7 @@ let tests =
                                 (fun view presentation _ expansions _ cancellation ->
                                     task {
                                         let x, y = findText presentation "▸ Run"
-                                        Expect.equal x 3 "disclosure follows the two-column inset"
+                                        Expect.equal x 4 "disclosure follows the spine inset"
                                         presentation.Push(sgr 0 1 y 'M' + sgr 0 1 y 'm')
                                         presentation.Push(sgr 0 x y 'M' + sgr 0 x y 'm')
 
@@ -793,7 +793,12 @@ let tests =
                 testCaseTask "known input surface and emphasis colors follow conversation roles"
                 <| fun () ->
                     task {
-                        let palette = TerminalTheme.createWithAppearance HighContrastDark None
+                        let palette =
+                            TerminalTheme.createForPreferences
+                                { ClientPreferences.defaults with
+                                    appearance = HighContrastDark }
+                                TrueColor
+                                None
 
                         let rgb color =
                             match color with
@@ -840,20 +845,20 @@ let tests =
                                             presentation.Cell(x - 1, y - 1) |> Option.get
 
                                         let requestX, requestY = findText presentation "request"
-                                        let topPadding = presentation.Cell(0, requestY - 2) |> Option.get
-                                        let bottomPadding = presentation.Cell(0, requestY) |> Option.get
-                                        let gap = presentation.Cell(0, requestY + 1) |> Option.get
+                                        let gap = presentation.Cell(0, requestY) |> Option.get
                                         let prompt = presentation.Cell(0, requestY - 1) |> Option.get
 
-                                        Expect.equal
-                                            topPadding.Background.Value
-                                            (rgb palette.Surface)
-                                            "top input padding uses the surface"
+                                        Expect.equal prompt.Text "┃" "user prompt uses the vertical beam"
 
                                         Expect.equal
-                                            bottomPadding.Background.Value
+                                            prompt.Foreground.Value
+                                            (rgb palette.Accent)
+                                            "user prompt beam uses accent"
+
+                                        Expect.equal
+                                            prompt.Background.Value
                                             (rgb palette.Surface)
-                                            "bottom input padding uses the surface"
+                                            "user prompt beam sits on the surface"
 
                                         Expect.equal
                                             (cellAt "request").Background.Value
@@ -864,11 +869,6 @@ let tests =
                                             gap.Background.Value
                                             (rgb palette.Background)
                                             "inter-entry spacing keeps the canvas"
-
-                                        Expect.equal
-                                            prompt.Foreground.Value
-                                            (rgb palette.Accent)
-                                            "user prompt uses accent"
 
                                         Expect.equal
                                             (cellAt "bold").Foreground.Value
@@ -891,7 +891,7 @@ let tests =
                                             "strong reasoning stays muted"
 
                                         Expect.equal
-                                            (cellAt "Read · src/A.fs").Foreground.Value
+                                            (cellAt "Read").Foreground.Value
                                             (rgb palette.Accent)
                                             "tool action uses accent"
 
@@ -949,20 +949,17 @@ let tests =
                                     task {
                                         Expect.stringContains
                                             presentation.Screen
-                                            "> Request"
+                                            "┃ Request"
                                             "user source retains its prompt"
 
                                         Expect.stringContains
                                             presentation.Screen
-                                            "  Thinking"
+                                            "╭─ Thinking"
                                             "reasoning heading is visible"
 
-                                        Expect.stringContains presentation.Screen "  └ result" "tool branch is visible"
+                                        Expect.stringContains presentation.Screen "│   result" "tool branch is visible"
 
-                                        Expect.stringContains
-                                            presentation.Screen
-                                            "• Done"
-                                            "assistant marker is visible"
+                                        Expect.stringContains presentation.Screen "  Done" "assistant prose is visible"
 
                                         let cellAt value =
                                             let x, y = findText presentation value
@@ -978,18 +975,16 @@ let tests =
                                         let failure = cellAt "refused · Read"
                                         let waitingStatus = cellAt "waiting · Run"
                                         let _, requestY = findText presentation "Request"
-                                        let topPadding = presentation.Cell(0, requestY - 2) |> Option.get
-                                        let bottomPadding = presentation.Cell(0, requestY) |> Option.get
-                                        Expect.equal topPadding.Text "─" "color Off marks the upper input boundary"
-                                        Expect.equal bottomPadding.Text "─" "color Off marks the lower input boundary"
+                                        let prompt = presentation.Cell(0, requestY - 1) |> Option.get
+                                        Expect.equal prompt.Text "┃" "color Off keeps the vertical input beam"
 
                                         Expect.isFalse
-                                            topPadding.Background.HasValue
-                                            "color Off input boundary keeps the default background"
+                                            prompt.Foreground.HasValue
+                                            "color Off beam keeps the terminal foreground"
 
                                         Expect.isFalse
-                                            bottomPadding.Background.HasValue
-                                            "color Off input boundary keeps the default background"
+                                            prompt.Background.HasValue
+                                            "color Off beam keeps the terminal background"
 
                                         Expect.isFalse
                                             reasoning.Foreground.HasValue
@@ -1052,7 +1047,8 @@ let tests =
                                 "0123456789"
                                 (fun view presentation copies _ _ cancellation ->
                                     task {
-                                        presentation.Push(sgr 0 1 1 'M')
+                                        let _, codeY = findText presentation "0123456789"
+                                        presentation.Push(sgr 0 1 codeY 'M')
 
                                         do!
                                             waitUntil presentation cancellation "mouse selection start" (fun () ->
@@ -1060,14 +1056,14 @@ let tests =
 
 
                                         for column in [ 13; 14; 13; 14; 13; 14; 13; 14 ] do
-                                            presentation.Push(sgr 32 column 1 'M')
+                                            presentation.Push(sgr 32 column codeY 'M')
 
                                         do!
                                             waitUntil presentation cancellation "right edge scrolling" (fun () ->
                                                 (view ()).HorizontalOffset >= 8)
 
                                         do! presentation.WaitFor("HIJ", cancellation)
-                                        presentation.Push(sgr 0 14 1 'm')
+                                        presentation.Push(sgr 0 14 codeY 'm')
 
                                         do!
                                             waitUntil presentation cancellation "copy after edge drag" (fun () ->

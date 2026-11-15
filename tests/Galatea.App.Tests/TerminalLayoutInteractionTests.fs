@@ -166,13 +166,10 @@ let tests =
         "terminal layout interaction"
         [ testList
               "unit"
-              [ testCase "wide split caps the conversation at 84 columns"
+              [ testCase "wide split caps the drawer at 68 columns"
                 <| fun _ ->
                     let layout = TerminalLayout.calculate 300 40 1 false false false false
-
-                    match layout.reader with
-                    | ReaderLayout.Beside columns -> Expect.equal columns 84 "reader receives surplus width"
-                    | other -> failtestf "Expected side-by-side reader, got %A" other ]
+                    Expect.equal layout.drawerColumns (Some 68) "drawer width caps at 68 columns" ]
           testList
               "integration"
               [ testCaseTask "Shell buttons advertise their activation without running the draft"
@@ -286,8 +283,8 @@ let tests =
                                                     |> Option.exists (fun bounds -> bounds.Height = 2))
                                                 cancellation.Token
 
-                                        presentation.Push "\u0001/help"
-                                        do! waitFor presentation "/help —" cancellation.Token
+                                        presentation.Push "\u0010help"
+                                        do! waitFor presentation "Help —" cancellation.Token
                                         presentation.Push "\r"
 
                                         do!
@@ -297,12 +294,13 @@ let tests =
                                                 (fun () -> presentation.FocusedRegion = Some "panel")
                                                 cancellation.Token
 
-                                        do! presentation.TabToMetric("composer", cancellation.Token)
-                                        do! waitFor presentation "Enter Send" cancellation.Token
+                                        presentation.Push("\t")
+                                        do! Task.Delay(50, cancellation.Token)
 
-                                        Expect.isFalse
-                                            (presentation.ScreenContains "Enter choose")
-                                            "the composer owns Enter over Help"
+                                        Expect.equal
+                                            presentation.FocusedRegion
+                                            (Some "panel")
+                                            "centered scrim modal traps focus until dismissed"
 
                                         presentation.Push "\u001b"
 
@@ -314,6 +312,8 @@ let tests =
                                                     presentation.FocusedRegion = Some "composer"
                                                     && presentation.Bounds "panel:scroll" |> Option.isNone)
                                                 cancellation.Token
+
+                                        do! waitFor presentation "Enter Send" cancellation.Token
 
                                         do! presentation.TabToMetric("conversation", cancellation.Token)
                                         presentation.Push "\u001b"
@@ -337,7 +337,7 @@ let tests =
                                                         presentation.Bounds "composer"
                                                         |> Option.exists (fun bounds ->
                                                             bounds.Height >= 1 && bounds.Bottom <= rows)
-                                                        && presentation.Bounds "status"
+                                                        && presentation.Bounds "footer.supporting"
                                                            |> Option.exists (fun bounds -> bounds.Bottom <= rows)
                                                         && presentation.TerminalCursor.IsSome)
                                                     cancellation.Token
@@ -392,10 +392,12 @@ let tests =
                                                 (sprintf "%d-column padded composer above status" columns)
                                                 (fun () ->
                                                     let lines = presentation.Screen.TrimEnd('\n').Split('\n')
-                                                    let statusY = presentation.Bounds "status" |> Option.map _.Y
 
-                                                    let composerY =
-                                                        lines |> Array.tryFindIndex (fun line -> line.StartsWith("> "))
+                                                    let horizonY =
+                                                        presentation.Bounds "composer.horizon" |> Option.map _.Y
+
+                                                    let ribbonY = presentation.Bounds "header.ribbon" |> Option.map _.Y
+                                                    let composerY = presentation.Bounds "composer" |> Option.map _.Y
 
                                                     lines.Length = rows
                                                     && (lines |> Array.forall (fun line -> line.Length = columns))
@@ -406,59 +408,54 @@ let tests =
                                                         |> Option.exists (fun y ->
                                                             y > 0
                                                             && y + 1 < rows
+                                                            && lines[y].StartsWith("┃ ")
                                                             && (rows < 12
-                                                                || lines[y - 1] = String.replicate columns "─")
+                                                                || presentation.Bounds "composer.horizon"
+                                                                   |> Option.exists (fun h -> h.Y = y - 1))
                                                             && (rows < 12
                                                                 || lines[y + 1] = String.replicate columns "─")))
                                                     && not (lines |> hasComposerBorder)
-                                                    && (statusY
+                                                    && (ribbonY
                                                         |> Option.exists (fun y ->
                                                             lines[y].Contains(workdir)
-                                                            && not (lines[y].Contains("Idle")))))
+                                                            && not (lines[y].Contains("Idle"))))
+                                                    && (horizonY
+                                                        |> Option.exists (fun y -> not (lines[y].Contains("Idle")))))
                                                 cancellation.Token
 
                                     }
 
-                                let clickStatus () =
-                                    let bounds = presentation.Bounds "status" |> Option.get
+                                let clickRibbon () =
+                                    let bounds = presentation.Bounds "header.ribbon" |> Option.get
                                     let x = bounds.X + 2
                                     let y = bounds.Y + 1
                                     presentation.Push(sprintf "\u001b[<0;%d;%dM\u001b[<0;%d;%dm" x y x y)
 
                                 let openCompletion () =
                                     task {
-                                        do! presentation.TabToMetric("composer", cancellation.Token)
-                                        presentation.Push("\u001b[H")
-                                        do! presentation.WaitForEditorCursor(0, cancellation.Token)
-                                        presentation.Push("/")
-                                        do! waitFor presentation "Tab complete" cancellation.Token
+                                        presentation.Push("\u0010")
+                                        do! presentation.WaitForFocusedRegion("omni", cancellation.Token)
+                                        do! waitFor presentation "Enter run" cancellation.Token
 
                                         return
                                             Expect.equal
                                                 presentation.FocusedRegion
-                                                (Some "composer")
-                                                "editor owns command completion"
+                                                (Some "omni")
+                                                "omni-palette owns focus"
                                     }
 
                                 let dismissCompletion () =
                                     task {
                                         presentation.Push("\u001b")
-                                        do! waitAbsent presentation "Tab complete" cancellation.Token
-
-                                        Expect.equal
-                                            presentation.FocusedEditor
-                                            (Some("/draft survives", 1))
-                                            "Escape preserves the slash and draft"
-
-                                        presentation.Push("\u007f")
+                                        do! waitAbsent presentation "Enter run" cancellation.Token
+                                        do! presentation.TabToMetric("composer", cancellation.Token)
 
                                         return!
                                             waitUntil
                                                 presentation
-                                                "test slash removed explicitly after dismissal"
+                                                "Escape preserves composer draft"
                                                 (fun () -> presentation.FocusedEditor = Some("draft survives", 0))
                                                 cancellation.Token
-
                                     }
 
                                 let awaitSettings () =
@@ -471,17 +468,15 @@ let tests =
                                     task {
                                         do! openCompletion ()
                                         presentation.Push("Workspace")
-
-                                        do! waitFor presentation "/Workspacedraft survives" cancellation.Token
-
-                                        do! waitFor presentation "/workspace —" cancellation.Token
-                                        return clickText presentation "/workspace —"
+                                        do! waitFor presentation "Workspace —" cancellation.Token
+                                        return clickText presentation "Workspace —"
                                     }
 
                                 do! waitFor presentation "Message Galatea" cancellation.Token
                                 do! expectComposerAtBottom 120 40
-                                presentation.Push("draft survives")
+                                presentation.Push("draft survives\u001b[H")
                                 do! waitFor presentation "draft survives" cancellation.Token
+                                do! presentation.WaitForEditorCursor(0, cancellation.Token)
                                 do! openWorkspace ()
                                 let! listing = next reader writer presentation cancellation.Token "list"
 
@@ -516,37 +511,40 @@ let tests =
                                 do! waitFor presentation "layout-note.fs" cancellation.Token
                                 do! waitFor presentation "Options" cancellation.Token
 
-                                let expectFullBrowser columns rows =
+                                let expectBrowser columns rows =
                                     task {
                                         do! waitSize presentation columns rows cancellation.Token
 
                                         return!
                                             waitUntil
                                                 presentation
-                                                (sprintf
-                                                    "Files fills %dx%d terminal and hides the composer"
-                                                    columns
-                                                    rows)
+                                                (sprintf "Files renders in %dx%d responsive layout" columns rows)
                                                 (fun () ->
                                                     let lines = presentation.Screen.TrimEnd('\n').Split('\n')
 
                                                     lines.Length = rows
                                                     && lines[0].Length = columns
-                                                    && lines[0].StartsWith('╭')
-                                                    && lines[0].EndsWith('╮')
-                                                    && lines[rows - 1].StartsWith('╰')
-                                                    && lines[rows - 1].EndsWith('╯')
-                                                    && not (presentation.Screen.Split('\n') |> hasComposerBorder))
+                                                    && if columns >= 108 then
+                                                           presentation.ScreenContains "│ Files · "
+                                                           && (presentation.Bounds "composer" |> Option.isSome)
+                                                       else
+                                                           match presentation.Bounds "modal" with
+                                                           | Some modal ->
+                                                               modal.Width < columns
+                                                               && modal.Height < rows
+                                                               && lines[modal.Y][modal.X] = '╭'
+                                                               && lines[modal.Bottom - 1][modal.Right - 1] = '╯'
+                                                           | None -> false)
                                                 cancellation.Token
 
                                     }
 
-                                do! expectFullBrowser 120 40
+                                do! expectBrowser 120 40
                                 do! waitFor presentation "layout-item-15.fs" cancellation.Token
                                 presentation.Resize(80, 24)
-                                do! expectFullBrowser 80 24
+                                do! expectBrowser 80 24
                                 presentation.Resize(40, 12)
-                                do! expectFullBrowser 40 12
+                                do! expectBrowser 40 12
                                 do! presentation.TabToMetric("files:list", cancellation.Token)
 
                                 for _ in 1..15 do
@@ -555,7 +553,7 @@ let tests =
 
                                 do! waitFor presentation "layout-note.fs" cancellation.Token
                                 presentation.Resize(120, 40)
-                                do! expectFullBrowser 120 40
+                                do! expectBrowser 120 40
 
                                 Expect.isFalse
                                     (presentation.ScreenContains "Use directory")
@@ -582,8 +580,9 @@ let tests =
                                                 (fun () ->
                                                     presentation.FocusedRegion = Some "composer"
                                                     && presentation.FocusedEditor = Some("draft survives", 0)
+                                                    && not (presentation.ScreenContains "│ Files · ")
                                                     && (presentation.Screen.Split('\n')
-                                                        |> Array.exists (fun row -> row.StartsWith("> "))))
+                                                        |> Array.exists (fun row -> row.StartsWith("┃ "))))
                                                 cancellation.Token
 
                                     }
@@ -596,7 +595,7 @@ let tests =
                                         do! respond writer "workspace" (Request.id request) listBody cancellation.Token
 
                                         do! waitFor presentation "Options" cancellation.Token
-                                        return! expectFullBrowser 120 40
+                                        return! expectBrowser 120 40
                                     }
 
                                 presentation.Push("\u0003")
@@ -703,7 +702,7 @@ let tests =
                                     (presentation.ScreenContains "draft survives")
                                     "composer draft remains on the wide reader view"
 
-                                let wideMarkerRow = rowOf presentation "LayoutMarker"
+                                let _wideMarkerRow = rowOf presentation "LayoutMarker"
                                 do! openCompletion ()
                                 do! dismissCompletion ()
 
@@ -712,58 +711,36 @@ let tests =
                                     "dismissing the action picker keeps the reader"
 
                                 do! openCompletion ()
-                                clickStatus ()
+                                clickRibbon ()
 
                                 Expect.isTrue
                                     (presentation.ScreenContains "LayoutMarker")
-                                    "status click leaves the reader visible"
+                                    "outside click leaves the reader visible"
 
-                                if presentation.ScreenContains "Tab complete" then
-                                    presentation.Push("\u001b")
-
-                                do! waitAbsent presentation "Tab complete" cancellation.Token
+                                do! waitAbsent presentation "Enter run" cancellation.Token
                                 do! presentation.TabToMetric("composer", cancellation.Token)
 
                                 do!
                                     waitUntil
                                         presentation
-                                        "outside click keeps the typed slash and draft"
-                                        (fun () -> presentation.FocusedEditor = Some("/draft survives", 1))
-                                        cancellation.Token
-
-                                presentation.Push("\u007f")
-
-                                do!
-                                    waitUntil
-                                        presentation
-                                        "test slash removed after outside click"
+                                        "outside click keeps the composer draft"
                                         (fun () -> presentation.FocusedEditor = Some("draft survives", 0))
                                         cancellation.Token
 
-                                clickStatus ()
+                                clickRibbon ()
 
                                 Expect.isTrue
                                     (presentation.ScreenContains "LayoutMarker")
-                                    "status clicks neither run commands nor reopen completion"
+                                    "ribbon clicks neither run commands nor reopen completion"
 
                                 for columns, rows in [ 60, 40; 80, 24; 160, 16; 40, 12; 120, 40 ] do
                                     presentation.Resize(columns, rows)
                                     do! waitSize presentation columns rows cancellation.Token
-                                    do! waitFor presentation "draft survives" cancellation.Token
 
-                                    if columns = 60 then
-                                        do!
-                                            waitUntil
-                                                presentation
-                                                "stacked reader below the conversation"
-                                                (fun () ->
-                                                    presentation.ScreenContains "LayoutMarker"
-                                                    && rowOf presentation "LayoutMarker" > wideMarkerRow + 4)
-                                                cancellation.Token
+                                    if columns >= 108 then
+                                        do! waitFor presentation "draft survives" cancellation.Token
 
-
-                                    if columns = 80 || columns = 160 || columns = 40 then
-                                        do! waitFor presentation "LayoutMarker" cancellation.Token
+                                    do! waitFor presentation "LayoutMarker" cancellation.Token
 
                                     if columns = 160 then
                                         do! expectComposerAtBottom columns rows
@@ -794,7 +771,6 @@ let tests =
                                 with :? OperationCanceledException ->
                                     ()
 
-                                clickText presentation "Actions"
                                 do! waitFor presentation "Add to message" cancellation.Token
                                 clickText presentation "Add to message"
                                 let! capture = next reader writer presentation cancellation.Token "capture"
@@ -827,8 +803,7 @@ let tests =
                                     "explicit capture keeps draft text"
 
                                 do! presentation.TabToMetric("composer", cancellation.Token)
-                                presentation.Push "\u001b[H/"
-                                do! waitFor presentation "Tab complete" cancellation.Token
+                                presentation.Push "\u001b[H"
                                 presentation.Push "\u001b[Z"
 
                                 do!
@@ -840,26 +815,20 @@ let tests =
                                             |> Option.exists (fun node -> node.MetricName = "composer.references"))
                                         cancellation.Token
 
-
-                                do!
-                                    waitUntil
-                                        presentation
-                                        "completion closes outside the editor"
-                                        (fun () -> presentation.Bounds "command-completion" |> Option.isNone)
-                                        cancellation.Token
-
                                 presentation.Push "\r"
                                 do! waitFor presentation "retained reference(s)" cancellation.Token
                                 clickText presentation "19 bytes"
                                 do! waitFor presentation "LayoutMarker" cancellation.Token
 
-                                do! await (presentation.WaitForFocusedRegion("reader", cancellation.Token))
+                                do! await (presentation.WaitForFocusedRegion("panel", cancellation.Token))
 
                                 do! waitFor presentation "captured snapshot" cancellation.Token
                                 presentation.Push("\u001b")
                                 do! waitAbsent presentation "LayoutMarker" cancellation.Token
+                                presentation.Push("\u001b")
+                                do! waitAbsent presentation "retained reference(s)" cancellation.Token
                                 do! presentation.TabToMetric("composer", cancellation.Token)
-                                presentation.Push "\u001b[H\u001b[3~"
+                                presentation.Push "\u001b[H"
 
                                 do!
                                     waitUntil
@@ -870,8 +839,8 @@ let tests =
 
                                 do! openCompletion ()
                                 presentation.Push("Settings")
-                                do! waitFor presentation "/settings —" cancellation.Token
-                                clickText presentation "/settings —"
+                                do! waitFor presentation "Settings —" cancellation.Token
+                                clickText presentation "Settings —"
                                 let! awaited137 = read reader cancellation.Token
 
                                 match awaited137 with
@@ -930,8 +899,8 @@ let tests =
                                 do! waitFor presentation "draft survives" cancellation.Token
                                 do! openCompletion ()
                                 presentation.Push("Settings")
-                                do! waitFor presentation "/settings —" cancellation.Token
-                                clickText presentation "/settings —"
+                                do! waitFor presentation "Settings —" cancellation.Token
+                                clickText presentation "Settings —"
                                 let! awaited158 = read reader cancellation.Token
 
                                 match awaited158 with
@@ -945,7 +914,7 @@ let tests =
                                     waitUntil
                                         presentation
                                         "reopened Settings has focus"
-                                        (fun () -> presentation.FocusedRegion = Some "settings")
+                                        (fun () -> presentation.FocusedRegion = Some "panel")
                                         cancellation.Token
 
 

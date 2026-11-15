@@ -14,18 +14,7 @@ module ClientComposer =
 
     let executionActive state = ClientDispatch.executionActive state
 
-    let completionVisible state = ClientDispatch.completionVisible state
-
-    let canOpenSessions state =
-        let current = editor state
-        let conversation = ClientState.conversation state
-
-        current.Length = 0
-        && not current.HasSelection
-        && conversation.references.IsEmpty
-        && not conversation.shellMode
-        && not (completionVisible state)
-        && state.panel.IsNone
+    let omniPaletteVisible state = ClientDispatch.omniPaletteVisible state
 
     let jumpVisible state =
         let conversation = ClientState.conversation state
@@ -86,7 +75,7 @@ module ClientComposer =
             || current.Length > 0
             || not conversation.references.IsEmpty
             || state.panel.IsSome
-            || state.workView = ClientWorkView.Settings
+            || ClientState.hasQuestions state
             || conversation.shellMode
             || executionActive state
             || ((current.Length > 0 || not conversation.references.IsEmpty)

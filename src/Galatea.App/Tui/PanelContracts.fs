@@ -46,13 +46,13 @@ module TerminalHelp =
         + configured KeyActionId.ComposerSend
         + ". Insert a newline: "
         + configured KeyActionId.ComposerNewline
-        + ". A trailing backslash also adds a line.\n\n"
+        + ".\n\n"
         + "Interrupt, clear input, or quit: "
         + configured KeyActionId.ComposerInterrupt
         + ". In a picker or Settings, this returns without applying edits or interrupting the agent. In the conversation, active work and pending interruption keep the draft. When idle, a nonempty composer draft is cleared with undo; an empty composer exits only when no panel or unsent reference remains.\n\n"
         + "Exit or delete forward: "
         + configured KeyActionId.ComposerExit
-        + ". An empty composer exits only when no panel or unsent reference remains; otherwise it deletes forward. /quit exits explicitly.\n\n"
+        + ". An empty composer exits only when no panel or unsent reference remains; otherwise it deletes forward. Choose Quit from Ctrl+P to exit explicitly.\n\n"
         + "Move between controls and reading areas: "
         + configured KeyActionId.PanelNextControl
         + " / "
@@ -60,20 +60,18 @@ module TerminalHelp =
         + ". Dismiss a panel or selection: "
         + configured KeyActionId.PanelDismiss
         + ". With no active interaction, this interrupts running work and preserves the draft. When idle with an empty composer, press it twice to edit a previous prompt.\n\n"
-        + "Type / at the start of the message editor to find actions above it. Keep typing to filter; Up/Down select and Tab completes without running. "
-        + configured KeyActionId.ComposerSend
-        + " runs the selected action; "
-        + configured KeyActionId.PanelDismiss
-        + " hides suggestions and keeps the text. Actions also include the selected message and open file; readers have an Actions button.\n\n"
-        + "Direct commands: "
-        + (ClientCommands.registry |> List.choose _.slash |> String.concat ", ")
-        + ". /clear starts a new conversation; previous Sessions and their work remain.\n\n"
+        + "Command palette: "
+        + configured KeyActionId.OmniPalette
+        + " opens or closes the command palette without changing your composer draft. Type to filter; Up/Down select; Enter runs the selected action; Esc closes. Actions also include the selected message and open file.\n\n"
+        + "Commands: "
+        + (ClientCommands.registry |> List.map _.name |> String.concat ", ")
+        + ". New session starts a new conversation; previous Sessions and their work remain.\n\n"
         + "Conversation selection: "
         + configured KeyActionId.ConversationSelect
         + " starts or finishes; "
         + configured KeyActionId.ConversationClearSelection
         + " clears. Reading controls: arrows move the reader; PageUp/Down scroll; Ctrl+Home/End move to the ends; Shift+arrows extend selection. In the composer, Up/Down browse inputs from this Session and mode when empty or already browsing, and otherwise move through multiline text.\n\n"
-        + "With an empty message and no running work, press Esc twice to choose a previous prompt. Enter rewinds and restores it for editing; Esc cancels. /fork continues in a new Session. Type ! at the start to enter Shell mode. Use the Message button or Backspace on an empty shell draft to return. Commands run locally without interactive input while this client stays usable; Ctrl+C cancels a running command. Sharing records the captured result without waking the agent. @ finds files to attach. Pasting never executes commands.\n\n"
+        + "With an empty message and no running work, press Esc twice to choose a previous prompt. Enter rewinds and restores it for editing; Esc cancels. Fork conversation continues in a new Session. Type ! at the start to enter Shell mode. Use the Message button or Backspace on an empty shell draft to return. Commands run locally without interactive input while this client stays usable; Ctrl+C cancels a running command. Sharing records the captured result without waking the agent. @ finds files to attach. Pasting never executes commands.\n\n"
         + "Key bindings\n"
         + shortcuts
 
@@ -181,14 +179,17 @@ module SessionListPresentation =
                 value
 
         let rec visibleChildren parent =
-            children parent
-            |> List.collect (fun item ->
+            let siblings = children parent
+
+            siblings
+            |> List.mapi (fun index item -> item, index = siblings.Length - 1)
+            |> List.collect (fun (item, isLast) ->
                 let id = item.snapshot.session
 
                 if Set.contains id expanded then
-                    item :: visibleChildren id
+                    (item, isLast) :: visibleChildren id
                 else
-                    [ item ])
+                    [ item, isLast ])
 
         entries
         |> List.filter (fun item ->
@@ -199,11 +200,11 @@ module SessionListPresentation =
             let id = item.snapshot.session
 
             if Set.contains id expanded then
-                item :: visibleChildren id
+                (item, false) :: visibleChildren id
             else
-                [ item ])
-        |> List.map liveEntry
-        |> List.map (fun item ->
+                [ item, false ])
+        |> List.map (fun (item, isLast) -> liveEntry item, isLast)
+        |> List.map (fun (item, isLast) ->
             let id = item.snapshot.session
             let parent = item.snapshot.parent |> Option.defaultValue ""
 
@@ -219,17 +220,18 @@ module SessionListPresentation =
                 else
                     "▸"
 
+            let branch =
+                if simpleSymbols then
+                    (if isLast then "'- " else "|- ")
+                else
+                    (if isLast then "╰─ " else "├─ ")
+
             let prefix =
                 if parent <> "" then
                     if childCount > 0 then
-                        if simpleSymbols then
-                            "    " + marker + " "
-                        else
-                            "  ↳ " + marker + " "
-                    else if simpleSymbols then
-                        "    "
+                        " " + branch + marker + " "
                     else
-                        "  ↳ "
+                        " " + branch
                 elif childCount > 0 then
                     marker + " "
                 else
@@ -250,21 +252,22 @@ module SessionListPresentation =
 
 /// Reconcile accepted reader source changes before constructing the view.
 module TerminalPanelState =
-    let sourceEntry (reader: ClientReader) =
+    let sourceEntry (reader: ReaderPanelState) =
         reader.data
         |> Option.map (fun data ->
             let identity, text =
                 match data with
-                | ClientPanelData.Workspace(WorkspaceReply.Preview page)
-                | ClientPanelData.Workspace(WorkspaceReply.GitDiff(_, page)) ->
+                | WorkspaceReply.Preview page
+                | WorkspaceReply.GitDiff(_, page) ->
                     JsonSerializer.Serialize(
-                        (reader.kind.key, page.path, page.version, page.comparison, page.rangeStart)
+                        (reader.source.key, page.path, page.version, page.comparison, page.rangeStart)
                     ),
                     defaultArg page.text ""
-                | ClientPanelData.Workspace(WorkspaceReply.Capture capture) ->
-                    JsonSerializer.Serialize((reader.kind.key, capture.token, capture.digest)),
+                | WorkspaceReply.Capture capture ->
+                    JsonSerializer.Serialize((reader.source.key, capture.token, capture.digest)),
                     defaultArg capture.preview ""
-                | _ -> JsonSerializer.Serialize((reader.kind.key, reader.path)), ""
+
+                | _ -> JsonSerializer.Serialize((reader.source.key, reader.path)), ""
 
             { id = identity
               kind = TranscriptKind.Source
@@ -286,11 +289,21 @@ module TerminalPanelState =
                             | _ -> readers.Add(key, value)) } }
 
     let presentReader target (state: ClientSnapshot) =
-        match
-            state.conversations.TryFind target
+        let readerState =
+            state.panel
+            |> Option.filter (fun panel -> panel.owner = target && panel.name = PanelKind.Reader)
             |> Option.bind _.reader
-            |> Option.bind sourceEntry
-        with
+            |> Option.orElseWith (fun () ->
+                state.panels
+                |> Map.values
+                |> Seq.tryFind (fun panel -> panel.owner = target && panel.name = PanelKind.Reader)
+                |> Option.bind _.reader)
+            |> Option.orElseWith (fun () ->
+                state.panelStates.TryFind target
+                |> Option.bind (fun model -> model.browserCache.browsers.TryFind PanelKind.Reader)
+                |> Option.bind _.reader)
+
+        match readerState |> Option.bind sourceEntry with
         | None -> state
         | Some entry ->
             let key = ReaderKey.Panel(target, PanelKind.Reader, None)
@@ -336,7 +349,15 @@ module ItemCaptureSource =
 
         origin
         |> Option.orElseWith (fun () ->
-            (ClientState.conversation state).reader
+            state.panel
+            |> Option.filter (fun panel -> panel.owner = state.selected && panel.name = PanelKind.Reader)
+            |> Option.orElseWith (fun () ->
+                state.panels
+                |> Map.values
+                |> Seq.tryFind (fun panel -> panel.owner = state.selected && panel.name = PanelKind.Reader))
+            |> Option.orElseWith (fun () ->
+                state.panelStates.TryFind state.selected
+                |> Option.bind (fun model -> model.browserCache.browsers.TryFind PanelKind.Reader))
             |> Option.bind _.data
             |> Option.bind ClientPanelData.workspaceText)
 
@@ -436,7 +457,7 @@ type internal PanelDetailsCache() =
 type internal PanelRenderFrame =
     { state: ClientSnapshot
       panel: ClientPanel
-      pageId: int64 option
+      pageId: int64
       width: int
       height: int option
       unread: bool option

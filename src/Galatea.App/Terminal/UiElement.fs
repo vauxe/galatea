@@ -51,6 +51,7 @@ type Theme =
       Border: Style
       FocusedBorder: Style
       Surface: Color
+      Scrim: Color
       Placeholder: Style }
 
     static member Plain =
@@ -65,6 +66,7 @@ type Theme =
           Border = Style.Default
           FocusedBorder = Style.Default |> Style.withAttributes TextAttributes.Bold
           Surface = Default
+          Scrim = Default
           Placeholder = Style.Default |> Style.withAttributes TextAttributes.Dim }
 
 /// A pointer event as an element receives it: absolute and element-relative positions.
@@ -321,8 +323,8 @@ type Element =
 and Layer =
     {
         Content: Element
-        /// A modal layer receives all keys, and pointer input outside its
-        /// content goes to `OnOutsideClick` instead of the layers below.
+        /// A modal layer dims underlying layers, receives all keys, and routes
+        /// pointer input outside its content to `OnOutsideClick`.
         Modal: bool
         OnOutsideClick: (unit -> unit) option
     }
@@ -398,7 +400,7 @@ module Ui =
           Modal = false
           OnOutsideClick = None }
 
-    let modal onOutside content =
+    let scrimModal onOutside content =
         { Content = content
           Modal = true
           OnOutsideClick = onOutside }

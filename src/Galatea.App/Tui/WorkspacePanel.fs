@@ -34,7 +34,6 @@ module internal WorkspacePanel =
         directory name None
 
     let renderWorkspaceToolbar (frame: PanelRenderFrame) =
-        let state = frame.state
         let panel = frame.panel
         let rows = frame.rows
         let ellipsis = frame.ellipsis
@@ -51,18 +50,10 @@ module internal WorkspacePanel =
         let showIgnored = panel.view.showIgnored
         let workspaceOptions = panel.view.workspaceOptions
         let button = renderButton frame
-        let pageEntry = renderPageEntry frame
         let workspace = renderWorkspace frame
         let reading = panel.name = PanelKind.Reader
-        let readerActions = panel.name = PanelKind.ReaderActions
 
-        let payload =
-            if readerActions then
-                ClientState.readerPanel state |> Option.bind _.data
-            else
-                panel.data
-
-        let workspaceReply = payload |> Option.bind ClientPanelData.workspace
+        let workspaceReply = panel.data |> Option.bind ClientPanelData.workspace
 
         let searchPage =
             workspaceReply
@@ -77,14 +68,11 @@ module internal WorkspacePanel =
 
         if panel.name = PanelKind.Files then
             rows.Add(
-                if not reading && not readerActions then
-                    renderPageEntryAccept frame "Path or name" PanelField.Path path (fun () ->
-                        dispatch (ClientAction.SearchReferences actions.target))
-                else
-                    pageEntry "Path or name" PanelField.Path path
+                renderPageEntryAccept frame "Path or name" PanelField.Path path (fun () ->
+                    dispatch (ClientAction.SearchReferences actions.target))
             )
 
-        if not reading && not readerActions then
+        if not reading then
 
             if panel.name = PanelKind.Files && (searchPage.IsSome) then
                 let source =
@@ -170,36 +158,39 @@ module internal WorkspacePanel =
 
         let offsetField = PanelField.ByteOffset file
         let offsetDraft () = fieldText offsetField ""
-        rows.Add(entry "Go to byte" offsetField (offsetDraft ()))
 
         rows.Add(
-            button "Go" (fun () ->
-                match Int32.TryParse(offsetDraft ()) with
-                | true, position when position >= 0 ->
-                    workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset((int64 position)), 8192))
-                | _ ->
-                    dispatch (
-                        ClientAction.ValidationFailed(
-                            (ClientOperation.Workspace WorkspaceOperation.Preview),
-                            "Enter a nonnegative byte offset."
-                        )
-                    ))
+            Ui.horizontal
+                [ (entry "Go to byte" offsetField (offsetDraft ())).FillWidth()
+                  button "Go" (fun () ->
+                      match Int32.TryParse(offsetDraft ()) with
+                      | true, position when position >= 0 ->
+                          workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset(int64 position), 8192))
+                      | _ ->
+                          dispatch (
+                              ClientAction.ValidationFailed(
+                                  (ClientOperation.Workspace WorkspaceOperation.Preview),
+                                  "Enter a nonnegative byte offset."
+                              )
+                          )) ]
+            |> Ui.fixedHeight 1
         )
 
-        rows.Add(entry "Go to line" PanelField.Line lineValue)
-
         rows.Add(
-            button "Go to line" (fun () ->
-                match Int32.TryParse(fieldText PanelField.Line "") with
-                | true, position when position > 0 ->
-                    workspace (WorkspaceAction.Preview(file, PreviewPosition.Line position, 8192))
-                | _ ->
-                    dispatch (
-                        ClientAction.ValidationFailed(
-                            (ClientOperation.Workspace WorkspaceOperation.Preview),
-                            "Enter a positive line number."
-                        )
-                    ))
+            Ui.horizontal
+                [ (entry "Go to line" PanelField.Line lineValue).FillWidth()
+                  button "Go to line" (fun () ->
+                      match Int32.TryParse(fieldText PanelField.Line "") with
+                      | true, position when position > 0 ->
+                          workspace (WorkspaceAction.Preview(file, PreviewPosition.Line position, 8192))
+                      | _ ->
+                          dispatch (
+                              ClientAction.ValidationFailed(
+                                  (ClientOperation.Workspace WorkspaceOperation.Preview),
+                                  "Enter a positive line number."
+                              )
+                          )) ]
+            |> Ui.fixedHeight 1
         )
 
     let renderWorkspacePreview (frame: PanelRenderFrame) =
@@ -213,16 +204,8 @@ module internal WorkspacePanel =
         let button = renderButton frame
         let workspace = renderWorkspace frame
         let loadDiff = renderLoadDiff frame
-        let reading = panel.name = PanelKind.Reader
-        let readerActions = panel.name = PanelKind.ReaderActions
 
-        let payload =
-            if readerActions then
-                ClientState.readerPanel state |> Option.bind _.data
-            else
-                panel.data
-
-        let workspaceText = payload |> Option.bind ClientPanelData.workspaceText
+        let workspaceText = panel.data |> Option.bind ClientPanelData.workspaceText
 
         let display = renderDisplay frame
 
@@ -238,108 +221,101 @@ module internal WorkspacePanel =
             let comparison = defaultArg (page.comparison |> Option.map _.key) ""
             let line = defaultArg page.lineStart 0L
 
-            if not reading then
-                rows.Add(
-                    text (
-                        if isDiff then
-                            sprintf
-                                "%s · %s · bytes %d / %d%s"
-                                file
-                                comparison
-                                ending
-                                total
-                                (if ending < total then
-                                     " · more available"
-                                 else
-                                     " · complete")
-                        else
-                            sprintf
-                                "%s · %s · bytes %d–%d / %d%s"
-                                file
-                                (defaultArg page.mediaType "")
-                                offset
-                                ending
-                                total
-                                (if line > 0L then sprintf " · line %d" line else "")
-                    )
-                )
+            let summaryText =
+                if isDiff then
+                    sprintf
+                        "%s · %s · bytes %d / %d%s"
+                        file
+                        comparison
+                        ending
+                        total
+                        (if ending < total then
+                             " · more available"
+                         else
+                             " · complete")
+                else
+                    sprintf
+                        "%s · %s · bytes %d–%d / %d%s"
+                        file
+                        (defaultArg page.mediaType "")
+                        offset
+                        ending
+                        total
+                        (if line > 0L then sprintf " · line %d" line else "")
+
+            rows.Add(
+                Ui.spans Ellipsis [ [ TerminalTheme.secondary frame.palette (safeDisplay summaryText) ] ]
+                |> Ui.fixedHeight 1
+            )
 
             let source = ItemCaptureSource.fromWorkspace page
 
-            if not reading then
-                rows.Add(
-                    buttons
-                        [ button "Add to message" (fun () ->
-                              let selection =
-                                  match savedReader (ReaderKey.Panel(state.selected, PanelKind.Reader, None)) with
-                                  | Some reader -> reader.Selection |> Option.filter (fun (a, b) -> a <> b)
-                                  | _ -> None
+            rows.Add(
+                buttons
+                    [ button "Add to message" (fun () ->
+                          let selection =
+                              match savedReader (ReaderKey.Panel(state.selected, PanelKind.Reader, None)) with
+                              | Some reader -> reader.Selection |> Option.filter (fun (a, b) -> a <> b)
+                              | _ -> None
 
-                              let fields =
-                                  match selection with
-                                  | Some(a, b) ->
-                                      let start = min a.Offset b.Offset
-                                      let finish = max a.Offset b.Offset
-                                      let captured = sourceText.Substring(start, finish - start)
+                          let fields =
+                              match selection with
+                              | Some(a, b) ->
+                                  let start = min a.Offset b.Offset
+                                  let finish = max a.Offset b.Offset
+                                  let captured = sourceText.Substring(start, finish - start)
 
-                                      let byteStart =
-                                          Encoding.UTF8.GetByteCount(sourceText.Substring(0, start)) |> int64
+                                  let byteStart = Encoding.UTF8.GetByteCount(sourceText.Substring(0, start)) |> int64
 
-                                      let byteEnd = byteStart + int64 (Encoding.UTF8.GetByteCount captured)
+                                  let byteEnd = byteStart + int64 (Encoding.UTF8.GetByteCount captured)
 
-                                      let provenance =
-                                          ItemCaptureSource.fromWorkspace
-                                              { page with
-                                                  rangeStart = offset + byteStart
-                                                  rangeEnd = offset + byteEnd }
+                                  let provenance =
+                                      ItemCaptureSource.fromWorkspace
+                                          { page with
+                                              rangeStart = offset + byteStart
+                                              rangeEnd = offset + byteEnd }
 
-                                      WorkspaceAction.CaptureText(captured, provenance)
-                                  | None when isDiff -> WorkspaceAction.CaptureText(sourceText, source)
-                                  | None ->
-                                      WorkspaceAction.CaptureFile(
-                                          file,
-                                          offset,
-                                          Some(int (max 1L (ending - offset))),
-                                          Some page.version
-                                      )
+                                  WorkspaceAction.CaptureText(captured, provenance)
+                              | None when isDiff -> WorkspaceAction.CaptureText(sourceText, source)
+                              | None ->
+                                  WorkspaceAction.CaptureFile(
+                                      file,
+                                      offset,
+                                      Some(int (max 1L (ending - offset))),
+                                      Some page.version
+                                  )
 
-                              if sourceText <> "" then
-                                  workspace fields
-                              else
-                                  dispatch (
-                                      ClientAction.ValidationFailed(
-                                          (ClientOperation.Workspace WorkspaceOperation.Capture),
-                                          "This preview has no text to attach."
-                                      )
-                                  ))
+                          if sourceText <> "" then
+                              workspace fields
+                          else
+                              dispatch (
+                                  ClientAction.ValidationFailed(
+                                      (ClientOperation.Workspace WorkspaceOperation.Capture),
+                                      "This preview has no text to attach."
+                                  )
+                              ))
+                      if not isDiff then
                           button "Previous" (fun () ->
-                              if not isDiff then
-                                  workspace (
-                                      WorkspaceAction.Preview(
-                                          file,
-                                          PreviewPosition.Offset((max 0L (offset - 8192L))),
-                                          8192
-                                      )
-                                  ))
+                              workspace (
+                                  WorkspaceAction.Preview(file, PreviewPosition.Offset(max 0L (offset - 8192L)), 8192)
+                              ))
+
                           button "Next" (fun () ->
-                              if not isDiff then
-                                  workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset(ending), 8192))) ]
+                              workspace (WorkspaceAction.Preview(file, PreviewPosition.Offset ending, 8192)))
+                      elif ending < total then
+                          button "More diff" (fun () -> loadDiff file ending) ]
+            )
+
+            if not isDiff && defaultArg frame.height 18 >= 14 then
+                renderWorkspacePosition frame file
+
+            if sourceText <> "" then
+                rows.Add(display ReaderSlot.Source file sourceText)
+            else
+                rows.Add(
+                    text
+                        "Binary or empty preview; text is unavailable. Open the file in an external editor for full content."
                 )
-
-                if isDiff && ending < total then
-                    rows.Add(button "More diff" (fun () -> loadDiff file ending))
-
-                if not isDiff then
-                    renderWorkspacePosition frame file
-
-            if not readerActions then
-                if sourceText <> "" then
-                    rows.Add(display ReaderSlot.Source file sourceText)
-                else
-                    rows.Add(
-                        text
-                            "Binary or empty preview; text is unavailable. Open the file in an external editor for full content."
-                    )
 
     let rec renderDirectoryTree (frame: PanelRenderFrame) depth directoryPath =
         let current = frame.actions.current
@@ -428,7 +404,6 @@ module internal WorkspacePanel =
                          fun () -> directory directoryPath (Some cursor) ])
 
     let renderWorkspaceListing (frame: PanelRenderFrame) =
-        let state = frame.state
         let panel = frame.panel
         let rows = frame.rows
         let pageModel = renderPageModel frame
@@ -452,15 +427,8 @@ module internal WorkspacePanel =
         let workspace = renderWorkspace frame
         let loadDiff = renderLoadDiff frame
         let reading = panel.name = PanelKind.Reader
-        let readerActions = panel.name = PanelKind.ReaderActions
 
-        let payload =
-            if readerActions then
-                ClientState.readerPanel state |> Option.bind _.data
-            else
-                panel.data
-
-        let workspaceReply = payload |> Option.bind ClientPanelData.workspace
+        let workspaceReply = panel.data |> Option.bind ClientPanelData.workspace
 
         let searchPage =
             workspaceReply
@@ -471,7 +439,7 @@ module internal WorkspacePanel =
 
         let tree = renderDirectoryTree frame
 
-        if not reading && not readerActions then
+        if not reading then
             let values =
                 if panel.name = PanelKind.Changes then
                     gitStatusEntries

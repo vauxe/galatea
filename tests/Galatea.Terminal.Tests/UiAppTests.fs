@@ -73,7 +73,7 @@ let private view (sample: Sample) () =
     let layers =
         [ Ui.layer screen
           if sample.Dialog then
-              Ui.modal
+              Ui.scrimModal
                   (Some(fun () ->
                       sample.Dismissed <- sample.Dismissed + 1
                       sample.Dialog <- false))
@@ -2279,7 +2279,7 @@ let tests =
                             Ui.layers
                                 [ Ui.layer target
                                   if modal then
-                                      Ui.modal None (Ui.placed 10 0 (Ui.text "Modal" |> Ui.fixedWidth 8)) ]
+                                      Ui.scrimModal None (Ui.placed 10 0 (Ui.text "Modal" |> Ui.fixedWidth 8)) ]
 
                         let app = UiApp(device, view)
                         use cancellation = new CancellationTokenSource(TimeSpan.FromSeconds 5.)

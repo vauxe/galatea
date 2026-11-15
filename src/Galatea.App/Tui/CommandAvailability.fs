@@ -30,7 +30,7 @@ module CommandAvailability =
         match action with
         | ClientAction.Quit
         | ClientAction.NewSession _
-        | ClientAction.OpenSettings
+        | ClientAction.OpenPanel PanelKind.Settings
         | ClientAction.SetShellMode _
         | ClientAction.OpenPanel PanelKind.Help
         | ClientAction.OpenPanel PanelKind.Status

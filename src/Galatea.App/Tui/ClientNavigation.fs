@@ -55,12 +55,6 @@ module ClientNavigation =
                 { state.interaction with
                     panelOrigin = None } }
 
-    let private readingRegion name state =
-        { state with
-            interaction =
-                { state.interaction with
-                    lastReadingRegion = state.interaction.lastReadingRegion.Add(state.selected, name) } }
-
     /// Apply navigation consequences within the same state commit as the triggering event.
     let internal afterPrepared (before: ClientSnapshot) event (next: ClientSnapshot) =
         let rawAction =
@@ -76,18 +70,10 @@ module ClientNavigation =
                 ClientEvent.Act(ClientAction.OpenPanel PanelKind.Item)
             | ClientEvent.Act ClientAction.JumpToLatest -> ClientEvent.Act ClientAction.ShowConversation
             | ClientEvent.Act(ClientAction.Escape | ClientAction.HandleInterrupt | ClientAction.DismissOrInterrupt | ClientAction.ExitEmptyComposer | ClientAction.AppendToComposer _) ->
-                if before.panel.IsSome && before.activePanel <> next.activePanel then
+                if before.interaction.omniPalette.IsSome && next.interaction.omniPalette.IsNone then
+                    ClientEvent.Act ClientAction.CloseOmniPalette
+                elif before.panel.IsSome && before.activePanel <> next.activePanel then
                     ClientEvent.Act ClientAction.ClosePanel
-                elif
-                    before.workView = ClientWorkView.Settings
-                    && next.workView <> ClientWorkView.Settings
-                then
-                    ClientEvent.Act ClientAction.CloseSettings
-                elif
-                    (ClientState.conversation before).readerVisible
-                    && not (ClientState.conversation next).readerVisible
-                then
-                    ClientEvent.Act ClientAction.CloseReader
                 elif
                     before.interaction.searchReturn.IsSome
                     && before.panel.IsNone
@@ -99,6 +85,10 @@ module ClientNavigation =
                     ClientEvent.Act(ClientAction.OpenPanel next.panel.Value.name)
                 else
                     event
+            | ClientEvent.Act(ClientAction.InspectReference _ | ClientAction.OpenWorkspace | ClientAction.QueryWorkspace _ | ClientAction.SendRequest _) when
+                next.panel.IsSome && before.activePanel <> next.activePanel
+                ->
+                ClientEvent.Act(ClientAction.OpenPanel next.panel.Value.name)
             | _ -> event
 
         let returning =
@@ -107,10 +97,6 @@ module ClientNavigation =
                 next.interaction.panelReturn
                 |> Option.filter (fun returning -> returning.owner = next.selected)
                 |> Option.map (fun returning -> Some returning.pageId, returning.focus)
-            | ClientEvent.Act ClientAction.CloseSettings ->
-                NavigationFrame.settingsReturn next.interaction.navigation
-                |> Option.filter (fun (owner, _, _, _) -> owner = next.selected)
-                |> Option.map (fun (_, panel, focus, _) -> panel, focus)
             | _ -> None
 
         let next =
@@ -121,37 +107,36 @@ module ClientNavigation =
         let next =
             let interaction = next.interaction
 
+            let effectiveOrigin (snapshot: ClientSnapshot) =
+                if snapshot.interaction.omniPalette.IsSome then
+                    snapshot.interaction.omniOrigin |> Option.defaultValue (origin snapshot)
+                else
+                    origin snapshot
+
             let interaction =
                 match event with
-                | ClientEvent.Act ClientAction.OpenSettings when before.workView <> ClientWorkView.Settings ->
-                    { interaction with
-                        navigation =
-                            NavigationFrame.Settings(before.selected, before.activePanel, origin before)
-                            :: interaction.navigation }
                 | ClientEvent.Act(ClientAction.OpenPanel _) when
                     before.panel.IsSome && before.activePanel <> next.activePanel
                     ->
                     { interaction with
                         navigation =
-                            NavigationFrame.Panel(before.selected, before.activePanel.Value, origin before)
+                            { owner = before.selected
+                              pageId = before.activePanel.Value
+                              focus = effectiveOrigin before }
                             :: interaction.navigation }
                 | ClientEvent.Act(ClientAction.VisitSession _) when before.panel.IsSome ->
                     { interaction with
                         navigation =
-                            NavigationFrame.Panel(before.selected, before.activePanel.Value, origin before)
+                            { owner = before.selected
+                              pageId = before.activePanel.Value
+                              focus = effectiveOrigin before }
                             :: before.interaction.navigation }
                 | ClientEvent.Act ClientAction.ClosePanel ->
                     { interaction with
                         navigation =
                             match interaction.navigation with
-                            | NavigationFrame.Panel _ :: rest -> rest
-                            | frames -> frames }
-                | ClientEvent.Act ClientAction.CloseSettings ->
-                    { interaction with
-                        navigation =
-                            NavigationFrame.settingsReturn interaction.navigation
-                            |> Option.map (fun (_, _, _, rest) -> rest)
-                            |> Option.defaultValue [] }
+                            | _ :: rest -> rest
+                            | [] -> [] }
                 | ClientEvent.Act ClientAction.ShowConversation
                 | ClientEvent.Act(ClientAction.NewSession _)
                 | ClientEvent.Act(ClientAction.SelectSession _) ->
@@ -180,12 +165,6 @@ module ClientNavigation =
         let oldPanel = before.panel |> Option.map _.name
         let newPanel = next.panel |> Option.map _.name
 
-        let revealWorkspace =
-            match event with
-            | ClientEvent.Act ClientAction.OpenWorkspace
-            | ClientEvent.Act(ClientAction.InspectReference _) -> true
-            | _ -> false
-
         let next = rememberBrowserFocus before next
 
         let next =
@@ -193,9 +172,7 @@ module ClientNavigation =
             | ClientEvent.Act(ClientAction.OpenPanel _)
             | ClientEvent.Act ClientAction.OpenWorkspace
             | ClientEvent.Act(ClientAction.InspectReference _)
-            | ClientEvent.Act ClientAction.OpenSettings
             | ClientEvent.Act ClientAction.ShowConversation
-            | ClientEvent.Act ClientAction.CloseReader
             | ClientEvent.Act(ClientAction.SelectSession _)
             | ClientEvent.Act(ClientAction.NewSession _) ->
                 { next with
@@ -204,8 +181,46 @@ module ClientNavigation =
                             searchReturn = None } }
             | _ -> next
 
+        let effectiveOrigin (snapshot: ClientSnapshot) =
+            if snapshot.interaction.omniPalette.IsSome then
+                snapshot.interaction.omniOrigin |> Option.defaultValue (origin snapshot)
+            else
+                origin snapshot
+
+        let saveOrigin (snapshot: ClientSnapshot) =
+            if snapshot.interaction.panelOrigin.IsSome then
+                snapshot
+            else
+                { snapshot with
+                    interaction =
+                        { snapshot.interaction with
+                            panelOrigin = Some(effectiveOrigin before) } }
+
         let result =
-            if
+            if before.interaction.omniPalette.IsNone && next.interaction.omniPalette.IsSome then
+                requestFocus
+                    { key = Some "omni:editor"
+                      region = FocusRegion.Omni }
+                    next
+            elif
+                before.interaction.omniPalette.IsSome
+                && next.interaction.omniPalette.IsNone
+                && before.panel = next.panel
+                && before.selected = next.selected
+            then
+                let focus =
+                    before.interaction.omniOrigin
+                    |> Option.defaultValue
+                        { key = None
+                          region = FocusRegion.Composer }
+
+                requestFocus
+                    focus
+                    { next with
+                        interaction =
+                            { next.interaction with
+                                omniOrigin = None } }
+            elif
                 (match event with
                  | ClientEvent.Act(ClientAction.RevealSearchResult _) -> true
                  | _ -> false)
@@ -227,46 +242,20 @@ module ClientNavigation =
                 |> clearOrigin
                 |> region (
                     match newPanel with
-                    | Some name when not (TerminalLayout.isInline name || name = PanelKind.Reference) ->
-                        FocusRegion.Panel
+                    | Some name when name <> PanelKind.Reference -> FocusRegion.Panel
                     | _ -> FocusRegion.Composer
                 )
-            elif before.workView <> next.workView then
-                next
-                |> clearOrigin
-                |> region (
-                    if next.workView = ClientWorkView.Settings then
-                        FocusRegion.Settings
-                    else
-                        FocusRegion.Conversation
-                )
             elif
-                newReader.readerVisible
-                && (revealWorkspace
-                    || not oldReader.readerVisible
-                    || oldReader.reader <> newReader.reader
-                       && newReader.reader |> Option.exists (fun value -> value.request.IsSome))
+                oldPanel = newPanel
+                && newPanel = Some PanelKind.Reader
+                && before.panel <> next.panel
+                && (next.panel |> Option.exists (fun panel -> panel.request.IsSome))
             then
-                next
-                |> readingRegion FocusRegion.Reader
-                |> clearOrigin
-                |> region FocusRegion.Reader
-            elif oldReader.readerVisible && not newReader.readerVisible then
-                next
-                |> readingRegion FocusRegion.Conversation
-                |> clearOrigin
-                |> region FocusRegion.Conversation
+                next |> region FocusRegion.Panel
             elif oldPanel <> newPanel then
                 match newPanel with
                 | Some name ->
-                    let next =
-                        if oldPanel.IsNone then
-                            { next with
-                                interaction =
-                                    { next.interaction with
-                                        panelOrigin = Some(origin before) } }
-                        else
-                            next
+                    let next = if oldPanel.IsNone then saveOrigin next else next
 
                     if name = PanelKind.Rewind then
                         requestFocus
@@ -299,10 +288,7 @@ module ClientNavigation =
             | Some(ClientAction.AppendToComposer _) -> region FocusRegion.Composer result
             | Some ClientAction.Escape when
                 before.panel = next.panel
-                && before.workView = next.workView
-                && oldReader.readerVisible = newReader.readerVisible
                 && obj.ReferenceEquals(before.interaction.readers, next.interaction.readers)
-                && obj.ReferenceEquals(before.interaction.completions, next.interaction.completions)
                 && not (ClientDispatch.composerFocused result)
                 ->
                 region FocusRegion.Composer result
@@ -327,7 +313,8 @@ module ClientNavigation =
                       PanelKind.Files
                       PanelKind.Setup
                       PanelKind.Goal
-                      PanelKind.Budget ])
+                      PanelKind.Budget
+                      PanelKind.Rename ])
 
         (if
              region = FocusRegion.Panel

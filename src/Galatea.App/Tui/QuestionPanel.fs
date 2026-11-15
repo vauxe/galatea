@@ -59,9 +59,9 @@ module internal QuestionPanel =
                 question.options
                 |> List.mapi (fun index option -> sprintf "%d. %s" (index + 1) option)
 
-            rows.Add(
-                display ReaderSlot.Body ("Question " + question.id) (String.concat "\n\n" (question.text :: choices))
-            )
+            let bodyText = String.concat "\n\n" (question.text :: choices)
+
+            rows.Add(display ReaderSlot.Body ("Question " + question.id) bodyText)
 
             let submit answer =
                 if (current ()).selected = panel.owner then
@@ -78,8 +78,16 @@ module internal QuestionPanel =
                 let keys action =
                     ClientKeys.keysFor action |> String.concat "/"
 
-                rows.Add(
-                    Ui.wrapped (
+                let hintText =
+                    if frame.height |> Option.exists (fun h -> h <= 12) then
+                        "Up/Down choose · "
+                        + keys KeyActionId.PanelAccept
+                        + " submit · "
+                        + keys KeyActionId.PanelNextControl
+                        + " next · "
+                        + keys KeyActionId.PanelDismiss
+                        + " back"
+                    else
                         "Up/Down selects; "
                         + keys KeyActionId.PanelAccept
                         + " submits. "
@@ -87,8 +95,8 @@ module internal QuestionPanel =
                         + " moves between controls; PageUp/Down reads full text. "
                         + keys KeyActionId.PanelDismiss
                         + " returns without answering."
-                    )
-                )
+
+                rows.Add(Ui.wrapped hintText)
 
                 if not state.connected then
                     rows.Add(text "Disconnected. Reconnect before submitting; your answer stays here.")

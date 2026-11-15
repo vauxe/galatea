@@ -250,15 +250,7 @@ module internal ItemPanel =
         let list = renderList frame
         let workspace = renderWorkspace frame
         let control = renderControl frame
-        let reading = panel.name = PanelKind.Reader
-
-        let closeAction =
-            if reading then
-                ClientAction.CloseReader
-            elif panel.name = PanelKind.Settings then
-                ClientAction.CloseSettings
-            else
-                ClientAction.ClosePanel
+        let closeAction = ClientAction.ClosePanel
 
 
         let openDiagnostics () =

@@ -309,7 +309,7 @@ let private integrationTests =
 
                       let editing =
                           if covered then
-                              let settings, effects = act ClientAction.OpenSettings loaded
+                              let settings, effects = act (ClientAction.OpenPanel PanelKind.Settings) loaded
                               receive (sent effects |> fst) snapshot settings
                           else
                               loaded
@@ -342,7 +342,7 @@ let private integrationTests =
 
                       let returned =
                           if covered then
-                              act ClientAction.CloseSettings failed |> fst
+                              act ClientAction.ClosePanel failed |> fst
                           else
                               failed
 
@@ -644,7 +644,7 @@ let private unitTests =
                       saved = { first.saved with model = "current" } }
 
               let boot = receive (sent effects |> fst) first boot
-              let settings, effects = act ClientAction.OpenSettings boot
+              let settings, effects = act (ClientAction.OpenPanel PanelKind.Settings) boot
               let settings = receive (sent effects |> fst) latest settings
               let setup, effects = act (ClientAction.OpenPanel PanelKind.Setup) settings
               let id, query = sent effects
@@ -1427,7 +1427,7 @@ let private unitTests =
 
               Expect.equal failed.notice (Some "Read failed.") "the read failure is visible before confirmation"
               let closed = act ClientAction.ClosePanel failed |> fst
-              let settings, _ = act ClientAction.OpenSettings closed
+              let settings, _ = act (ClientAction.OpenPanel PanelKind.Settings) closed
 
               let saved =
                   { SettingsFixtures.defaults with
@@ -1436,10 +1436,7 @@ let private unitTests =
               let confirmed = receive saveId saved settings
               Expect.isNone confirmed.notice "confirmation resolves read failures independently of view lifetime"
 
-              Expect.equal
-                  (confirmed.settings.data |> Option.bind ClientPanelData.settings)
-                  (Some saved)
-                  "the remaining editor receives confirmation"
+              Expect.equal (panelSettings confirmed) (Some saved) "the remaining editor receives confirmation"
 
           testCase "failed saves preserve independent reads and their drafts"
           <| fun () ->

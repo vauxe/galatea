@@ -530,18 +530,10 @@ module ClientPresentation =
     /// Consume the targets reported by conversation owners in this transition.
     let present targets previous columns lines (state: ClientSnapshot) =
         let preferences = state.interaction.preferences
-        let conversation = ClientState.conversation state
         let layout = ClientComposer.layout columns lines state
 
         let hidden =
-            state.workView = ClientWorkView.Settings
-            || (state.panel
-                |> Option.exists (fun panel ->
-                    TerminalLayout.isBrowser panel.name || TerminalLayout.isWorkArea panel.name))
-            || (conversation.readerVisible
-                && layout.reader = ReaderLayout.Single
-                && state.interaction.lastReadingRegion.TryFind state.selected
-                   <> Some FocusRegion.Conversation)
+            TerminalLayout.coversConversation layout (state.panel |> Option.map _.name)
 
         let targets =
             if

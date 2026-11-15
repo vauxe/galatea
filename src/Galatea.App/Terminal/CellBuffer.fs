@@ -112,6 +112,48 @@ type CellBuffer(width: int, height: int) =
             for column = max 0 x to min width (x + columns) - 1 do
                 place column row (Cell.space style)
 
+    /// Dim all buffer cells toward `tint` when true-color backgrounds exist, or
+    /// mark palette/default cells with `TextAttributes.Dim` for backdrop scrims.
+    member _.Dim(tint: Color, amount: float) =
+        let factor = max 0. (min 1. amount)
+
+        let dimRgb color =
+            match color, tint with
+            | Rgb(r1, g1, b1), Rgb(r2, g2, b2) ->
+                let mix x y =
+                    byte (Math.Round(float x * (1. - factor) + float y * factor))
+
+                ValueSome(Rgb(mix r1 r2, mix g1 g2, mix b1 b2))
+            | _ -> ValueNone
+
+        for i = 0 to cells.Length - 1 do
+            let cell = cells[i]
+            let style = cell.Style
+
+            let fg, attrs =
+                match dimRgb style.Foreground with
+                | ValueSome color -> color, style.Attributes &&& ~~~TextAttributes.Bold
+                | ValueNone -> style.Foreground, (style.Attributes &&& ~~~TextAttributes.Bold) ||| TextAttributes.Dim
+
+            let bg =
+                match dimRgb style.Background with
+                | ValueSome color -> color
+                | ValueNone -> style.Background
+
+            let ul =
+                match dimRgb style.UnderlineColor with
+                | ValueSome color -> color
+                | ValueNone -> style.UnderlineColor
+
+            cells[i] <-
+                { cell with
+                    Style =
+                        { style with
+                            Foreground = fg
+                            Background = bg
+                            UnderlineColor = ul
+                            Attributes = attrs } }
+
     /// Write text on one row starting at column `x`, drawing only columns from
     /// `left` (default 0) up to `right` (default: the buffer width). Clipping on
     /// the left supports horizontal scrolling. Returns the column after the

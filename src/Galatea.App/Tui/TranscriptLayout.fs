@@ -41,18 +41,39 @@ module internal TranscriptLayout =
                 sourceEnd = -1 })
         |> TranscriptSlice.Direct
 
-    let private headerRows simpleSymbols width (entry: TranscriptEntry) showDisclosure =
+    let private headerRows simpleSymbols width spineRole (entry: TranscriptEntry) showDisclosure =
         if String.IsNullOrWhiteSpace entry.label then
             []
         else
+            let toolOrReasoning = entry.kind = Tool || entry.kind = Reasoning
+
             let inset =
-                if (entry.kind = Tool || entry.kind = Reasoning) && width >= 4 then
-                    2
-                else
-                    0
+                if toolOrReasoning && width >= 6 then 3
+                elif toolOrReasoning && width >= 4 then 2
+                else 0
 
             let width = max 1 (width - inset)
-            let padding = decoration (String.replicate inset " ")
+
+            let firstPrefix =
+                if inset = 3 then
+                    match spineRole with
+                    | SpineRole.Start -> if simpleSymbols then "+- " else "╭─ "
+                    | SpineRole.Middle -> if simpleSymbols then "|- " else "├─ "
+                    | SpineRole.End -> if simpleSymbols then "+- " else "╰─ "
+                    | SpineRole.Single -> if simpleSymbols then "-- " else "╶─ "
+                    | SpineRole.None -> "   "
+                    |> decoration
+                else
+                    decoration (String.replicate inset " ")
+
+            let continuationPrefix =
+                if inset = 3 then
+                    if spineRole = SpineRole.Start || spineRole = SpineRole.Middle then
+                        decoration (if simpleSymbols then "|  " else "│  ")
+                    else
+                        decoration "   "
+                else
+                    firstPrefix
 
             let marker =
                 if showDisclosure then
@@ -80,10 +101,12 @@ module internal TranscriptLayout =
             let mutable columns = 0
 
             let add finish =
+                let prefix = if rows.Count = 0 then firstPrefix else continuationPrefix
+
                 rows.Add(
                     (row entry (TranscriptSlice.Direct cells[first .. finish - 1]) true false DetailHeader -1 -1)
                         .WithPrefix
-                        padding
+                        prefix
                 )
 
                 first <- finish
@@ -146,6 +169,22 @@ module internal TranscriptLayout =
             if horizontal then
                 rendered.Add(row entry (slice 0 cells.Length) hardBreak true style start finish)
             else
+                let quotePrefix = style = Quote && width >= 6
+                let lineWidth = if quotePrefix then max 1 (width - 2) else width
+
+                let quoteRail =
+                    if quotePrefix then
+                        Some(decoration (if simpleSymbols then "| " else "▎ "))
+                    else
+                        None
+
+                let emitSlice content breakAfter sStart sFinish =
+                    let item = row entry content breakAfter false style sStart sFinish
+
+                    match quoteRail with
+                    | Some rail -> item.WithPrefix rail
+                    | None -> item
+
                 let mutable first = 0
                 let mutable columns = 0
                 let mutable lastSpace = -1
@@ -157,14 +196,14 @@ module internal TranscriptLayout =
 
                     let content = slice first count
 
-                    rendered.Add(row entry content breakAfter false style sourceStart sourceEnd)
+                    rendered.Add(emitSlice content breakAfter sourceStart sourceEnd)
 
                     first <- ending
 
                 for index = 0 to cells.Length - 1 do
                     let cell = cells[index]
 
-                    if columns > 0 && columns + cell.width > width then
+                    if columns > 0 && columns + cell.width > lineWidth then
                         let breakAt = lastSpace + 1
 
                         let ending =
@@ -200,7 +239,7 @@ module internal TranscriptLayout =
             if entry.kind = Tool || entry.kind = Reasoning then
                 []
             else
-                headerRows simpleSymbols width entry (entry.kind = Shell)
+                headerRows simpleSymbols width SpineRole.None entry (entry.kind = Shell)
 
         let notice = omissionRow simpleSymbols width entry
 
@@ -227,23 +266,30 @@ module internal TranscriptLayout =
 
     // Cache the full body so streaming appends reuse geometry. Apply the display
     // limit afterwards, including when an append first crosses the limit.
-    let presentRows simpleSymbols width (entry: TranscriptEntry) body =
+    let presentRows simpleSymbols width spineRole (entry: TranscriptEntry) (body: TranscriptRow list) =
         let indent = bodyIndent width entry.kind
         let continuation = decoration (String.replicate indent " ")
 
-        let withIndent first rows =
+        let withIndent first cont rows =
             rows
-            |> List.mapi (fun index (row: TranscriptRow) -> row.WithPrefix(if index = 0 then first else continuation))
+            |> List.mapi (fun index (row: TranscriptRow) -> row.WithPrefix(if index = 0 then first else cont))
 
         if entry.kind = Tool || entry.kind = Reasoning then
             let limited = List.length body > 20
-            let header = headerRows simpleSymbols width entry limited
+            let header = headerRows simpleSymbols width spineRole entry limited
+            let continues = spineRole = SpineRole.Start || spineRole = SpineRole.Middle
 
-            let first =
-                if entry.kind = Tool && indent = 4 then
-                    decoration (if simpleSymbols then "  | " else "  └ ")
+            let first, bodyCont =
+                if indent = 4 then
+                    if continues then
+                        let trunk = decoration (if simpleSymbols then "|   " else "│   ")
+                        trunk, trunk
+                    elif entry.kind = Tool then
+                        decoration (if simpleSymbols then "  | " else "  └ "), continuation
+                    else
+                        continuation, continuation
                 else
-                    continuation
+                    continuation, continuation
 
             let visible =
                 if limited && not entry.expanded then
@@ -251,7 +297,7 @@ module internal TranscriptLayout =
                 else
                     body
 
-            let rendered = withIndent first visible
+            let rendered = withIndent first bodyCont visible
 
             if limited && not entry.expanded then
                 let hidden = List.length body - 20
@@ -261,24 +307,32 @@ module internal TranscriptLayout =
                 @ rendered
                 @ [ (omissionRow simpleSymbols (width - indent) entry (sprintf "… %d more %s (expand)" hidden noun))
                         .WithPrefix
-                        continuation ]
+                        bodyCont ]
             else
                 header @ rendered
         elif entry.kind = UserMessage then
-            let first = if indent = 0 then continuation else decoration "> "
-            let padding = row entry (TranscriptSlice.Direct [||]) true false InputPadding -1 -1
-
-            // Delivery labels remain above the literal input; only its body gets a prompt.
-            let headers, content = body |> List.partition (fun row -> row.style = DetailHeader)
-            headers @ [ padding ] @ withIndent first content @ [ padding ]
-        elif entry.kind = AssistantMessage then
-            let first =
+            let beam =
                 if indent = 0 then
                     continuation
                 else
-                    decoration (if simpleSymbols then "* " else "• ")
+                    decoration (if simpleSymbols then "| " else "┃ ")
 
-            withIndent first body
+            // Delivery labels remain above the literal input; its body gets a left beam.
+            let headers, content = body |> List.partition (fun row -> row.style = DetailHeader)
+            headers @ withIndent beam beam content
+        elif entry.kind = AssistantMessage then
+            withIndent continuation continuation body
+        elif entry.kind = Source && not (CodeHighlight.isDiff entry.text) && width >= 16 then
+            let digits = max 2 (string<int> body.Length).Length
+            let sep = if simpleSymbols then "| " else "│ "
+
+            body
+            |> List.mapi (fun index (row: TranscriptRow) ->
+                if row.style = Code then
+                    let gutter = sprintf "%*d %s" digits (index + 1) sep
+                    row.WithPrefix(decoration gutter)
+                else
+                    row)
         else
             body
 

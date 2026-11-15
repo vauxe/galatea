@@ -149,29 +149,44 @@ module internal ClientRequests =
                             models
                             |> Map.change
                                 target
-                                (Option.map (ConversationPanelState.ensureWorkspace (target, view.workdir))))
-                    conversations =
-                        (state.conversations, changed)
-                        ||> Map.fold (fun conversations target view ->
-                            if
-                                view.reader
-                                |> Option.exists (fun reader ->
-                                    reader.kind = PanelKind.Files || reader.kind = PanelKind.Changes)
-                            then
-                                conversations.Add(
-                                    target,
-                                    { view with
-                                        reader = None
-                                        readerVisible = false }
-                                )
-                            else
-                                conversations) }
+                                (Option.map (ConversationPanelState.ensureWorkspace (target, view.workdir)))) }
 
+            let droppedReaderIds =
+                state.panels
+                |> Map.toSeq
+                |> Seq.choose (fun (id, panel) ->
+                    if
+                        changed.ContainsKey panel.owner
+                        && (panel.reader
+                            |> Option.exists (fun reader -> reader.source <> ReaderSource.Capture))
+                    then
+                        Some id
+                    else
+                        None)
+                |> Set.ofSeq
+
+            let remainingNavigation =
+                state.interaction.navigation
+                |> List.filter (fun frame -> not (droppedReaderIds.Contains frame.pageId))
+
+            let activePanel, remainingNavigation =
+                match state.activePanel with
+                | Some id when droppedReaderIds.Contains id ->
+                    match remainingNavigation with
+                    | head :: tail -> Some head.pageId, tail
+                    | [] -> None, []
+                | active -> active, remainingNavigation
 
             let state =
                 { state with
+                    activePanel = activePanel
+                    panels = state.panels |> Map.filter (fun id _ -> not (droppedReaderIds.Contains id))
                     interaction =
                         { state.interaction with
+                            navigation = remainingNavigation
+                            searchReturn =
+                                state.interaction.searchReturn
+                                |> Option.filter (fun frame -> not (droppedReaderIds.Contains frame.pageId))
                             editors =
                                 (state.interaction.editors, state.panels)
                                 ||> Map.fold (fun editors _ panel ->

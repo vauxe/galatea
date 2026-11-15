@@ -27,9 +27,7 @@ module internal ClientConversations =
           shareShell = true
           shellRunning = None
           shellPending = false
-          references = []
-          reader = None
-          readerVisible = false }
+          references = [] }
 
     let change target (transform: Conversation -> Conversation) state =
         let current =

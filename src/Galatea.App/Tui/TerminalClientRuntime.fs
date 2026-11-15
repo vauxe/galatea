@@ -112,7 +112,12 @@ module internal TerminalClientRuntime =
         let referenceSearches = Dictionary<string * EditorKey, CancellationTokenSource>()
         let mutable publishAvatar: unit -> unit = ignore
         let mutable app: UiApp option = None
-        let mutable palette = TerminalTheme.create None
+
+        let mutable palette =
+            TerminalTheme.createForPreferences ClientPreferences.defaults TrueColor None
+
+        let pulseWake = new SemaphoreSlim(0, 1)
+        let mutable pulseTick = 0
         let invalidate () = app |> Option.iter _.Invalidate()
 
         let mutable reconciledSize = device.Size
@@ -557,17 +562,19 @@ module internal TerminalClientRuntime =
                 execute effect
 
 
-        let avatarHeight columns lines =
+        let avatarStage columns lines =
             match avatar with
-            | Some value when
-                not value.Failed
-                && state.panel.IsNone
-                && state.workView = ClientWorkView.Conversation
-                ->
+            | Some value when not value.Failed && state.panel.IsNone ->
                 let layout = ClientComposer.layout columns lines state
                 let conversationRows = TerminalLayout.minimumConversationRows lines layout
-                AvatarView.Height(columns, lines, conversationRows)
-            | _ -> 0
+                TerminalLayout.avatarStageLayout columns lines conversationRows true
+            | _ -> AvatarLayout.Hidden
+
+        let avatarHeight columns lines =
+            match avatarStage columns lines with
+            | AvatarLayout.LeftStage _ -> lines
+            | AvatarLayout.TopCameo stageRows -> stageRows
+            | AvatarLayout.Hidden -> 0
 
         let loadConfiguration () = act (ClientAction.QueryConfiguration)
 
@@ -579,6 +586,10 @@ module internal TerminalClientRuntime =
                         pendingChanged.Release() |> ignore
 
                     publishAvatar ()
+
+                    if (ClientChrome.activity state).IsSome && pulseWake.CurrentCount = 0 then
+                        pulseWake.Release() |> ignore
+
                     invalidate ())
 
             sender <- Some(createSender connection)
@@ -608,7 +619,11 @@ module internal TerminalClientRuntime =
                     let struct (columns, lines) = device.Size
 
                     avatar
-                    |> Option.iter (fun value -> value.Publish(columns, avatarHeight columns lines, state))
+                    |> Option.iter (fun value ->
+                        match avatarStage columns lines with
+                        | AvatarLayout.LeftStage stageCols -> value.Publish(stageCols, lines, state)
+                        | AvatarLayout.TopCameo stageRows -> value.Publish(columns, stageRows, state)
+                        | AvatarLayout.Hidden -> value.Publish(columns, 0, state))
 
 
         member _.LoadConfiguration() = loadConfiguration ()
@@ -700,14 +715,9 @@ module internal TerminalClientRuntime =
                     view,
                     themeFor =
                         (fun capabilities ->
-                            palette <-
-                                TerminalTheme.createForPreferences
-                                    state.interaction.preferences
-                                    capabilities.Output.ColorDepth
-                                    capabilities.Background
+                            palette <- TerminalTheme.createForCapabilities state.interaction.preferences capabilities
 
-                            { TerminalTheme.theme palette with
-                                SimpleSymbols = state.interaction.preferences.simpleSymbols }),
+                            TerminalTheme.theme state.interaction.preferences.simpleSymbols palette),
                     frameInterval =
                         (match avatar with
                          | Some value when value.Options.OutputFps = 0. -> TimeSpan.Zero
@@ -720,16 +730,8 @@ module internal TerminalClientRuntime =
                     onInteractionChange = (fun value -> apply (ClientEvent.ViewChanged value) |> ignore)
                 )
 
-            let mutable pendingFocus: FocusRegion option = None
-
-            let applyFocus () =
-                let pending = pendingFocus
-                pendingFocus <- None
-                pending |> Option.iter (ClientAction.ReadingRegionChanged >> act)
-
             ui.AfterUpdate <-
                 fun () ->
-                    applyFocus ()
                     reconcileSize ()
                     publishAvatar ()
 
@@ -737,7 +739,6 @@ module internal TerminalClientRuntime =
 
             ui.BeforeFrame <-
                 fun () ->
-                    applyFocus ()
                     publishAvatar ()
 
                     avatar
@@ -761,16 +762,6 @@ module internal TerminalClientRuntime =
 
                     if not (obj.ReferenceEquals(state.interaction.readers, prepared.interaction.readers)) then
                         apply (ClientEvent.ReadersPrepared prepared.interaction.readers) |> ignore
-
-            // A focus move is a client event; it runs after the frame, not during preparation.
-            ui.FocusChanged <-
-                fun target ->
-                    target
-                    |> Option.iter (fun target ->
-                        pendingFocus <- Some(FocusRegion.ofKey target.Region)
-                        // One coalesced value survives a full posted-work budget.
-                        if not (ui.TryPost applyFocus) then
-                            ui.Invalidate())
 
             ui
 
@@ -801,6 +792,23 @@ module internal TerminalClientRuntime =
 
             gitTasks.Add clock
             timer
+
+        member _.CreatePulseClock() =
+            let clock =
+                task {
+                    try
+                        while not lifetime.IsCancellationRequested do
+                            if (ClientChrome.activity state).IsSome then
+                                do! Task.Delay(100, cancellation)
+                                pulseTick <- pulseTick + 1
+                                invalidate ()
+                            else
+                                do! pulseWake.WaitAsync cancellation
+                    with :? OperationCanceledException when lifetime.IsCancellationRequested ->
+                        ()
+                }
+
+            gitTasks.Add clock
 
         member _.Run(ui: UiApp, receive: Task<unit>) =
             task {
@@ -840,6 +848,8 @@ module internal TerminalClientRuntime =
                         if failure.IsNone then
                             failure <- Some error
 
+                pulseWake.Dispose()
+
                 if not (obj.ReferenceEquals(connection, initialConnection)) then
                     do! connection.Close()
 
@@ -865,7 +875,9 @@ module internal TerminalClientRuntime =
         member _.BrowseInput direction = browseInput direction
         member _.OpenLink target = openLink target
         member _.Copy text = copy text
+        member _.AvatarStage(columns, lines) = avatarStage columns lines
         member _.AvatarHeight columns lines = avatarHeight columns lines
+        member _.PulseTick = pulseTick
         member _.Invalidate() = invalidate ()
 
         member _.PrepareReader key reader =

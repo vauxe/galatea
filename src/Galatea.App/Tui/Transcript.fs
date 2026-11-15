@@ -161,10 +161,30 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                 else
                     anchor
 
+            let isSpine (item: TranscriptEntry) =
+                item.kind = Tool || item.kind = Reasoning
+
+            let ordered = entries |> List.toArray
+
+            let spineRole index =
+                if not (isSpine ordered[index]) then
+                    SpineRole.None
+                else
+                    let hasPrev = index > 0 && isSpine ordered[index - 1]
+                    let hasNext = index + 1 < ordered.Length && isSpine ordered[index + 1]
+
+                    match hasPrev, hasNext with
+                    | false, false -> SpineRole.Single
+                    | false, true -> SpineRole.Start
+                    | true, true -> SpineRole.Middle
+                    | true, false -> SpineRole.End
+
             rows <-
-                entries
+                ordered
+                |> Array.mapi (fun index entry -> index, entry)
+                |> Array.toList
                 |> List.mapFold
-                    (fun previous entry ->
+                    (fun previous (index, entry) ->
                         let rendered =
                             match cache.TryFind entry.id with
                             | Some(old, cachedWidth, _, rendered, _) when old = entry && cachedWidth = width ->
@@ -208,7 +228,8 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                                 cache <- cache.Add(entry.id, (entry, width, prepared, rendered, appendState))
                                 rendered
 
-                        let rendered = TranscriptLayout.presentRows simpleSymbols width entry rendered
+                        let rendered =
+                            TranscriptLayout.presentRows simpleSymbols width (spineRole index) entry rendered
 
                         let conversationBlock (item: TranscriptEntry) =
                             match item.kind with
@@ -218,13 +239,19 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                             | Reasoning -> true
                             | _ -> false
 
+                        let adjacentSpine =
+                            match previous with
+                            | Some prior -> isSpine prior && isSpine entry
+                            | None -> false
+
                         let spaced =
                             match previous, rendered with
                             | Some prior, first :: _ when
-                                conversationBlock entry
-                                || conversationBlock prior
-                                || (not (String.IsNullOrWhiteSpace entry.label)
-                                    && not (String.IsNullOrWhiteSpace prior.label))
+                                not adjacentSpine
+                                && (conversationBlock entry
+                                    || conversationBlock prior
+                                    || (not (String.IsNullOrWhiteSpace entry.label)
+                                        && not (String.IsNullOrWhiteSpace prior.label)))
                                 ->
                                 first.Spacer() :: rendered
                             | _ -> rendered
@@ -965,7 +992,9 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
                 let marker = if simpleSymbols then 4 else 2
 
                 let inset =
-                    if (row.kind = Tool || row.kind = Reasoning) && width >= 4 then
+                    if (row.kind = Tool || row.kind = Reasoning) && width >= 6 then
+                        3
+                    elif (row.kind = Tool || row.kind = Reasoning) && width >= 4 then
                         2
                     else
                         0
@@ -990,7 +1019,12 @@ type private TranscriptUpdate(snapshot: TranscriptSnapshot) =
         top <- 0
 
         if rows.Length > 0 then
-            cursor <- Some(rowPosition rows[0])
+            let firstSelectable =
+                rows
+                |> Array.tryFind (fun r -> r.sourceStart >= 0 || r.FirstSource.IsSome)
+                |> Option.defaultValue rows[0]
+
+            cursor <- Some(rowPosition firstSelectable)
             keepCursorInHorizontalView ()
 
     member this.MoveToEnd() =

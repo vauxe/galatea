@@ -29,7 +29,7 @@ A reply confirms that the selected model handled a request.
 The client shows credential or endpoint failures as problems.
 
 An existing Session keeps its saved model selection.
-To test the new default, use `/clear` to start a new conversation.
+To test the new default, press `Ctrl+P` and choose **New session** to start a new conversation.
 
 For ChatGPT subscription access, follow [Use a ChatGPT plan](#use-a-chatgpt-plan).
 Other providers and credential fields are listed in [model configuration](layout-and-config.md#model-providers).
@@ -164,7 +164,7 @@ The terminal client owns their process lifetime.
 Add a mount to the top-level `mcp` array.
 The configured command or HTTP URL establishes its execution boundary.
 At startup, Galatea discovers the server's tools and adds their name prefixes.
-To inspect loaded tools, open `/tools` in the terminal client.
+To inspect loaded tools, press `Ctrl+P` and choose **Tools and access** in the terminal client.
 
 Each model request includes the currently authorized and available tool declarations.
 

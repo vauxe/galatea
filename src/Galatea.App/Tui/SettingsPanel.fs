@@ -36,17 +36,13 @@ module internal SettingsPanel =
         let settingsScope = panelState.settings.scope
 
         let fieldKey =
-            match panel.name with
-            | PanelKind.Settings ->
-                selectedField
-                |> Option.map (
-                    if settingsScope = SettingsScope.Defaults then
-                        PanelField.Default
-                    else
-                        PanelField.Session
-                )
-            | PanelKind.Rename -> Some PanelField.SessionTitle
-            | _ -> None
+            selectedField
+            |> Option.map (
+                if settingsScope = SettingsScope.Defaults then
+                    PanelField.Default
+                else
+                    PanelField.Session
+            )
 
         let liveDraft = renderLiveDraft frame
         let setFieldValue = renderSetFieldValue frame
@@ -59,6 +55,8 @@ module internal SettingsPanel =
 
         if settingsScope = SettingsScope.Defaults then
             defaultDraftControls ()
+
+        rows.Add(renderSectionHeader frame "Configuration scope")
 
         rows.Add(
             buttons

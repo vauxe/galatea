@@ -68,7 +68,7 @@ module internal ToolsPanel =
         rows.Add(
             button "Edit access" (fun () ->
                 change (PanelAction.SetSettingsScope SettingsScope.Session)
-                dispatch ClientAction.OpenSettings)
+                dispatch (ClientAction.OpenPanel PanelKind.Settings))
         )
 
         let search = draftFor PanelField.CapabilityQuery

@@ -83,7 +83,8 @@ let private run argv =
               HostExecutionTests.tests
               SkillsTests.tests
               AgentPluginsTests.tests
-              McpHttpTests.tests ])
+              McpHttpTests.tests
+              TuiRedesignTests.tests ])
 
 [<EntryPoint>]
 let main argv =

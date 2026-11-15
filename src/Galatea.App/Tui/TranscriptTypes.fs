@@ -9,6 +9,14 @@ open Galatea.Core
 open Galatea.Protocol
 open Galatea.Terminal
 
+[<RequireQualifiedAccess>]
+type SpineRole =
+    | None
+    | Single
+    | Start
+    | Middle
+    | End
+
 type TranscriptKind =
     | Message
     | AssistantMessage
@@ -264,8 +272,12 @@ type internal TranscriptGlyph =
 type TranscriptStyle =
     | Prose
     | Heading
+    | Subheading
     | Quote
+    | CodeHeader
     | Code
+    | TableHeader
+    | TableDivider
     | Table
     | DetailHeader
     | Omission
@@ -796,13 +808,21 @@ type TranscriptRow
 
             while index < hi do
                 let mid = index + (hi - index) / 2
+                let metric = glyphs.Metric(mid)
 
-                if glyphs.Metric(mid).sourceEnd + sourceShift <= position then
+                if metric.sourceEnd < 0 || metric.sourceEnd + sourceShift <= position then
                     index <- mid + 1
                 else
                     hi <- mid
         else
-            while index < glyphs.Count && glyphs.Metric(index).sourceEnd + sourceShift <= position do
+            while index < glyphs.Count
+                  && (let metric = glyphs.Metric(index) in
+
+                      (if metric.sourceEnd < 0 then
+                           -1
+                       else
+                           metric.sourceEnd + sourceShift)
+                      <= position) do
                 index <- index + 1
 
         glyphs.Column index,
@@ -818,23 +838,34 @@ type TranscriptRow
 
             while lo < hi do
                 let mid = lo + (hi - lo) / 2
-                let start = glyphs.Metric(mid).sourceStart + sourceShift
+                let metric = glyphs.Metric(mid)
 
-                if start < offset || (direction > 0 && start = offset) then
+                let start =
+                    if metric.sourceStart < 0 then
+                        -1
+                    else
+                        metric.sourceStart + sourceShift
+
+                if metric.sourceStart < 0 || start < offset || (direction > 0 && start = offset) then
                     lo <- mid + 1
                 else
                     hi <- mid
 
             if direction > 0 then
                 if lo < glyphs.Count then
-                    Some(glyphs.Metric(lo).sourceStart + sourceShift)
+                    let metric = glyphs.Metric(lo)
+
+                    if metric.sourceStart < 0 then
+                        None
+                    else
+                        Some(metric.sourceStart + sourceShift)
                 elif sourceEnd > offset then
                     Some sourceEnd
                 else
                     None
             elif sourceEnd < offset then
                 Some sourceEnd
-            elif lo > 0 then
+            elif lo > 0 && glyphs.Metric(lo - 1).sourceStart >= 0 then
                 Some(glyphs.Metric(lo - 1).sourceStart + sourceShift)
             else
                 None
@@ -868,8 +899,9 @@ type TranscriptRow
 
             while first < hi do
                 let mid = first + (hi - first) / 2
+                let metric = glyphs.Metric(mid)
 
-                if glyphs.Metric(mid).sourceEnd + sourceShift <= start then
+                if metric.sourceEnd < 0 || metric.sourceEnd + sourceShift <= start then
                     first <- mid + 1
                 else
                     hi <- mid
@@ -877,7 +909,9 @@ type TranscriptRow
         let mutable index = first
 
         while index < values.Count
-              && (kind <> Source || values[index].sourceStart + sourceShift < finish) do
+              && (kind <> Source
+                  || values[index].sourceStart < 0
+                  || values[index].sourceStart + sourceShift < finish) do
             let glyph = values[index]
 
             let cellStart =

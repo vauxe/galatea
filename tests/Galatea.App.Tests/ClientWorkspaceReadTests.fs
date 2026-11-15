@@ -64,8 +64,19 @@ let private receive id data state =
         state
     |> fst
 
+let private readerPanelFor target (state: ClientSnapshot) =
+    state.panel
+    |> Option.filter (fun panel -> panel.owner = target && panel.name = PanelKind.Reader)
+    |> Option.orElseWith (fun () ->
+        state.panels
+        |> Map.values
+        |> Seq.tryFind (fun panel -> panel.owner = target && panel.name = PanelKind.Reader))
+    |> Option.orElseWith (fun () ->
+        state.panelStates.TryFind target
+        |> Option.bind (fun model -> model.browserCache.browsers.TryFind PanelKind.Reader))
+
 let private loadedText state =
-    (ClientState.conversation state).reader
+    readerPanelFor state.selected state
     |> Option.bind _.data
     |> Option.bind ClientPanelData.workspaceText
 
@@ -156,11 +167,12 @@ let tests =
                             "reader uses the original payload"
 
                         let reader =
-                            { kind = PanelKind.Files
+                            { source =
+                                match reply with
+                                | WorkspaceReply.GitDiff _ -> ReaderSource.Diff
+                                | _ -> ReaderSource.File
                               path = page.path
-                              request = None
-                              notice = None
-                              data = Some data }
+                              data = Some reply }
 
                         let entry = TerminalPanelState.sourceEntry reader |> Option.get
                         Expect.equal entry.text "abc" "both reply kinds populate selectable text"
@@ -201,11 +213,13 @@ let tests =
                     let disconnected =
                         ClientTransition.update 100 40 (ClientEvent.Disconnected "lost") second |> fst
 
-                    let original = disconnected.conversations["draft"].reader.Value
-                    let other = disconnected.conversations["other"].reader.Value
+                    let original = (readerPanelFor "draft" disconnected).Value
+                    let other = (readerPanelFor "other" disconnected).Value
                     Expect.isNone original.request "covered reader no longer waits"
                     Expect.isNone other.request "visible reader no longer waits"
-                    Expect.equal original.data loaded.conversations["draft"].reader.Value.data "keep the loaded slice"
+
+                    Expect.equal original.data (readerPanelFor "draft" loaded).Value.data "keep the loaded slice"
+
                     Expect.isSome original.notice "interrupted continuation is explained"
                     Expect.isSome other.notice "interrupted first read is explained"
                     Expect.isFalse (disconnected.pending.ContainsKey oldId) "old continuation retired"
@@ -217,19 +231,16 @@ let tests =
                     Expect.isEmpty effects "reconnect does not silently repeat reads"
                     let late = receive oldId (diff 3L 6L 6L "好") reconnected
 
-                    Expect.equal
-                        late.conversations["draft"].reader
-                        (Some original)
-                        "late output cannot update the reader"
+                    Expect.equal (readerPanelFor "draft" late) (Some original) "late output cannot update the reader"
 
                     let id, retry = request WorkspaceOperation.Preview [ "path", json "a.fs" ] late
                     let completed = receive id (preview 0L 3L 3L "new") retry
 
                     Expect.isNone
-                        completed.conversations["other"].reader.Value.notice
+                        (readerPanelFor "other" completed).Value.notice
                         "explicit retry clears the interruption"
 
-                    Expect.isNone completed.conversations["other"].reader.Value.request "retry completes"
+                    Expect.isNone (readerPanelFor "other" completed).Value.request "retry completes"
 
                 testCase "diff rejects absent fields and invalid types instead of defaulting coordinates"
                 <| fun () ->
@@ -333,9 +344,9 @@ let tests =
 
                     Expect.equal (loadedText failed) (loadedText loaded) "validated snapshot retained"
                     Expect.isFalse (failed.pending.ContainsKey id) "request retired"
-                    Expect.isSome (ClientState.conversation failed).reader.Value.notice "reader owns failure"
+                    Expect.isSome failed.panel.Value.notice "reader owns failure"
                     Expect.isSome failed.notice "failure is visible"
-                    Expect.isNone (ClientState.conversation failed).reader.Value.request "retry is possible"
+                    Expect.isNone failed.panel.Value.request "retry is possible"
 
                 testCase "diff continuation appends UTF-8 bytes once and keeps the browser cache"
                 <| fun () ->
@@ -792,7 +803,7 @@ let tests =
                 <| fun () ->
                     for cover, uncover in
                         [ ClientAction.OpenPanel PanelKind.Status, ClientAction.ClosePanel
-                          ClientAction.OpenSettings, ClientAction.CloseSettings ] do
+                          ClientAction.OpenPanel PanelKind.Settings, ClientAction.ClosePanel ] do
                         let picker =
                             ClientState.create (absolutePath "/project") "draft"
                             |> act (ClientAction.InsertComposerText "@")
@@ -889,7 +900,7 @@ let tests =
 
                         let loading =
                             if covered then
-                                act ClientAction.OpenSettings opened
+                                act (ClientAction.OpenPanel PanelKind.Settings) opened
                             else
                                 opened
 
@@ -905,7 +916,7 @@ let tests =
 
                         let visible =
                             if covered then
-                                act ClientAction.CloseSettings received
+                                act ClientAction.ClosePanel received
                             else
                                 received
 
@@ -937,7 +948,7 @@ let tests =
                             moved
 
                     Expect.isNone
-                        (ClientState.conversation received).reader
+                        (readerPanelFor "draft" received)
                         "old file reader no longer represents current workspace"
 
                     Expect.isFalse

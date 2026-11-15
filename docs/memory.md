@@ -360,7 +360,7 @@ Neither operation promises unlimited historical recovery.
 ## Status and history access
 
 Clients inspect Session snapshots for execution state, settings, Goal, resource balance, and waiting or suspension reasons.
-The terminal `/status` command opens this inspection; there is no model-facing `status` tool.
+The terminal **Status** action (`Ctrl+P`) opens this inspection; there is no model-facing `status` tool.
 Runtime supplies necessary state notices to the model from owning records.
 Unanswered question identities and bounded previews refresh when questions change, after compaction, and during recovery.
 Unchanged question state does not create repeated notices.

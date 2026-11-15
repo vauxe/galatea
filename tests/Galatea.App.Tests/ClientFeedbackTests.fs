@@ -102,9 +102,17 @@ let tests =
                         { ready with
                             activePanel = Some 1L
                             viewSequence = 1L
+                            interaction =
+                                { ready.interaction with
+                                    navigation =
+                                        [ { owner = ready.selected
+                                            pageId = 0L
+                                            focus =
+                                              { key = None
+                                                region = FocusRegion.Panel } } ] }
                             panels =
                                 Map.ofList
-                                    [ 0L, ready.settings
+                                    [ 0L, ClientPanel.create ready.selected PanelKind.Settings None
                                       1L,
                                       { saveOnClose = true
                                         view = PanelViewState.Empty
@@ -134,7 +142,7 @@ let tests =
                         |> receive None "A backend-wide failure"
 
                     Expect.equal warned.panel ready.panel "uncorrelated failures do not alter the current panel"
-                    Expect.equal warned.settings ready.settings "uncorrelated failures do not alter idle settings"
+                    Expect.equal warned.panels[0L] ready.panels[0L] "uncorrelated failures do not alter idle panels"
                     Expect.equal warned.selected "B" "diagnostics do not navigate"
                     Expect.equal warned.feedback.conditions.Count 3 "independent failures do not overwrite each other"
 
