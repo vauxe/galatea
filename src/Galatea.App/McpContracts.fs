@@ -50,8 +50,9 @@ module McpMountOptions =
     let private transportFields transport =
         match transport with
         | McpMountTransport.Stdio(maximum, command, arguments) ->
-            [ "stdio"; string maximum; command; string arguments.Length ] @ arguments
-        | McpMountTransport.Http(maximum, url) -> [ "http"; string maximum; url ]
+            [ "stdio"; string<int> maximum; command; string<int> arguments.Length ]
+            @ arguments
+        | McpMountTransport.Http(maximum, url) -> [ "http"; string<int> maximum; url ]
 
     let private authFields auth =
         match auth with
@@ -63,8 +64,8 @@ module McpMountOptions =
     let identityText (options: McpMountOptions) =
         [ options.prefix
           (if options.required then "required" else "optional")
-          string options.discoveryTimeout.Ticks
-          string options.callTimeout.Ticks ]
+          string<int64> options.discoveryTimeout.Ticks
+          string<int64> options.callTimeout.Ticks ]
         @ authFields options.auth
         @ transportFields options.transport
         |> Galatea.Core.Canonical.encodeFields

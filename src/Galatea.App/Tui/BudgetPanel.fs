@@ -43,7 +43,7 @@ module internal BudgetPanel =
             let limit =
                 if metadataKnown then
                     selected.budget_limit
-                    |> Option.map string
+                    |> Option.map string<int64>
                     |> Option.defaultValue "No configured budget"
                 else
                     "Unavailable"
@@ -51,7 +51,7 @@ module internal BudgetPanel =
             let balance =
                 if metadataKnown then
                     selected.balance
-                    |> Option.map string
+                    |> Option.map string<int64>
                     |> Option.defaultValue "No configured budget"
                 else
                     "Unavailable"
@@ -71,7 +71,7 @@ module internal BudgetPanel =
                              else
                                  "shared root budget; this child has no separate allocation")
                           "Current total token limit: " + limit
-                          "Reported charged tokens: " + string selected.tokens_charged
+                          "Reported charged tokens: " + string<int64> selected.tokens_charged
                           "Reported remaining balance: " + balance
                           "Charges include reservations and descendant work. This token limit is not a monetary spending guarantee." ])
             )

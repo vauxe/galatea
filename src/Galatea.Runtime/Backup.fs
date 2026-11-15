@@ -124,7 +124,7 @@ module Backup =
 
         not (Path.IsPathFullyQualified relative)
         && relative <> ".."
-        && not (relative.StartsWith(".." + string Path.DirectorySeparatorChar, StringComparison.Ordinal))
+        && not (relative.StartsWith(".." + string<char> Path.DirectorySeparatorChar, StringComparison.Ordinal))
 
     let private publish target action =
         let staging = target + "." + Guid.NewGuid().ToString("N") + ".tmp"
@@ -459,7 +459,7 @@ module Backup =
                                 EntryId.derive
                                     [ "restore"
                                       SessionId.toText session.id
-                                      string position
+                                      string<int64> position
                                       Guid.NewGuid().ToString("N") ]
                                 |> Result.mapError _.Message
                                 |> Invariant.hold

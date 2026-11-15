@@ -79,7 +79,7 @@ module internal GoalRecords =
     /// The heading that precedes an open goal's objective in the Session presentation.
     let presentationHeader revision source =
         "Authorized goal revision "
-        + string revision
+        + string<int64> revision
         + " from entry "
         + EntryId.toText source
         + "\nObjective:\n"

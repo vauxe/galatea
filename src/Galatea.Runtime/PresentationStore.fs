@@ -112,7 +112,7 @@ module PresentationStore =
                                   content
                                       limits
                                       ("Goal revision "
-                                       + string goal.revision
+                                       + string<int64> goal.revision
                                        + " is "
                                        + GoalState.key goal.state
                                        + ". It does not authorize automatic continuation.")
@@ -130,7 +130,7 @@ module PresentationStore =
                                   content
                                       limits
                                       ("Execution stopped at history position "
-                                       + string stoppedAt
+                                       + string<int64> stoppedAt
                                        + ". Earlier pending guidance remains available. Old operations are cancelled; external effects can remain unknown.")
 
                           match Presentation.work transaction session with
@@ -159,7 +159,8 @@ module PresentationStore =
 
                         let input =
                             { id =
-                                EntryId.derive [ "presentation"; SessionId.toText session; string position; name ]
+                                EntryId.derive
+                                    [ "presentation"; SessionId.toText session; string<int64> position; name ]
                                 |> Result.mapError _.Message
                                 |> Stored.corruptOnError
                               session = session

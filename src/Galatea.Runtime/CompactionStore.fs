@@ -249,7 +249,7 @@ module CompactionStore =
 
                 let call =
                     { id =
-                        CallId.derive [ "compact"; SessionId.toText request.session; string (position: int64) ]
+                        CallId.derive [ "compact"; SessionId.toText request.session; string<int64> position ]
                         |> Result.mapError _.Message
                         |> Stored.corruptOnError
                       session = request.session

@@ -621,7 +621,12 @@ module internal StoreRecords =
             |> List.tryHead
         with
         | None -> epoch
-        | Some goal -> epoch + ":goal:" + string goal.revision + ":" + string (Goal.isOpen goal)
+        | Some goal ->
+            epoch
+            + ":goal:"
+            + string<int64> goal.revision
+            + ":"
+            + string<bool> (Goal.isOpen goal)
 
     let validateBinding transaction session binding =
         if (effectiveSessionIn transaction session |> Option.get).binding <> binding then

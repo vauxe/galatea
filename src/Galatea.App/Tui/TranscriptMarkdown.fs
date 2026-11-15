@@ -36,7 +36,7 @@ module internal TranscriptMarkdown =
             max block.Span.End (max last.Position last.Slice.End)
         | _ -> block.Span.End
 
-    let private ascii = Array.init 128 (char >> string)
+    let private ascii = Array.init 128 (char >> string<char>)
 
     let private elementAt (text: string) offset =
         let length = StringInfo.GetNextTextElementLength(text, offset)

@@ -200,7 +200,7 @@ module ToolApprovalStore =
                 if round = 0 then
                     ToolApprovalReview.callId approval
                 else
-                    CallId.derive [ "host-review"; CallId.toText approval; string (round: int) ]
+                    CallId.derive [ "host-review"; CallId.toText approval; string<int> round ]
                     |> Result.mapError _.Message
                     |> Dispatch.rejectOnError
               session = parent.session
@@ -653,7 +653,7 @@ module ToolApprovalStore =
 
                 let call =
                     { id =
-                        CallId.derive [ "host-review-inspect"; CallId.toText review; string (index: int) ]
+                        CallId.derive [ "host-review-inspect"; CallId.toText review; string<int> index ]
                         |> Result.mapError _.Message
                         |> Dispatch.rejectOnError
                       session = action.session

@@ -152,7 +152,7 @@ module internal ReviewFiles =
 
     let private listing (handle: SafeFileHandle) (cancellation: CancellationToken) =
         use output = new MemoryStream()
-        let descriptor = "/proc/self/fd/" + string (int (handle.DangerousGetHandle()))
+        let descriptor = "/proc/self/fd/" + string<int> (int (handle.DangerousGetHandle()))
         use entries = Directory.EnumerateFileSystemEntries(descriptor).GetEnumerator()
 
         while output.Length <= 4096L && entries.MoveNext() do

@@ -256,7 +256,7 @@ module ClientChrome =
           match activity state with
           | Some(_, description) -> stale + "Activity: " + description
           | None -> ()
-          "Known Sessions needing attention: " + string state.attention.Count
+          "Known Sessions needing attention: " + string<int> state.attention.Count
           "Attention counts reflect received Session snapshots."
           ""
           "Model and context"
@@ -271,10 +271,10 @@ module ClientChrome =
 
               "Estimated context: "
               + (session.context.estimated_tokens
-                 |> Option.map string
+                 |> Option.map string<int64>
                  |> Option.defaultValue "Unavailable")
               + " / "
-              + string session.context.window_tokens
+              + string<int64> session.context.window_tokens
               + " tokens"
 
               ""
@@ -290,19 +290,20 @@ module ClientChrome =
                  else
                      singleLine session.budget_owner)
 
-              "Charged tokens (including reservations): " + string session.tokens_charged
+              "Charged tokens (including reservations): "
+              + string<int64> session.tokens_charged
 
               "Total token budget: "
               + (if String.IsNullOrEmpty session.budget_owner then
                      "Unavailable"
                  else
                      session.budget_limit
-                     |> Option.map string
+                     |> Option.map string<int64>
                      |> Option.defaultValue "Not configured")
 
               "Remaining tokens: "
               + (session.balance
-                 |> Option.map string
+                 |> Option.map string<int64>
                  |> Option.defaultValue "No configured limit")
 
               "Root and children share this budget; token charges are not a monetary bill."
@@ -314,7 +315,7 @@ module ClientChrome =
                   "State: "
                   + singleLine goal.state.key
                   + " (revision "
-                  + string goal.revision
+                  + string<int64> goal.revision
                   + ")"
 
                   "Objective: " + goal.objective
@@ -325,7 +326,7 @@ module ClientChrome =
 
               ""
               "Goal and access"
-              "Running Calls: " + string session.running_calls
+              "Running Calls: " + string<int> session.running_calls
               "Blocked Calls: " + values session.blocked_calls
               "Selected tools: " + values session.binding.tools
               "Selected tools do not establish which declarations a model request received."

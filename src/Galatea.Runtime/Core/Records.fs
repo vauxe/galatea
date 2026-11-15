@@ -648,7 +648,7 @@ module CancelBoundary =
     /// Text for stored tokens that change with the boundary.
     let key =
         function
-        | CancelBoundary.Through position -> string position
+        | CancelBoundary.Through position -> string<int64> position
         | CancelBoundary.Everything -> "all"
 
 /// Persisted Session controls. A manual pause and a budget pause are independent facts:

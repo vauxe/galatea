@@ -275,7 +275,7 @@ module DelegationStore =
         let report =
             System.Text.Json.JsonSerializer.Serialize
                 {| status = status
-                   execution = string state.executionPosition
+                   execution = string<int64> state.executionPosition
                    source_invocation = CallId.toText state.execution
                    source_response = latest |> Option.map (fun value -> CallId.toText value.id)
                    child = SessionId.toText child.id
@@ -381,7 +381,7 @@ module DelegationStore =
 
                         let input =
                             { id =
-                                EntryId.derive [ "child-cleanup"; SessionId.toText session; string position ]
+                                EntryId.derive [ "child-cleanup"; SessionId.toText session; string<int64> position ]
                                 |> Result.mapError _.Message
                                 |> Stored.corruptOnError
                               session = session
@@ -478,7 +478,9 @@ module DelegationStore =
                         let input =
                             { id =
                                 EntryId.derive
-                                    [ SessionId.toText child.id; string state.executionPosition; "child-report" ]
+                                    [ SessionId.toText child.id
+                                      string<int64> state.executionPosition
+                                      "child-report" ]
                                 |> Result.mapError _.Message
                                 |> Stored.corruptOnError
                               session = assignment.parent
@@ -740,7 +742,7 @@ module DelegationStore =
                         [ "@session", box (SessionId.toText target) ]
                         (fun reader ->
                             reader.GetString 0,
-                            string (reader.GetInt64 1),
+                            string<int64> (reader.GetInt64 1),
                             if reader.IsDBNull 2 then None else Some(reader.GetString 2))
                     |> List.exactlyOne
 

@@ -359,7 +359,7 @@ module internal ClientDrafts =
                     else
                         ClientFeedback.report
                             FeedbackOwner.Connection
-                            (string (state.feedback.sequence + 1L))
+                            (string<int64> (state.feedback.sequence + 1L))
                             None
                             "Reconnect before retrying admission. The request has not been resent."
                             state.feedback },

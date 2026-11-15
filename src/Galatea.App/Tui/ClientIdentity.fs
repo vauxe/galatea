@@ -213,7 +213,7 @@ type ReaderSlot =
         | ReaderSlot.Recovered id -> "recovered-" + id
         | ReaderSlot.Budget -> "budget"
         | ReaderSlot.Tools -> "tools"
-        | ReaderSlot.Part index -> "part-" + string index
+        | ReaderSlot.Part index -> "part-" + string<int> index
         | ReaderSlot.Diagnostics -> "diagnostics"
         | ReaderSlot.Body -> "body"
         | ReaderSlot.Summary -> "summary"

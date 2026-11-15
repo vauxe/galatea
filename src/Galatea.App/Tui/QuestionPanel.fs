@@ -107,7 +107,7 @@ module internal QuestionPanel =
                             PanelListSlot.Main
                             (choices
                              |> List.mapi (fun index option ->
-                                 question.id + ":" + string (index: int),
+                                 question.id + ":" + string<int> index,
                                  option,
                                  (fun () -> submit question.options[index])))
                     )

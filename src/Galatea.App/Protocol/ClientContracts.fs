@@ -74,7 +74,7 @@ module internal RequestChecks =
 module internal ReplyChecks =
     let at (path: string) (name: string) = path + "." + name
 
-    let atIndex (path: string) (index: int) = path + "[" + string index + "]"
+    let atIndex (path: string) (index: int) = path + "[" + string<int> index + "]"
 
     /// Decodes an object element under `path`; any other value is an error.
     let wire<'T> (path: string) (element: JsonElement) : Result<'T, string> =

@@ -126,7 +126,7 @@ module internal ItemPanel =
                       | None -> ()
                       for index, part in List.indexed item.parts do
                           "Part "
-                          + string (index + 1)
+                          + string<int> (index + 1)
                           + ":\n"
                           + JsonSerializer.Serialize(part, JsonSerializerOptions(WriteIndented = true, NewLine = "\n")) ]
                     |> String.concat "\n\n"
@@ -411,7 +411,7 @@ module internal ItemPanel =
                                  else
                                      sprintf "%d · %s · %s · %d bytes" (index + 1) kind.key media size
 
-                             string index, label, fun () -> change (PanelAction.SetPart(Some index)))))
+                             string<int> index, label, fun () -> change (PanelAction.SetPart(Some index)))))
                         .FixedHeight(min 6 (max 2 item.parts.Length))
                 )
 

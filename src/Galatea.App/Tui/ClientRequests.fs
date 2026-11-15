@@ -58,7 +58,7 @@ module internal ClientRequests =
         let feedback =
             ClientFeedback.report
                 owner
-                (string (state.feedback.sequence + 1L))
+                (string<int64> (state.feedback.sequence + 1L))
                 (Some state.selected)
                 text
                 state.feedback
@@ -220,7 +220,7 @@ module internal ClientRequests =
     let requestId state =
         let sequence = state.requestSequence + 1L
 
-        state.requestPrefix + "-" + string sequence,
+        state.requestPrefix + "-" + string<int64> sequence,
         { state with
             requestSequence = sequence }
 

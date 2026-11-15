@@ -692,7 +692,12 @@ module internal ClientNotifications =
 
             { next with
                 feedback =
-                    ClientFeedback.report owner (string (next.feedback.sequence + 1L)) target problem.text next.feedback },
+                    ClientFeedback.report
+                        owner
+                        (string<int64> (next.feedback.sequence + 1L))
+                        target
+                        problem.text
+                        next.feedback },
             []
         | None -> next, []
 
@@ -1526,7 +1531,7 @@ module internal ClientNotifications =
                     feedback =
                         ClientFeedback.report
                             FeedbackOwner.Connection
-                            (string (state.feedback.sequence + 1L))
+                            (string<int64> (state.feedback.sequence + 1L))
                             None
                             ("Disconnected: "
                              + reason

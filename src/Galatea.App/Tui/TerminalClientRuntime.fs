@@ -239,7 +239,7 @@ module internal TerminalClientRuntime =
             else
                 clipboardBusy <- true
                 copySequence <- copySequence + 1L
-                let id = string (copySequence: int64)
+                let id = string<int64> copySequence
                 let owner = state.selected
                 post (ClientEvent.ClipboardStarted(id, owner, selection))
 

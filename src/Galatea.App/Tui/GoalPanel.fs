@@ -41,7 +41,7 @@ module internal GoalPanel =
                 String.concat
                     "\n"
                     [ "Objective: " + goal.objective
-                      "Revision: " + string goal.revision
+                      "Revision: " + string<int64> goal.revision
                       "State: " + goal.state.key
                       "Reason: " + (if goal.reason = "" then "Unavailable" else goal.reason)
                       "Observations: "

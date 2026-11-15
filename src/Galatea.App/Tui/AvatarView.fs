@@ -304,7 +304,7 @@ type internal AvatarView
                                "Focus avatar: Tab framing, Ctrl+arrows camera"
                                "Alt+arrows pan; Enter/Esc returns to composer"
                                "Client shortcuts take precedence."
-                               "Lighting: " + string options.Lighting
+                               "Lighting: " + string<AvatarLighting> options.Lighting
                                "Renderer: " + renderer.Description
                                "FPS counts rendered frames, not screen refresh." |]
 

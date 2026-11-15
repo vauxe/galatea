@@ -1102,7 +1102,7 @@ module SessionStore =
 
                 let input =
                     { id =
-                        EntryId.derive [ "context-problem"; SessionId.toText session; string position ]
+                        EntryId.derive [ "context-problem"; SessionId.toText session; string<int64> position ]
                         |> Result.mapError _.Message
                         |> Stored.corruptOnError
                       session = session

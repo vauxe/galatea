@@ -123,7 +123,7 @@ module internal ConversationPath =
     let notice transaction limits session (position: int64) =
         let input =
             { id =
-                EntryId.derive [ "conversation-path"; SessionId.toText session; string (position: int64) ]
+                EntryId.derive [ "conversation-path"; SessionId.toText session; string<int64> position ]
                 |> Result.mapError _.Message
                 |> Stored.corruptOnError
               session = session

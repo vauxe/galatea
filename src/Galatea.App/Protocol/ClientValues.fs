@@ -342,7 +342,7 @@ type RecordField =
         match this with
         | RecordField.Text -> "text"
         | RecordField.Arguments -> "arguments"
-        | RecordField.Part index when index >= 0 -> "part:" + string index
+        | RecordField.Part index when index >= 0 -> "part:" + string<int> index
         | RecordField.Part _ -> invalidOp "Part index is invalid."
 
     static member tryOfKey(value: string) =

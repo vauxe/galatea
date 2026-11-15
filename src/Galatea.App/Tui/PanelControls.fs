@@ -152,7 +152,7 @@ module internal PanelControls =
             | PanelField.TokenBudget ->
                 ClientState.selectedSession state
                 |> Option.bind _.budget_limit
-                |> Option.map string
+                |> Option.map string<int64>
                 |> Option.defaultValue ""
             | _ -> ""
 

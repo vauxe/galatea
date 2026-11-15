@@ -99,7 +99,7 @@ type InputDecoder() =
         | 0x1buy -> key Key.Escape modifiers
         | 0x00uy -> key Key.Space (modifiers ||| Modifiers.Ctrl)
         | value when value >= 0x01uy && value <= 0x1auy ->
-            key (Key.Character(string (char (int 'A' + int value - 1)))) (modifiers ||| Modifiers.Ctrl)
+            key (Key.Character(string<char> (char (int 'A' + int value - 1)))) (modifiers ||| Modifiers.Ctrl)
         | 0x1cuy -> key (Key.Character "\\") (modifiers ||| Modifiers.Ctrl)
         | 0x1duy -> key (Key.Character "]") (modifiers ||| Modifiers.Ctrl)
         | 0x1euy -> key (Key.Character "^") (modifiers ||| Modifiers.Ctrl)

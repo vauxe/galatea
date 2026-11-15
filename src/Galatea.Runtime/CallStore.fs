@@ -121,7 +121,7 @@ module CallStore =
                     transaction
                     call.session
                     call.id
-                    ("diagnostic:" + string (ordinal: int))
+                    ("diagnostic:" + string<int> ordinal)
                     InputKind.Continuation
                     (notice limits reason)
                 |> ignore
@@ -196,7 +196,7 @@ module CallStore =
 
                 let call =
                     { id =
-                        CallId.derive [ "model"; SessionId.toText request.session; string (position: int64) ]
+                        CallId.derive [ "model"; SessionId.toText request.session; string<int64> position ]
                         |> Result.mapError _.Message
                         |> Stored.corruptOnError
                       session = request.session

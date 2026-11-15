@@ -605,7 +605,7 @@ type ClientPanel =
     member this.searchSource =
         this.state |> PanelState.workspace |> Option.bind _.searchSource
 
-    member this.viewPrefix = "page:" + string (this.viewIdentity: int64) + ":"
+    member this.viewPrefix = "page:" + string<int64> this.viewIdentity + ":"
     member this.listViewKey(slot: PanelListSlot) = this.viewPrefix + slot.key
 
     member this.sessionPage =
@@ -747,8 +747,8 @@ module internal SettingFields =
             | SettingField.BaseUrl -> value.base_url
             | SettingField.KeyEnvironment -> defaultArg value.key_env ""
             | SettingField.AuthFile -> defaultArg value.auth_file ""
-            | SettingField.ContextWindow -> string value.context_window
-            | SettingField.MaxTokens -> string value.max_tokens
+            | SettingField.ContextWindow -> string<int64> value.context_window
+            | SettingField.MaxTokens -> string<int64> value.max_tokens
             | SettingField.ReasoningEffort -> defaultArg value.reasoning_effort ""
             | _ -> ""
 

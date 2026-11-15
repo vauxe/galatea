@@ -35,7 +35,7 @@ module TerminalHelp =
             ClientKeys.actions
             |> List.groupBy _.scope
             |> List.map (fun (scope, actions) ->
-                string scope
+                string<KeyScope> scope
                 + "\n"
                 + (actions
                    |> List.map (fun action -> action.label + ": " + configured action.id)

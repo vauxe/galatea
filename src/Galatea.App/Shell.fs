@@ -641,7 +641,7 @@ module Shell =
 
                         let failures =
                             targets
-                            |> List.mapi (fun index worker -> "shell backend " + string index, worker.Close)
+                            |> List.mapi (fun index worker -> "shell backend " + string<int> index, worker.Close)
                             |> ResourceCleanup.close ResourceCleanup.timeout
                             |> fun work -> work.GetAwaiter().GetResult()
 

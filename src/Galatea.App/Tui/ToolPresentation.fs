@@ -84,7 +84,7 @@ module ToolPresentation =
         if spaced = "" then
             name
         else
-            string (Char.ToUpperInvariant spaced[0]) + spaced.Substring 1
+            string<char> (Char.ToUpperInvariant spaced[0]) + spaced.Substring 1
 
     let private appendMember (builder: StringBuilder) (property: JsonProperty) =
         let name = label property.Name
@@ -248,7 +248,9 @@ module ToolPresentation =
                 "## "
                 + heading
                 + " · record position "
-                + (record.recordPosition |> Option.map string |> Option.defaultValue "unknown")
+                + (record.recordPosition
+                   |> Option.map string<int64>
+                   |> Option.defaultValue "unknown")
                 + "\n\nState: "
                 + state.key
                 + "\n\nSource identity:\n\n"

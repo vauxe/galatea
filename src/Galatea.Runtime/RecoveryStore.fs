@@ -48,7 +48,7 @@ module RecoveryStore =
                         appendInput
                             transaction
                             { id =
-                                EntryId.derive [ "shutdown"; SessionId.toText root; string position ]
+                                EntryId.derive [ "shutdown"; SessionId.toText root; string<int64> position ]
                                 |> Result.mapError _.Message
                                 |> Stored.corruptOnError
                               session = root
@@ -137,7 +137,7 @@ module RecoveryStore =
 
                         let notice =
                             { id =
-                                EntryId.derive [ "restart"; SessionId.toText session; string (position: int64) ]
+                                EntryId.derive [ "restart"; SessionId.toText session; string<int64> position ]
                                 |> Result.mapError _.Message
                                 |> Stored.corruptOnError
                               session = session

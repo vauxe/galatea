@@ -461,8 +461,8 @@ module internal WorkspacePanel =
                             "\u0000"
                             [ file
                               item.kind.key
-                              string (defaultArg item.line 0L)
-                              string (defaultArg item.column 0L) ]),
+                              string<int64> (defaultArg item.line 0L)
+                              string<int64> (defaultArg item.column 0L) ]),
                         file + " " + defaultArg item.preview "",
                         fun () ->
                             changePage (PanelAction.SetFieldText(PanelField.Path, file))

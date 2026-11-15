@@ -197,7 +197,7 @@ module ClientBottomPane =
             reader.Follow
             && not (TerminalLayout.coversConversation layout (snapshot.panel |> Option.map _.name))
 
-        let attentionLabel = "!" + string snapshot.attention.Count
+        let attentionLabel = "!" + string<int> snapshot.attention.Count
 
         let attentionRoom =
             if snapshot.attention.IsEmpty then

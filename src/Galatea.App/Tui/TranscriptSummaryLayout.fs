@@ -51,7 +51,7 @@ module internal TranscriptSummaryLayout =
 
         [ while enumerator.MoveNext() do
               let start = enumerator.ElementIndex
-              let text = string enumerator.Current
+              let text = enumerator.GetTextElement()
 
               yield
                   { text = text
@@ -67,7 +67,7 @@ module internal TranscriptSummaryLayout =
 
         [ for character in marker do
               yield
-                  { text = string character
+                  { text = string<char> character
                     copyText = ""
                     sourceStart = -1
                     sourceEnd = -1 } ]
